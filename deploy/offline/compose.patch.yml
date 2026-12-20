@@ -1,0 +1,14 @@
+services:
+  api:
+    pull_policy: never
+    environment:
+      AI_WINDOW_HOURS: ${AI_WINDOW_HOURS:-5}
+      AI_WINDOW_TOKEN_LIMIT: ${AI_WINDOW_TOKEN_LIMIT:-5000000}
+      # 1.4.7：AI 助手增强（均可不配置，用代码默认值；在 /opt/lifeos/.env 里写同名变量即可生效）
+      AI_TOOLS_MODE: ${AI_TOOLS_MODE:-auto}
+      AI_FEATURE_TOKEN_LIMITS: ${AI_FEATURE_TOKEN_LIMITS:-}
+      LIFEOS_SECRET_KEY: ${LIFEOS_SECRET_KEY:-}
+    volumes:
+      - ./upgrade-1.5.2/dist:/app/dist:ro
+      # 宿主机备份目录：.db 快照与 uploads 归档同时落到宿主机 ./backups（install.sh 会预先建目录并授权给容器内 node:node）
+      - ./backups:/data/backups

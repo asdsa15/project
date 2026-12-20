@@ -1,0 +1,735 @@
+package com.lifeos.lifeos_app
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.AppOpsManager
+import android.app.usage.UsageStatsManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.location.Address
+import android.location.Geocoder
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
+import android.os.Build
+import android.os.CancellationSignal
+import android.os.Handler
+import android.os.Looper
+import android.os.Process
+import android.os.SystemClock
+import android.provider.Settings
+import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodChannel
+import org.json.JSONArray
+import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Locale
+import java.util.concurrent.Executor
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import android.app.Activity
+import android.net.Uri
+import android.provider.OpenableColumns
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
+import java.nio.charset.StandardCharsets
+
+class MainActivity : FlutterActivity() {
+    private val channelName = "com.lifeos/native"
+    private var pendingSharedText: String? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val geocodeExecutor: ExecutorService = Executors.newCachedThreadPool()
+    private val mainExecutor: Executor = Executor { command -> mainHandler.post(command) }
+
+    /** 进行中的定位请求（含正在等待权限弹窗的）；只在主线程读写。 */
+    private var activeAttempt: LocationAttempt? = null
+
+    /** 文本文件选择（pickTextFile）等待 onActivityResult 的 MethodChannel 结果；只在主线程读写。 */
+    private var pendingPickResult: MethodChannel.Result? = null
+    /** 读取账单文件的单线程执行器（≤2MB 同步 I/O 不占主线程）。 */
+    private val fileReadExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_PICK_TEXT_FILE) return
+        val result = pendingPickResult
+        pendingPickResult = null
+        if (result == null) return
+        if (resultCode != Activity.RESULT_OK) {
+            result.success(null)
+            return
+        }
+        val uri = data?.data
+        if (uri == null) {
+            result.success(null)
+            return
+        }
+        fileReadExecutor.execute {
+            try {
+                val name = displayNameOf(uri) ?: uri.lastPathSegment ?: "账单文件"
+                val bytes = readBytesLimited(uri, MAX_IMPORT_BYTES)
+                if (bytes == null) {
+                    mainHandler.post { result.error("TOO_LARGE", "文件超过 2MB，请拆分后再导入", null) }
+                    return@execute
+                }
+                val content = decodeText(bytes)
+                mainHandler.post {
+                    try {
+                        result.success(mapOf("name" to name, "content" to content))
+                    } catch (_: Exception) {
+                    }
+                }
+            } catch (e: Exception) {
+                mainHandler.post { result.error("READ_FAILED", e.message ?: "读取文件失败", null) }
+            }
+        }
+    }
+
+    private fun startPickTextFile(result: MethodChannel.Result) {
+        if (pendingPickResult != null) {
+            result.error("BUSY", "正在选择文件，请稍候", null)
+            return
+        }
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        pendingPickResult = result
+        try {
+            startActivityForResult(intent, REQ_PICK_TEXT_FILE)
+        } catch (e: Exception) {
+            pendingPickResult = null
+            result.error("PICK_FAILED", e.message ?: "无法打开文件选择器", null)
+        }
+    }
+
+    /** SAF 文档 URI 的显示名（content:// 一般拿不到 path）；失败返回 null 由调用方兜底。 */
+    private fun displayNameOf(uri: Uri): String? {
+        try {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (index >= 0) {
+                        val name = cursor.getString(index)
+                        if (!name.isNullOrBlank()) return name
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return null
+    }
+
+    /** 读取 URI 全部字节；超过 maxBytes 时立即返回 null（不继续读，避免大文件占内存）。 */
+    private fun readBytesLimited(uri: Uri, maxBytes: Int): ByteArray? {
+        val input = contentResolver.openInputStream(uri) ?: throw java.io.IOException("无法打开文件")
+        input.use { stream ->
+            val out = ByteArrayOutputStream()
+            val buffer = ByteArray(16 * 1024)
+            var total = 0
+            while (true) {
+                val read = stream.read(buffer)
+                if (read < 0) break
+                total += read
+                if (total > maxBytes) return null
+                out.write(buffer, 0, read)
+            }
+            return out.toByteArray()
+        }
+    }
+
+    /** 按 UTF-8 严格解码（MalformedInput 时回退 GBK），并去掉开头的 BOM。 */
+    private fun decodeText(bytes: ByteArray): String {
+        var text: String = try {
+            StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(bytes))
+                .toString()
+        } catch (_: CharacterCodingException) {
+            try {
+                String(bytes, Charset.forName("GBK"))
+            } catch (_: Exception) {
+                String(bytes, StandardCharsets.UTF_8)
+            }
+        }
+        if (text.startsWith("\uFEFF")) text = text.substring(1)
+        return text
+    }
+
+    override fun onCreate(savedInstanceState: android.os.Bundle?) {
+        super.onCreate(savedInstanceState)
+        handleShareIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleShareIntent(intent)
+    }
+
+    private fun handleShareIntent(intent: Intent?) {
+        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
+            val shared = intent.getStringExtra(Intent.EXTRA_TEXT)
+            if (!shared.isNullOrBlank()) {
+                pendingSharedText = shared
+            }
+        }
+    }
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "enableReminders" -> {
+                        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+                            checkSelfPermission("android.permission.POST_NOTIFICATIONS") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                            requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 413)
+                        } else if (!getSystemService(android.app.NotificationManager::class.java).areNotificationsEnabled()) {
+                            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:$packageName")))
+                        }
+                        result.success(null)
+                    }
+                    "setReminders" -> {
+                        ReminderReceiver.schedule(this, JSONArray(call.arguments as String))
+                        result.success(getSystemService(android.app.NotificationManager::class.java).areNotificationsEnabled())
+                    }
+                    "hasUsagePermission" -> result.success(hasUsagePermission())
+                    "openUsageSettings" -> {
+                        startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+                        result.success(true)
+                    }
+                    "getYesterdayScreenStats" -> {
+                        if (!hasUsagePermission()) {
+                            result.error("NO_PERMISSION", "未授予使用情况访问权限", null)
+                        } else {
+                            result.success(getYesterdayScreenStats())
+                        }
+                    }
+                    "hasNotificationPermission" -> result.success(hasNotificationPermission())
+                    "openNotificationSettings" -> {
+                        startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                        result.success(true)
+                    }
+                    "ackPayment" -> {
+                        ackPaymentItem(call.arguments as? String)
+                        result.success(null)
+                    }
+                    "drainPendingPayments" -> result.success(drainPendingPayments())
+                    "drainPendingPaymentReviews" -> result.success(drainPendingPaymentReviews())
+                    "ackPaymentReview" -> {
+                        val reviewId = call.arguments as? String
+                        if (reviewId.isNullOrBlank()) {
+                            result.error("BAD_ARGS", "缺少 review_id", null)
+                        } else {
+                            ackPaymentReviewItem(reviewId)
+                            result.success(null)
+                        }
+                    }
+                    "drainReminderEvents" -> result.success(drainReminderEvents())
+                    "consumeSharedText" -> {
+                        val txt = pendingSharedText
+                        pendingSharedText = null
+                        result.success(txt)
+                    }
+                    "pickTextFile" -> startPickTextFile(result)
+                    "scheduleFocusAlarm" -> {
+                        val args = call.arguments as? Map<*, *>
+                        val atMillis = (args?.get("atMillis") as? Number)?.toLong() ?: 0L
+                        val title = args?.get("title") as? String ?: "专注结束"
+                        val body = args?.get("body") as? String ?: ""
+                        result.success(ReminderReceiver.scheduleFocus(this, atMillis, title, body))
+                    }
+                    "cancelFocusAlarm" -> {
+                        ReminderReceiver.cancelFocus(this)
+                        result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        // 实时天气定位：仅在用户点「使用当前定位」时申请权限并取一次坐标，坐标只回传 Dart 给 Open-Meteo。
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, LOCATION_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "requestLocation" -> startLocationRequest(result)
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQ_LOCATION_PERMISSIONS) return
+        val attempt = activeAttempt ?: return
+        if (attempt.completed.get()) return
+        // 任一定位权限被授予即可继续（Android 12+ 用户可能只给模糊定位）；以实际权限状态为准。
+        val granted = grantResults.any { it == PackageManager.PERMISSION_GRANTED } || hasLocationPermission()
+        if (granted) {
+            beginLocating(attempt)
+        } else {
+            finishError(attempt, "permission_denied", "未授予定位权限")
+        }
+    }
+
+    override fun onDestroy() {
+        // 页面销毁时把挂着的请求明确失败，避免 Dart 侧 Future 永远等待。
+        activeAttempt?.let { attempt ->
+            finishError(attempt, "cancelled", "定位请求已取消，请重试")
+        }
+        pendingPickResult?.let { pending ->
+            pendingPickResult = null
+            try {
+                pending.success(null)
+            } catch (_: Exception) {
+            }
+        }
+        fileReadExecutor.shutdownNow()
+        mainHandler.removeCallbacksAndMessages(null)
+        geocodeExecutor.shutdownNow()
+        super.onDestroy()
+    }
+
+    private fun hasLocationPermission(): Boolean {
+        val fine = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val coarse = checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        return fine || coarse
+    }
+
+    /** 入口：已授权直接定位；未授权先运行时申请（同时声明精确与模糊定位）。 */
+    private fun startLocationRequest(result: MethodChannel.Result) {
+        if (activeAttempt != null) {
+            result.error("busy", "正在定位，请稍候", null)
+            return
+        }
+        val attempt = LocationAttempt(result)
+        activeAttempt = attempt
+        if (hasLocationPermission()) {
+            beginLocating(attempt)
+        } else {
+            requestPermissions(
+                arrayOf(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION,
+                ),
+                REQ_LOCATION_PERMISSIONS,
+            )
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun beginLocating(attempt: LocationAttempt) {
+        if (attempt.completed.get()) return
+        if (!hasLocationPermission()) {
+            finishError(attempt, "permission_denied", "未授予定位权限")
+            return
+        }
+        val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+        if (lm == null) {
+            finishError(attempt, "unavailable", MSG_UNAVAILABLE)
+            return
+        }
+        val gpsOn = isProviderEnabled(lm, LocationManager.GPS_PROVIDER)
+        val networkOn = isProviderEnabled(lm, LocationManager.NETWORK_PROVIDER)
+        if (!gpsOn && !networkOn) {
+            finishError(attempt, "location_disabled", "系统定位已关闭，请在设置中开启定位服务")
+            return
+        }
+        // 优先 GPS；不可用或超时后回退网络定位。
+        val providers = ArrayList<String>(2)
+        if (gpsOn) providers.add(LocationManager.GPS_PROVIDER)
+        if (networkOn) providers.add(LocationManager.NETWORK_PROVIDER)
+        tryProvider(attempt, lm, providers, 0)
+    }
+
+    private fun isProviderEnabled(lm: LocationManager, provider: String): Boolean = try {
+        lm.isProviderEnabled(provider)
+    } catch (_: Exception) {
+        false
+    }
+
+    /**
+     * 依次尝试 providers[index]：
+     * - API >= 30：getCurrentLocation + CancellationSignal，10 秒超时后取消并回退下一个 provider；
+     * - API < 30：足够新的 lastKnownLocation 直接可用，否则 requestSingleUpdate + 10 秒超时。
+     * 全部失败后回退到任一 provider 的最后已知位置；仍无则报 unavailable。
+     */
+    private fun tryProvider(
+        attempt: LocationAttempt,
+        lm: LocationManager,
+        providers: List<String>,
+        index: Int,
+    ) {
+        if (attempt.completed.get()) return
+        if (index >= providers.size) {
+            fallbackToLastKnown(attempt, lm)
+            return
+        }
+        val provider = providers[index]
+        clearProviderAttempt(attempt)
+        val token = ++attempt.attemptId
+        val timeout = Runnable {
+            if (attempt.completed.get() || attempt.attemptId != token) return@Runnable
+            clearProviderAttempt(attempt)
+            attempt.attemptId++
+            tryProvider(attempt, lm, providers, index + 1)
+        }
+        attempt.timeoutRunnable = timeout
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val signal = CancellationSignal()
+            attempt.cancelSignal = signal
+            try {
+                mainHandler.postDelayed(timeout, PROVIDER_TIMEOUT_MS)
+                lm.getCurrentLocation(provider, signal, mainExecutor) { location ->
+                    mainHandler.post {
+                        if (attempt.completed.get() || attempt.attemptId != token) return@post
+                        clearProviderAttempt(attempt)
+                        attempt.attemptId++
+                        if (location != null) {
+                            deliverFix(attempt, location)
+                        } else {
+                            tryProvider(attempt, lm, providers, index + 1)
+                        }
+                    }
+                }
+            } catch (_: SecurityException) {
+                finishError(attempt, "permission_denied", "未授予定位权限")
+            } catch (_: Exception) {
+                clearProviderAttempt(attempt)
+                attempt.attemptId++
+                tryProvider(attempt, lm, providers, index + 1)
+            }
+            return
+        }
+
+        val fresh = freshLastKnown(lm, provider)
+        if (fresh != null) {
+            deliverFix(attempt, fresh)
+            return
+        }
+        @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+        val listener = object : LocationListener {
+            override fun onLocationChanged(location: Location) {
+                mainHandler.post {
+                    if (attempt.completed.get() || attempt.attemptId != token) return@post
+                    clearProviderAttempt(attempt)
+                    attempt.attemptId++
+                    deliverFix(attempt, location)
+                }
+            }
+
+            override fun onStatusChanged(provider: String?, status: Int, extras: android.os.Bundle?) {}
+            override fun onProviderEnabled(provider: String) {}
+            override fun onProviderDisabled(provider: String) {}
+        }
+        attempt.listener = listener
+        try {
+            @Suppress("DEPRECATION")
+            lm.requestSingleUpdate(provider, listener, Looper.getMainLooper())
+            mainHandler.postDelayed(timeout, PROVIDER_TIMEOUT_MS)
+        } catch (_: SecurityException) {
+            finishError(attempt, "permission_denied", "未授予定位权限")
+        } catch (_: Exception) {
+            clearProviderAttempt(attempt)
+            attempt.attemptId++
+            tryProvider(attempt, lm, providers, index + 1)
+        }
+    }
+
+    /** 旧系统 lastKnownLocation 足够新（<= 10 分钟）时直接用，避免无谓等待定位。 */
+    @SuppressLint("MissingPermission")
+    private fun freshLastKnown(lm: LocationManager, provider: String): Location? {
+        val loc = try {
+            lm.getLastKnownLocation(provider)
+        } catch (_: SecurityException) {
+            null
+        } catch (_: Exception) {
+            null
+        } ?: return null
+        val ageMs = if (loc.elapsedRealtimeNanos > 0) {
+            (SystemClock.elapsedRealtimeNanos() - loc.elapsedRealtimeNanos) / 1_000_000L
+        } else {
+            System.currentTimeMillis() - loc.time
+        }
+        return if (ageMs <= MAX_LAST_KNOWN_AGE_MS) loc else null
+    }
+
+    /** 所有 provider 都拿不到时，回退到最近一次 lastKnownLocation（任一 provider）。 */
+    @SuppressLint("MissingPermission")
+    private fun fallbackToLastKnown(attempt: LocationAttempt, lm: LocationManager) {
+        if (attempt.completed.get()) return
+        var best: Location? = null
+        for (provider in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER)) {
+            val loc = try {
+                lm.getLastKnownLocation(provider)
+            } catch (_: SecurityException) {
+                null
+            } catch (_: Exception) {
+                null
+            } ?: continue
+            if (best == null || loc.elapsedRealtimeNanos > best.elapsedRealtimeNanos) best = loc
+        }
+        if (best != null) {
+            deliverFix(attempt, best)
+        } else {
+            finishError(attempt, "unavailable", MSG_UNAVAILABLE)
+        }
+    }
+
+    /** 拿到坐标：先做反向地理编码取地名，再回传 {lat, lng, label, accuracy}。 */
+    private fun deliverFix(attempt: LocationAttempt, location: Location) {
+        if (attempt.completed.get()) return
+        val lat = location.latitude
+        val lng = location.longitude
+        if (lat.isNaN() || lng.isNaN() || lat < -90.0 || lat > 90.0 || lng < -180.0 || lng > 180.0) {
+            finishError(attempt, "unavailable", MSG_UNAVAILABLE)
+            return
+        }
+        val accuracy: Double? = if (location.hasAccuracy()) location.accuracy.toDouble() else null
+        clearProviderAttempt(attempt)
+        val token = ++attempt.attemptId
+        // 地理编码可能因无网/慢而阻塞：最多等 GEOCODE_TIMEOUT_MS，超时先把坐标回传、地名降级为「当前位置」。
+        val timeout = Runnable {
+            if (attempt.completed.get() || attempt.attemptId != token) return@Runnable
+            finishSuccess(attempt, lat, lng, "当前位置", accuracy)
+        }
+        attempt.timeoutRunnable = timeout
+        mainHandler.postDelayed(timeout, GEOCODE_TIMEOUT_MS)
+        geocodeExecutor.execute {
+            val label = reverseGeocode(lat, lng)
+            mainHandler.post {
+                if (attempt.completed.get() || attempt.attemptId != token) return@post
+                finishSuccess(attempt, lat, lng, label, accuracy)
+            }
+        }
+    }
+
+    /** 在后台线程调用（旧版 Geocoder 可能做网络 I/O）；任何异常/空结果都降级为「当前位置」。 */
+    @Suppress("DEPRECATION")
+    private fun reverseGeocode(lat: Double, lng: Double): String {
+        return try {
+            if (!Geocoder.isPresent()) return "当前位置"
+            val geocoder = Geocoder(applicationContext, Locale.CHINA)
+            val addresses: List<Address>? = geocoder.getFromLocation(lat, lng, 1)
+            val address = addresses?.firstOrNull() ?: return "当前位置"
+            listOf(address.locality, address.subLocality, address.subAdminArea, address.adminArea)
+                .map { it?.trim() }
+                .firstOrNull { !it.isNullOrEmpty() } ?: "当前位置"
+        } catch (_: Exception) {
+            "当前位置"
+        }
+    }
+
+    private fun finishSuccess(
+        attempt: LocationAttempt,
+        lat: Double,
+        lng: Double,
+        label: String,
+        accuracy: Double?,
+    ) {
+        if (!attempt.completed.compareAndSet(false, true)) return
+        cleanupAttempt(attempt)
+        if (activeAttempt === attempt) activeAttempt = null
+        attempt.result.success(
+            mapOf(
+                "lat" to lat,
+                "lng" to lng,
+                "label" to label,
+                "accuracy" to accuracy,
+            ),
+        )
+    }
+
+    private fun finishError(attempt: LocationAttempt, code: String, message: String) {
+        if (!attempt.completed.compareAndSet(false, true)) return
+        cleanupAttempt(attempt)
+        if (activeAttempt === attempt) activeAttempt = null
+        attempt.result.error(code, message, null)
+    }
+
+    private fun cleanupAttempt(attempt: LocationAttempt) {
+        attempt.attemptId++
+        clearProviderAttempt(attempt)
+    }
+
+    /** 移除本轮 provider 的超时回调、取消进行中的单次定位并注销监听。 */
+    private fun clearProviderAttempt(attempt: LocationAttempt) {
+        attempt.timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        attempt.timeoutRunnable = null
+        attempt.cancelSignal?.let { signal ->
+            try {
+                signal.cancel()
+            } catch (_: Exception) {
+            }
+        }
+        attempt.cancelSignal = null
+        attempt.listener?.let { listener ->
+            val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+            try {
+                lm?.removeUpdates(listener)
+            } catch (_: Exception) {
+            }
+        }
+        attempt.listener = null
+    }
+
+    private fun hasUsagePermission(): Boolean {
+        val appOps = getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+        val mode = appOps.unsafeCheckOpNoThrow(
+            AppOpsManager.OPSTR_GET_USAGE_STATS,
+            Process.myUid(),
+            packageName
+        )
+        return mode == AppOpsManager.MODE_ALLOWED
+    }
+
+    private fun hasNotificationPermission(): Boolean {
+        val enabled = Settings.Secure.getString(contentResolver, "enabled_notification_listeners")
+            ?: return false
+        return enabled.contains(packageName)
+    }
+
+    private fun getYesterdayScreenStats(): Map<String, Any> {
+        val cal = Calendar.getInstance()
+        cal.set(Calendar.HOUR_OF_DAY, 0)
+        cal.set(Calendar.MINUTE, 0)
+        cal.set(Calendar.SECOND, 0)
+        cal.set(Calendar.MILLISECOND, 0)
+        val endMs = cal.timeInMillis
+        cal.add(Calendar.DAY_OF_YEAR, -1)
+        val startMs = cal.timeInMillis
+
+        val dateStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(cal.time)
+        val usm = getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+        val stats = usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, startMs, endMs) ?: emptyList()
+
+        val totalsByPkg = mutableMapOf<String, Long>()
+        for (s in stats) {
+            if (s.totalTimeInForeground > 0) {
+                totalsByPkg[s.packageName] = (totalsByPkg[s.packageName] ?: 0L) + s.totalTimeInForeground
+            }
+        }
+
+        val totalMs = totalsByPkg.values.sum()
+        val totalMin = (totalMs / 60000L).toInt()
+
+        val topApps = JSONArray()
+        totalsByPkg.entries
+            .sortedByDescending { it.value }
+            .take(5)
+            .forEach { (pkg, ms) ->
+                val label = try {
+                    val info = packageManager.getApplicationInfo(pkg, 0)
+                    packageManager.getApplicationLabel(info).toString()
+                } catch (_: Exception) {
+                    pkg
+                }
+                topApps.put(JSONObject().apply {
+                    put("app", label)
+                    put("package", pkg)
+                    put("minutes", (ms / 60000L).toInt())
+                })
+            }
+
+        return mapOf(
+            "metric_date" to dateStr,
+            "screen_time_min" to totalMin,
+            "top_apps_json" to topApps.toString()
+        )
+    }
+
+    private fun drainPendingPayments(): String {
+        synchronized(PENDING_TX_LOCK) {
+            val prefs = getSharedPreferences(PaymentNotificationListener.PREFS_NAME, Context.MODE_PRIVATE)
+            val raw = prefs.getString(PaymentNotificationListener.KEY_QUEUE, "[]") ?: "[]"
+            return raw
+        }
+    }
+
+    /** 从待确认队列 queue_json 中按 dedup_hash 移除；与 drain/ackReview 共用同一把锁，避免读-改-写互相覆盖。 */
+    private fun ackPaymentItem(dedupHash: String?) {
+        synchronized(PENDING_TX_LOCK) {
+            val prefs = getSharedPreferences(PaymentNotificationListener.PREFS_NAME, Context.MODE_PRIVATE)
+            val key = PaymentNotificationListener.KEY_QUEUE
+            val items = readJsonArray(prefs.getString(key, "[]"))
+            for (i in items.length() - 1 downTo 0) {
+                if (items.optJSONObject(i)?.optString("dedup_hash") == dedupHash) items.remove(i)
+            }
+            prefs.edit().putString(key, items.toString()).apply()
+        }
+    }
+
+    /** 人工核对队列：与 PaymentNotificationListener.KEY_REVIEW 同一键；只读，不改队列内容。 */
+    private fun drainPendingPaymentReviews(): String {
+        synchronized(PENDING_TX_LOCK) {
+            val prefs = getSharedPreferences(PaymentNotificationListener.PREFS_NAME, Context.MODE_PRIVATE)
+            return prefs.getString(PaymentNotificationListener.KEY_REVIEW, "[]") ?: "[]"
+        }
+    }
+
+    /** 从人工核对队列 review_queue_json 中按 review_id 移除并写回，保留其余项；同步提交，避免确认后又读回旧值。 */
+    private fun ackPaymentReviewItem(reviewId: String) {
+        synchronized(PENDING_TX_LOCK) {
+            val prefs = getSharedPreferences(PaymentNotificationListener.PREFS_NAME, Context.MODE_PRIVATE)
+            val key = PaymentNotificationListener.KEY_REVIEW
+            val items = readJsonArray(prefs.getString(key, "[]"))
+            for (i in items.length() - 1 downTo 0) {
+                if (items.optJSONObject(i)?.optString("review_id") == reviewId) items.remove(i)
+            }
+            prefs.edit().putString(key, items.toString()).commit()
+        }
+    }
+
+    /** 提醒事件审计（ReminderReceiver 写入）：只读，不清空；由 Dart 展示未送达/未确认提醒。 */
+    private fun drainReminderEvents(): String {
+        // 事件存放在 ReminderReceiver 自己的 prefs 文件里，不是 lifeos_pending_tx。
+        val eventPrefs = getSharedPreferences(ReminderReceiver.EVENTS_PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = eventPrefs.getString(ReminderReceiver.KEY_EVENTS, "[]") ?: "[]"
+        return raw
+    }
+
+    private fun readJsonArray(raw: String?): JSONArray = try {
+        JSONArray(raw ?: "[]")
+    } catch (_: Exception) {
+        JSONArray()
+    }
+
+    companion object {
+        /** 串行化 lifeos_pending_tx 两个队列的读-改-写（ackPayment / ackPaymentReview / drain）。 */
+        private val PENDING_TX_LOCK = Any()
+        private const val LOCATION_CHANNEL = "com.lifeos.lifeos_app/location"
+        private const val REQ_LOCATION_PERMISSIONS = 414
+        /** 选择账单文本文件（ACTION_OPEN_DOCUMENT）的 requestCode，与定位权限 414 区分。 */
+        private const val REQ_PICK_TEXT_FILE = 416
+        /** 单个账单文本文件的大小上限（2MB），超过直接报错不读入内存。 */
+        private const val MAX_IMPORT_BYTES = 2 * 1024 * 1024
+        /** 单个定位源的最长等待时间；超时后回退下一个定位源。 */
+        private const val PROVIDER_TIMEOUT_MS = 10_000L
+        /** 反向地理编码最长等待时间；超时先回传坐标并把地名降级为「当前位置」。 */
+        private const val GEOCODE_TIMEOUT_MS = 5_000L
+        /** 旧系统上 lastKnownLocation 视为「足够新」的最大年龄。 */
+        private const val MAX_LAST_KNOWN_AGE_MS = 10 * 60 * 1000L
+        private const val MSG_UNAVAILABLE = "当前位置暂时拿不到，请到开阔处或开启系统定位后重试"
+    }
+
+    /** 一次定位请求的状态；completed 保证 MethodChannel.Result 只回一次，attemptId 丢弃迟到的旧回调。 */
+    private class LocationAttempt(val result: MethodChannel.Result) {
+        val completed = AtomicBoolean(false)
+        var attemptId: Int = 0
+        var timeoutRunnable: Runnable? = null
+        var cancelSignal: CancellationSignal? = null
+        var listener: LocationListener? = null
+    }
+}
