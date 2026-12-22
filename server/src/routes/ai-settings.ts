@@ -16,6 +16,7 @@ import {
   resolveLlmConfig,
   saveLlmSettings,
 } from '../lib/ai-credentials.js';
+import { isMemberByokAllowed } from '../lib/quota.js';
 
 function isHttpBaseUrl(value: string): boolean {
   if (!/^https?:\/\//i.test(value)) return false;
@@ -45,6 +46,10 @@ export function registerAiSettings(app: FastifyInstance): void {
   });
 
   app.put('/api/ai/settings', async (req) => {
+    // v1.8.1：管理员关闭该成员 BYOK 后，禁止保存个人 API Key
+    if (!isMemberByokAllowed(req.member.id, getDb())) {
+      throw new HttpError(403, 'forbidden', '管理员已关闭你的个人 API Key 使用权限');
+    }
     const body = settingsBodySchema.safeParse(req.body ?? {});
     if (!body.success) throw new HttpError(400, 'invalid_body', body.error.message);
     return saveLlmSettings(getDb(), req.member.id, body.data);

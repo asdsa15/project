@@ -6,13 +6,32 @@
  */
 import { env } from '../config.js';
 import { fetchCustomUrlItems } from './web-search.js';
+import {
+  annotateTitleCandidates,
+  fetchAiNewsSources,
+  mergeAiNews,
+  type AiNewsItem,
+  type AiNewsSourceMeta,
+} from './ai-sources.js';
 import { resolveOilRegion, describeRegionInput, OilRegionUnresolvedError } from './region.js';
+import { fetchOilPriceWithFallback } from './oil-price.js';
+import { getOilPriceCached } from './oil-price-cache.js';
+import { toChineseWeatherDesc } from './weather-zh.js';
 
 export type RawArticle = {
   title: string;
   link?: string;
   source: string;
   pubDate?: string;
+  /** §10.2 S2：AI 资讯/额度核验字段（旧标题筛选候选固定 unverified / claimable=false；独立源核验通过才可能 verified） */
+  claim_status?: 'verified' | 'unverified' | 'expired' | 'unknown';
+  claimable?: boolean;
+  source_url?: string | null;
+  published_at?: string;
+  region?: string | null;
+  expires_at?: string | null;
+  verification_reason?: string;
+  category?: string;
 };
 
 export type RawWeather = {
@@ -49,6 +68,15 @@ export type RawWeather = {
   /** 体感温度与气温分列展示（apparent_temperature） */
   feels_like_kind?: 'apparent_temperature';
   degradation_reason?: string;
+  /** ===== v1.9 数值化补充字段（可选；旧 mock/旧缓存可能没有） ===== */
+  /** 当日最高气温（℃） */
+  highC?: number | null;
+  /** 当日最低气温（℃） */
+  lowC?: number | null;
+  /** 降水概率（0-100 数值；旧字段 rainChance 为带 % 的字符串） */
+  precipChance?: number | null;
+  /** 空气质量指数（Open-Meteo us_aqi；不可得时为 null） */
+  airQuality?: number | null;
 };
 
 export type RawOilPrice = {
@@ -63,6 +91,25 @@ export type RawOilPrice = {
   isNational?: boolean;
   /** 非空 = 该地区未能定位/抓取（地区未识别等），parseOilPrice 应直接给「未获取到该地区油价」而不是去解析页面数字 */
   error?: string;
+  /** ===== v1.6 多源/兜底元信息（可选，旧 mock/旧调用方不传时 parseOilPrice 按旧字段兜底） ===== */
+  /** 实际提供数据的源：qiyoujiage / youjiacha / xiaoxiongyouhao / static */
+  source_name?: string;
+  /** 来源中文名（奇游油价网 / 油价查 / 小熊油耗 / 内置兜底参考价（非实时）） */
+  source_label?: string;
+  /** live = 实时源成功；static = 全部实时源失败后的内置静态兜底 */
+  source_kind?: 'live' | 'static';
+  /** 数据在来源处的时间（ISO 8601；静态兜底为内置参考日期） */
+  updated_at?: string;
+  /** 本次抓取完成时间（ISO 8601） */
+  fetched_at?: string;
+  /** 仅静态兜底为 true；前端必须标注「非实时」 */
+  stale?: boolean;
+  /** 是否走了静态兜底 */
+  fallback?: boolean;
+  /** 来源页面提示的下次调价生效日 YYYY-MM-DD（非官方公告） */
+  next_adjust_hint?: string | null;
+  /** 来源页面提示原文（如「12月24日24时」） */
+  next_adjust_cue?: string | null;
 };
 
 export type FetchedSources = {
@@ -71,6 +118,8 @@ export type FetchedSources = {
   news: RawArticle[];
   aiDeals: RawArticle[];
   errors: Record<string, string>;
+  /** §10.2 S2 追加元数据：独立 AI 资讯源抓取状态（可选，旧调用方忽略） */
+  aiNewsSources?: AiNewsSourceMeta[];
 };
 
 const USER_AGENT =
@@ -182,6 +231,31 @@ export type OilFetchDeps = {
 /** 天气抓取超时：Open-Meteo 单请求 5s，避免拖慢简报 */
 export const OPEN_METEO_TIMEOUT_MS = 5_000;
 export const WttrTimeoutMs = 5_000;
+/** 空气质量请求短超时：失败只置 airQuality=null，不拖慢/不影响天气成功 */
+export const AIR_QUALITY_TIMEOUT_MS = 3_000;
+
+/** 默认空气质量抓取：Open-Meteo air-quality API（us_aqi）；任何失败/超时返回 null，绝不抛出 */
+async function fetchAirQualityDefault(lat: number, lon: number, timeoutMs = AIR_QUALITY_TIMEOUT_MS): Promise<number | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const url =
+      `https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${lat}&longitude=${lon}` +
+      '&current=pm2_5,us_aqi&timezone=auto';
+    const res = await fetch(url, {
+      headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { current?: { us_aqi?: number | null; pm2_5?: number | null } };
+    const aqi = data.current?.us_aqi;
+    return typeof aqi === 'number' && Number.isFinite(aqi) ? Math.round(aqi) : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function stripCdataAndTags(s: string): string {
   return s
@@ -229,9 +303,16 @@ type WttrJson = {
       weatherDesc?: Array<{ value?: string }>;
     }>;
     weather?: Array<{
+      maxtempC?: string;
+      mintempC?: string;
       hourly?: Array<{ chanceofrain?: string }>;
     }>;
   };
+
+function numOrUndefined(raw: unknown): number | undefined {
+  const n = typeof raw === 'number' ? raw : Number(raw);
+  return raw !== undefined && raw !== null && raw !== '' && Number.isFinite(n) ? n : undefined;
+}
 
 /** 纯映射：wttr.in j1 JSON → RawWeather（实况型，降级源） */
 export function mapWttrWeather(
@@ -244,15 +325,24 @@ export function mapWttrWeather(
 
   const hourlyRain = data.weather?.[0]?.hourly?.map((h) => Number(h.chanceofrain ?? 0)) ?? [];
   const maxRain = hourlyRain.length > 0 ? Math.max(...hourlyRain) : undefined;
+  const today = data.weather?.[0];
+  const high = numOrUndefined(today?.maxtempC);
+  const low = numOrUndefined(today?.mintempC);
+  // v1.9：wttr 无 lang_zh 时会回退英文 weatherDesc，这里统一转中文（已是纯中文则原样保留）
+  const rawDesc = cur.lang_zh?.[0]?.value ?? cur.weatherDesc?.[0]?.value ?? '未知';
 
   return {
     city: query,
     tempC: cur.temp_C,
     feelsLikeC: cur.FeelsLikeC,
-    desc: cur.lang_zh?.[0]?.value ?? cur.weatherDesc?.[0]?.value ?? '未知',
+    desc: toChineseWeatherDesc(rawDesc),
     humidity: cur.humidity,
     windKmph: cur.windspeedKmph,
     rainChance: maxRain !== undefined ? `${maxRain}%` : undefined,
+    highC: high ?? null,
+    lowC: low ?? null,
+    precipChance: maxRain !== undefined && Number.isFinite(maxRain) ? Math.round(maxRain) : null,
+    airQuality: null,
     source: 'wttr.in',
     degraded: true,
     fetched_at: meta.fetchedAt,
@@ -339,6 +429,8 @@ export function mapOpenMeteoWeather(
     geocodeQuery: string;
     locationSource: 'city' | 'province';
     districtFallback?: boolean;
+    /** v1.9：空气质量指数（us_aqi）；不可得时 null */
+    airQuality?: number | null;
   },
 ): RawWeather {
   const cur = forecast.current;
@@ -350,6 +442,9 @@ export function mapOpenMeteoWeather(
   }
   const code = forecast.daily?.weather_code?.[0] ?? cur.weather_code;
   const rain = cur.precipitation_probability ?? forecast.daily?.precipitation_probability_max?.[0] ?? undefined;
+  const highC = numOrUndefined(forecast.daily?.temperature_2m_max?.[0]);
+  const lowC = numOrUndefined(forecast.daily?.temperature_2m_min?.[0]);
+  const precipChance = numOrUndefined(rain);
   const resolvedName = geo.name ?? meta.geocodeQuery;
   const admin1 = geo.admin1 ?? null;
   const shownName = meta.districtFallback
@@ -364,6 +459,10 @@ export function mapOpenMeteoWeather(
     humidity: typeof cur.relative_humidity_2m === 'number' ? String(cur.relative_humidity_2m) : undefined,
     windKmph: typeof windMs === 'number' ? String(Math.round(windMs * 3.6)) : undefined,
     rainChance: typeof rain === 'number' ? `${Math.round(rain)}%` : undefined,
+    highC: highC ?? null,
+    lowC: lowC ?? null,
+    precipChance: precipChance !== undefined ? Math.round(precipChance) : null,
+    airQuality: typeof meta.airQuality === 'number' && Number.isFinite(meta.airQuality) ? Math.round(meta.airQuality) : null,
     source: 'open-meteo',
     degraded: false,
     fetched_at: meta.fetchedAt,
@@ -386,6 +485,9 @@ export type WeatherDeps = {
   now?: () => Date;
   openMeteoTimeoutMs?: number;
   wttrTimeoutMs?: number;
+  /** 测试注入：空气质量查询（返回 AQI 或 null；失败返回 null 即可）；注入 fetchText 时默认不触网查询空气质量 */
+  fetchAirQuality?: (lat: number, lon: number, timeoutMs?: number) => Promise<number | null>;
+  airQualityTimeoutMs?: number;
 };
 
 async function fetchOpenMeteoWeather(
@@ -413,13 +515,25 @@ async function fetchOpenMeteoWeather(
     '&current=temperature_2m,apparent_temperature,relative_humidity_2m,precipitation_probability,weather_code,wind_speed_10m' +
     '&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum' +
     '&timezone=auto&forecast_days=1';
-  const forecastData = JSON.parse(await doFetch(forecastUrl, timeout)) as OpenMeteoForecastResponse;
+  // 空气质量与天气预报并行请求：短超时、失败只置 null，不影响天气成功。
+  // 注：注入 fetchText 的离线/测试路径默认不发起空气质量请求（除非显式注入 fetchAirQuality），避免触网。
+  const airTimeout = deps.airQualityTimeoutMs ?? AIR_QUALITY_TIMEOUT_MS;
+  const airPromise: Promise<number | null> = deps.fetchAirQuality
+    ? Promise.resolve()
+        .then(() => deps.fetchAirQuality!(geo.latitude as number, geo.longitude as number, airTimeout))
+        .catch(() => null)
+    : deps.fetchText
+      ? Promise.resolve(null)
+      : fetchAirQualityDefault(geo.latitude, geo.longitude, airTimeout);
+  const [forecastText, airQuality] = await Promise.all([doFetch(forecastUrl, timeout), airPromise]);
+  const forecastData = JSON.parse(forecastText) as OpenMeteoForecastResponse;
   return mapOpenMeteoWeather(geo, forecastData, {
     fetchedAt: now().toISOString(),
     requested: district ? (province && city && !city.includes(province) ? `${province}${city}${district}` : `${city}${district}`) : geocodeQuery,
     geocodeQuery,
     locationSource,
     districtFallback: Boolean(district),
+    airQuality,
   });
 }
 
@@ -439,6 +553,8 @@ export async function fetchWeather(
     now: opts.now,
     openMeteoTimeoutMs: opts.openMeteoTimeoutMs,
     wttrTimeoutMs: opts.wttrTimeoutMs,
+    fetchAirQuality: opts.fetchAirQuality,
+    airQualityTimeoutMs: opts.airQualityTimeoutMs,
   };
   const now = deps.now ?? (() => new Date());
   const district = opts.district?.trim();
@@ -482,11 +598,15 @@ export async function fetchWeather(
 }
 
 /**
- * 抓取指定地区的油价页面。
+ * 抓取指定地区的油价（v1.6：多源 + 静态兜底）。
  * - 入参可以是省（四川/四川省）、市（成都/Chengdu）、县级市/区县（简阳/绵阳/乐山），
  *   统一经 resolveOilRegion 解析到省份页；
  * - 解析不到（未知地名、同名跨省、港澳台）直接抛出 OilRegionUnresolvedError，
- *   绝不回退到全国首页拿北京价冒充本地价；
+ *   绝不回退到全国首页拿北京价冒充本地价，也绝不静态兜底冒充该地区；
+ * - 实时源按序降级：奇游油价网（原有来源，fetchBuffer 优先以兼容既有 GBK 测试）→ 油价查 →
+ *   小熊油耗；任一成功即返回，source_name/source_label/source_kind/updated_at/fetched_at/stale 随结果返回；
+ * - 全部实时源失败：返回内置静态兜底参考价（source='static'，stale=true，source_kind='static'），
+ *   并保留 attempts 供排查/前端标注，绝不伪装实时；
  * - 页面字节按 charset 解码（GBK/UTF-8 都实测支持）。
  */
 export async function fetchOilPrice(provinceOrCity = '北京', city?: string, deps: OilFetchDeps = {}): Promise<RawOilPrice> {
@@ -495,35 +615,7 @@ export async function fetchOilPrice(provinceOrCity = '北京', city?: string, de
   if (!region) {
     throw new OilRegionUnresolvedError(describeRegionInput({ province: provinceOrCity, city, district }));
   }
-  const url = `http://www.qiyoujiage.com/${region.slug}.shtml`;
-  const text = deps.fetchBuffer
-    ? await decodeHtmlBufferFrom(deps.fetchBuffer, url)
-    : deps.fetchText
-      ? await deps.fetchText(url, 10_000)
-      : await decodeHtmlBufferFrom((u, t) => fetchHtmlBytes(u, t), url);
-  const pageText = text
-    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-
-  if (!pageText || pageText.length < 40) {
-    throw new Error('油价页面内容为空');
-  }
-  if (!pageText.includes(region.province)) {
-    // 页面被劫持 / 跳到其它地区页：宁可明确失败，也不把别的省份价格当本地价
-    throw new Error(`油价页面内容与目标地区（${region.province}）不符`);
-  }
-  return {
-    province: region.province,
-    rawText: pageText.slice(0, 2500),
-    source: url,
-    pageUrl: url,
-    isNational: false,
-  };
+  return fetchOilPriceWithFallback(region, deps);
 }
 
 async function decodeHtmlBufferFrom(
@@ -634,15 +726,22 @@ export async function fetchAllSources(opts: {
   const includeAi = opts.includeAiDeals ?? true;
   const customUrls = (opts.customUrls ?? []).map((u) => u.trim()).filter(Boolean).slice(0, 6);
 
-  const [weatherRes, oilRes, douyinRes, toutiaoRes, weiboRes, biliRes, customResults, ...techResults] =
+  const [weatherRes, oilRes, douyinRes, toutiaoRes, weiboRes, biliRes, customResults, aiNewsRes, ...techResults] =
     await Promise.allSettled([
       fetchWeather(city, city, { province, district }),
-      fetchOilPrice(provinceInput || city, opts.city?.trim() || undefined, { district }),
+      // v1.9：油价走共享缓存（与 GET /api/prices/oil 共用同一份上游抓取结果，30 分钟 TTL）
+      getOilPriceCached({
+        province: provinceInput || opts.city?.trim() || city,
+        city: opts.city?.trim() || undefined,
+        district,
+      }),
       fetchDouyinHot(),
       fetchToutiaoHot(),
       fetchWeiboHot(),
       fetchBilibiliHot(),
       Promise.allSettled(customUrls.map((u) => fetchCustomUrlItems(u, 6))),
+      // §10.2 S2：独立 AI 资讯/额度源（RSS，env 配置；未配置时立即返回空，失败隔离不阻塞简报）
+      fetchAiNewsSources().catch(() => ({ items: [] as AiNewsItem[], sources: [] as AiNewsSourceMeta[], errors: {} })),
       ...TECH_FEEDS.map(async (f) => ({ name: f.name, items: parseRssItems(await fetchText(f.url, 9_000), f.name, 8) })),
     ]);
 
@@ -655,7 +754,15 @@ export async function fetchAllSources(opts: {
 
   let oil: RawOilPrice | null = null;
   if (oilRes.status === 'fulfilled') {
-    oil = oilRes.value;
+    const cached = oilRes.value;
+    if (cached.ok && cached.oil) {
+      oil = cached.oil;
+    } else {
+      const reason = cached.error ?? '油价获取失败';
+      errors['oil'] = reason;
+      // 地区未识别/缓存无数据：保留空壳并带 error，让 parseOilPrice 给「未获取到该地区油价」
+      oil = { province: '', rawText: '', source: '', isNational: false, error: reason };
+    }
   } else {
     const reason = oilRes.reason instanceof Error ? oilRes.reason.message : String(oilRes.reason);
     errors['oil'] = reason;
@@ -708,13 +815,52 @@ export async function fetchAllSources(opts: {
   });
 
   const aiRegex = /(AI|大模型|LLM|GPT|Claude|Gemini|DeepSeek|日日新|免费|额度|算力|Agent|开源模型|芯片|机器人)/i;
-  const aiDeals = includeAi ? techItems.filter((item) => aiRegex.test(item.title)) : [];
-  if (includeAi && aiDeals.length < 6) {
-    for (const item of techItems) {
-      if (!aiDeals.some((a) => a.title === item.title)) aiDeals.push(item);
-      if (aiDeals.length >= 10) break;
-    }
+  // 仅保留真实匹配 AI 关键词的候选；不再用普通科技新闻硬凑条数
+  const titleCandidates: RawArticle[] = includeAi ? techItems.filter((item) => aiRegex.test(item.title)) : [];
+  let aiNewsItems: AiNewsItem[] = [];
+  let aiNewsSources: AiNewsSourceMeta[] = [];
+  if (aiNewsRes.status === 'fulfilled') {
+    aiNewsItems = includeAi ? aiNewsRes.value.items : [];
+    aiNewsSources = aiNewsRes.value.sources;
+    for (const [name, msg] of Object.entries(aiNewsRes.value.errors)) errors[`aiNews:${name}`] = msg;
+  } else {
+    errors['aiNews'] = aiNewsRes.reason instanceof Error ? aiNewsRes.reason.message : String(aiNewsRes.reason);
   }
+  // 独立源条目（已核验字段）放前；旧标题筛选结果只作候选，annotateTitleCandidates 固定 claim_status='unverified'/claimable=false
+  const mergedAi = includeAi ? mergeAiNews(aiNewsItems, titleCandidates) : [];
+  const aiDeals: RawArticle[] = mergedAi.map((entry) => {
+    if ('trust_source' in entry) {
+      const it = entry as AiNewsItem;
+      return {
+        title: it.title,
+        link: it.source_url ?? it.link ?? undefined,
+        source: it.source,
+        pubDate: it.published_at ?? undefined,
+        published_at: it.published_at ?? undefined,
+        source_url: it.source_url,
+        region: it.region,
+        expires_at: it.expires_at,
+        claim_status: it.claim_status,
+        claimable: it.claimable,
+        verification_reason: it.verification_reason,
+        category: it.category,
+      };
+    }
+    const c = entry as ReturnType<typeof annotateTitleCandidates>[number];
+    return {
+      title: c.title,
+      link: typeof c.link === 'string' ? c.link : undefined,
+      source: c.source,
+      pubDate: c.pubDate,
+      source_url: c.source_url,
+      published_at: c.published_at ?? undefined,
+      region: c.region,
+      expires_at: c.expires_at,
+      claim_status: 'unverified',
+      claimable: false,
+      verification_reason: 'title_filter_candidate_only',
+    };
+  });
 
   return {
     weather,
@@ -722,5 +868,6 @@ export async function fetchAllSources(opts: {
     news: news.slice(0, 70),
     aiDeals: aiDeals.slice(0, 14),
     errors,
+    ...(aiNewsSources.length > 0 ? { aiNewsSources } : {}),
   };
 }

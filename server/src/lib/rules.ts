@@ -13,6 +13,9 @@ import { getDb, nowIso } from '../db/index.js';
 import { todayCnDate } from './briefing.js';
 import { sendSharedWebhook } from './notify.js';
 import { addDaysYmd } from './period.js';
+import {
+  onEvent, publishAfterCommit, recordAutomationRun, familyMessageEvent, type LifeOsEvent,
+} from './event-bus.js';
 
 export type RulesRunSummary = {
   date: string;
@@ -30,6 +33,8 @@ function daysBetween(fromYmd: string, toYmd: string): number {
 export function runAutomationRules(date = todayCnDate()): RulesRunSummary {
   const db = getDb();
   const ts = nowIso();
+  // v1.9：定时兜底入口同时确保事件驱动规则已订阅（幂等）；原有定时扫描逻辑保持不变。
+  ensureAutomationRuleSubscriptions();
   let subTodosCreated = 0;
   let certTodosCreated = 0;
 
@@ -119,7 +124,8 @@ export function runAutomationRules(date = todayCnDate()): RulesRunSummary {
         .prepare(
           `SELECT COALESCE(SUM(CASE WHEN type = 'income' THEN amount ELSE -amount END), 0) AS bal
              FROM transactions
-            WHERE owner_id = ? AND deleted_at IS NULL AND confirm_status = 'confirmed'`,
+            WHERE owner_id = ? AND deleted_at IS NULL AND confirm_status = 'confirmed'
+              AND COALESCE(kind, 'payment') NOT IN ('transfer', 'internal_move')`,
         )
         .get(g.owner_id) as { bal: number };
       computed = Number(r.bal.toFixed(2));
@@ -156,4 +162,193 @@ export function runAutomationRules(date = todayCnDate()): RulesRunSummary {
   }
 
   return { date, subTodosCreated, certTodosCreated, goalsUpdated };
+}
+
+/* ================================================================== */
+/* v1.9 §4.1 / §4.2：事件驱动规则（与上面的定时扫描「双模式」并存）        */
+/*                                                                    */
+/* 定时兜底：runAutomationRules(date) 保持不变（订阅/证件临期扫描 + 目标重算）。 */
+/* 事件驱动：ensureAutomationRuleSubscriptions() 订阅领域事件，每类规则以    */
+/* automation_runs.event_key UNIQUE 做幂等；重放同一事件不会重复写副作用。   */
+/*                                                                    */
+/* 已实现的三条事件规则（均为纯增量，不依赖也不干扰定时扫描）：              */
+/*  1) RULE_HANDOFF_COMPLETED   —— task_handoff 完成（action/status=completed）→ 写一条 */
+/*     automation_runs 审计记录（event_key=task_handoff:completed:<id>:v<version>）。     */
+/*  2) RULE_LINKED_MESSAGE_SYNC —— task_handoff 状态变化且 source_type='family_message' 时， */
+/*     把原消息的 linked_entity_type/id 指向该交接（若尚未指向其它实体），并广播        */
+/*     family_message 事件（action='linked_update'，payload.linked_status=最新状态，无正文）。 */
+/*  3) RULE_RECONCILE_WATCH     —— reconcile_update（新支付事件/待核对）→ 写一条幂等观察记录 */
+/*     （event_key=reconcile_update:<payment_event_id>），供核对中心追溯首见时间。        */
+/*  4) RULE_FAMILY_MENTION      —— family_message 新建且 mentions 非空 → 写一条幂等 @提醒观察记录 */
+/*     （event_key=family_message:mention:<message_id>）。                               */
+/* 说明：这些规则只写 automation_runs 审计/观察行或做关联同步，不额外生成待办/账单，避免打扰用户； */
+/* 真正面向用户的提醒由 /api/events/stream 的 SSE 事件驱动客户端呈现。                    */
+/* ================================================================== */
+
+export const RULE_HANDOFF_COMPLETED = 'handoff_completed_audit';
+export const RULE_LINKED_MESSAGE_SYNC = 'linked_message_status_sync';
+export const RULE_RECONCILE_WATCH = 'reconcile_pending_watch';
+export const RULE_FAMILY_MENTION = 'family_mention_watch';
+
+export const AUTOMATION_RULE_NAMES = [
+  RULE_HANDOFF_COMPLETED,
+  RULE_LINKED_MESSAGE_SYNC,
+  RULE_RECONCILE_WATCH,
+  RULE_FAMILY_MENTION,
+] as const;
+
+function strOrNull(v: unknown): string | null {
+  return typeof v === 'string' && v.length > 0 ? v : null;
+}
+
+/**
+ * 规则 2：交接状态变化 → 原消息关联状态更新 + 广播 family_message(linked_update)。
+ * 仅当原消息存在（未软删）且尚未关联其它实体时才回写 linked_entity_*；
+ * 若消息已被 /convert 关联到该交接，则只更新 updated_at 以推进 change_seq（触发器）并广播。
+ * 返回被通知的消息 id（无则 null）。
+ */
+function syncLinkedMessageStatus(
+  event: LifeOsEvent,
+  handoffId: string,
+  sourceMessageId: string,
+  handoffStatus: string,
+): string | null {
+  const db = getDb();
+  let messageId: string | null = null;
+  db.transaction(() => {
+    const msg = db
+      .prepare('SELECT id, linked_entity_type, linked_entity_id, deleted_at, change_seq FROM family_messages WHERE id = ?')
+      .get(sourceMessageId) as
+      | { id: string; linked_entity_type: string | null; linked_entity_id: string | null; deleted_at: string | null; change_seq: number }
+      | undefined;
+    if (!msg || msg.deleted_at) return;
+    const linkedToOther =
+      msg.linked_entity_id !== null && msg.linked_entity_id !== '' && !(msg.linked_entity_type === 'handoff' && msg.linked_entity_id === handoffId);
+    if (linkedToOther) return;
+    const ts = nowIso();
+    db.prepare(
+      `UPDATE family_messages
+          SET linked_entity_type = 'handoff', linked_entity_id = ?, updated_at = ?
+        WHERE id = ?`,
+    ).run(handoffId, ts, msg.id);
+    const fresh = db.prepare('SELECT * FROM family_messages WHERE id = ?').get(msg.id) as Record<string, unknown>;
+    messageId = msg.id;
+    publishAfterCommit(
+      db,
+      familyMessageEvent(fresh, 'linked_update', {
+        linked_entity_type: 'handoff',
+        linked_entity_id: handoffId,
+        linked_status: handoffStatus,
+        handoff_id: handoffId,
+        handoff_status: handoffStatus,
+      }),
+    );
+    void event;
+  })();
+  return messageId;
+}
+
+/** 处理单条领域事件（导出供测试直接驱动；正常路径由 onEvent 订阅触发）。返回实际新写入的 automation_runs 规则名列表。 */
+export function handleAutomationEvent(event: LifeOsEvent): string[] {
+  const db = getDb();
+  const recorded: string[] = [];
+  const payload = event.payload ?? {};
+  try {
+    if (event.type === 'task_handoff') {
+      const handoffId = event.resourceId ?? '';
+      const action = strOrNull(payload['action']);
+      const status = strOrNull(payload['status']);
+      const version = typeof event.version === 'number' ? event.version : 1;
+
+      // 规则 2：原消息关联同步（只要事件带来源消息就做，不限完成态）
+      if (payload['source_type'] === 'family_message') {
+        const sourceMsgId = strOrNull(payload['source_id']);
+        if (sourceMsgId && handoffId) {
+          syncLinkedMessageStatus(event, handoffId, sourceMsgId, status ?? action ?? 'offered');
+        }
+      }
+
+      // 规则 1：完成后写幂等审计
+      if (handoffId && (action === 'completed' || status === 'completed')) {
+        const eventKey = `task_handoff:completed:${handoffId}:v${version}`;
+        const first = recordAutomationRun(db, eventKey, RULE_HANDOFF_COMPLETED, 'applied', {
+          event_type: 'task_handoff',
+          resource_type: 'task_handoff',
+          resource_id: handoffId,
+          version,
+          action,
+          status,
+          owner_id: strOrNull(payload['owner_id']),
+          assignee_id: strOrNull(payload['assignee_id']),
+          source_type: strOrNull(payload['source_type']),
+          source_id: strOrNull(payload['source_id']),
+        });
+        if (first) recorded.push(RULE_HANDOFF_COMPLETED);
+      }
+      return recorded;
+    }
+
+    if (event.type === 'reconcile_update') {
+      const eventId = event.resourceId ?? '';
+      const status = strOrNull(payload['status']) ?? 'pending';
+      if (eventId && (status === 'pending' || status === 'recorded')) {
+        const eventKey = `reconcile_update:${eventId}`;
+        const first = recordAutomationRun(db, eventKey, RULE_RECONCILE_WATCH, 'applied', {
+          event_type: 'reconcile_update',
+          resource_type: event.resourceType ?? 'payment_event',
+          resource_id: eventId,
+          status,
+          kind: strOrNull(payload['kind']),
+          member_ids: event.memberIds ?? [],
+        });
+        if (first) recorded.push(RULE_RECONCILE_WATCH);
+      }
+      return recorded;
+    }
+
+    if (event.type === 'family_message') {
+      const messageId = event.resourceId ?? '';
+      const action = strOrNull(payload['action']);
+      const mentions = Array.isArray(payload['mentions'])
+        ? (payload['mentions'] as unknown[]).filter((m): m is string => typeof m === 'string')
+        : [];
+      if (messageId && action === 'created' && mentions.length > 0) {
+        const eventKey = `family_message:mention:${messageId}`;
+        const first = recordAutomationRun(db, eventKey, RULE_FAMILY_MENTION, 'applied', {
+          event_type: 'family_message',
+          resource_type: 'family_message',
+          resource_id: messageId,
+          seq: payload['seq'] ?? null,
+          mentions,
+        });
+        if (first) recorded.push(RULE_FAMILY_MENTION);
+      }
+      return recorded;
+    }
+  } catch (err) {
+    console.error(`[rules] automation event handler failed for "${event.type}":`, err);
+  }
+  return recorded;
+}
+
+let ruleSubscription: (() => void) | null = null;
+
+/**
+ * 幂等注册事件订阅（registerEventRoutes / registerFamilyChatRoutes / runAutomationRules 都会确保已调用）。
+ * 返回取消订阅函数（仅测试/热重载用）。
+ */
+export function ensureAutomationRuleSubscriptions(): () => void {
+  if (ruleSubscription) return ruleSubscription;
+  const off = onEvent((event) => {
+    handleAutomationEvent(event);
+  });
+  ruleSubscription = () => {
+    off();
+    ruleSubscription = null;
+  };
+  return ruleSubscription;
+}
+
+export function isAutomationRuleSubscribed(): boolean {
+  return ruleSubscription !== null;
 }

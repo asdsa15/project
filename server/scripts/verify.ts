@@ -147,11 +147,36 @@ expect('私人账单本人可见且留痕正确', aTx.rows.find((r: { id: string
 
 const familyTxMember = await app.inject({ method: 'GET', url: '/api/admin/family-transactions', headers: { 'x-api-key': KEY_A } });
 expect('普通成员不能查看管理员家庭整合账单（403）', familyTxMember.statusCode === 403, `status=${familyTxMember.statusCode}`);
-const familyTxAdmin = await app.inject({ method: 'GET', url: '/api/admin/family-transactions', headers: { 'x-api-key': ADMIN } });
+// v1.7（方案 §4.1 L127）：家庭账单只读「本人主动共享」的公共费用。默认私有的新交易（上面 txId 未带 is_shared）不得出现，也不得带出 note。
+const familyTxPrivate = await app.inject({ method: 'GET', url: '/api/admin/family-transactions', headers: { 'x-api-key': ADMIN } });
+const privateFamilyBody = familyTxPrivate.json();
 expect(
-  '管理员开启整合后可汇总全家账单',
-  familyTxAdmin.statusCode === 200 && familyTxAdmin.json().total_expense >= 128.5,
-  `status=${familyTxAdmin.statusCode} body=${JSON.stringify(familyTxAdmin.json())}`,
+  '家庭账单默认只读共享：默认私有的新交易不出现在管理员家庭账单',
+  familyTxPrivate.statusCode === 200 &&
+    privateFamilyBody.shared_only === true &&
+    !privateFamilyBody.rows.some((r: { id: string }) => r.id === txId) &&
+    privateFamilyBody.excluded_private_count >= 1,
+  `status=${familyTxPrivate.statusCode} body=${JSON.stringify(privateFamilyBody).slice(0, 300)}`,
+);
+// 本人（仅 owner）通过专用接口显式开启共享
+const familyTxShare = await app.inject({
+  method: 'PATCH', url: `/api/transactions/${txId}/sharing`,
+  headers: { 'x-api-key': KEY_A },
+  payload: { shared: true },
+});
+expect(
+  '账单本人可显式开启共享（is_shared=1）',
+  familyTxShare.statusCode === 200 && familyTxShare.json().is_shared === 1,
+  `status=${familyTxShare.statusCode} body=${JSON.stringify(familyTxShare.json())}`,
+);
+const familyTxAdmin = await app.inject({ method: 'GET', url: '/api/admin/family-transactions', headers: { 'x-api-key': ADMIN } });
+const familyTxAdminBody = familyTxAdmin.json();
+expect(
+  '管理员只读共享账单可汇总本人主动共享的公共费用（rows 不含 note）',
+  familyTxAdmin.statusCode === 200 &&
+    familyTxAdminBody.total_expense >= 128.5 &&
+    familyTxAdminBody.rows.some((r: { id: string }) => r.id === txId && !('note' in r)),
+  `status=${familyTxAdmin.statusCode} body=${JSON.stringify(familyTxAdminBody).slice(0, 300)}`,
 );
 
 // 家庭留言板：互相沟通共享可见 + 图片上传与流式读取
@@ -162,8 +187,11 @@ const uploadRes = await app.inject({
   payload: { image_base64: tinyPngB64, mime: 'image/png' },
 });
 const uploadedUrl = uploadRes.json().url as string;
-const readImg = await app.inject({ method: 'GET', url: uploadedUrl, headers: { 'x-api-key': ADMIN } });
+// P0 对象级授权：尚未被任何业务对象引用的图片只允许上传者本人读取（管理员也按不存在处理），故这里用上传者 KEY_A 读取。
+const readImg = await app.inject({ method: 'GET', url: uploadedUrl, headers: { 'x-api-key': KEY_A } });
+const readImgByAdmin = await app.inject({ method: 'GET', url: uploadedUrl, headers: { 'x-api-key': ADMIN } });
 expect('图片上传到独立目录并可鉴权读取', uploadRes.statusCode === 201 && readImg.statusCode === 200, `up=${uploadRes.statusCode} get=${readImg.statusCode}`);
+expect('未被引用的图片对非上传者不可读（P0 对象级授权）', readImgByAdmin.statusCode === 404, `admin_get=${readImgByAdmin.statusCode}`);
 
 const msgId = randomUUID();
 const postMsg = await app.inject({

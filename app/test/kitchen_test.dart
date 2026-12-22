@@ -51,7 +51,7 @@ class _FakeAppState extends AppState {
   }
 
   @override
-  Future<void> savePantryItem(Map<String, dynamic> item) async {
+  Future<void> savePantryItem(Map<String, dynamic> item, {num? minQty}) async {
     savedPantry.add(Map<String, dynamic>.from(item)); // 页面原样提交的请求体（未生成 id）
     final row = Map<String, dynamic>.from(item);
     row['id'] ??= 'pantry-${pantryItems.length + 1}';
@@ -495,9 +495,12 @@ void main() {
       expect(find.text('添加食材'), findsOneWidget);
       await tester.enterText(find.byKey(const ValueKey('pantry-name')), ' 番茄 ');
       await tester.enterText(find.byKey(const ValueKey('pantry-qty')), '2个');
-      await tester.tap(find.widgetWithText(ChoiceChip, '蔬菜'));
-      await tester.pump();
-      await tester.enterText(find.byKey(const ValueKey('pantry-location')), '冷藏');
+      await _tapVisible(tester, find.byKey(const ValueKey('pantry-category')));
+      await tester.tap(find.byKey(const ValueKey('app-dropdown-option-蔬菜')));
+      await tester.pumpAndSettle();
+      await _tapVisible(tester, find.byKey(const ValueKey('pantry-location')));
+      await tester.tap(find.byKey(const ValueKey('app-dropdown-option-冷藏')));
+      await tester.pumpAndSettle();
       await _tapVisible(tester, find.byKey(const ValueKey('pantry-save')));
 
       expect(state.savedPantry, hasLength(1));

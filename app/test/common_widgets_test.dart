@@ -25,23 +25,24 @@ void main() {
     expect(kSeedColors, hasLength(5));
     expect(kSeedColors.toSet(), hasLength(5));
     expect(kSeedKeys, ['blue', 'indigo', 'amber', 'rose', 'slate']);
-    expect(kThemeSeedColors['blue'], const Color(0xFF2563EB));
-    expect(kThemeSeedColors['indigo'], const Color(0xFF4F46E5));
-    expect(kThemeSeedColors['amber'], const Color(0xFFD97706));
-    expect(kThemeSeedColors['rose'], const Color(0xFFE11D48));
-    expect(kThemeSeedColors['slate'], const Color(0xFF334155));
-    expect(kSeedColorOf('rose'), const Color(0xFFE11D48));
+    // DS 2.0：首项默认改为暖陶土（key 仍为 'blue' 以兼容既有持久化），其余低饱和。
+    expect(kThemeSeedColors['blue'], const Color(0xFFB8623F));
+    expect(kThemeSeedColors['indigo'], const Color(0xFF6E7F9B));
+    expect(kThemeSeedColors['amber'], const Color(0xFFC2924F));
+    expect(kThemeSeedColors['rose'], const Color(0xFFB8737A));
+    expect(kThemeSeedColors['slate'], const Color(0xFF5E6876));
+    expect(kSeedColorOf('rose'), const Color(0xFFB8737A));
     expect(kSeedColorOf('unknown'), kSeedColors.first);
     expect(kSeedColorOf(null), kSeedColors.first);
 
-    expect(kRadiusCard, 16);
-    expect(kRadiusControl, 12);
+    expect(kRadiusCard, 20);
+    expect(kRadiusControl, 14);
     expect(kGapPage, 12);
-    expect(kGapCard, 10);
+    expect(kGapCard, 12);
     expect(kGapItem, 8);
-    expect(kDanger, const Color(0xFFDC2626));
-    expect(kWarning, const Color(0xFFD97706));
-    expect(kSuccess, const Color(0xFF16A34A));
+    expect(kDanger, const Color(0xFFC25B52));
+    expect(kWarning, kCoral);
+    expect(kSuccess, kSage);
 
     final light = ColorScheme.fromSeed(
       seedColor: kSeedColors.first,
@@ -51,8 +52,9 @@ void main() {
       seedColor: kSeedColors.first,
       brightness: Brightness.dark,
     );
-    expect(kCardBorder(light), const Color(0xFFE5EAF2));
-    expect(kCardBorder(dark), Colors.white.withValues(alpha: 0.08));
+    // DS 2.0：浅色取消 1px 描边（transparent），深色仅保留 white 0.06 高光边。
+    expect(kCardBorder(light), Colors.transparent);
+    expect(kCardBorder(dark), Colors.white.withValues(alpha: 0.06));
   });
 
   testWidgets('AppCard：默认内边距/外边距与覆盖项、圆角描边、点击回调', (tester) async {
@@ -63,15 +65,21 @@ void main() {
 
     expect(find.text('卡片内容'), findsOneWidget);
     final card = tester.widget<Card>(find.byType(Card));
-    expect(card.margin, const EdgeInsets.only(bottom: kGapCard));
+    final cs = Theme.of(tester.element(find.byType(AppCard))).colorScheme;
+    // DS2.0：外边距移到带漫射阴影的外壳 Container 上，Card 自身零边距。
+    final shell = tester.widget<Container>(
+      find.descendant(of: find.byType(AppCard), matching: find.byType(Container)).first,
+    );
+    expect(shell.margin, const EdgeInsets.only(bottom: kGapCard));
+    expect(shell.decoration, isA<BoxDecoration>());
+    expect((shell.decoration! as BoxDecoration).boxShadow, kCardShadowOf(cs));
     expect(card.elevation, 0);
     final shape = card.shape! as RoundedRectangleBorder;
     expect(shape.borderRadius, BorderRadius.circular(kRadiusCard));
-    final cs = Theme.of(tester.element(find.byType(AppCard))).colorScheme;
     expect(shape.side.color, kCardBorder(cs));
 
     final paddingFinder = find.byWidgetPredicate(
-      (w) => w is Padding && w.padding == const EdgeInsets.all(kGapCard),
+      (w) => w is Padding && w.padding == const EdgeInsets.all(kPadCard),
     );
     expect(
       find.descendant(of: find.byType(AppCard), matching: paddingFinder),
@@ -92,7 +100,10 @@ void main() {
       ),
     ));
     final custom = tester.widget<Card>(find.byType(Card));
-    expect(custom.margin, const EdgeInsets.all(4));
+    final customShell = tester.widget<Container>(
+      find.descendant(of: find.byType(AppCard), matching: find.byType(Container)).first,
+    );
+    expect(customShell.margin, const EdgeInsets.all(4));
     expect(custom.color, const Color(0xFFFFF7ED));
     expect(
       find.byWidgetPredicate(

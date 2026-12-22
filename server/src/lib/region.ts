@@ -173,6 +173,23 @@ function lookupChinesePlace(input: string): PlaceHit | null {
   return null;
 }
 
+/**
+ * v1.7 分享收回：仅凭一个城市/地名文本推断省份短名。
+ * 对齐 app 端 `tripProvinceShort` 的兜底（`_inferProvinceFromCity` → 全国城市索引）：
+ * 省级全称/简称/拼音或可在地级市/区县索引中唯一确定省级归属的地名 → 短名；
+ * 跨省同名（如「朝阳」「海南」）或无法识别 → null。
+ */
+export function inferProvinceFromPlaceName(input?: string | null): string | null {
+  if (typeof input !== 'string') return null;
+  const text = input.trim();
+  if (!text) return null;
+  const prov = normalizeProvinceName(text);
+  if (prov) return prov;
+  const hit = lookupChinesePlace(text);
+  if (hit) return pickProvince(hit.provinces, null);
+  return null;
+}
+
 /** 单个地名（省/市/县/拼音）→ 省份短名；同名跨省时用 hint 消歧，hint 也没有则返回 null */
 function resolveOneName(input: string, hint: string | null): { province: string; by: ResolvedOilRegion['matchedBy']; name: string } | null {
   const text = input.trim();

@@ -3,6 +3,8 @@ library;
 
 import 'dart:convert';
 
+import 'kitchen_insights.dart' show normalizeMinQty;
+
 /// 库存分类建议（服务端为自由文本，这里只做 chips 建议）。
 const List<String> kPantryCategories = [
   '蔬菜',
@@ -214,6 +216,7 @@ Map<String, dynamic> buildPantryItemBody({
   String? expiryDate,
   String? location,
   String? note,
+  dynamic minQty,
 }) {
   final cleanId = _clean(id);
   return {
@@ -224,6 +227,7 @@ Map<String, dynamic> buildPantryItemBody({
     'expiry_date': _clean(expiryDate),
     'location': _clean(location),
     'note': _clean(note),
+    if (minQty != null) 'min_qty': normalizeMinQty(minQty),
   };
 }
 

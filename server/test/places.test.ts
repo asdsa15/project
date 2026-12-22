@@ -157,9 +157,8 @@ function mockFetch(handler: (url: string) => Response | Promise<Response>): stri
   return calls;
 }
 
-test('fetchPlacePhoto: 维基失败后降级到必应；全部失败返回 image_url=null 不抛错', async () => {
+test('fetchPlacePhoto: 必应优先（不先等维基超时）；全部失败返回 image_url=null 不抛错', async () => {
   const calls = mockFetch((url) => {
-    if (url.includes('wikipedia.org')) return new Response('blocked', { status: 503 });
     if (url.includes('bing.com')) {
       return new Response(
         '<a m="{&quot;murl&quot;:&quot;https://img.example.com/cd.jpg&quot;,&quot;purl&quot;:&quot;https://example.com/cd&quot;,&quot;t&quot;:&quot;成都风景&quot;}"></a>',
@@ -172,9 +171,9 @@ test('fetchPlacePhoto: 维基失败后降级到必应；全部失败返回 image
   assert.equal(photo.image_url, 'https://img.example.com/cd.jpg');
   assert.equal(photo.source, 'bing');
   assert.equal(photo.title, '成都风景');
-  assert.ok(calls.some((u) => u.startsWith('https://zh.wikipedia.org/')));
   assert.ok(calls.some((u) => u.includes('cn.bing.com/images/search')));
   assert.ok(calls.some((u) => u.includes(encodeURIComponent('成都 四川 风景'))));
+  assert.ok(!calls.some((u) => u.startsWith('https://zh.wikipedia.org/')), '必应命中时不应先等维基超时');
   assert.ok(!calls.some((u) => u.includes('baike.baidu.com')));
 
   resetPlaceCaches();
@@ -182,8 +181,9 @@ test('fetchPlacePhoto: 维基失败后降级到必应；全部失败返回 image
   const missing = await fetchPlacePhoto('不存在的地方', '');
   assert.equal(missing.image_url, null);
   assert.equal(missing.source, null);
-  assert.ok(allCalls.length >= 3, '应依次尝试维基/必应/百科');
+  assert.ok(allCalls.length >= 3, '应依次尝试必应/百科/维基');
   assert.ok(allCalls.some((u) => u.includes('baike.baidu.com')));
+  assert.ok(allCalls.some((u) => u.startsWith('https://zh.wikipedia.org/')));
 });
 
 test('路由：搜索返回 400/502/200，结果缓存命中；图片路由 200 + image_url=null 降级', async () => {

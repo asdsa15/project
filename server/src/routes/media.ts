@@ -2,17 +2,19 @@ import { meteredCompletion } from '../lib/quota.js';
 /**
  * 图片上传与多模态识图记账路由：
  *  - POST /api/uploads                    接收客户端压缩后的图片写入独立文件卷 /data/uploads/（绝不塞进 SQLite）
- *  - GET  /api/uploads/:filename          鉴权流式返回图片 + 7天强缓存，防卡顿省流量
+ *  - GET  /api/uploads/:filename          鉴权 + 对象级授权后流式返回图片（private, no-store）
  *  - POST /api/transactions/recognize-image 调用日日新 sensenova-6.9-flash 多模态识图，自动提取小票/账单截图信息
  */
 import type { FastifyInstance } from 'fastify';
-import { randomUUID } from 'node:crypto';
-import { createReadStream, existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { createReadStream, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { env } from '../config.js';
+import { getDb } from '../db/index.js';
 import { extractJsonObject, isLlmConfigured } from '../lib/llm.js';
 import { HttpError } from '../lib/sync.js';
+import { decideUploadAccess, isValidUploadFilename, recordUploadOwner } from '../lib/upload-access.js';
 
 const MAX_IMAGE_BYTES = 2 * 1024 * 1024; // 2MB 上限（客户端已压至 ~100KB）
 const MIME_TO_EXT: Record<string, string> = {
@@ -29,7 +31,16 @@ const EXT_TO_MIME: Record<string, string> = {
 };
 
 export function getUploadsDir(): string {
-  const dir = join(dirname(resolve(env.DB_PATH)), 'uploads');
+  // 与备份配置对齐（§13.1 V2）：LIFEOS_UPLOADS_DIR > UPLOAD_DIR（旧名）> 数据库同级 uploads。
+  // 运行时读取 process.env，便于脚本/测试把数据指到隔离临时目录。
+  const envUploads = (process.env['LIFEOS_UPLOADS_DIR'] || process.env['UPLOAD_DIR'] || '').trim();
+  let dir: string;
+  if (envUploads) {
+    dir = resolve(envUploads);
+  } else {
+    const rawDb = (process.env['LIFEOS_DB_PATH'] || process.env['DB_PATH'] || env.DB_PATH).trim();
+    dir = join(dirname(resolve(rawDb)), 'uploads');
+  }
   mkdirSync(dir, { recursive: true });
   return dir;
 }
@@ -83,6 +94,7 @@ export async function registerMediaRoutes(app: FastifyInstance): Promise<void> {
     const filename = `${randomUUID()}.${ext}`;
     const target = join(getUploadsDir(), filename);
     writeFileSync(target, buf);
+    recordUploadOwner(getDb(), filename, req.member.id);
 
     reply.code(201);
     return {
@@ -94,16 +106,42 @@ export async function registerMediaRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/api/uploads/:filename', async (req, reply) => {
     const { filename } = req.params as { filename: string };
-    if (!/^[a-f0-9-]+\.(jpg|jpeg|png|webp)$/i.test(filename)) {
+    // 路径穿越防护：只接受纯 basename + 既有文件名白名单；解析后的目标必须仍位于 uploads 目录内
+    if (!isValidUploadFilename(filename) || basename(filename) !== filename) {
       throw new HttpError(400, 'invalid_filename', '非法文件名');
     }
-    const target = join(getUploadsDir(), filename);
-    if (!existsSync(target)) {
+    const uploadsDir = resolve(getUploadsDir());
+    const target = resolve(uploadsDir, filename);
+    if (dirname(target) !== uploadsDir && !target.startsWith(uploadsDir + sep)) {
+      throw new HttpError(400, 'invalid_filename', '非法文件名');
+    }
+    // 对象级授权（P0）：上传者本人 / 引用该文件的业务对象对当前成员可见；否则一律按不存在处理（不泄露存在性）
+    const access = decideUploadAccess(getDb(), { id: req.member.id, role: req.member.role }, filename);
+    if (!access.allowed || !existsSync(target)) {
       throw new HttpError(404, 'not_found', '图片不存在');
     }
     const ext = filename.split('.').pop()?.toLowerCase() ?? 'jpg';
+    let fileStat: ReturnType<typeof statSync>;
+    try {
+      fileStat = statSync(target);
+    } catch {
+      throw new HttpError(404, 'not_found', '图片不存在');
+    }
+    // v1.8.1 O7：强 ETag（size + mtime + filename）；每次请求仍必须先通过对象级鉴权（撤权立即 404）。
+    // 授权通过且文件未变更 → 304 零流量复用；Cache-Control private, no-cache 禁止共享缓存与未校验复用。
+    const etag = `"${createHash('sha256').update(`${fileStat.size}:${fileStat.mtimeMs}:${filename}`).digest('hex')}"`;
     reply.header('Content-Type', EXT_TO_MIME[ext] ?? 'application/octet-stream');
-    reply.header('Cache-Control', 'private, max-age=604800, immutable');
+    reply.header('Cache-Control', 'private, no-cache');
+    reply.header('Vary', 'X-API-Key');
+    reply.header('ETag', etag);
+    const inm = req.headers['if-none-match'];
+    if (typeof inm === 'string' && inm.split(',').some((part) => {
+      const token = part.trim();
+      return token === etag || token === `W/${etag}`;
+    })) {
+      return reply.code(304).send();
+    }
+    reply.header('Content-Length', String(fileStat.size));
     return reply.send(createReadStream(target));
   });
 
@@ -124,6 +162,7 @@ export async function registerMediaRoutes(app: FastifyInstance): Promise<void> {
     const filename = `${randomUUID()}.${ext}`;
     const target = join(getUploadsDir(), filename);
     writeFileSync(target, buf);
+    recordUploadOwner(getDb(), filename, req.member.id);
 
     reply.code(201);
     return {

@@ -36,7 +36,8 @@ const TS = '2026-12-01T00:00:00.000Z';
 const TS2 = '2026-12-02T00:00:00.000Z';
 const NEW_TX_COLS = [
   'id', 'owner_id', 'amount', 'type', 'category', 'trip_id', 'source', 'dedup_hash', 'confirm_status', 'note',
-  'split_json', 'occurred_at', 'created_at', 'updated_at', 'deleted_at', 'change_seq',
+  'split_json', 'kind', 'counterparty', 'related_txn_no',
+  'occurred_at', 'created_at', 'updated_at', 'deleted_at', 'change_seq',
 ];
 
 let passed = 0;
@@ -245,7 +246,8 @@ check('旧库（无 split_json + 旧 CHECK）：重建复制历史行，split_js
   const { split_json: tx1Split, ...tx1Rest } = tx1;
   assert.deepEqual(tx1Rest, {
     id: 'tx1', owner_id: 'm1', amount: 12.5, type: 'expense', category: '餐饮', trip_id: 't1', source: 'manual',
-    dedup_hash: 'h1', confirm_status: 'pending', note: '旧备注', occurred_at: '2026-11-01T00:00:00.000Z',
+    dedup_hash: 'h1', confirm_status: 'pending', note: '旧备注', kind: 'payment', counterparty: null, related_txn_no: null,
+    occurred_at: '2026-11-01T00:00:00.000Z',
     created_at: '2026-11-01T00:00:00.000Z', updated_at: '2026-11-02T00:00:00.000Z', deleted_at: null, change_seq: 7,
   });
   assert.equal(tx1Split, null, '旧库行 split_json 应为 NULL');
@@ -339,7 +341,7 @@ check('半升级库（已有 split_json + 旧 CHECK）：保留 split_json 原�
   migrateTransactions(db);
 
   const newSql = sqlOf(db, 'transactions');
-  assert.deepEqual(colsOf(db, 'transactions'), NEW_TX_COLS, '半升级库迁移后列应保持 16 列新定义');
+assert.deepEqual(colsOf(db, 'transactions'), NEW_TX_COLS, '半升级库迁移后列应保持 19 列新定义');
   assert.ok(hasNewSourceCheck(newSql), '半升级库迁移后 CHECK 应含四个值');
   assert.notEqual(newSql, oldSql, '半升级库应真正重建表定义');
   const rows = db.prepare(`SELECT * FROM transactions ORDER BY id ASC`).all() as Array<Record<string, unknown>>;
@@ -478,7 +480,7 @@ check('getDb 真实启动路径（旧库文件）：schema.sql → migrateTransa
 
   const db = getDb();
   try {
-    assert.deepEqual(colsOf(db, 'transactions'), NEW_TX_COLS, 'getDb 启动后 transactions 应为新 16 列');
+assert.deepEqual(colsOf(db, 'transactions'), NEW_TX_COLS, 'getDb 启动后 transactions 应为新 19 列');
     assert.ok(hasNewSourceCheck(sqlOf(db, 'transactions')), 'getDb 启动后 source CHECK 应为四个值');
     const rows = db.prepare(`SELECT * FROM transactions ORDER BY id ASC`).all() as Array<Record<string, unknown>>;
     assert.equal(rows.length, 2);

@@ -1,14 +1,63 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:http/http.dart' as http;
+
+import 'api_metrics.dart';
+import 'api_request_policy.dart';
+import 'operation_trace.dart';
+import 'sync_toggles.dart';
 
 class ApiException implements Exception {
   final int statusCode;
   final String message;
-  ApiException(this.statusCode, this.message);
+  /// 服务端结构化错误码（响应体 `error` 字段，如 `version_conflict` / `duplicate`）。
+  final String? code;
+  /// 409 冲突响应携带的最新服务端行（响应体 `row` 字段），其他错误为 null。
+  final Map<String, dynamic>? row;
+  /// 完整的错误响应体（供页面/调用方按需读取额外字段）。
+  final Map<String, dynamic>? body;
+  /// 429 响应携带的 `Retry-After` 建议等待时长（秒数或 HTTP-date 解析结果），其他错误为 null。
+  final Duration? retryAfter;
+  ApiException(
+    this.statusCode,
+    this.message, {
+    this.code,
+    this.row,
+    this.body,
+    this.retryAfter,
+  });
 
   @override
-  String toString() => 'HTTP $statusCode: $message';
+  String toString() =>
+      'HTTP $statusCode${code != null ? ' ($code)' : ''}: $message';
+}
+
+/// 把非 2xx 响应体解析成结构化 [ApiException]（v1.7 交接版本冲突/重复需要 error+row）。
+ApiException apiExceptionFromResponse(
+  int statusCode,
+  Map<String, dynamic> decoded, {
+  Duration? retryAfter,
+}) {
+  final rawMessage = decoded['message'];
+  final rawError = decoded['error'];
+  final code = rawError is String && rawError.trim().isNotEmpty
+      ? rawError.trim()
+      : null;
+  final message = (rawMessage ?? rawError ?? '请求失败').toString();
+  final rawRow = decoded['row'];
+  final row = rawRow is Map
+      ? Map<String, dynamic>.from(rawRow)
+      : null;
+  return ApiException(
+    statusCode,
+    message,
+    code: code,
+    row: row,
+    body: Map<String, dynamic>.from(decoded),
+    retryAfter: retryAfter,
+  );
 }
 
 /// 构造 `POST /api/briefings/generate` 的请求体（1.4.8）。
@@ -52,10 +101,26 @@ class LifeOsApiClient {
   static final http.Client _http = http.Client();
   static final _pages = <String, (String, Map<String, dynamic>)>{};
   static String _account = '';
+
+  /// 并发的相同 GET（同 base/apiKey/path）共享同一个在途请求，完成后立即移除（不缓存结果）。
+  static final Map<String, Future<Map<String, dynamic>>> _inflightGets = {};
+  static int _requestSeq = 0;
+
   static void resetPages() {
     _pages.clear();
     _account = '';
   }
+
+  /// 生成一次逻辑请求的 id（重试复用同一个 id，通过 `X-Request-Id` 发给服务端）。
+  static String _nextRequestId() {
+    _requestSeq++;
+    return 'r-${DateTime.now().millisecondsSinceEpoch}-$_requestSeq';
+  }
+
+  /// §13.2：当前逻辑操作号（只读；由 [OperationTraceStore] 在用户动作/手动刷新期间维护）。
+  /// 每个请求会把它作为 `X-Operation-Id` 发给服务端，便于跨设备按关联号串起链路。
+  static String get currentOperationId =>
+      OperationTraceStore.instance.currentOpId;
 
   final String baseUrl;
   final String apiKey;
@@ -86,8 +151,76 @@ class LifeOsApiClient {
     String method,
     String path, {
     Map<String, dynamic>? body,
-    Duration timeout = const Duration(seconds: 20),
+    Duration? timeout,
+    ApiRequestKind? kind,
+    bool dedupe = true,
+  }) {
+    final ApiRequestPolicy policy;
+    if (!SyncToggles.instance.networkPolicy) {
+      // v2.1 批开关关闭：回退旧版单次尝试策略（显式 timeout ?? 20s 总预算，不重试/不等待 429）。
+      final budget = timeout ?? const Duration(seconds: 20);
+      policy = ApiRequestPolicy(
+        kind: kind ?? classifyRequest(method, path),
+        totalBudget: budget,
+        connectTimeout: budget,
+        maxRetries: 0,
+        retryTransient: false,
+        honorRetryAfter: false,
+        reportStages: false,
+      );
+    } else {
+      policy = ApiRequestPolicy.forRequest(
+        method: method,
+        path: path,
+        kind: kind,
+        explicitTimeout: timeout,
+      );
+    }
+    final upperMethod = method.trim().toUpperCase();
+    if (upperMethod == 'GET' && dedupe) {
+      final key = '$_cleanBase\n$apiKey\n$path';
+      final existing = _inflightGets[key];
+      if (existing != null) return existing;
+      final shared = _performRequest(
+        method: upperMethod,
+        path: path,
+        body: body,
+        policy: policy,
+      );
+      // 在途请求结束（成功或失败）立即移除，避免缓存结果；后续请求重新发起。
+      _inflightGets[key] = shared;
+      shared.then<void>(
+        (_) {
+          if (identical(_inflightGets[key], shared)) _inflightGets.remove(key);
+        },
+        onError: (Object _, StackTrace _) {
+          if (identical(_inflightGets[key], shared)) _inflightGets.remove(key);
+        },
+      );
+      return shared;
+    }
+    return _performRequest(
+      method: upperMethod,
+      path: path,
+      body: body,
+      policy: policy,
+    );
+  }
+
+  /// 执行一次逻辑请求：按 [policy] 计算每次尝试超时、在剩余预算内重试瞬时错误、
+  /// 处理 429 `Retry-After`，并记录脱敏指标。
+  ///
+  /// 失败时保留调用方可见的原始异常类型（[TimeoutException]、SocketException、
+  /// http.ClientException 等原样抛出；HTTP 非 2xx 仍抛 [ApiException]）。
+  Future<Map<String, dynamic>> _performRequest({
+    required String method,
+    required String path,
+    required Map<String, dynamic>? body,
+    required ApiRequestPolicy policy,
   }) async {
+    // 先校验方法，保持原有「不支持的方法抛 ArgumentError」且不产生网络请求/指标。
+    final String? encodedBody;
+    final Map<String, String> baseHeaders;
     final uri = Uri.parse('$_cleanBase$path');
     final account = '$_cleanBase\n$apiKey';
     if (account != _account) {
@@ -95,78 +228,318 @@ class LifeOsApiClient {
       _account = account;
     }
     final cached = _pages[path];
-    late http.Response res;
     switch (method) {
       case 'GET':
-        res = await _http
-            .get(
-              uri,
-              headers: {
-                ...authHeaders,
-                if (cached != null) 'If-None-Match': cached.$1,
-              },
-            )
-            .timeout(timeout);
-        if (res.statusCode == 304 && cached != null) return cached.$2;
+        encodedBody = null;
+        baseHeaders = {
+          ...authHeaders,
+          if (cached != null) 'If-None-Match': cached.$1,
+        };
         break;
       case 'POST':
-        res = await _http
-            .post(
-              uri,
-              headers: _headers,
-              body: body != null ? jsonEncode(body) : '{}',
-            )
-            .timeout(timeout);
+        encodedBody = body != null ? jsonEncode(body) : '{}';
+        baseHeaders = _headers;
         break;
       case 'PUT':
-        res = await _http
-            .put(uri, headers: _headers, body: jsonEncode(body ?? {}))
-            .timeout(timeout);
-        break;
       case 'PATCH':
-        res = await _http
-            .patch(uri, headers: _headers, body: jsonEncode(body ?? {}))
-            .timeout(timeout);
+        encodedBody = jsonEncode(body ?? {});
+        baseHeaders = _headers;
         break;
       case 'DELETE':
         // Fastify 收到空请求体但带 Content-Type: application/json 会直接报 400，因此 DELETE 仅传鉴权头
-        res = await _http.delete(uri, headers: authHeaders).timeout(timeout);
+        encodedBody = null;
+        baseHeaders = authHeaders;
         break;
       default:
         throw ArgumentError('Unsupported method: $method');
     }
 
-    final dynamic rawDecoded = res.body.isNotEmpty
-        ? jsonDecode(utf8.decode(res.bodyBytes))
-        : <String, dynamic>{};
-    final decoded = rawDecoded is Map
-        ? Map<String, dynamic>.from(rawDecoded)
-        : <String, dynamic>{};
+    final requestId = _nextRequestId();
+    final requestBytes = encodedBody == null ? 0 : utf8.encode(encodedBody).length;
+    // 逻辑操作号：开启用户动作/手动刷新时由 OperationTraceStore 提供，未开启时为空（不发头）。
+    final operationId = currentOperationId;
+    final headers = <String, String>{
+      ...baseHeaders,
+      'X-Request-Id': requestId,
+      if (operationId.isNotEmpty) 'X-Operation-Id': operationId,
+    };
+    final template = apiPathTemplate(path);
+    final stopwatch = Stopwatch()..start();
+    final budgetMs = policy.totalBudget.inMilliseconds;
 
-    if (res.statusCode < 200 || res.statusCode >= 300) {
-      throw ApiException(
-        res.statusCode,
-        (decoded['message'] ?? decoded['error'] ?? '请求失败').toString(),
+    Duration remaining() {
+      final left = budgetMs - stopwatch.elapsedMilliseconds;
+      return Duration(milliseconds: left > 0 ? left : 0);
+    }
+
+    var attempts = 0;
+    var retried = false;
+
+    void record(
+      String outcome, {
+      int? statusCode,
+      int responseBytes = 0,
+      String? errorCode,
+    }) {
+      ApiMetrics.instance.record(
+        ApiMetricEntry(
+          requestId: requestId,
+          method: method,
+          pathTemplate: template,
+          kind: policy.kind,
+          attempts: attempts,
+          retried: retried,
+          statusCode: statusCode,
+          requestBytes: requestBytes,
+          responseBytes: responseBytes,
+          durationMs: stopwatch.elapsedMilliseconds,
+          outcome: outcome,
+          errorCode: errorCode,
+          operationId: operationId.isEmpty ? null : operationId,
+        ),
       );
+      if (operationId.isNotEmpty) {
+        OperationTraceStore.instance.noteRequest(
+          opId: operationId,
+          requestId: requestId,
+        );
+      }
     }
-    // 1.4.7：AI 设置等接口按契约必须返回 JSON 对象；非对象响应统一视为接口异常。
-    if (rawDecoded is! Map) {
-      throw ApiException(res.statusCode, '响应格式异常');
+
+    while (true) {
+      attempts++;
+      final rem = remaining();
+      final attemptTimeout = policy.connectTimeout < rem
+          ? policy.connectTimeout
+          : rem;
+      final canRetryTransient =
+          policy.retryTransient && attempts <= policy.maxRetries;
+
+      http.Response? res;
+      Object? netError;
+      StackTrace? netStack;
+      try {
+        res = await _sendOnce(
+          method: method,
+          uri: uri,
+          headers: headers,
+          body: encodedBody,
+          timeout: attemptTimeout,
+        );
+      } catch (e, st) {
+        if (e is! TimeoutException && e is! SocketException &&
+            e is! http.ClientException && e is! HandshakeException &&
+            e is! HttpException) {
+          record(
+            'network_error',
+            errorCode: e.runtimeType.toString(),
+          );
+          rethrow;
+        }
+        netError = e;
+        netStack = st;
+      }
+
+      if (netError != null) {
+        final isTimeout = netError is TimeoutException;
+        if (canRetryTransient &&
+            remaining() >= ApiRequestPolicy.minRetryBudget) {
+          retried = true;
+          continue;
+        }
+        record(
+          isTimeout ? 'timeout' : 'network_error',
+          errorCode: netError.runtimeType.toString(),
+        );
+        Error.throwWithStackTrace(netError, netStack ?? StackTrace.current);
+      }
+
+      final response = res!;
+      final status = response.statusCode;
+      final responseBytes = response.bodyBytes.length;
+
+      // 命中本地 ETag 缓存：直接返回旧对象（不解析空响应体）。
+      if (method == 'GET' && status == 304 && cached != null) {
+        record('ok', statusCode: status, responseBytes: responseBytes);
+        return cached.$2;
+      }
+
+      // 瞬时网关错误：仅策略允许的请求（GET 读）在剩余预算内重试一次。
+      if ((status == 502 || status == 503 || status == 504) &&
+          canRetryTransient &&
+          remaining() >= ApiRequestPolicy.minRetryBudget) {
+        retried = true;
+        continue;
+      }
+
+      // 429：仅在策略允许且 Retry-After 等待时间塞得进剩余预算时重试一次。
+      if (status == 429) {
+        final retryAfter = _parseRetryAfter(
+          response.headers['retry-after'],
+        );
+        if (policy.honorRetryAfter && attempts <= policy.maxRetries) {
+          final wait = retryAfter ?? Duration.zero;
+          final remNow = remaining();
+          if (wait < remNow) {
+            retried = true;
+            if (wait > Duration.zero) {
+              await Future<void>.delayed(wait);
+            }
+            continue;
+          }
+        }
+        final decoded = _decodeErrorBody(response);
+        final err = decoded.isEmpty
+            ? ApiException(
+                429,
+                '请求过于频繁，请稍后重试',
+                retryAfter: retryAfter,
+              )
+            : apiExceptionFromResponse(
+                status,
+                decoded,
+                retryAfter: retryAfter,
+              );
+        record(
+          'rate_limited',
+          statusCode: status,
+          responseBytes: responseBytes,
+          errorCode: err.code ?? err.runtimeType.toString(),
+        );
+        throw err;
+      }
+
+      // 其它响应：保持原有解码 / 异常 / ETag 缓存行为。
+      final dynamic rawDecoded;
+      final Map<String, dynamic> decoded;
+      try {
+        rawDecoded = response.body.isNotEmpty
+            ? jsonDecode(utf8.decode(response.bodyBytes))
+            : <String, dynamic>{};
+        decoded = rawDecoded is Map
+            ? Map<String, dynamic>.from(rawDecoded)
+            : <String, dynamic>{};
+      } catch (e) {
+        record(
+          status >= 500 ? 'server_error' : 'http_error',
+          statusCode: status,
+          responseBytes: responseBytes,
+          errorCode: e.runtimeType.toString(),
+        );
+        rethrow;
+      }
+
+      if (status < 200 || status >= 300) {
+        final err = apiExceptionFromResponse(status, decoded);
+        record(
+          status >= 500 ? 'server_error' : 'http_error',
+          statusCode: status,
+          responseBytes: responseBytes,
+          errorCode: err.code ?? err.runtimeType.toString(),
+        );
+        throw err;
+      }
+      // 1.4.7：AI 设置等接口按契约必须返回 JSON 对象；非对象响应统一视为接口异常。
+      if (rawDecoded is! Map) {
+        final err = ApiException(status, '响应格式异常');
+        record(
+          'http_error',
+          statusCode: status,
+          responseBytes: responseBytes,
+          errorCode: err.runtimeType.toString(),
+        );
+        throw err;
+      }
+      final tag = response.headers['etag'];
+      if (method == 'GET' &&
+          tag != null &&
+          path.contains('?limit=2000&offset=') &&
+          _account == account) {
+        if (_pages.length >= 48) _pages.remove(_pages.keys.first);
+        _pages[path] = (tag, decoded);
+      }
+      record('ok', statusCode: status, responseBytes: responseBytes);
+      return decoded;
     }
-    final tag = res.headers['etag'];
-    if (method == 'GET' &&
-        tag != null &&
-        path.contains('?limit=2000&offset=') &&
-        _account == account) {
-      if (_pages.length >= 48) _pages.remove(_pages.keys.first);
-      _pages[path] = (tag, decoded);
+  }
+
+  Future<http.Response> _sendOnce({
+    required String method,
+    required Uri uri,
+    required Map<String, String> headers,
+    required String? body,
+    required Duration timeout,
+  }) {
+    switch (method) {
+      case 'GET':
+        return _http.get(uri, headers: headers).timeout(timeout);
+      case 'POST':
+        return _http.post(uri, headers: headers, body: body).timeout(timeout);
+      case 'PUT':
+        return _http.put(uri, headers: headers, body: body).timeout(timeout);
+      case 'PATCH':
+        return _http.patch(uri, headers: headers, body: body).timeout(timeout);
+      case 'DELETE':
+        return _http.delete(uri, headers: headers).timeout(timeout);
+      default:
+        throw ArgumentError('Unsupported method: $method');
     }
-    return decoded;
+  }
+
+  static Map<String, dynamic> _decodeErrorBody(http.Response response) {
+    if (response.bodyBytes.isEmpty) return <String, dynamic>{};
+    try {
+      final raw = jsonDecode(utf8.decode(response.bodyBytes));
+      if (raw is Map) return Map<String, dynamic>.from(raw);
+    } catch (_) {}
+    return <String, dynamic>{};
+  }
+
+  /// 解析 `Retry-After`：整数秒（或小数秒）或 HTTP-date；无法解析返回 null。
+  static Duration? _parseRetryAfter(String? raw) {
+    if (raw == null) return null;
+    final text = raw.trim();
+    if (text.isEmpty) return null;
+    final seconds = int.tryParse(text);
+    if (seconds != null) {
+      return seconds <= 0 ? Duration.zero : Duration(seconds: seconds);
+    }
+    final fractional = double.tryParse(text);
+    if (fractional != null) {
+      final ms = (fractional * 1000).round();
+      return ms <= 0 ? Duration.zero : Duration(milliseconds: ms);
+    }
+    try {
+      final date = HttpDate.parse(text).toUtc();
+      final diff = date.difference(DateTime.now().toUtc());
+      return diff.isNegative ? Duration.zero : diff;
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<Map<String, dynamic>> healthz() => _request('GET', '/healthz');
 
   Future<Map<String, dynamic>> me() => _request('GET', '/api/me');
+
+  /// v2.2 P0：读取单个资源行（`GET /api/:resource/:id`，服务端返回 `{row}`）。
+  /// 404 视为行不存在（已删除）返回 null；403/409 等其他非 2xx 仍抛 [ApiException]。
+  Future<Map<String, dynamic>?> getResourceRow(String resource, String id) async {
+    try {
+      final res = await _request(
+        'GET',
+        '/api/$resource/${Uri.encodeComponent(id)}',
+      );
+      final raw = res['row'];
+      if (raw is Map) return Map<String, dynamic>.from(raw);
+      if (raw == null && res.containsKey('row')) return null;
+      if (res['id'] != null) return Map<String, dynamic>.from(res);
+      return null;
+    } on ApiException catch (e) {
+      if (e.statusCode == 404) return null;
+      rethrow;
+    }
+  }
 
   Future<Map<String, dynamic>> getTodayBriefing() =>
       _request('GET', '/api/briefings/today');
@@ -270,11 +643,14 @@ class LifeOsApiClient {
     String resource,
     int afterSeq, {
     int limit = 500,
+    String? cursor,
   }) async {
-    final res = await _request(
-      'GET',
-      '/api/$resource?after_seq=$afterSeq&limit=$limit',
-    );
+    final hasCursor = cursor != null && cursor.isNotEmpty;
+    final path = hasCursor
+        // 服务端拒绝 cursor 与 after_seq 同时传入：带游标续页时只传 cursor。
+        ? '/api/$resource?limit=$limit&cursor=${Uri.encodeQueryComponent(cursor)}'
+        : '/api/$resource?after_seq=$afterSeq&limit=$limit';
+    final res = await _request('GET', path);
     final isKeySetProtocol =
         res.containsKey('has_more') ||
         res.containsKey('next_cursor') ||
@@ -293,7 +669,7 @@ class LifeOsApiClient {
     }
     final items = _extractRows(res);
     final rawNextCursor = res['next_cursor'];
-    final nextCursor = rawNextCursor == null ? null : rawNextCursor.toString();
+    final nextCursor = rawNextCursor?.toString();
     final rawNextSeq = res['next_seq'];
     final nextSeq = rawNextSeq is num ? rawNextSeq.toInt() : null;
     return <String, dynamic>{
@@ -305,6 +681,19 @@ class LifeOsApiClient {
       'next_seq': nextSeq,
     };
   }
+
+  /// 批量只读同步拉取（P1-A §7.1/7.2）：`POST /api/sync/pull`。
+  /// 归类为只读请求（瞬时错误在预算内重试一次），显式 20s 总预算。
+  Future<Map<String, dynamic>> syncPull(
+    Map<String, dynamic> body, {
+    Duration timeout = const Duration(seconds: 20),
+  }) => _request(
+    'POST',
+    '/api/sync/pull',
+    body: body,
+    kind: ApiRequestKind.read,
+    timeout: timeout,
+  );
 
   /// 回收站列表：`GET /api/recycle`（自动跟随 next_cursor 翻完所有页）。
   /// 返回 `{items: [{resource,id,title,summary,deleted_at,updated_at}],
@@ -353,6 +742,25 @@ class LifeOsApiClient {
   /// 撤销一次已提交动作（传 commit 返回的 result id）；服务端保留回执，重复撤销幂等
   Future<Map<String, dynamic>> undoAction(String id) =>
       _request('POST', '/api/actions/undo', body: {'id': id});
+
+  /// §10.3.5 部分失败重试：仅重试该批次上次失败的条目（可传 indexes 指定子集）；
+  /// 旧服务端无该路由时由调用方回退到逐条重提或提示。
+  Future<Map<String, dynamic>> retryActionBatch(
+    String batchId, {
+    List<int>? indexes,
+  }) => _request(
+    'POST',
+    '/api/actions/batch/${Uri.encodeComponent(batchId)}/retry',
+    body: <String, dynamic>{
+      if (indexes != null && indexes.isNotEmpty) 'indexes': indexes,
+    },
+  );
+
+  /// §10.3.5 批量撤销：撤销该批次中所有已提交的结果（逐项隔离失败）。
+  Future<Map<String, dynamic>> undoActionBatch(String batchId) => _request(
+    'POST',
+    '/api/actions/batch/${Uri.encodeComponent(batchId)}/undo',
+  );
 
   Future<Map<String, dynamic>> upsertResource(
     String resource,
@@ -419,12 +827,26 @@ class LifeOsApiClient {
   Future<Map<String, dynamic>> trackPackage(
     String trackingNo, {
     String? packageId,
-  }) => _request(
-    'POST',
-    '/api/packages/track',
-    body: {'tracking_no': trackingNo.trim(), 'package_id': ?packageId},
-    timeout: const Duration(seconds: 20),
-  );
+    String? phoneTail,
+    String? mobile,
+    String? expressCode,
+  }) {
+    final tail = (phoneTail ?? '').trim();
+    final mob = (mobile ?? '').trim();
+    final exp = (expressCode ?? '').trim();
+    return _request(
+      'POST',
+      '/api/packages/track',
+      body: {
+        'tracking_no': trackingNo.trim(),
+        'package_id': ?packageId,
+        if (RegExp(r'^\d{4}$').hasMatch(tail)) 'phone_tail': tail,
+        if (mob.isNotEmpty) 'mobile': mob else if (tail.isNotEmpty) 'mobile': tail,
+        if (exp.isNotEmpty) 'express_code': exp,
+      },
+      timeout: const Duration(seconds: 20),
+    );
+  }
 
   Future<Map<String, dynamic>> getAdminFamilyTransactions() =>
       _request('GET', '/api/admin/family-transactions');
@@ -471,7 +893,69 @@ class LifeOsApiClient {
         '/api/ai/conversations/${Uri.encodeComponent(conversationId)}',
       );
 
-  /// SSE 流式对话，逐条 yield 解析后的 JSON 事件：meta / status / delta / done / error
+  /// v1.8.1：可用模型 Profile 列表（脱敏，不含 Key）。
+  /// 返回 `{profiles: [...], default_profile_id, llm_configured, member_byok}`。
+  /// 旧服务端无该接口（404）或网络异常时返回空 Map：页面回退到「默认模型」旧行为。
+  Future<Map<String, dynamic>> listAiModels() async {
+    try {
+      return await _request(
+        'GET',
+        '/api/ai/models',
+        timeout: const Duration(seconds: 12),
+      );
+    } catch (_) {
+      return const <String, dynamic>{};
+    }
+  }
+
+  /// §10.3：模式 / 三档约束 / 上下文档位能力表（`GET /api/ai/modes`）。
+  /// 旧服务端无该接口（404）或网络异常时返回空 Map：页面回退到本地内置规格。
+  Future<Map<String, dynamic>> getAiModes() async {
+    try {
+      return await _request(
+        'GET',
+        '/api/ai/modes',
+        timeout: const Duration(seconds: 8),
+      );
+    } catch (_) {
+      return const <String, dynamic>{};
+    }
+  }
+
+  /// v1.8.1：把 PDF/TXT/CSV/Markdown/网页链接在服务端轻量提取为纯文本。
+  /// body: `{ url?, text?, filename?, mime?, base64? }`
+  /// 返回 `{ ok, kind, title, text, chars, truncated, url? }`。
+  Future<Map<String, dynamic>> extractAiDocument({
+    String? url,
+    String? text,
+    String? filename,
+    String? mime,
+    String? base64,
+  }) => _request(
+    'POST',
+    '/api/ai/extract',
+    body: {
+      if (url != null && url.trim().isNotEmpty) 'url': url.trim(),
+      if (text != null && text.isNotEmpty) 'text': text,
+      if (filename != null && filename.trim().isNotEmpty)
+        'filename': filename.trim(),
+      if (mime != null && mime.trim().isNotEmpty) 'mime': mime.trim(),
+      if (base64 != null && base64.isNotEmpty) 'base64': base64,
+    },
+    timeout: const Duration(seconds: 45),
+  );
+
+  /// §10.3：本轮追加字段（constraint_level / context_tier）。由 [streamAiChatWithTurn]
+  /// 在调用 [streamAiChat] 前置入、流结束后清空；不改动既有 [streamAiChat] 签名，
+  /// 兼容旧测试替身与旧调用方。
+  Map<String, dynamic> _aiTurnExtra = const <String, dynamic>{};
+
+  /// 当前 pending 的 §10.3 追加请求字段（便于测试替身在不覆写新方法时断言）。
+  Map<String, dynamic> get aiTurnExtraBody =>
+      Map<String, dynamic>.unmodifiable(_aiTurnExtra);
+
+  /// SSE 流式对话，逐条 yield 解析后的 JSON 事件：meta / status / reasoning /
+  /// delta / replace / tool_call / tool_result / done / error
   Stream<Map<String, dynamic>> streamAiChat({
     required http.Client transport,
     String? conversationId,
@@ -480,7 +964,14 @@ class LifeOsApiClient {
     bool usePersonalData = true,
     String contextMode = 'auto',
     List<String>? images,
+    String? contextReportId,
+    String? profileId,
+    String? mode,
+    List<Map<String, dynamic>>? documents,
+    double? temperature,
+    int? historyRounds,
   }) {
+    final extra = _aiTurnExtra;
     return _streamAiSse(
       transport: transport,
       path: '/api/ai/chat',
@@ -494,8 +985,69 @@ class LifeOsApiClient {
         'use_personal_data': usePersonalData,
         'context_mode': contextMode,
         if (images != null && images.isNotEmpty) 'images': images,
+        // v1.8：携带报告上下文（服务端校验报告归属后注入报告 facts）。
+        if (contextReportId != null && contextReportId.trim().isNotEmpty)
+          'context_report_id': contextReportId.trim(),
+        // v1.8.1：模型 Profile / 工作模式 / 文档直读（省略 = 旧行为）。
+        if (profileId != null && profileId.trim().isNotEmpty)
+          'profile_id': profileId.trim(),
+        if (mode != null && mode.trim().isNotEmpty) 'mode': mode.trim(),
+        if (documents != null && documents.isNotEmpty) 'documents': documents,
+        // v1.8.1 会话参数：温度与上下文轮数（省略 = 服务端默认）。
+        'temperature': ?temperature,
+        'history_rounds': ?historyRounds,
+        // §10.3 三档约束 / 上下文档位（仅在通过 streamAiChatWithTurn 指定时附带）。
+        ...extra,
       },
     );
+  }
+
+  /// §10.3：在既有 [streamAiChat] 基础上附带 `constraint_level` 与 `context_tier`。
+  ///
+  /// 新参数不加入 [streamAiChat] 的签名，避免破坏既有测试替身/调用方的 override；
+  /// 这里通过临时字段传给 `streamAiChat` 的请求体构造，流结束后清理。
+  Stream<Map<String, dynamic>> streamAiChatWithTurn({
+    required http.Client transport,
+    String? conversationId,
+    required String message,
+    bool webSearch = true,
+    bool usePersonalData = true,
+    String contextMode = 'auto',
+    List<String>? images,
+    String? contextReportId,
+    String? profileId,
+    String? mode,
+    List<Map<String, dynamic>>? documents,
+    double? temperature,
+    int? historyRounds,
+    String? constraintLevel,
+    String? contextTier,
+  }) async* {
+    _aiTurnExtra = <String, dynamic>{
+      if (constraintLevel != null && constraintLevel.trim().isNotEmpty)
+        'constraint_level': constraintLevel.trim(),
+      if (contextTier != null && contextTier.trim().isNotEmpty)
+        'context_tier': contextTier.trim(),
+    };
+    try {
+      yield* streamAiChat(
+        transport: transport,
+        conversationId: conversationId,
+        message: message,
+        webSearch: webSearch,
+        usePersonalData: usePersonalData,
+        contextMode: contextMode,
+        images: images,
+        contextReportId: contextReportId,
+        profileId: profileId,
+        mode: mode,
+        documents: documents,
+        temperature: temperature,
+        historyRounds: historyRounds,
+      );
+    } finally {
+      _aiTurnExtra = const <String, dynamic>{};
+    }
   }
 
   /// 1.4.7：AI 场景规划（plan）SSE 流式接口。
@@ -734,5 +1286,165 @@ class LifeOsApiClient {
     '/api/uploads/photo',
     body: {'image_base64': imageBase64, 'mime': mime},
     timeout: const Duration(seconds: 30),
+  );
+
+  // ===== 1.6：服药打卡依从性 + 余药续方提醒 =====
+
+  /// 当前成员的服药洞察（今日各时段状态 / 7、30 天依从率 / streak / 余药）。
+  /// [today] 可选 `YYYY-MM-DD`（北京时间日历日）；不传则用服务端北京时间今天。
+  Future<Map<String, dynamic>> getMedicationInsights({String? today}) {
+    final q = (today != null && today.isNotEmpty)
+        ? '?today=${Uri.encodeQueryComponent(today)}'
+        : '';
+    return _request('GET', '/api/medication-insights$q');
+  }
+
+  /// 打卡某日某时段。幂等：重复打卡返回 `duplicate: true`，不重复计数、不改首次打卡时间。
+  Future<Map<String, dynamic>> takeMedicationSlot(
+    String medicationId, {
+    required String date,
+    required String slot,
+    String? at,
+  }) => _request(
+    'POST',
+    '/api/medications/${Uri.encodeComponent(medicationId)}/take',
+    body: {'date': date, 'slot': slot, 'at': ?at},
+  );
+
+  /// 撤销某日某时段打卡。幂等：`removed: false` 表示本来就没有有效打卡。
+  Future<Map<String, dynamic>> undoTakenMedicationSlot(
+    String medicationId, {
+    required String date,
+    required String slot,
+  }) => _request(
+    'DELETE',
+    '/api/medications/${Uri.encodeComponent(medicationId)}/take'
+        '?date=${Uri.encodeQueryComponent(date)}&slot=${Uri.encodeQueryComponent(slot)}',
+  );
+
+  /// 续方补药：累加余量（[addQty] 缺省由服务端按 1 处理），返回 `{ok, added, stock_qty, stock}`。
+  Future<Map<String, dynamic>> refillMedication(
+    String medicationId, {
+    double? addQty,
+  }) => _request(
+    'POST',
+    '/api/medications/${Uri.encodeComponent(medicationId)}/refill',
+    body: {'add_qty': ?addQty},
+  );
+
+  // ===== v1.7 家庭任务交接 / 今日待核对 / 固定开销 =====
+
+  /// 发起家庭任务交接：`POST /api/task-handoffs` → 201 `{row}`。
+  ///
+  /// 重复来源（同 `source_type + source_id` 已有待处理交接）时抛出
+  /// [ApiException]，其 `statusCode == 409`、`code == 'duplicate'`、`row` 为已存在的行。
+  Future<Map<String, dynamic>> createTaskHandoff({
+    required String assigneeId,
+    required String title,
+    String? note,
+    String? sourceType,
+    String? sourceId,
+    String? dueDate,
+  }) {
+    String? nonBlank(String? v) {
+      final t = v?.trim() ?? '';
+      return t.isEmpty ? null : t;
+    }
+
+    final source = nonBlank(sourceType);
+    final srcId = nonBlank(sourceId);
+    final due = nonBlank(dueDate);
+    final memo = nonBlank(note);
+    return _request(
+      'POST',
+      '/api/task-handoffs',
+      body: {
+        'assignee_id': assigneeId,
+        'title': title.trim(),
+        'note': ?memo,
+        'source_type': ?source,
+        'source_id': ?srcId,
+        'due_date': ?due,
+      },
+    );
+  }
+
+  /// 响应交接：`POST /api/task-handoffs/:id/respond` → 200 `{row}`。
+  ///
+  /// [action] ∈ `accept | decline | withdraw | complete`；[expectedVersion]
+  /// 不匹配时抛出 `statusCode == 409`、`code == 'version_conflict'` 且带 `row` 的 [ApiException]。
+  Future<Map<String, dynamic>> respondTaskHandoff(
+    String id,
+    String action,
+    int expectedVersion,
+  ) => _request(
+    'POST',
+    '/api/task-handoffs/${Uri.encodeComponent(id)}/respond',
+    body: {'action': action, 'expected_version': expectedVersion},
+  );
+
+  /// 未来 [days] 天（14/30/60）的固定开销预告。
+  Future<Map<String, dynamic>> getFixedCostsUpcoming({int days = 30}) =>
+      _request('GET', '/api/fixed-costs/upcoming?days=$days');
+
+  /// 今日待核对：待补金额/待确认入账、疑似重复等。
+  Future<Map<String, dynamic>> getReconcileToday() =>
+      _request('GET', '/api/reconcile/today');
+
+  /// 固定开销「这一次」的调整：跳过一次 / 改当次金额 / 恢复默认。
+  ///
+  /// `POST /api/fixed-costs/adjustments` → 200 `{adjustment, replayed}`。
+  /// 只调整预测（不生成真实交易、不改规则默认金额）。
+  /// 409 `version_conflict`（body 带 `version` / `current`）、409 `idempotency_conflict`、
+  /// 403 `forbidden`（他人周期记账规则）、404 `occurrence_not_found` 均以 [ApiException] 抛出。
+  Future<Map<String, dynamic>> adjustFixedCost({
+    required String key,
+    required String action,
+    double? amount,
+    required int expectedVersion,
+    String? idempotencyKey,
+  }) {
+    final idem = idempotencyKey?.trim() ?? '';
+    return _request(
+      'POST',
+      '/api/fixed-costs/adjustments',
+      body: <String, dynamic>{
+        'key': key,
+        'action': action,
+        'amount': ?amount,
+        'expected_version': expectedVersion,
+        if (idem.isNotEmpty) 'idempotency_key': idem,
+      },
+    );
+  }
+
+  /// 支付事件：补金额 / 确认入账（`POST /api/payment-events/:id/resolve`，幂等）。
+  ///
+  /// [amountCents] 为 null 表示按事件已有金额与方向确认入账；缺金额会得到 400 `amount_required`。
+  Future<Map<String, dynamic>> resolvePaymentEvent(
+    String id, {
+    int? amountCents,
+  }) => _request(
+    'POST',
+    '/api/payment-events/${Uri.encodeComponent(id)}/resolve',
+    body: <String, dynamic>{
+      'amount_cents': ?amountCents,
+    },
+  );
+
+  /// 支付事件：忽略（不记账、不生成流水；`POST /api/payment-events/:id/ignore`，幂等）。
+  Future<Map<String, dynamic>> ignorePaymentEvent(String id) => _request(
+    'POST',
+    '/api/payment-events/${Uri.encodeComponent(id)}/ignore',
+    body: const <String, dynamic>{},
+  );
+
+  /// 确认一笔「待确认账单」（自动记账生成的 `confirm_status='pending'` 流水）。
+  ///
+  /// 仅更新 `confirm_status='confirmed'`（`PUT /api/transactions`），不改金额与方向。
+  Future<Map<String, dynamic>> confirmPendingTransaction(String id) => _request(
+    'PUT',
+    '/api/transactions',
+    body: <String, dynamic>{'id': id, 'confirm_status': 'confirmed'},
   );
 }

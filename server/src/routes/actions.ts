@@ -77,6 +77,45 @@ const actionSchema = z.discriminatedUnion('type', [
       .nullish()
       .transform((v) => v ?? null),
   }),
+  // v1.8：5 个新提案工具的 action 负载（与 citations.ts 归一化后的 payload 形状一致）
+  z.object({
+    type: z.literal('handoff'),
+    title,
+    assignee_name_or_id: z.string().trim().min(1).max(100),
+    due_date: day.nullish(),
+    note: nullableShort(2000),
+    source_type: nullableShort(30),
+    source_id: nullableShort(128),
+  }),
+  z.object({
+    type: z.literal('homework'),
+    title,
+    course_name: nullableShort(100),
+    description: nullableShort(2000),
+    due_date: day.nullish(),
+    due_time: nullableShort(10),
+  }),
+  z.object({
+    type: z.literal('shift_exception'),
+    date: day,
+    kind: z.enum(['swap', 'cancel', 'override']),
+    override_start: nullableShort(10),
+    override_end: nullableShort(10),
+    note: nullableShort(500),
+  }),
+  z.object({
+    type: z.literal('reimbursement'),
+    title,
+    counterparty: nullableShort(100),
+    expected_amount_cents: z.coerce.number().int().positive().max(1e12),
+    due_date: day.nullish(),
+    note: nullableShort(1000),
+  }),
+  z.object({
+    type: z.literal('memory'),
+    content: z.string().trim().min(1).max(1000),
+    category: nullableShort(30),
+  }),
 ]);
 
 const request = z.discriminatedUnion('kind', [
@@ -106,6 +145,12 @@ const AI_RESULT_TABLES: Record<string, string> = {
   shopping: 'shopping_items',
   pantry: 'pantry_items',
   recipe: 'recipes',
+  // v1.8：5 个新提案工具（均为带 owner_id/deleted_at/updated_at 的实体表，可走同一软删除撤销路径）
+  handoff: 'task_handoffs',
+  homework: 'homework',
+  shift_exception: 'shift_exceptions',
+  reimbursement: 'reimbursements',
+  memory: 'member_memories',
 };
 
 function aiActionsTableExists(db: Db): boolean {
@@ -126,6 +171,42 @@ function aiActionsHasColumn(db: Db, name: 'updated_at' | 'undone_at' | 'committe
   }
 }
 
+/** 探测任意表的列是否存在（新库/旧库、并行迁移中的库结构可能不同） */
+function tableHasColumn(db: Db, table: string, col: string): boolean {
+  try {
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: string }>;
+    return cols.some((c) => c.name === col);
+  } catch {
+    return false;
+  }
+}
+
+/** v1.8：把 assignee_name_or_id 解析成真实成员（先按 id，再按姓名；仅未删除且在职成员） */
+function resolveMemberRef(db: Db, ref: string): { id: string; name: string } | null {
+  const raw = typeof ref === 'string' ? ref.trim() : '';
+  if (!raw) return null;
+  const picks = [
+    'SELECT id, name FROM members WHERE id = ? AND deleted_at IS NULL AND is_active = 1',
+    'SELECT id, name FROM members WHERE name = ? AND deleted_at IS NULL AND is_active = 1 ORDER BY created_at ASC, rowid ASC LIMIT 1',
+  ];
+  for (const sql of picks) {
+    try {
+      const row = db.prepare(sql).get(raw) as { id: string; name: string } | undefined;
+      if (row) return row;
+    } catch {
+      // 老库缺列时退回不过滤 is_active 的查询
+      try {
+        const fallback = sql.replace(' AND is_active = 1', '');
+        const row = db.prepare(fallback).get(raw) as { id: string; name: string } | undefined;
+        if (row) return row;
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  return null;
+}
+
 /** 软删除本人创建的资源（仅允许固定白名单表名）；返回是否存在及本次是否真的删除 */
 function softDeleteOwned(
   db: Db,
@@ -139,7 +220,8 @@ function softDeleteOwned(
     .get(resultId, memberId) as { deleted_at: string | null } | undefined;
   if (!row) return { found: false, changed: false };
   if (row.deleted_at) return { found: true, changed: false };
-  db.prepare(`UPDATE ${table} SET deleted_at = ?, updated_at = ? WHERE id = ? AND owner_id = ? AND deleted_at IS NULL`)
+  const bumpSeq = tableHasColumn(db, table, 'change_seq') ? ', change_seq = change_seq + 1' : '';
+  db.prepare(`UPDATE ${table} SET deleted_at = ?, updated_at = ?${bumpSeq} WHERE id = ? AND owner_id = ? AND deleted_at IS NULL`)
     .run(ts, ts, resultId, memberId);
   return { found: true, changed: true };
 }
@@ -247,6 +329,70 @@ export function commitActionCore(
           ingredients_json: a.ingredients_json ?? '[]',
           steps: a.steps ?? null,
         });
+      } else if (a.type === 'handoff') {
+        // v1.8 handoff：把 assignee_name_or_id 解析为真实成员后写入 task_handoffs（待对方接受：offered）
+        const target = resolveMemberRef(db, a.assignee_name_or_id);
+        if (!target) {
+          throw new HttpError(409, 'assignee_not_found', `未找到成员「${a.assignee_name_or_id}」，请确认对方姓名或成员 ID`);
+        }
+        const ts = nowIso();
+        const cols = ['id', 'owner_id', 'assignee_id', 'title', 'source_type', 'source_id', 'due_date', 'note', 'status', 'version', 'created_at', 'updated_at'];
+        const vals: Array<string | number | null> = [
+          result, member.id, target.id, a.title, a.source_type ?? 'ai', a.source_id ?? null,
+          a.due_date ?? null, a.note ?? null, 'offered', 1, ts, ts,
+        ];
+        if (tableHasColumn(db, 'task_handoffs', 'assignee_name')) {
+          cols.push('assignee_name');
+          vals.push(target.name);
+        }
+        db.prepare(`INSERT INTO task_handoffs(${cols.join(', ')}) VALUES(${cols.map(() => '?').join(', ')})`).run(...vals);
+      } else if (a.type === 'homework') {
+        // v1.8 homework：写 homework（提交人本人，pending）；course_name 尽量匹配本人课表，匹配不到并入备注
+        const ts = nowIso();
+        let courseId: string | null = null;
+        let description = a.description ?? null;
+        if (a.course_name) {
+          const course = db
+            .prepare('SELECT id FROM courses WHERE name = ? AND deleted_at IS NULL ORDER BY (owner_id = ?) DESC, created_at ASC LIMIT 1')
+            .get(a.course_name, member.id) as { id: string } | undefined;
+          if (course) courseId = course.id;
+          else description = `课程：${a.course_name}${description ? `\n${description}` : ''}`;
+        }
+        db.prepare(
+          `INSERT INTO homework(id, owner_id, course_id, title, description, due_date, due_time, submit_status, created_at, updated_at)
+           VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(result, member.id, courseId, a.title, description, a.due_date ?? null, a.due_time ?? null, 'pending', ts, ts);
+      } else if (a.type === 'shift_exception') {
+        // v1.8 shift_exception：写 shift_exceptions（template_id 取本人最早的有效班次模板；没有模板时明确报错而不是伪造）
+        const tpl = db
+          .prepare('SELECT id FROM shift_templates WHERE owner_id = ? AND deleted_at IS NULL AND is_active = 1 ORDER BY created_at ASC, rowid ASC LIMIT 1')
+          .get(member.id) as { id: string } | undefined;
+        if (!tpl) throw new HttpError(409, 'no_shift_template', '还没有可用的班次模板，请先在排班页创建班次后再登记换班或请假');
+        const ts = nowIso();
+        db.prepare(
+          `INSERT INTO shift_exceptions(id, owner_id, template_id, date, kind, override_start, override_end, note, created_at, updated_at)
+           VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(result, member.id, tpl.id, a.date, a.kind, a.override_start ?? null, a.override_end ?? null, a.note ?? null, ts, ts);
+      } else if (a.type === 'reimbursement') {
+        // v1.8 reimbursement：写 reimbursements（open，金额以分计，已结清为 0）
+        const ts = nowIso();
+        const cols = ['id', 'owner_id', 'title', 'counterparty', 'expected_amount_cents', 'settled_amount_cents', 'status', 'due_date', 'note', 'created_at', 'updated_at'];
+        const vals: Array<string | number | null> = [
+          result, member.id, a.title, a.counterparty ?? null, a.expected_amount_cents, 0, 'open', a.due_date ?? null, a.note ?? null, ts, ts,
+        ];
+        if (tableHasColumn(db, 'reimbursements', 'change_seq')) {
+          cols.push('change_seq');
+          const next = (db.prepare('SELECT COALESCE(MAX(change_seq), 0) + 1 AS n FROM reimbursements').get() as { n: number }).n;
+          vals.push(next);
+        }
+        db.prepare(`INSERT INTO reimbursements(${cols.join(', ')}) VALUES(${cols.map(() => '?').join(', ')})`).run(...vals);
+      } else if (a.type === 'memory') {
+        // v1.8 memory：用户确认后才写入 member_memories（source='explicit'，生效中）
+        const ts = nowIso();
+        db.prepare(
+          `INSERT INTO member_memories(id, owner_id, content, category, source, active, created_at, updated_at)
+           VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(result, member.id, a.content, a.category || 'preference', 'explicit', 1, ts, ts);
       } else {
         // shopping：写入家庭共享购物清单，added_by 记录提交人姓名；认领/打勾由家人在共享页操作
         put('shopping', { title: a.title, qty: a.qty ?? null, added_by: member.name });
@@ -352,6 +498,10 @@ export function undoActionCore(db: Db, memberId: string, resultId: string): { un
       if (pantry.found) return { undone: true as const, repeated: !pantry.changed };
       const recipe = softDeleteOwned(db, memberId, 'recipes', resultId, ts);
       if (recipe.found) return { undone: true as const, repeated: !recipe.changed };
+      for (const table of ['task_handoffs', 'homework', 'shift_exceptions', 'reimbursements', 'member_memories']) {
+        const hit = softDeleteOwned(db, memberId, table, resultId, ts);
+        if (hit.found) return { undone: true as const, repeated: !hit.changed };
+      }
       throw new HttpError(404, 'not_found', '未找到可撤销的本人记录');
     }
 
@@ -376,6 +526,85 @@ export function undoActionCore(db: Db, memberId: string, resultId: string): { un
   }).immediate();
 }
 
+type BatchResultItem =
+  | {
+      index: number;
+      ok: true;
+      repeated: boolean;
+      id: string | null;
+      status: 'committed' | 'repeated' | 'deduped';
+      deduped?: boolean;
+      duplicate_of?: number;
+      proposal_id?: string | null;
+    }
+  | {
+      index: number;
+      ok: false;
+      error: { code: string; message: string };
+      status: 'failed';
+      deduped?: boolean;
+      duplicate_of?: number;
+    };
+
+type BatchRow = {
+  id: string;
+  member_id: string;
+  status: 'committed' | 'partial' | 'failed' | 'undone';
+  items_json: string;
+  results_json: string;
+  created_at: string;
+  updated_at: string;
+};
+
+/** 幂等建表（schema.sql/migrateV21 已建；最小测试库兜底） */
+function ensureActionBatches(db: Db): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS action_batches (
+      id           TEXT PRIMARY KEY,
+      member_id    TEXT NOT NULL,
+      status       TEXT NOT NULL DEFAULT 'committed' CHECK (status IN ('committed','partial','failed','undone')),
+      items_json   TEXT NOT NULL,
+      results_json TEXT NOT NULL,
+      created_at   TEXT NOT NULL,
+      updated_at   TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS ix_action_batches_member ON action_batches(member_id, created_at);
+  `);
+}
+
+function batchStatusOf(results: BatchResultItem[]): 'committed' | 'partial' | 'failed' {
+  const okCount = results.filter((r) => r.ok).length;
+  if (okCount === results.length) return 'committed';
+  return okCount > 0 ? 'partial' : 'failed';
+}
+
+function runBatchItem(db: Db, member: Member, raw: unknown, index: number): BatchResultItem {
+  try {
+    const parsed = commitActionSchema.safeParse(raw);
+    if (!parsed.success) {
+      return { index, ok: false, error: { code: 'invalid', message: '请检查金额、日期和必填内容' }, status: 'failed' };
+    }
+    const r = commitActionCore(db, member, parsed.data);
+    return {
+      index,
+      ok: true,
+      repeated: r.repeated,
+      id: r.id ?? null,
+      status: r.repeated ? 'repeated' : 'committed',
+    };
+  } catch (err) {
+    if (err instanceof HttpError) {
+      return { index, ok: false, error: { code: err.code, message: err.message }, status: 'failed' };
+    }
+    return {
+      index,
+      ok: false,
+      error: { code: 'failed', message: err instanceof Error ? err.message : '提交失败' },
+      status: 'failed',
+    };
+  }
+}
+
 export function registerActions(app: FastifyInstance) {
   app.post('/api/actions/commit', async req => {
     const body = req.body;
@@ -385,37 +614,127 @@ export function registerActions(app: FastifyInstance) {
       const envelope = batchEnvelope.safeParse(body);
       if (!envelope.success) throw new HttpError(400, 'invalid', 'items 需为 1–20 条待提交动作');
       const db = getDb();
-      const results: Array<
-        | { index: number; ok: true; repeated: boolean; id: string | null }
-        | { index: number; ok: false; error: { code: string; message: string } }
-      > = [];
-      envelope.data.items.forEach((item, index) => {
-        try {
-          const parsed = commitActionSchema.safeParse(item);
-          if (!parsed.success) {
-            results.push({ index, ok: false, error: { code: 'invalid', message: '请检查金额、日期和必填内容' } });
-            return;
-          }
-          const r = commitActionCore(db, req.member, parsed.data);
-          results.push({ index, ok: true, repeated: r.repeated, id: r.id ?? null });
-        } catch (err) {
-          if (err instanceof HttpError) {
-            results.push({ index, ok: false, error: { code: err.code, message: err.message } });
-          } else {
-            results.push({
-              index,
-              ok: false,
-              error: { code: 'failed', message: err instanceof Error ? err.message : '提交失败' },
-            });
-          }
+      ensureActionBatches(db);
+      const items = envelope.data.items;
+      const results: BatchResultItem[] = [];
+      // 批内去重：完全相同条目只提交一次；首条成功后其余记为 deduped（repeated=true，同一 id）
+      const seenByKey = new Map<string, { result: BatchResultItem; index: number }>();
+      items.forEach((item, index) => {
+        const key = JSON.stringify(item);
+        const prior = seenByKey.get(key);
+        if (prior && prior.result.ok) {
+          results.push({
+            index,
+            ok: true,
+            repeated: true,
+            id: prior.result.id,
+            status: 'deduped',
+            deduped: true,
+            duplicate_of: prior.index,
+          });
+          return;
         }
+        const r = runBatchItem(db, req.member, item, index);
+        results.push(r);
+        if (!prior && r.ok) seenByKey.set(key, { result: r, index });
       });
       const succeeded = results.filter((r) => r.ok).length;
-      return { results, succeeded, failed: results.length - succeeded };
+      const failed = results.length - succeeded;
+      const status = batchStatusOf(results);
+      const batchId = randomUUID();
+      const ts = nowIso();
+      db.prepare(
+        `INSERT INTO action_batches (id, member_id, status, items_json, results_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ).run(batchId, req.member.id, status, JSON.stringify(items), JSON.stringify(results), ts, ts);
+      return { batch_id: batchId, status, results, succeeded, failed };
     }
     const parsed = commitActionSchema.safeParse(body);
     if (!parsed.success) throw new HttpError(400, 'invalid', '请检查金额、日期和必填内容');
     return commitActionCore(getDb(), req.member, parsed.data);
+  });
+
+  // §10.3.5 部分失败重试：仅重试该批次上次失败的条目；成功条目不会重复提交
+  app.post('/api/actions/batch/:batchId/retry', async req => {
+    const idp = z.object({ batchId: id }).safeParse(req.params ?? {});
+    if (!idp.success) throw new HttpError(400, 'invalid', '缺少批次 id');
+    const db = getDb();
+    ensureActionBatches(db);
+    const row = db.prepare('SELECT * FROM action_batches WHERE id = ? AND member_id = ?').get(idp.data.batchId, req.member.id) as BatchRow | undefined;
+    if (!row) throw new HttpError(404, 'not_found', '未找到该批次');
+    if (row.status === 'undone') throw new HttpError(409, 'batch_undone', '该批次已撤销，无法重试');
+    let items: unknown[];
+    let results: BatchResultItem[];
+    try {
+      items = JSON.parse(row.items_json) as unknown[];
+      results = JSON.parse(row.results_json) as BatchResultItem[];
+    } catch {
+      throw new HttpError(500, 'invalid_batch', '批次记录损坏');
+    }
+    const data = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const requestedIndexes = Array.isArray(data['indexes'])
+      ? data['indexes'].filter((n): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n < items.length)
+      : null;
+    const retryIndexes = results
+      .filter((r) => !r.ok && (requestedIndexes ? requestedIndexes.includes(r.index) : true))
+      .map((r) => r.index);
+    if (retryIndexes.length === 0) {
+      const succeeded = results.filter((r) => r.ok).length;
+      return { batch_id: row.id, status: row.status, retried: 0, results, succeeded, failed: results.length - succeeded };
+    }
+    const nextResults = [...results];
+    for (const idx of retryIndexes) {
+      const r = runBatchItem(db, req.member, items[idx], idx);
+      nextResults[idx] = { ...r, ...(r.ok ? { repeated: r.repeated } : {}) } as BatchResultItem;
+    }
+    const succeeded = nextResults.filter((r) => r.ok).length;
+    const failed = nextResults.length - succeeded;
+    const status = batchStatusOf(nextResults);
+    const ts = nowIso();
+    db.prepare('UPDATE action_batches SET status = ?, results_json = ?, updated_at = ? WHERE id = ? AND member_id = ?').run(
+      status,
+      JSON.stringify(nextResults),
+      ts,
+      row.id,
+      req.member.id,
+    );
+    return { batch_id: row.id, status, retried: retryIndexes.length, results: nextResults, succeeded, failed };
+  });
+
+  // §10.3.5 批量撤销：撤销该批次中所有已提交的结果（逐项隔离失败）
+  app.post('/api/actions/batch/:batchId/undo', async req => {
+    const idp = z.object({ batchId: id }).safeParse(req.params ?? {});
+    if (!idp.success) throw new HttpError(400, 'invalid', '缺少批次 id');
+    const db = getDb();
+    ensureActionBatches(db);
+    const row = db.prepare('SELECT * FROM action_batches WHERE id = ? AND member_id = ?').get(idp.data.batchId, req.member.id) as BatchRow | undefined;
+    if (!row) throw new HttpError(404, 'not_found', '未找到该批次');
+    let results: BatchResultItem[];
+    try {
+      results = JSON.parse(row.results_json) as BatchResultItem[];
+    } catch {
+      throw new HttpError(500, 'invalid_batch', '批次记录损坏');
+    }
+    const undoResults: Array<{ index: number; id: string | null; ok: boolean; undone?: boolean; repeated?: boolean; error?: string }> = [];
+    let undone = 0;
+    let repeated = 0;
+    for (const r of results) {
+      if (!r.ok || !r.id) {
+        undoResults.push({ index: r.index, id: r.ok ? r.id : null, ok: false, error: r.ok ? 'no_result_id' : r.error.code });
+        continue;
+      }
+      try {
+        const u = undoActionCore(db, req.member.id, r.id);
+        if (u.repeated) repeated += 1;
+        else undone += 1;
+        undoResults.push({ index: r.index, id: r.id, ok: true, undone: u.undone, repeated: u.repeated });
+      } catch (err) {
+        undoResults.push({ index: r.index, id: r.id, ok: false, error: err instanceof Error ? err.message : 'undo_failed' });
+      }
+    }
+    const ts = nowIso();
+    db.prepare('UPDATE action_batches SET status = ?, updated_at = ? WHERE id = ? AND member_id = ?').run('undone', ts, row.id, req.member.id);
+    return { batch_id: row.id, status: 'undone', undone, repeated, failed: undoResults.filter((u) => !u.ok).length, results: undoResults };
   });
 
   // 撤销已提交动作：按 result id 定位；重复撤销幂等；非本人/未提交/不存在一律 404

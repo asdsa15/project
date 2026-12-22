@@ -63,9 +63,17 @@ export type BackupInfo = {
   uploads_sha256: string | null;
 };
 
-/** 与 routes/media.ts 的 getUploadsDir() 保持同一规则：<DB 所在目录>/uploads。 */
-export function resolveUploadsDir(dbPath: string = env.DB_PATH): string {
-  return join(dirname(resolve(dbPath)), 'uploads');
+/** 运行时 DB 路径：LIFEOS_DB_PATH > DB_PATH > env.DB_PATH（§13.1 V2 对齐） */
+function runtimeDbPath(): string {
+  return (process.env['LIFEOS_DB_PATH'] || process.env['DB_PATH'] || env.DB_PATH).trim();
+}
+
+/** 运行时 uploads 目录：LIFEOS_UPLOADS_DIR > UPLOAD_DIR > <DB 所在目录>/uploads。传 dbPath 时按该库同级 uploads。 */
+export function resolveUploadsDir(dbPath?: string): string {
+  if (dbPath !== undefined) return join(dirname(resolve(dbPath)), 'uploads');
+  const envUploads = (process.env['LIFEOS_UPLOADS_DIR'] || process.env['UPLOAD_DIR'] || '').trim();
+  if (envUploads) return resolve(envUploads);
+  return join(dirname(resolve(runtimeDbPath())), 'uploads');
 }
 
 // ---------------------------------------------------------------------------
@@ -265,10 +273,11 @@ function quickCheck(dbPath: string): string {
 
 /** 详细版备份：返回 DB 快照与 uploads 归档的全部信息。 */
 export function backupDbWithInfo(outDir?: string): BackupInfo {
-  const src = resolve(env.DB_PATH);
+  const src = resolve(runtimeDbPath());
   if (!existsSync(src)) throw new Error(`数据库不存在：${src}`);
 
-  const dir = resolve(outDir ?? env.BACKUP_DIR);
+  const runtimeBackupDir = (process.env['LIFEOS_BACKUP_DIR'] || '').trim() || env.BACKUP_DIR;
+  const dir = resolve(outDir ?? runtimeBackupDir);
   mkdirSync(dir, { recursive: true });
 
   // 秒级时间戳；同一秒内多次备份追加 -1/-2… 后缀避免互相覆盖（也避免 VACUUM INTO 目标已存在报错）
@@ -300,7 +309,7 @@ export function backupDbWithInfo(outDir?: string): BackupInfo {
     throw new Error(`备份快照 quick_check 未通过：${check}`);
   }
 
-  const uploadsDir = resolveUploadsDir(src);
+  const uploadsDir = resolveUploadsDir();
   const uploads: BackupUploadsInfo = {
     dir: uploadsDir,
     files: 0,

@@ -338,26 +338,7 @@ export async function fetchPlacePhoto(name: string, province = ''): Promise<Plac
   const missing: PlacePhoto = { image_url: null, title: name, source: null, page_url: null };
   const deadline = Date.now() + PHOTO_BUDGET_MS;
 
-  // 1) 中文维基百科 REST summary（图片质量最好、来源可追溯；ECS 上可能不可达，预算 3.2s）
-  const wikiDeadline = Math.min(deadline, Date.now() + WIKI_BUDGET_MS);
-  for (const title of wikiTitles(name)) {
-    const budget = Math.min(2200, remaining(wikiDeadline));
-    if (budget < 220) break;
-    const res = await fetchText(
-      `https://zh.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(title)}?redirect=true`,
-      budget,
-      JSON_HEADERS,
-    );
-    if (!res) continue;
-    try {
-      const photo = parseWikipediaSummary(JSON.parse(res.text), title);
-      if (photo) return photo;
-    } catch {
-      // 非 JSON（被劫持/验证页）：继续尝试下一个标题或下一个源
-    }
-  }
-
-  // 2) 必应图片搜索（国内 ECS 一般可达）：抓取结果页首张原图
+  // 1) 必应图片搜索优先（国内网络可达，避免每次先白等维基超时）
   const bingDeadline = Math.min(deadline, Date.now() + BING_BUDGET_MS);
   const keyword = [name, province, '风景'].filter((s) => s && s.trim().length > 0).join(' ');
   for (const host of ['cn.bing.com', 'www.bing.com']) {
@@ -377,7 +358,7 @@ export async function fetchPlacePhoto(name: string, province = ''): Promise<Plac
     }
   }
 
-  // 3) 百度百科 og:image（最后的兜底；可能返回验证页而拿不到图）
+  // 2) 百度百科 og:image（国内网络次优兜底）
   const baikeBudget = Math.min(BAIKE_BUDGET_MS, remaining(deadline));
   if (baikeBudget >= 300) {
     const res = await fetchText(
@@ -388,6 +369,25 @@ export async function fetchPlacePhoto(name: string, province = ''): Promise<Plac
     if (res) {
       const photo = parseBaikeImage(res.text, name);
       if (photo) return photo;
+    }
+  }
+
+  // 3) 中文维基百科 REST summary（最后兜底，避免在国内环境拖慢首图加载）
+  const wikiDeadline = Math.min(deadline, Date.now() + WIKI_BUDGET_MS);
+  for (const title of wikiTitles(name)) {
+    const budget = Math.min(1800, remaining(wikiDeadline));
+    if (budget < 220) break;
+    const res = await fetchText(
+      `https://zh.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(title)}?redirect=true`,
+      budget,
+      JSON_HEADERS,
+    );
+    if (!res) continue;
+    try {
+      const photo = parseWikipediaSummary(JSON.parse(res.text), title);
+      if (photo) return photo;
+    } catch {
+      // 非 JSON（被劫持/验证页）：继续尝试下一个标题
     }
   }
 

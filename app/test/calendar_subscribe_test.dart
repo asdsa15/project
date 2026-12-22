@@ -103,6 +103,12 @@ void main() {
       expect(find.byKey(const Key('calendar-copy-dashboard')), findsOneWidget);
       expect(find.text('复制订阅地址'), findsOneWidget);
       expect(find.text('复制看板地址'), findsOneWidget);
+      await tester.scrollUntilVisible(
+        find.text('使用说明'),
+        150,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
       expect(find.text('使用说明'), findsOneWidget);
       expect(find.textContaining('添加订阅日历'), findsOneWidget);
 
@@ -251,6 +257,31 @@ void main() {
       await tester.pump(const Duration(seconds: 3));
       await tester.pumpAndSettle();
     });
+
+    testWidgets('点 calendar-copy-calendar-export：复制 v16 完整日程地址', (tester) async {
+      final copied = _mockClipboard();
+      await _pump(tester, _state(url: base, key: specialKey));
+
+      final button = find.byKey(const Key('calendar-copy-calendar-export'));
+      await tester.scrollUntilVisible(
+        button,
+        150,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.text('$base/api/calendar/export.ics?token=$encoded'),
+        findsOneWidget,
+      );
+      await tester.tap(button);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(copied, ['$base/api/calendar/export.ics?token=$encoded']);
+      expect(find.text('已复制'), findsOneWidget);
+
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pumpAndSettle();
+    });
   });
 
   group('全部功能面板（home_sheets）新增入口', () {
@@ -295,9 +326,9 @@ void main() {
       await openSheet(tester, state);
 
       expect(find.text('全部功能'), findsOneWidget);
-      // 原有四组标题不变（1.5.0 分组结构）。
-      for (final g in const ['记录与规划', '首页信息', '家庭', '系统']) {
-        expect(find.text(g), findsOneWidget, reason: '分组标题「$g」应保留');
+      // v2.4 R2：顶部新增分组切换标签，分组标题与标签同在，使用 findsWidgets 校验。
+      for (final g in const ['个人', '家庭', '学习与工作', '管理']) {
+        expect(find.text(g), findsWidgets, reason: '分组标题「$g」应显示');
       }
       // 新增三个入口。
       expect(find.text('家庭相册'), findsOneWidget);

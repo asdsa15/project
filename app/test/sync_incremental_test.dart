@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:lifeos_app/services/account_scope.dart';
 import 'package:lifeos_app/services/app_state.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -302,9 +303,15 @@ Future<void> waitFor(
 bool outboxIdle(AppState s) =>
     !s.outbox.isFlushing && s.outbox.pendingCount == 0 && !s.isSyncing;
 
-Future<Map<String, dynamic>> cursorOf() async {
+String scopedKey(AppState s, String base) =>
+    s.accountScopeId.isEmpty
+        ? base
+        : AccountScope.scopedKey(base, s.accountScopeId);
+
+Future<Map<String, dynamic>> cursorOf(AppState s) async {
   final prefs = await SharedPreferences.getInstance();
-  return jsonDecode(prefs.getString('sync_cursor_v1')!) as Map<String, dynamic>;
+  return jsonDecode(prefs.getString(scopedKey(s, 'sync_cursor_v1'))!)
+      as Map<String, dynamic>;
 }
 
 void main() {
@@ -363,7 +370,7 @@ void main() {
       todoReqs.every((r) => (r['query'] as Map)['limit'] == '500'),
       isTrue,
     );
-    var cursors = await cursorOf();
+    var cursors = await cursorOf(s);
     expect(cursors['todos'], 5);
     expect(cursors['goals'], 1);
     expect(cursors['transactions'], 0);
@@ -378,7 +385,7 @@ void main() {
     todoReqs = fake.getRequests('/api/todos');
     expect(todoReqs, hasLength(1));
     expect((todoReqs.single['query'] as Map)['after_seq'], '5');
-    cursors = await cursorOf();
+    cursors = await cursorOf(s);
     expect(cursors['todos'], 7);
 
     // 模拟重启：新 AppState 经 init() 从 prefs 读回游标，只发增量请求。
@@ -414,7 +421,7 @@ void main() {
     fake.seed('goals', {'id': 'g2', 'title': '新目标'});
     fake.seed('courses', {'id': 'c3', 'name': '新课'});
     final prefs = await SharedPreferences.getInstance();
-    final cachedCoursesBefore = prefs.getString('cache_courses');
+    final cachedCoursesBefore = prefs.getString(scopedKey(s, 'cache_courses'));
     await s.syncAll();
 
     expect(s.lastError, isNotNull);
@@ -425,8 +432,8 @@ void main() {
     expect(s.goals, hasLength(2));
     // 失败资源保留旧列表、旧缓存与旧游标。
     expect(s.courses.map((e) => e['id']), ['c1', 'c2']);
-    expect(prefs.getString('cache_courses'), cachedCoursesBefore);
-    var cursors = await cursorOf();
+    expect(prefs.getString(scopedKey(s, 'cache_courses')), cachedCoursesBefore);
+    var cursors = await cursorOf(s);
     expect(cursors['todos'], 4);
     expect(cursors['goals'], 2);
     expect(cursors['courses'], 2);
@@ -443,7 +450,7 @@ void main() {
     final courseReqs = fake.getRequests('/api/courses');
     expect(courseReqs, hasLength(1));
     expect((courseReqs.single['query'] as Map)['after_seq'], '2');
-    cursors = await cursorOf();
+    cursors = await cursorOf(s);
     expect(cursors['courses'], 3);
   });
 
@@ -454,7 +461,7 @@ void main() {
     final s = newState();
     await s.syncAll();
     expect(s.todos, hasLength(3));
-    expect((await cursorOf())['todos'], 3);
+    expect((await cursorOf(s))['todos'], 3);
 
     // 服务端数据被重置（只剩 t9，seq=1）：增量用旧游标 3 拉不到任何行，本地缓存暂不丢。
     fake.resetStore();
@@ -480,13 +487,13 @@ void main() {
     final todoReqs = fake.getRequests('/api/todos');
     expect((todoReqs.first['query'] as Map)['after_seq'], '0');
     expect(s.todos.map((e) => e['id']), ['t9']);
-    expect((await cursorOf())['todos'], 1); // resetStore 后 t9 重新从 seq=1 开始
+    expect((await cursorOf(s))['todos'], 1); // resetStore 后 t9 重新从 seq=1 开始
 
     // 损坏游标：init() 忽略损坏值并从 after_seq=0 全量重建（不崩，缓存里的旧 t0 被清掉）。
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('server_url', 'http://127.0.0.1:${server.port}');
     await prefs.setString('api_key', 'fake-test-key');
-    await prefs.setString('sync_cursor_v1', '{broken-json');
+    await prefs.setString(scopedKey(s, 'sync_cursor_v1'), '{broken-json');
     fake.requests.clear();
     final s2 = AppState();
     addTearDown(s2.dispose);
@@ -496,7 +503,7 @@ void main() {
       '0',
     );
     expect(s2.todos.map((e) => e['id']), ['t9']);
-    final repaired = await cursorOf();
+    final repaired = await cursorOf(s2);
     expect(repaired['todos'], 1);
   });
 
@@ -557,7 +564,7 @@ void main() {
     expect(s.isSyncing, isFalse);
     final prefs = await SharedPreferences.getInstance();
     expect(
-      (jsonDecode(prefs.getString('cache_todos')!) as List)
+      (jsonDecode(prefs.getString(scopedKey(s, 'cache_todos'))!) as List)
           .map((e) => (e as Map)['id'])
           .toSet(),
       {'t1', 't2'},
@@ -623,7 +630,7 @@ void main() {
     final prefs = await SharedPreferences.getInstance();
     expect(
       (jsonDecode(
-        prefs.getString('cache_todos')!,
+        prefs.getString(scopedKey(s, 'cache_todos'))!,
       ) as List).single['is_completed'],
       0,
     );

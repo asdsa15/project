@@ -1,4 +1,4 @@
-import 'dart:convert';
+﻿import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
@@ -225,12 +225,16 @@ class _FamilyAlbumPageState extends State<FamilyAlbumPage> {
 
   Widget _buildGrid(BuildContext context, List<Map<String, dynamic>> photos) {
     final cs = Theme.of(context).colorScheme;
+    final textScale = MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 1.6);
+    final dpr = MediaQuery.devicePixelRatioOf(context);
     return LayoutBuilder(
       builder: (context, constraints) {
         final cols = constraints.maxWidth >= 600 ? 3 : 2;
+        const gap = 10.0;
         final tile =
-            (constraints.maxWidth - kGapPage * 2 - kGapItem * (cols - 1)) /
-            cols;
+            (constraints.maxWidth - kGapPage * 2 - gap * (cols - 1)) / cols;
+        // 64 = 标题一行 + 日期/作者一行 + 上下内边距；随系统字号放大，避免大字号溢出。
+        final extent = tile + (64 * textScale);
         return GridView.builder(
           padding: const EdgeInsets.fromLTRB(
             kGapPage,
@@ -238,17 +242,27 @@ class _FamilyAlbumPageState extends State<FamilyAlbumPage> {
             kGapPage,
             kGapPage + 72,
           ),
+          // 大量照片：按需构建、离开视口即回收，不保留离屏子项，只依赖图片内存缓存。
+          addAutomaticKeepAlives: false,
+          cacheExtent: 600,
           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
             crossAxisCount: cols,
-            mainAxisSpacing: kGapItem,
-            crossAxisSpacing: kGapItem,
-            mainAxisExtent: tile + 36,
+            mainAxisSpacing: gap,
+            crossAxisSpacing: gap,
+            mainAxisExtent: extent,
           ),
           itemCount: photos.length,
           itemBuilder: (context, i) {
             final photo = photos[i];
             final id = (photo['id'] ?? '').toString();
             final caption = (photo['caption'] ?? '').toString().trim();
+            final day = _formatPhotoDay(
+              (photo['taken_at'] ?? photo['created_at'])?.toString(),
+            );
+            final owner = _ownerName(
+              widget.state,
+              photo['owner_id']?.toString(),
+            );
             return AppCard(
               key: ValueKey('family_photo_$id'),
               padding: EdgeInsets.zero,
@@ -263,27 +277,74 @@ class _FamilyAlbumPageState extends State<FamilyAlbumPage> {
                       state: widget.state,
                       photo: photo,
                       fit: BoxFit.cover,
+                      decodeWidth: (tile * dpr).round(),
                     ),
                   ),
                   Expanded(
                     child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 8),
-                      child: Align(
-                        alignment: Alignment.centerLeft,
-                        child: Text(
-                          caption.isNotEmpty ? caption : '未填写说明',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: caption.isNotEmpty
-                                ? cs.onSurface
-                                : cs.onSurfaceVariant,
-                            fontWeight: caption.isNotEmpty
-                                ? FontWeight.w500
-                                : FontWeight.w400,
+                      padding: const EdgeInsets.fromLTRB(8, 6, 8, 6),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          // 第一层：标题（说明）；无说明时用弱化文案占位。
+                          Text(
+                            caption.isNotEmpty ? caption : '未填写说明',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 13,
+                              height: 1.25,
+                              color: caption.isNotEmpty
+                                  ? cs.onSurface
+                                  : cs.onSurfaceVariant,
+                              fontWeight: caption.isNotEmpty
+                                  ? FontWeight.w600
+                                  : FontWeight.w400,
+                            ),
                           ),
-                        ),
+                          const SizedBox(height: 3),
+                          // 第二层：日期与作者，弱化为辅助信息；单行省略不撑破卡片。
+                          Row(
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  day.isEmpty ? '日期未知' : day,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    height: 1.25,
+                                    color: cs.onSurfaceVariant,
+                                  ),
+                                ),
+                              ),
+                              if (owner != null) ...[
+                                Text(
+                                  ' · ',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    height: 1.25,
+                                    color: cs.onSurfaceVariant,
+                                  ),
+                                ),
+                                Flexible(
+                                  child: Text(
+                                    owner,
+                                    key: ValueKey('family_photo_owner_$id'),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      height: 1.25,
+                                      color: cs.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ],
                       ),
                     ),
                   ),
@@ -303,19 +364,26 @@ class _PhotoImage extends StatelessWidget {
     required this.state,
     required this.photo,
     required this.fit,
+    this.decodeWidth,
   });
 
   final AppState state;
   final Map<String, dynamic> photo;
   final BoxFit fit;
 
+  /// 网格缩略图按显示宽度解码，避免大图整张常驻内存；大图查看时不传。
+  final int? decodeWidth;
+
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final url = (photo['photo_url'] ?? '').toString();
+    final id = (photo['id'] ?? '').toString();
     Widget placeholder({required bool failed}) => Container(
+      key: ValueKey(failed ? 'family_photo_failed_$id' : 'family_photo_loading_$id'),
       color: cs.surfaceContainerHighest,
       alignment: Alignment.center,
+      padding: const EdgeInsets.all(4),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -326,20 +394,27 @@ class _PhotoImage extends StatelessWidget {
           ),
           if (failed) ...[
             const SizedBox(height: 4),
-            Text(
-              '图片加载失败',
-              style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                '图片加载失败',
+                maxLines: 1,
+                style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+              ),
             ),
           ],
         ],
       ),
     );
+    final decode = decodeWidth;
     return Image.network(
       state.client.fullUrl(url),
       headers: state.client.authHeaders,
       fit: fit,
       width: double.infinity,
       height: double.infinity,
+      cacheWidth: decode != null && decode > 0 ? decode : null,
+      filterQuality: FilterQuality.low,
       frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
         if (wasSynchronouslyLoaded || frame != null) return child;
         return placeholder(failed: false);
@@ -347,6 +422,14 @@ class _PhotoImage extends StatelessWidget {
       errorBuilder: (context, error, stackTrace) => placeholder(failed: true),
     );
   }
+}
+
+/// 网格辅助信息只显示日期（不含时间），避免小卡片里日期 + 作者被挤断。
+String _formatPhotoDay(String? raw) {
+  final full = _formatPhotoDate(raw);
+  if (full.isEmpty) return '';
+  final idx = full.indexOf(' ');
+  return idx > 0 ? full.substring(0, idx) : full;
 }
 
 String _formatPhotoDate(String? raw) {

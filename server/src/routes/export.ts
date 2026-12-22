@@ -7,11 +7,10 @@
  *   仅管理员可触发一次立即 VACUUM INTO 在线备份，用于迁移前手动留存快照。
  */
 import type { FastifyInstance } from 'fastify';
-import { statSync } from 'node:fs';
-import { basename } from 'node:path';
-import { backupDb } from '../db/backup.js';
+import { runBackup } from '../lib/backup.js';
 import { getDb, nowIso } from '../db/index.js';
 import type { Member } from '../auth/index.js';
+import { requireAdmin } from '../auth/index.js';
 import { RESOURCES, allColumns, findResource, pkColumns, type ResourceDef } from '../lib/resources.js';
 import { HttpError } from '../lib/sync.js';
 import {
@@ -576,16 +575,17 @@ export function registerExportRoutes(app: FastifyInstance): void {
   });
 
   app.post('/api/admin/backup', async (req) => {
-    if (req.member.role !== 'admin') {
-      throw new HttpError(403, 'forbidden', '仅管理员可执行数据库快照备份');
-    }
-    const file = backupDb();
-    const st = statSync(file);
+    requireAdmin(req, '仅管理员可执行数据库快照备份');
+    // 批次 0.9：与定时任务共用新的备份 runner（DB 快照 + uploads 目录 + manifest.json）
+    const result = runBackup();
     return {
       ok: true,
-      file: basename(file),
-      size_bytes: st.size,
-      created_at: nowIso(),
+      file: result.manifest.db.file,
+      size_bytes: result.manifest.db.size,
+      created_at: result.manifest.created_at,
+      manifest: result.manifestPath,
+      uploads_files: result.manifest.uploads.file_count,
+      uploads_bytes: result.manifest.uploads.total_bytes,
     };
   });
 

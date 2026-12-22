@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.AppOpsManager
 import android.app.usage.UsageStatsManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -16,10 +17,11 @@ import android.os.Build
 import android.os.CancellationSignal
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
 import android.provider.Settings
-import io.flutter.embedding.android.FlutterActivity
+import com.ryanheise.audioservice.AudioServiceActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import org.json.JSONArray
@@ -27,6 +29,7 @@ import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -41,7 +44,7 @@ import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 
-class MainActivity : FlutterActivity() {
+class MainActivity : AudioServiceActivity() {
     private val channelName = "com.lifeos/native"
     private var pendingSharedText: String? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -219,6 +222,11 @@ class MainActivity : FlutterActivity() {
                         startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
                         result.success(true)
                     }
+                    // ---- 自动记账权限引导 / 健康检查（v1.6）----
+                    "isIgnoringBatteryOptimizations" -> result.success(isIgnoringBatteryOptimizations())
+                    "openBatteryOptimizationSettings" -> result.success(openBatteryOptimizationSettings())
+                    "openAutoStartSettings" -> result.success(openAutoStartSettings())
+                    "getCaptureHealth" -> result.success(getCaptureHealth())
                     "ackPayment" -> {
                         ackPaymentItem(call.arguments as? String)
                         result.success(null)
@@ -601,6 +609,193 @@ class MainActivity : FlutterActivity() {
         return enabled.contains(packageName)
     }
 
+    // ---------------------------------------------------------------------
+    // 自动记账权限引导 / 健康检查（v1.6）
+    // ---------------------------------------------------------------------
+
+    /** 是否已加入电池优化白名单；Android 6.0 以下没有 Doze 省电限制，视为已放行。 */
+    private fun isIgnoringBatteryOptimizations(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        return try {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
+            pm.isIgnoringBatteryOptimizations(packageName)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** 仅在能解析到目标 Activity 时启动；任何异常都吞掉并返回 false，由调用方走下一级兜底。 */
+    private fun startActivitySafely(intent: Intent): Boolean {
+        return try {
+            if (intent.resolveActivity(packageManager) == null) return false
+            startActivity(intent)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun openAppDetailsSettings(): Boolean {
+        return startActivitySafely(
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+        )
+    }
+
+    /**
+     * 打开电池优化设置：
+     * 1. 已放行 → 无需跳转，直接返回 true；
+     * 2. Manifest 声明并授予了 REQUEST_IGNORE_BATTERY_OPTIMIZATIONS → 先尝试系统「允许忽略电池优化」请求弹窗；
+     * 3. 未声明 / 弹窗不可用 → 系统电池优化列表页（无需权限，安全兜底）；
+     * 4. 仍不可用 → 应用详情页。
+     * 不向 Flutter 抛异常，只返回是否成功派发（或已放行）。
+     */
+    private fun openBatteryOptimizationSettings(): Boolean {
+        if (isIgnoringBatteryOptimizations()) return true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val canRequest = try {
+                checkSelfPermission(Manifest.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS) ==
+                    PackageManager.PERMISSION_GRANTED
+            } catch (_: Exception) {
+                false
+            }
+            if (canRequest) {
+                val direct = Intent(
+                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:$packageName"),
+                )
+                if (startActivitySafely(direct)) return true
+            }
+            if (startActivitySafely(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))) {
+                return true
+            }
+        }
+        return openAppDetailsSettings()
+    }
+
+    /**
+     * 按厂商打开「自启动 / 后台运行」管理页。Android 没有标准 API，逐个尝试候选 Component，
+     * 能解析就启动；全部失败时回退应用详情页（用户可再手动进电池/自启动），绝不崩溃。
+     */
+    private fun openAutoStartSettings(): Boolean {
+        val manufacturer = (Build.MANUFACTURER ?: "").lowercase(Locale.US)
+        val brand = (Build.BRAND ?: "").lowercase(Locale.US)
+        fun isAny(vararg keys: String) = keys.any { manufacturer.contains(it) || brand.contains(it) }
+        val candidates = mutableListOf<Pair<String, String>>()
+        when {
+            isAny("huawei", "honor", "hihonor") -> candidates += listOf(
+                "com.huawei.systemmanager" to "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
+                "com.huawei.systemmanager" to "com.huawei.systemmanager.appcontrol.activity.StartupAppControlActivity",
+                "com.huawei.systemmanager" to "com.huawei.systemmanager.optimize.process.ProtectActivity",
+                "com.hihonor.systemmanager" to "com.hihonor.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
+                "com.hihonor.systemmanager" to "com.hihonor.systemmanager.appcontrol.activity.StartupAppControlActivity",
+            )
+            isAny("xiaomi", "redmi", "poco") -> candidates += listOf(
+                "com.miui.securitycenter" to "com.miui.permcenter.autostart.AutoStartManagementActivity",
+            )
+            isAny("oppo", "realme", "oneplus") -> candidates += listOf(
+                "com.oplus.safecenter" to "com.oplus.safecenter.permission.startup.StartupAppListActivity",
+                "com.coloros.safecenter" to "com.coloros.safecenter.permission.startup.StartupAppListActivity",
+                "com.coloros.safecenter" to "com.coloros.safecenter.startupapp.StartupAppListActivity",
+                "com.oppo.safe" to "com.oppo.safe.permission.startup.StartupAppListActivity",
+                "com.oneplus.security" to "com.oneplus.security.chainlaunch.view.ChainLaunchAppListActivity",
+            )
+            isAny("vivo", "iqoo") -> candidates += listOf(
+                "com.vivo.permissionmanager" to "com.vivo.permissionmanager.activity.BgStartUpManagerActivity",
+                "com.iqoo.secure" to "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity",
+                "com.iqoo.secure" to "com.iqoo.secure.safeguard.PurviewTabActivity",
+            )
+        }
+        // 其他厂商 / 移植 ROM：试一次常见的小米入口，再回退应用详情页。
+        candidates += "com.miui.securitycenter" to "com.miui.permcenter.autostart.AutoStartManagementActivity"
+        for ((pkg, cls) in candidates) {
+            if (startActivitySafely(Intent().setComponent(ComponentName(pkg, cls)))) return true
+        }
+        return openAppDetailsSettings()
+    }
+
+    /** 取队列条目里最大的 post_time（epoch ms）或 occurred_at（ISO UTC），没有则返回 0。 */
+    private fun latestCapturedEventMillis(items: JSONArray): Long {
+        var maxMs = 0L
+        for (i in 0 until items.length()) {
+            val obj = items.optJSONObject(i) ?: continue
+            val postTime = obj.optLong("post_time", 0L)
+            if (postTime > maxMs) maxMs = postTime
+            val occurredAt = obj.optString("occurred_at", "")
+            if (occurredAt.isNotEmpty()) {
+                val parsed = parseIsoUtcMillis(occurredAt)
+                if (parsed > maxMs) maxMs = parsed
+            }
+        }
+        return maxMs
+    }
+
+    private fun parseIsoUtcMillis(raw: String): Long {
+        return try {
+            val sdf = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
+            sdf.timeZone = TimeZone.getTimeZone("UTC")
+            sdf.isLenient = false
+            sdf.parse(raw)?.time ?: 0L
+        } catch (_: Exception) {
+            0L
+        }
+    }
+
+    /**
+     * 自动记账健康检查：返回 JSON 字符串。
+     * - 通知使用权 / 电池优化白名单：实时读取系统状态；
+     * - 自启动：无标准 API，固定 "unknown"（附带 manufacturer 供界面展示厂商指引）；
+     * - last_event_at：epoch ms 或 null。只读 Listener 的 queue_json / review_queue_json（同一把锁），
+     *   取条目里最大的 post_time / occurred_at；因确认入账后条目会被删除，再把观测到的最大值记到
+     *   MainActivity 自己的 prefs（lifeos_capture_health / last_event_at_ms）作为单调水位，不写 Listener 的文件；
+     * - pending_payment_count / pending_review_count：待确认 / 待人工核对条数。
+     */
+    private fun getCaptureHealth(): String {
+        var queueCount = 0
+        var reviewCount = 0
+        var latestEventMs = 0L
+        try {
+            synchronized(PENDING_TX_LOCK) {
+                val prefs = getSharedPreferences(PaymentNotificationListener.PREFS_NAME, Context.MODE_PRIVATE)
+                val queue = readJsonArray(prefs.getString(PaymentNotificationListener.KEY_QUEUE, "[]"))
+                val review = readJsonArray(prefs.getString(PaymentNotificationListener.KEY_REVIEW, "[]"))
+                queueCount = queue.length()
+                reviewCount = review.length()
+                latestEventMs = maxOf(latestCapturedEventMillis(queue), latestCapturedEventMillis(review))
+            }
+        } catch (_: Exception) {
+            // 队列损坏/不可读只影响计数与最近时间，不影响权限状态返回。
+        }
+        var lastEventAtMs = latestEventMs
+        try {
+            val healthPrefs = getSharedPreferences(CAPTURE_HEALTH_PREFS_NAME, Context.MODE_PRIVATE)
+            val watermark = healthPrefs.getLong(CAPTURE_HEALTH_KEY_LAST_EVENT_AT, 0L)
+            if (watermark > lastEventAtMs) lastEventAtMs = watermark
+            if (latestEventMs > watermark) {
+                healthPrefs.edit().putLong(CAPTURE_HEALTH_KEY_LAST_EVENT_AT, latestEventMs).apply()
+            }
+        } catch (_: Exception) {
+        }
+        val notificationAccess = try {
+            hasNotificationPermission()
+        } catch (_: Exception) {
+            false
+        }
+        return try {
+            JSONObject().apply {
+                put("notification_access", notificationAccess)
+                put("battery_optimization_ignored", isIgnoringBatteryOptimizations())
+                put("battery_optimization_supported", Build.VERSION.SDK_INT >= Build.VERSION_CODES.M)
+                put("autostart_settings_available", "unknown")
+                put("manufacturer", Build.MANUFACTURER ?: "")
+                if (lastEventAtMs > 0L) put("last_event_at", lastEventAtMs) else put("last_event_at", JSONObject.NULL)
+                put("pending_payment_count", queueCount)
+                put("pending_review_count", reviewCount)
+            }.toString()
+        } catch (_: Exception) {
+            "{}"
+        }
+    }
+
     private fun getYesterdayScreenStats(): Map<String, Any> {
         val cal = Calendar.getInstance()
         cal.set(Calendar.HOUR_OF_DAY, 0)
@@ -722,6 +917,9 @@ class MainActivity : FlutterActivity() {
         /** 旧系统上 lastKnownLocation 视为「足够新」的最大年龄。 */
         private const val MAX_LAST_KNOWN_AGE_MS = 10 * 60 * 1000L
         private const val MSG_UNAVAILABLE = "当前位置暂时拿不到，请到开阔处或开启系统定位后重试"
+        /** 自动记账健康检查的本地水位（只存最近一次观测到的支付通知时间，不存通知内容）。 */
+        private const val CAPTURE_HEALTH_PREFS_NAME = "lifeos_capture_health"
+        private const val CAPTURE_HEALTH_KEY_LAST_EVENT_AT = "last_event_at_ms"
     }
 
     /** 一次定位请求的状态；completed 保证 MethodChannel.Result 只回一次，attemptId 丢弃迟到的旧回调。 */

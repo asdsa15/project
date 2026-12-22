@@ -2,16 +2,26 @@
  * 成员级大模型凭据（BYOK：Bring Your Own Key）。
  *
  * 优先级：
- *   1. 成员行有可解密的 api_key_cipher → source='member'，base_url/model 取成员值，空则回退 env 默认；
- *   2. 否则 env.LLM_API_KEY / LLM_BASE_URL / LLM_MODEL 三者齐全 → source='server'；
+ *   1. 成员行有可解密的 api_key_cipher → source='member'，base_url/model 取成员值，空则回退主 profile（旧 LLM_* / main profile）；
+ *   2. 否则服务端有已配置且启用的 LLM profile（旧 LLM_API_KEY/BASE_URL/MODEL 等价于 main profile）→ source='server'；
  *   3. 否则 source='none'。
  * 任何返回给客户端的视图都不含明文 apiKey（只给 key_masked）。
+ *
+ * v1.6：服务端默认值来自模型抽象层（lib/llm）：主 profile 优先，全部被禁用时回退 'none'；
+ * 成员 BYOK 仍拥有最高优先级，聊天/识图/报告调用通过 LlmMemberOverride 走成员自己的 key + 端点，不经过服务端路由。
  */
 import type Database from 'better-sqlite3';
 import { env } from '../config.js';
 import { nowIso } from '../db/index.js';
 import { HttpError } from './sync.js';
 import { openSecret, sealSecret } from './secret-box.js';
+import { isMemberByokAllowed } from './quota.js';
+import {
+  getLegacyMainProfileOrNull,
+  getPrimaryServerProfileOrNull,
+  isLlmConfigured,
+} from './llm.js';
+import type { LlmMemberOverride } from './llm.js';
 
 export type Db = Database.Database;
 
@@ -92,38 +102,59 @@ function decryptMemberKey(row: MemberConfigRow | null): string | null {
 }
 
 function serverConfigured(): boolean {
-  return Boolean(env.LLM_API_KEY && env.LLM_BASE_URL && env.LLM_MODEL);
+  return isLlmConfigured();
 }
 
 /** 解析成员当前生效的大模型配置（含明文 Key，仅供服务端内部调用，绝不直接返回给客户端）。 */
 export function resolveLlmConfig(db: Db, memberId: string): LlmConfig {
   const row = readMemberRow(db, memberId);
   const memberKey = decryptMemberKey(row);
-  if (memberKey) {
+  const legacyMain = getLegacyMainProfileOrNull();
+  // v1.8.1：管理员关闭该成员 BYOK 后，忽略个人 Key，回退服务端 profile
+  if (memberKey && isMemberByokAllowed(memberId, db)) {
     return {
       configured: true,
       source: 'member',
       apiKey: memberKey,
-      baseUrl: row?.base_url || env.LLM_BASE_URL || '',
-      model: row?.model || env.LLM_MODEL || '',
+      baseUrl: row?.base_url || legacyMain?.baseUrl || env.LLM_BASE_URL || '',
+      model: row?.model || legacyMain?.model || env.LLM_MODEL || '',
     };
   }
-  if (serverConfigured()) {
+  const server = getPrimaryServerProfileOrNull();
+  if (server && server.configured) {
     return {
       configured: true,
       source: 'server',
-      apiKey: env.LLM_API_KEY!,
-      baseUrl: env.LLM_BASE_URL!,
-      model: env.LLM_MODEL!,
+      apiKey: server.apiKey,
+      baseUrl: server.baseUrl,
+      model: server.model,
     };
   }
   return {
     configured: false,
     source: 'none',
     apiKey: '',
-    baseUrl: env.LLM_BASE_URL || '',
-    model: env.LLM_MODEL || '',
+    baseUrl: legacyMain?.baseUrl || env.LLM_BASE_URL || '',
+    model: legacyMain?.model || env.LLM_MODEL || '',
   };
+}
+
+/**
+ * 成员 BYOK 覆盖（v1.6）：只含成员自己的 key，以及成员显式填写的 base_url/model；
+ * 未填写的字段由模型抽象层用主 profile 补齐。没有成员 key 时返回 null（走服务端路由）。
+ */
+export function resolveMemberLlmOverride(db: Db, memberId: string): LlmMemberOverride | null {
+  const row = readMemberRow(db, memberId);
+  const memberKey = decryptMemberKey(row);
+  if (!memberKey) return null;
+  // v1.8.1：管理员关闭成员 BYOK 时忽略个人 Key，聊天/规划回退服务端 profile
+  if (!isMemberByokAllowed(memberId, db)) return null;
+  const override: LlmMemberOverride = { apiKey: memberKey };
+  const baseUrl = (row?.base_url ?? '').trim();
+  if (baseUrl) override.baseUrl = baseUrl;
+  const model = (row?.model ?? '').trim();
+  if (model) override.model = model;
+  return override;
 }
 
 function maskKey(key: string): string {
@@ -137,7 +168,11 @@ export function getLlmSettingsView(db: Db, memberId: string): LlmSettingsView {
   const row = readMemberRow(db, memberId);
   const memberKey = decryptMemberKey(row);
   const serverOk = serverConfigured();
-  const defaults = { base_url: env.LLM_BASE_URL || '', model: env.LLM_MODEL || '' };
+  const legacyMain = getLegacyMainProfileOrNull();
+  const defaults = {
+    base_url: legacyMain?.baseUrl || env.LLM_BASE_URL || '',
+    model: legacyMain?.model || env.LLM_MODEL || '',
+  };
 
   if (memberKey) {
     return {
@@ -152,11 +187,12 @@ export function getLlmSettingsView(db: Db, memberId: string): LlmSettingsView {
     };
   }
   if (serverOk) {
+    const server = getPrimaryServerProfileOrNull();
     return {
       configured: true,
       source: 'server',
-      base_url: defaults.base_url,
-      model: defaults.model,
+      base_url: server?.baseUrl || defaults.base_url,
+      model: server?.model || defaults.model,
       key_masked: '服务端 Key',
       has_own_key: false,
       server_configured: true,

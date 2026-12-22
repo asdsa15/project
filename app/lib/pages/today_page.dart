@@ -1,8 +1,14 @@
 // 首页：负责弹层动作（记一笔、添重点、作息录入、切换地区），
 // 展示由 [HomeView] 负责（滚动式布局，见 widgets/home/home_view.dart）。
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
+import '../services/announcement_service.dart';
 import '../services/app_state.dart';
+import '../services/elder_mode_store.dart';
+import '../widgets/announcement_banner.dart';
+import '../widgets/elder_home_view.dart';
 import '../widgets/home/home_view.dart';
 import '../widgets/region_picker_sheet.dart';
 
@@ -12,12 +18,25 @@ class TodayPage extends StatelessWidget {
   final VoidCallback onOpenFamily;
   final VoidCallback onOpenDrawer;
 
+  /// v1.8：万能拍一拍入口（可选，由 main.dart / 第二波接线 UniversalScanPage）。
+  /// 不传时 HomeView 点击胶囊会弹出「万能拍一拍即将开放」占位 SnackBar。
+  final VoidCallback? onUniversalScan;
+
+  /// v1.8：问 AI 入口（可选，不传时 HomeView 自行 push AiChatPage）。
+  final VoidCallback? onOpenAi;
+
+  /// v2.0：管理员公告服务（可选；缺省使用全局 [AnnouncementService.instance]，测试可注入 MockClient）。
+  final AnnouncementService? announcementService;
+
   const TodayPage({
     super.key,
     required this.state,
     required this.onOpenSettings,
     required this.onOpenFamily,
     required this.onOpenDrawer,
+    this.onUniversalScan,
+    this.onOpenAi,
+    this.announcementService,
   });
 
   Future<void> _pickRegion(BuildContext context) async {
@@ -374,16 +393,263 @@ class TodayPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return HomeView(
-      state: state,
-      onPickRegion: () => _pickRegion(context),
-      onQuickExpense: () => _showQuickExpenseSheet(context),
-      onQuickTodo: () => _showQuickAddTodo(context),
-      onAddMetric: () => _showMetricDialog(context),
-      onRefresh: () => _refresh(context),
-      onOpenSettings: onOpenSettings,
-      onOpenFamily: onOpenFamily,
-      onOpenDrawer: onOpenDrawer,
+    final service = widgetService();
+    // v2.2 P2：长辈简洁首页开关（本机 SharedPreferences）。关闭时完全走原标准首页。
+    return _ElderModeHost(
+      builder: (context, elderEnabled) => _TodayRefreshLayout(
+        state: state,
+        builder: (context, stripVisible) => Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            // v2.0 管理员公告：顶部横幅（无公告时零高度，不影响首页一屏布局与既有测试）。
+            AnnouncementBannerHost(service: service),
+            // v2.1 手动刷新状态条：仅同步中或存在失败资源时显示，其余时刻零高度。
+            if (stripVisible) _RefreshStatusStrip(state: state),
+            Expanded(
+              // 状态条占据安全区顶部时，由状态条承担顶部内边距，避免首页再次叠加状态栏高度。
+              child: MediaQuery.removePadding(
+                context: context,
+                removeTop: stripVisible,
+                child: elderEnabled
+                    ? ElderHomeView(
+                        state: state,
+                        onRefresh: () => _refresh(context),
+                        onOpenSettings: onOpenSettings,
+                        onOpenFamily: onOpenFamily,
+                        onQuickExpense: () => _showQuickExpenseSheet(context),
+                        onQuickTodo: () => _showQuickAddTodo(context),
+                        onUniversalScan: onUniversalScan,
+                        onOpenAi: onOpenAi,
+                      )
+                    : HomeView(
+                        state: state,
+                        onPickRegion: () => _pickRegion(context),
+                        onQuickExpense: () => _showQuickExpenseSheet(context),
+                        onQuickTodo: () => _showQuickAddTodo(context),
+                        onAddMetric: () => _showMetricDialog(context),
+                        onRefresh: () => _refresh(context),
+                        onOpenSettings: onOpenSettings,
+                        onOpenFamily: onOpenFamily,
+                        onOpenDrawer: onOpenDrawer,
+                        onUniversalScan: onUniversalScan,
+                        onOpenAi: onOpenAi,
+                      ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  AnnouncementService widgetService() =>
+      announcementService ?? AnnouncementService.instance;
+}
+
+/// 长辈简洁首页开关宿主：
+/// - 首次挂载时懒加载本机开关（无 prefs / 异常时保持关闭，不抛错）；
+/// - 仅当开关变化时重建，决定渲染 [ElderHomeView] 还是标准 [HomeView]。
+/// 关闭时与改造前完全一致（标准首页路径不变）。
+class _ElderModeHost extends StatefulWidget {
+  const _ElderModeHost({required this.builder});
+
+  final Widget Function(BuildContext context, bool elderEnabled) builder;
+
+  @override
+  State<_ElderModeHost> createState() => _ElderModeHostState();
+}
+
+class _ElderModeHostState extends State<_ElderModeHost> {
+  @override
+  void initState() {
+    super.initState();
+    unawaited(ElderModeStore.instance.load());
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: ElderModeStore.instance,
+      builder: (context, _) =>
+          widget.builder(context, ElderModeStore.instance.enabled),
+    );
+  }
+}
+
+/// 只在「同步中 / 有失败资源」状态切换时重建首页外框：
+/// 状态条出现时由它承担顶部安全区，HomeView 不再重复加状态栏高度；
+/// 普通数据通知不触发这里重建（首页内部由 HomeView 自己的监听处理）。
+class _TodayRefreshLayout extends StatefulWidget {
+  const _TodayRefreshLayout({required this.state, required this.builder});
+
+  final AppState state;
+  final Widget Function(BuildContext context, bool stripVisible) builder;
+
+  @override
+  State<_TodayRefreshLayout> createState() => _TodayRefreshLayoutState();
+}
+
+class _TodayRefreshLayoutState extends State<_TodayRefreshLayout> {
+  bool _stripVisible = false;
+
+  bool get _computeVisible =>
+      widget.state.isSyncing || widget.state.failedResources.isNotEmpty;
+
+  @override
+  void initState() {
+    super.initState();
+    _stripVisible = _computeVisible;
+    widget.state.addListener(_onState);
+  }
+
+  @override
+  void didUpdateWidget(covariant _TodayRefreshLayout oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.state != widget.state) {
+      oldWidget.state.removeListener(_onState);
+      widget.state.addListener(_onState);
+      _stripVisible = _computeVisible;
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.state.removeListener(_onState);
+    super.dispose();
+  }
+
+  void _onState() {
+    final next = _computeVisible;
+    if (next != _stripVisible && mounted) {
+      setState(() => _stripVisible = next);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.builder(context, _stripVisible);
+}
+
+/// 首页紧凑刷新状态条（P0-B §4.2 / P0-C §5.2）：
+/// - 同步中：「更新中…」→ ≥1.5 秒「更新中，已等待 X 秒…」→ ≥5 秒「网络较慢，当前显示上次数据，仍在更新」；
+/// - 同步结束但有失败资源：「部分数据仍为上次版本：<失败资源名>」+「重试失败项」；
+/// - 其余时刻零高度（不影响首页一屏布局与既有测试）。
+class _RefreshStatusStrip extends StatefulWidget {
+  const _RefreshStatusStrip({required this.state});
+
+  final AppState state;
+
+  @override
+  State<_RefreshStatusStrip> createState() => _RefreshStatusStripState();
+}
+
+class _RefreshStatusStripState extends State<_RefreshStatusStrip> {
+  Timer? _ticker;
+
+  @override
+  void dispose() {
+    _ticker?.cancel();
+    _ticker = null;
+    super.dispose();
+  }
+
+  void _syncTicker() {
+    if (widget.state.isSyncing) {
+      _ticker ??= Timer.periodic(const Duration(milliseconds: 500), (_) {
+        if (!mounted) return;
+        if (!widget.state.isSyncing) {
+          _ticker?.cancel();
+          _ticker = null;
+        }
+        setState(() {});
+      });
+    } else if (_ticker != null) {
+      _ticker?.cancel();
+      _ticker = null;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: widget.state,
+      builder: (context, _) {
+        final s = widget.state;
+        _syncTicker();
+        final syncing = s.isSyncing;
+        final failed = s.failedResources;
+        if (!syncing && failed.isEmpty) return const SizedBox.shrink();
+        final cs = Theme.of(context).colorScheme;
+        final Widget content;
+        if (syncing) {
+          final started = s.syncStartedAt;
+          final elapsed = started == null
+              ? 0
+              : DateTime.now().difference(started).inSeconds;
+          final String text;
+          if (s.dataMaybeStale) {
+            text = '网络较慢，当前显示上次数据，仍在更新';
+          } else if (s.isSyncSlow) {
+            text = '更新中，已等待 $elapsed 秒…';
+          } else {
+            text = '更新中…';
+          }
+          content = Row(
+            children: [
+              const SizedBox(
+                width: 12,
+                height: 12,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  text,
+                  key: const ValueKey('home_refresh_status_text'),
+                  style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                ),
+              ),
+            ],
+          );
+        } else {
+          final names = failed.map(s.resourceDisplayName).join('、');
+          content = Row(
+            children: [
+              Icon(Icons.error_outline, size: 15, color: cs.error),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  '部分数据仍为上次版本：$names',
+                  key: const ValueKey('home_refresh_status_text'),
+                  style: TextStyle(fontSize: 12, color: cs.error),
+                ),
+              ),
+              TextButton(
+                key: const ValueKey('home_refresh_retry_failed'),
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                ),
+                onPressed: () => unawaited(s.retryFailedResources()),
+                child: const Text('重试失败项', style: TextStyle(fontSize: 12)),
+              ),
+            ],
+          );
+        }
+        return SafeArea(
+          top: true,
+          bottom: false,
+          child: Container(
+            key: const ValueKey('home_refresh_status'),
+            margin: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            decoration: BoxDecoration(
+              color: cs.surfaceContainerHighest.withValues(alpha: 0.6),
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: content,
+          ),
+        );
+      },
     );
   }
 }

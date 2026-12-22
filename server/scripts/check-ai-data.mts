@@ -148,6 +148,7 @@ const { runAssistantTurn, VISION_INSTRUCTIONS } = await import('../src/lib/citat
 const { buildApp, bootstrapAdmin } = await import('../src/app.js');
 const { getDb, closeDb } = await import('../src/db/index.js');
 const { loadConversationMessages } = await import('../src/routes/ai.js');
+const { getFeatureContextBudget } = await import('../src/lib/llm.js');
 
 type BuildParams = Parameters<typeof buildLifeContext>[1];
 
@@ -1740,8 +1741,8 @@ async function routesSection(): Promise<void> {
       assert.equal(conv?.title, '这个月花了多少');
     });
 
-    await check('use_personal_data 默认 false：「这个月花了多少」→ data_domains=[]，system 不注入生活数据快照（domain 识别不生效）', async () => {
-      const res = await chat({ conversation_id: 'rc-off', message: '这个月花了多少' });
+    await check('use_personal_data 显式 false：「这个月花了多少」→ data_domains=[]，system 不注入生活数据快照', async () => {
+      const res = await chat({ conversation_id: 'rc-off', message: '这个月花了多少', use_personal_data: false });
       assert.equal(res.statusCode, 200, res.body);
       const body = res.json() as Record<string, unknown>;
       assert.deepEqual(body.data_domains, []);
@@ -1752,6 +1753,19 @@ async function routesSection(): Promise<void> {
       const rows = loadRows('rc-off');
       assert.equal(rows.length, 2);
       assert.deepEqual(rows[1]!.data_domains, []);
+    });
+
+    await check('use_personal_data 缺省按成员能力默认 true：识别 finance 并注入本人生活数据快照', async () => {
+      const res = await chat({ conversation_id: 'rc-default', message: '这个月花了多少' });
+      assert.equal(res.statusCode, 200, res.body);
+      const body = res.json() as Record<string, unknown>;
+      const domains = body.data_domains as Array<Record<string, unknown>>;
+      assert.ok(Array.isArray(domains) && domains.length === 1);
+      assert.equal(domains[0]!.key, 'finance');
+      assert.ok(sentSystem().includes('[生活数据快照·截至 '));
+      const rows = loadRows('rc-default');
+      assert.equal(rows.length, 2);
+      assert.deepEqual(rows[1]!.data_domains, domains);
     });
 
     await check('use_personal_data=true 但无命中（「你好」）：data_domains=[]，personalContext 为空不注入 system', async () => {
@@ -1961,7 +1975,11 @@ async function routesSection(): Promise<void> {
       assert.equal(count2, 0);
     });
 
-    await check('历史动态裁剪（路由实测）：18 条 × 600 字符 → 取最近 16 条后按 5000 预算保留最新 8 条（4800 字符），按时间正序发送；system + 8 历史 + 本轮 user = 10 条', async () => {
+    await check('历史动态裁剪（路由实测）：按 v1.6 模型上下文预算取最新历史，字符预算内全部保留并按时间正序发送', async () => {
+      const budget = getFeatureContextBudget('chat');
+      const historyCap = Math.max(16, budget.maxMessages);
+      const charBudget = Math.max(5000, budget.charBudget);
+      const expectedHistoryCount = Math.min(18, historyCap, Math.floor(charBudget / 600));
       llmRequests.length = 0;
       const added: number[] = [];
       for (let i = 0; i < 18; i++) {
@@ -1982,24 +2000,27 @@ async function routesSection(): Promise<void> {
       const res = await chat({ conversation_id: 'rc-hist', message: '继续', use_personal_data: false });
       assert.equal(res.statusCode, 200, res.body);
       const sent = sentMessages();
-      assert.equal(sent.length, 10, `应为 1 system + 8 历史 + 1 本轮，实际 ${sent.length}`);
+      assert.equal(sent.length, expectedHistoryCount + 2, `应为 1 system + ${expectedHistoryCount} 历史 + 1 本轮，实际 ${sent.length}`);
       const historySent = sent.slice(1, -1);
       assert.ok(historySent.every((m) => typeof m.content === 'string'));
       const items = historySent.map((m) => String(m.content));
       for (let k = 0; k < items.length; k++) {
-        assert.ok(items[k]!.startsWith(`h${10 + k}|`), `第 ${k} 条历史应为 h${10 + k}，实际前缀 ${items[k]!.slice(0, 6)}`);
+        assert.ok(items[k]!.startsWith(`h${18 - expectedHistoryCount + k}|`), `第 ${k} 条历史前缀不符，实际前缀 ${items[k]!.slice(0, 6)}`);
       }
       const totalChars = items.reduce((s, c) => s + c.length, 0);
-      assert.equal(totalChars, 8 * 600);
-      assert.ok(totalChars <= 5000);
-      assert.equal(sent[9]!.role, 'user');
-      assert.equal(sent[9]!.content, '继续');
+      assert.equal(totalChars, expectedHistoryCount * 600);
+      assert.ok(totalChars <= charBudget);
+      assert.equal(sent[sent.length - 1]!.role, 'user');
+      assert.equal(sent[sent.length - 1]!.content, '继续');
       // 助手回复落库，会话为 18 + 2 = 20 条
       const count = (db.prepare("SELECT COUNT(*) AS c FROM ai_messages WHERE conversation_id = 'rc-hist'").get() as { c: number }).c;
       assert.equal(count, 20);
     });
 
-    await check('历史上限 16 条（预算不紧张时）：20 条短历史只发送最近 16 条（s4…s19），更早的 s0…s3 被截断', async () => {
+    await check('历史上限随模型上下文预算提高（至少 16 条）：20 条短历史只发送预算允许的最近条数', async () => {
+      const budget = getFeatureContextBudget('chat');
+      const historyCap = Math.max(16, budget.maxMessages);
+      const expectedHistoryCount = Math.min(20, historyCap);
       llmRequests.length = 0;
       for (let i = 0; i < 20; i++) {
         const tsIso = new Date(Date.parse('2026-12-19T00:00:00.000Z') + i * 1000).toISOString();
@@ -2017,11 +2038,11 @@ async function routesSection(): Promise<void> {
       const res = await chat({ conversation_id: 'rc-hist2', message: '然后呢', use_personal_data: false });
       assert.equal(res.statusCode, 200, res.body);
       const sent = sentMessages();
-      assert.equal(sent.length, 18, `应为 1 system + 16 历史 + 1 本轮，实际 ${sent.length}`);
-      assert.equal(sent[1]!.content, 's4');
-      assert.equal(sent[16]!.content, 's19');
-      assert.equal(sent[17]!.content, '然后呢');
-      assert.equal(sent[17]!.role, 'user');
+      assert.equal(sent.length, expectedHistoryCount + 2, `应为 1 system + ${expectedHistoryCount} 历史 + 1 本轮，实际 ${sent.length}`);
+      assert.equal(sent[1]!.content, `s${20 - expectedHistoryCount}`);
+      assert.equal(sent[expectedHistoryCount]!.content, 's19');
+      assert.equal(sent[expectedHistoryCount + 1]!.content, '然后呢');
+      assert.equal(sent[expectedHistoryCount + 1]!.role, 'user');
     });
 
     await check('追问继承（路由实测）：同一会话先问「这个月餐饮花了多少」，再问「那交通呢」→ data_domains 仍为 finance（继承上一轮领域/月份）', async () => {

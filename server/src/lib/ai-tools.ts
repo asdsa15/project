@@ -19,14 +19,24 @@ export type ActionToolName =
   | 'propose_wishlist'
   | 'propose_shopping_item'
   | 'propose_pantry_item'
-  | 'propose_recipe';
+  | 'propose_recipe'
+  | 'propose_handoff'
+  | 'propose_homework'
+  | 'propose_shift_exception'
+  | 'propose_reimbursement'
+  | 'propose_memory';
 
 type ToolDef = {
   name: ActionToolName;
   actionType: ActionType;
   description: string;
   parameters: Record<string, unknown>;
+  /** v1.8 新增的 5 个提案工具（handoff / homework / shift_exception / reimbursement / memory） */
+  v18?: boolean;
 };
+
+/** v1.8 新增提案工具对应的动作类型（供路由/测试过滤） */
+export const V18_ACTION_TYPES: readonly ActionType[] = ['handoff', 'homework', 'shift_exception', 'reimbursement', 'memory'];
 
 /** 与 ai-data.ts 的 FINANCE_CATEGORIES 保持一致（该常量未导出，这里内联并注明来源） */
 const FINANCE_CATEGORY_HINT = '餐饮/交通/购物/娱乐/居住/医疗/教育/人情/其他';
@@ -184,6 +194,99 @@ const TOOL_DEFS: readonly ToolDef[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'propose_handoff',
+    actionType: 'handoff',
+    v18: true,
+    description:
+      '提议把一项任务交接给某位家人（生成待确认提案，不会直接创建交接；用户明确要求「交接/转交给某人/让某人接手」时才调用）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', maxLength: 200, description: '要交接的任务/事项（必填）' },
+        assignee_name_or_id: { type: 'string', maxLength: 100, description: '接手人的姓名或成员 id（必填，须是现有家庭成员）' },
+        due_date: { type: ['string', 'null'], description: '期望完成日期 YYYY-MM-DD；没有则填 null' },
+        note: { type: ['string', 'null'], maxLength: 2000, description: '交接说明（可省略）' },
+      },
+      required: ['title', 'assignee_name_or_id'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'propose_homework',
+    actionType: 'homework',
+    v18: true,
+    description: '提议登记一项作业（生成待确认提案，不会直接保存；用户明确要求记录作业/截止时间时才调用）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', maxLength: 200, description: '作业标题（必填）' },
+        course_name: { type: ['string', 'null'], maxLength: 100, description: '课程名称（可省略）' },
+        description: { type: ['string', 'null'], maxLength: 2000, description: '作业要求/说明（可省略）' },
+        due_date: { type: ['string', 'null'], description: '截止日期 YYYY-MM-DD；没有则填 null' },
+        due_time: { type: ['string', 'null'], description: '截止时间 HH:mm；没有则填 null' },
+      },
+      required: ['title'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'propose_shift_exception',
+    actionType: 'shift_exception',
+    v18: true,
+    description:
+      '提议为本人某一天的班次登记一次例外（换班/取消/自定义时间）；只生成待确认提案。用户明确提到自己某天调班/请假/换班/改上班时间时才调用。',
+    parameters: {
+      type: 'object',
+      properties: {
+        date: { type: 'string', description: '例外发生的日期 YYYY-MM-DD（必填）' },
+        kind: { type: 'string', enum: ['swap', 'cancel', 'override'], description: 'swap 换班 / cancel 取消 / override 自定义时间' },
+        override_start: { type: ['string', 'null'], description: 'override 时的开始时间 HH:mm；其他情况填 null' },
+        override_end: { type: ['string', 'null'], description: 'override 时的结束时间 HH:mm；其他情况填 null' },
+        note: { type: ['string', 'null'], maxLength: 500, description: '备注（可省略）' },
+      },
+      required: ['date', 'kind'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'propose_reimbursement',
+    actionType: 'reimbursement',
+    v18: true,
+    description: '提议记录一笔待报销/待收款（生成待确认提案，不会直接保存；用户明确提到垫付/报销/待收款时才调用）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', maxLength: 200, description: '报销事项（必填）' },
+        counterparty: { type: ['string', 'null'], maxLength: 100, description: '付款方/对方，如公司/学校/某人（可省略）' },
+        amount: { type: 'number', exclusiveMinimum: 0, description: '预计可报销/待收金额（元，大于 0）' },
+        due_date: { type: ['string', 'null'], description: '期望到账/截止日期 YYYY-MM-DD；没有则填 null' },
+        note: { type: ['string', 'null'], maxLength: 1000, description: '备注（可省略）' },
+      },
+      required: ['title', 'amount'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'propose_memory',
+    actionType: 'memory',
+    v18: true,
+    description:
+      '提议记住一条关于用户的长期偏好/习惯/事实（生成待确认提案，用户确认后才写入记忆；只有用户明确说「记住…/以后都…/我的…是…」时才调用）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        content: { type: 'string', maxLength: 200, description: '要记住的内容，一句完整、自包含的话（必填，≤200 字）' },
+        category: {
+          type: ['string', 'null'],
+          maxLength: 20,
+          description: '分类：preference 偏好 / routine 习惯 / fact 事实 / goal 目标；不确定可省略',
+        },
+      },
+      required: ['content'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 /**
@@ -194,7 +297,24 @@ export function buildToolSchemas(
   allowed?: ActionType[],
 ): Array<{ type: 'function'; function: { name: string; description: string; parameters: Record<string, unknown> } }> {
   const allow = allowed ? new Set<ActionType>(allowed) : null;
-  return TOOL_DEFS.filter((def) => !allow || allow.has(def.actionType)).map((def) => ({
+  // 兼容 v1.7 及以前：不传 allowed 时只暴露旧的 6 个工具；v1.8 的 5 个新提案工具由
+  // buildV18ToolSchemas 追加（或传 allowed 时按动作类型过滤后一并暴露）。
+  return TOOL_DEFS.filter((def) => (allow ? allow.has(def.actionType) : !def.v18)).map((def) => ({
+    type: 'function' as const,
+    function: {
+      name: def.name,
+      description: def.description,
+      parameters: def.parameters,
+    },
+  }));
+}
+
+/** v1.8 新增的 5 个提案工具（handoff / homework / shift_exception / reimbursement / memory） */
+export function buildV18ToolSchemas(
+  allowed?: ActionType[],
+): Array<{ type: 'function'; function: { name: string; description: string; parameters: Record<string, unknown> } }> {
+  const allow = allowed ? new Set<ActionType>(allowed) : null;
+  return TOOL_DEFS.filter((def) => def.v18 && (!allow || allow.has(def.actionType))).map((def) => ({
     type: 'function' as const,
     function: {
       name: def.name,
@@ -211,6 +331,11 @@ const TOOL_TO_ACTION_TYPE: Readonly<Record<string, ActionType>> = {
   propose_shopping_item: 'shopping',
   propose_pantry_item: 'pantry',
   propose_recipe: 'recipe',
+  propose_handoff: 'handoff',
+  propose_homework: 'homework',
+  propose_shift_exception: 'shift_exception',
+  propose_reimbursement: 'reimbursement',
+  propose_memory: 'memory',
 };
 
 function toolBlock(call: LlmToolCall): string {

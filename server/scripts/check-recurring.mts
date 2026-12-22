@@ -313,22 +313,23 @@ check('change_seq：三张新表插入自动分配序号并推进 sync_counter�
 
 console.log('\n== C. resources：字段 / 枚举 / 三条新 ResourceDef ==');
 
-check('transactions：fields 增 split_json；enums.source 四值；其余字段/必填/排序保持', () => {
+check('transactions：fields 含 split_json 与 v1.6 记账扩展列；enums.source 四值/kind 五值；必填/排序保持', () => {
   const def = findResource('transactions');
   assert.ok(def, '应存在 transactions ResourceDef');
   assert.equal(def.table, 'transactions');
   assert.equal(def.visibility, 'private');
   assert.equal(def.writable, true);
-  assert.deepEqual(def.fields, ['owner_id', 'amount', 'type', 'category', 'trip_id', 'source', 'dedup_hash', 'confirm_status', 'note', 'split_json', 'occurred_at']);
+  assert.deepEqual(def.fields, ['owner_id', 'amount', 'type', 'category', 'trip_id', 'source', 'dedup_hash', 'confirm_status', 'note', 'split_json', 'kind', 'counterparty', 'related_txn_no', 'is_shared', 'occurred_at']);
   assert.deepEqual(def.required, ['amount', 'type', 'occurred_at']);
   assert.deepEqual(def.enums, {
     type: ['expense', 'income'],
     source: ['manual', 'auto_notification', 'recurring', 'import'],
     confirm_status: ['pending', 'confirmed'],
+    kind: ['payment', 'transfer', 'red_packet', 'refund', 'auto_debit'],
   });
   assert.equal(def.orderBy, 'occurred_at DESC');
   assert.equal(def.pk, undefined);
-  assert.deepEqual(allColumns(def), ['owner_id', 'amount', 'type', 'category', 'trip_id', 'source', 'dedup_hash', 'confirm_status', 'note', 'split_json', 'occurred_at', 'id', 'created_at', 'updated_at', 'deleted_at']);
+  assert.deepEqual(allColumns(def), ['owner_id', 'amount', 'type', 'category', 'trip_id', 'source', 'dedup_hash', 'confirm_status', 'note', 'split_json', 'kind', 'counterparty', 'related_txn_no', 'is_shared', 'occurred_at', 'id', 'created_at', 'updated_at', 'deleted_at']);
 });
 
 check('recurring-rules（private）：fields/required/enums/orderBy 严格按契约', () => {

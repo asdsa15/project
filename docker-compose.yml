@@ -14,9 +14,22 @@ services:
       PORT: 3000
       HOST: 0.0.0.0
       LOG_LEVEL: ${LOG_LEVEL:-info}
+      # 数据 / 附件 / 备份容器内路径（§13.1 V2 显式映射）；同时保留旧变量名 DB_PATH / BACKUP_DIR
       DB_PATH: /data/lifeos.db
+      LIFEOS_DB_PATH: /data/lifeos.db
+      LIFEOS_UPLOADS_DIR: /data/uploads
       BACKUP_DIR: /data/backups
-      BACKUP_KEEP: ${BACKUP_KEEP:-14}
+      LIFEOS_BACKUP_DIR: /data/backups
+      # 保留份数：新工具默认 7（LIFEOS_BACKUP_KEEP）；旧 .env 写 BACKUP_KEEP=14 时继续按 14 保留；
+      # 两者都留空才使用新默认 7，且已有 14 份时不会主动缩减（统一由有效配置读取）。
+      BACKUP_KEEP: ${BACKUP_KEEP:-}
+      LIFEOS_BACKUP_KEEP: ${LIFEOS_BACKUP_KEEP:-}
+      # 可选可观测性（默认关闭；留空不影响业务）
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-lifeos-server}
+      OTEL_SAMPLING_RATIO: ${OTEL_SAMPLING_RATIO:-0.1}
+      GLITCHTIP_DSN: ${GLITCHTIP_DSN:-}
       LIFEOS_ADMIN_KEY: ${LIFEOS_ADMIN_KEY:?请在 .env 中设置 LIFEOS_ADMIN_KEY}
       LIFEOS_ADMIN_NAME: ${LIFEOS_ADMIN_NAME:-我}
       RATE_LIMIT_PER_MIN: ${RATE_LIMIT_PER_MIN:-120}
@@ -28,8 +41,11 @@ services:
       WEATHER_CITY: ${WEATHER_CITY:-Beijing}
       BRIEFING_CRON: ${BRIEFING_CRON:-0 7 * * *}
       SHARED_WEBHOOK_URL: ${SHARED_WEBHOOK_URL:-}
+      EXPRESS_API_APPCODE: ${EXPRESS_API_APPCODE:-}
+      EXPRESS_API_URL: ${EXPRESS_API_URL:-https://jmexpresv2.market.alicloudapi.com/express/query-v2}
+      EXPRESS_API_TIMEOUT_MS: ${EXPRESS_API_TIMEOUT_MS:-8000}
     volumes:
-      # 数据目录挂独立卷：备份、迁移、恢复演练都依赖它（方案 4.2 规范 6）
+      # 数据目录挂独立卷：DB(/data/lifeos.db)、附件(/data/uploads)、备份(/data/backups) 都在此持久卷内
       - lifeos-data:/data
     # 2核2G 预算：给各容器设内存上限，避免 OOM 拖垮宿主机（方案 4.1）
     mem_limit: 512m

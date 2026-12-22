@@ -1,0 +1,675 @@
+import 'dart:async';
+
+import 'package:file_picker/file_picker.dart';
+import 'package:just_audio/just_audio.dart';
+
+import '../../services/local_playback.dart';
+import '../../services/leisure_files.dart';
+import '../../services/leisure_remote_service.dart';
+
+import 'package:flutter/material.dart';
+
+import '../../services/app_state.dart';
+import '../../services/leisure_store.dart';
+import '../../utils/txt_reader_engine.dart';
+
+class MusicLibraryPage extends StatefulWidget {
+  const MusicLibraryPage({
+    super.key,
+    required this.state,
+    this.db,
+    this.resumeId,
+  });
+
+  final AppState state;
+  final LeisureDatabase? db;
+  final String? resumeId;
+
+  @override
+  State<MusicLibraryPage> createState() => _MusicLibraryPageState();
+}
+
+class _MusicLibraryPageState extends State<MusicLibraryPage> {
+  LeisureDatabase get _db => widget.db ?? LeisureDatabase.instance;
+  String _lastScope = '';
+  List<LeisureMediaItem> _tracks = const <LeisureMediaItem>[];
+  final _audio = LocalPlayback.instance;
+  bool _importing = false;
+
+  void _changed() {
+    if (mounted) setState(() {});
+  }
+
+  bool _loading = true;
+  bool _repeatOne = false;
+  bool _shuffle = false;
+  bool _onlyFavorites = false;
+
+  String get _scope => leisureScopeOfMember(widget.state.currentMember);
+
+  @override
+  void initState() {
+    super.initState();
+    _lastScope = _scope;
+    _audio.addListener(_changed);
+    _repeatOne = _audio.player?.loopMode == LoopMode.one;
+    _shuffle = _audio.player?.shuffleModeEnabled ?? false;
+    widget.state.addListener(_onMemberCheck);
+    _reload().then((_) {
+      if (!mounted || widget.resumeId == null) return;
+      for (final track in _tracks) {
+        if (track.id != widget.resumeId) continue;
+        if (_audio.current?.id == track.id) {
+          if (_audio.player?.playing == false) unawaited(_audio.toggle());
+        } else {
+          final remote = LeisureRemoteService(widget.state.client);
+          unawaited(
+            _audio.start(
+              _tracks,
+              track,
+              repeat: _repeatOne,
+              shuffle: _shuffle,
+              serverHeaders: remote.authHeaders,
+              serverOrigin: remote.serverOrigin,
+            ),
+          );
+        }
+        break;
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _audio.removeListener(_changed);
+    widget.state.removeListener(_onMemberCheck);
+    super.dispose();
+  }
+
+  void _onMemberCheck() {
+    final next = _scope;
+    if (next != _lastScope) {
+      // §4.1 切换账号立即清理上一人的播放状态。
+      _lastScope = next;
+      _audio.changeMember(next);
+      _tracks = const <LeisureMediaItem>[];
+      _reload();
+    }
+  }
+
+  Future<void> _reload() async {
+    final scope = _scope;
+    final items = await _db.listItems(scope, mediaType: 'music');
+    final sorted = List<LeisureMediaItem>.of(items)
+      ..sort((a, b) => compareNaturalStrings(a.displayName, b.displayName));
+    if (!mounted || scope != _scope) return;
+    setState(() {
+      _tracks = sorted;
+      _loading = false;
+    });
+  }
+
+  Future<void> _addTrackDialog() async {
+    if (_importing) return;
+    final scope = _scope;
+    setState(() => _importing = true);
+    var failed = 0;
+    try {
+      final files = await FilePicker.pickFiles(type: FileType.audio);
+      for (final file in files) {
+        if (!mounted || scope != _scope) break;
+        try {
+          final item = await importMedia(file, scope, book: false);
+          try {
+            await _db.upsertItem(item);
+          } catch (_) {
+            await removeMediaCopy(item);
+            rethrow;
+          }
+        } catch (_) {
+          failed++;
+        }
+      }
+    } catch (_) {
+      failed++;
+    } finally {
+      if (mounted && scope == _scope) {
+        await _reload();
+        if (mounted && scope == _scope) {
+          await _db.replaceQueue(scope, _tracks.map((e) => e.id).toList());
+          if (failed > 0 && mounted) {
+            ScaffoldMessenger.of(
+              context,
+            ).showSnackBar(SnackBar(content: Text('$failed 项导入失败，请检查文件和剩余空间')));
+          }
+        }
+      }
+      if (mounted) setState(() => _importing = false);
+    }
+  }
+
+  Future<void> _playTrack(
+    List<LeisureMediaItem> queue,
+    LeisureMediaItem track,
+  ) async {
+    final remote = LeisureRemoteService(widget.state.client);
+    await _audio.start(
+      queue,
+      track,
+      repeat: _repeatOne,
+      shuffle: _shuffle,
+      serverHeaders: remote.authHeaders,
+      serverOrigin: remote.serverOrigin,
+    );
+  }
+
+  Future<void> _saveRemoteTrack(LeisureRemoteTrack t) async {
+    final remote = LeisureRemoteService(widget.state.client);
+    final resolved = remote.resolveStreamUrl(t.streamUrl);
+    final display = t.artist.isEmpty ? t.title : '${t.title} · ${t.artist}';
+    final item = LeisureMediaItem(
+      id: 'remote-${t.provider}-${t.id}',
+      memberScope: _scope,
+      mediaType: 'music',
+      uri: resolved,
+      displayName: display,
+      fingerprint: resolved,
+      durationMs: t.durationSec * 1000,
+      updatedAt: DateTime.now().millisecondsSinceEpoch,
+    );
+    await _db.upsertItem(item);
+    await _reload();
+    if (mounted) {
+      await _db.replaceQueue(_scope, _tracks.map((e) => e.id).toList());
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('已加入曲库：${t.title}')),
+      );
+    }
+  }
+
+  Future<void> _showOnlineMusicSheet() async {
+    final remote = LeisureRemoteService(widget.state.client);
+    final ctrl = TextEditingController();
+    LeisureSearchResult<LeisureRemoteTrack>? result;
+    String? err;
+    bool loading = true;
+    bool booted = false;
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      useSafeArea: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModalState) {
+          Future<void> runSearch() async {
+            setModalState(() {
+              loading = true;
+              err = null;
+            });
+            try {
+              final r = await remote.searchMusic(ctrl.text);
+              if (ctx.mounted) {
+                setModalState(() {
+                  result = r;
+                  loading = false;
+                });
+              }
+            } catch (e) {
+              if (ctx.mounted) {
+                setModalState(() {
+                  err = e.toString().replaceFirst('Exception: ', '');
+                  loading = false;
+                });
+              }
+            }
+          }
+
+          if (!booted) {
+            booted = true;
+            unawaited(runSearch());
+          }
+
+          final cs = Theme.of(ctx).colorScheme;
+          final items = result?.items ?? const <LeisureRemoteTrack>[];
+          return SizedBox(
+            height: MediaQuery.of(ctx).size.height * 0.78,
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(
+                16,
+                0,
+                16,
+                MediaQuery.of(ctx).viewInsets.bottom + 12,
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Row(
+                    children: <Widget>[
+                      const Text(
+                        '在线音源',
+                        style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+                      ),
+                      const SizedBox(width: 8),
+                      if (result != null)
+                        Expanded(
+                          child: Text(
+                            result!.label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                          ),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: ctrl,
+                    textInputAction: TextInputAction.search,
+                    onSubmitted: (_) => runSearch(),
+                    decoration: InputDecoration(
+                      hintText: '搜索歌名、歌手或电台关键词',
+                      isDense: true,
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      suffixIcon: IconButton(
+                        tooltip: '搜索',
+                        onPressed: loading ? null : runSearch,
+                        icon: const Icon(Icons.search_rounded),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Expanded(
+                    child: loading
+                        ? const Center(child: CircularProgressIndicator())
+                        : err != null
+                        ? Center(
+                            child: Text(
+                              err!,
+                              style: TextStyle(fontSize: 13, color: cs.error),
+                            ),
+                          )
+                        : items.isEmpty
+                        ? Center(
+                            child: Text(
+                              '未找到匹配曲目，换个关键词试试',
+                              style: TextStyle(color: cs.onSurfaceVariant),
+                            ),
+                          )
+                        : ListView.separated(
+                            itemCount: items.length,
+                            separatorBuilder: (_, _) => const Divider(height: 1),
+                            itemBuilder: (_, i) {
+                              final t = items[i];
+                              return ListTile(
+                                contentPadding: EdgeInsets.zero,
+                                leading: Icon(
+                                  t.isLive
+                                      ? Icons.radio_rounded
+                                      : Icons.music_note_rounded,
+                                  color: cs.primary,
+                                ),
+                                title: Text(
+                                  t.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                                subtitle: Text(
+                                  t.artist.isEmpty ? t.album : t.artist,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 12),
+                                ),
+                                trailing: IconButton(
+                                  tooltip: '加入曲库',
+                                  icon: const Icon(Icons.add_circle_outline_rounded),
+                                  onPressed: () => _saveRemoteTrack(t),
+                                ),
+                                onTap: () {
+                                  final resolved = remote.resolveStreamUrl(t.streamUrl);
+                                  final temp = LeisureMediaItem(
+                                    id: 'remote-${t.provider}-${t.id}',
+                                    memberScope: _scope,
+                                    mediaType: 'music',
+                                    uri: resolved,
+                                    displayName: t.artist.isEmpty
+                                        ? t.title
+                                        : '${t.title} · ${t.artist}',
+                                    fingerprint: resolved,
+                                    durationMs: t.durationSec * 1000,
+                                    updatedAt: DateTime.now().millisecondsSinceEpoch,
+                                  );
+                                  unawaited(_playTrack([temp], temp));
+                                  Navigator.pop(ctx);
+                                },
+                              );
+                            },
+                          ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+    ctrl.dispose();
+  }
+
+  Future<void> _toggleFav(LeisureMediaItem track) async {
+    await _db.setFavorite(
+      memberScope: _scope,
+      itemId: track.id,
+      favorite: !track.favorite,
+    );
+    await _reload();
+  }
+
+  Future<void> _removeTrack(LeisureMediaItem track) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('移出曲库？'),
+        content: Text('移除「${track.displayName}」的应用内副本，保留手机原文件。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('移除'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted || track.memberScope != _scope) return;
+    if (_audio.current != null) _audio.reset();
+    await _db.removeItem(track.memberScope, track.id);
+    await removeMediaCopy(track);
+    await _reload();
+  }
+
+  Widget? _controls(ColorScheme cs) {
+    final player = _audio.player;
+    final track = _audio.current;
+    if (player == null || track == null || track.memberScope != _scope) {
+      return null;
+    }
+    String time(Duration d) =>
+        '${d.inMinutes}:${(d.inSeconds % 60).toString().padLeft(2, "0")}';
+    return Material(
+      color: cs.primaryContainer,
+      child: SafeArea(
+        top: false,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+              child: Text(
+                track.displayName,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            StreamBuilder<Duration>(
+              stream: player.positionStream,
+              builder: (context, snapshot) {
+                final d = player.duration ?? Duration.zero;
+                final pos = snapshot.data ?? Duration.zero;
+                return Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  child: Row(
+                    children: [
+                      Text(time(pos)),
+                      Expanded(
+                        child: Slider(
+                          value: pos.inMilliseconds
+                              .clamp(0, d.inMilliseconds)
+                              .toDouble(),
+                          max: d.inMilliseconds.toDouble(),
+                          onChanged: (value) => player.seek(
+                            Duration(milliseconds: value.round()),
+                          ),
+                        ),
+                      ),
+                      Text(time(d)),
+                    ],
+                  ),
+                );
+              },
+            ),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+              children: [
+                IconButton(
+                  tooltip: '上一首',
+                  onPressed: player.seekToPrevious,
+                  icon: const Icon(Icons.skip_previous),
+                ),
+                IconButton(
+                  tooltip: player.playing ? '暂停' : '播放',
+                  onPressed: _audio.toggle,
+                  icon: Icon(
+                    player.playing
+                        ? Icons.pause_circle_filled
+                        : Icons.play_circle_fill,
+                    size: 34,
+                  ),
+                ),
+                IconButton(
+                  tooltip: '下一首',
+                  onPressed: player.seekToNext,
+                  icon: const Icon(Icons.skip_next),
+                ),
+                PopupMenuButton<int>(
+                  tooltip: '定时停止',
+                  icon: Icon(
+                    Icons.timer_outlined,
+                    color: _audio.timerActive ? cs.primary : null,
+                  ),
+                  onSelected: (n) => _audio.sleepAfter(n == 0 ? null : n),
+                  itemBuilder: (_) => [
+                    for (final n in [15, 30, 60, 0])
+                      PopupMenuItem(
+                        value: n,
+                        child: Text(n == 0 ? '取消定时' : '$n 分钟后停止'),
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final visible = _onlyFavorites
+        ? _tracks.where((t) => t.favorite).toList(growable: false)
+        : _tracks;
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('本地音乐'),
+        actions: <Widget>[
+          IconButton(
+            tooltip: _onlyFavorites ? '显示全部' : '只看喜欢',
+            onPressed: () => setState(() => _onlyFavorites = !_onlyFavorites),
+            icon: Icon(
+              _onlyFavorites
+                  ? Icons.favorite_rounded
+                  : Icons.favorite_border_rounded,
+            ),
+          ),
+          IconButton(
+            tooltip: _repeatOne ? '单曲循环' : '列表循环',
+            onPressed: () {
+              setState(() => _repeatOne = !_repeatOne);
+              _audio.player?.setLoopMode(
+                _repeatOne ? LoopMode.one : LoopMode.all,
+              );
+            },
+            icon: Icon(
+              _repeatOne ? Icons.repeat_one_rounded : Icons.repeat_rounded,
+            ),
+          ),
+          IconButton(
+            tooltip: _shuffle ? '随机播放' : '顺序播放',
+            onPressed: () {
+              setState(() => _shuffle = !_shuffle);
+              _audio.player?.setShuffleModeEnabled(_shuffle);
+            },
+            icon: Icon(
+              Icons.shuffle_rounded,
+              color: _shuffle ? cs.primary : null,
+            ),
+          ),
+          IconButton(
+            key: const ValueKey('music_online_btn'),
+            tooltip: '在线音源',
+            onPressed: _showOnlineMusicSheet,
+            icon: const Icon(Icons.cloud_outlined),
+          ),
+          IconButton(
+            key: const ValueKey('music_add_btn'),
+            tooltip: '导入音频',
+            onPressed: _addTrackDialog,
+            icon: const Icon(Icons.audio_file_outlined),
+          ),
+        ],
+      ),
+      bottomNavigationBar: _controls(cs),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : Column(
+              children: <Widget>[
+                Container(
+                  width: double.infinity,
+                  margin: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: cs.surfaceContainerLow,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Text(
+                    _audio.error ??
+                        (_importing
+                            ? '正在导入…'
+                            : '本机曲库 · ${visible.length} 首 · ${_shuffle
+                                  ? "随机播放"
+                                  : _repeatOne
+                                  ? "单曲循环"
+                                  : "列表循环"}'),
+                    style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                  ),
+                ),
+                Expanded(
+                  child: visible.isEmpty
+                      ? Center(
+                          child: Padding(
+                            padding: const EdgeInsets.all(28),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                Icon(
+                                  Icons.headphones_outlined,
+                                  size: 48,
+                                  color: cs.onSurfaceVariant,
+                                ),
+                                const SizedBox(height: 12),
+                                Text(
+                                  _onlyFavorites ? '还没有喜欢的曲目' : '曲库还是空的',
+                                  style: const TextStyle(
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                const SizedBox(height: 14),
+                                if (!_onlyFavorites)
+                                  Wrap(
+                                    spacing: 10,
+                                    runSpacing: 8,
+                                    alignment: WrapAlignment.center,
+                                    children: <Widget>[
+                                      FilledButton.icon(
+                                        onPressed: _addTrackDialog,
+                                        icon: const Icon(Icons.audio_file_outlined),
+                                        label: const Text('导入本地音频'),
+                                      ),
+                                      OutlinedButton.icon(
+                                        onPressed: _showOnlineMusicSheet,
+                                        icon: const Icon(Icons.cloud_outlined),
+                                        label: const Text('在线音源'),
+                                      ),
+                                    ],
+                                  ),
+                              ],
+                            ),
+                          ),
+                        )
+                      : ListView.builder(
+                          padding: const EdgeInsets.all(12),
+                          itemCount: visible.length,
+                          itemBuilder: (context, i) {
+                            final track = visible[i];
+                            final selected = track.id == _audio.current?.id;
+                            return Card(
+                              child: ListTile(
+                                leading: Icon(
+                                  selected
+                                      ? Icons.graphic_eq_rounded
+                                      : Icons.music_note_rounded,
+                                  color: selected ? cs.primary : null,
+                                ),
+                                title: Text(
+                                  track.displayName,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                                subtitle: Text(
+                                  '自然排序 · ${track.favorite ? '已喜欢' : '队列中'}',
+                                ),
+                                trailing: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    IconButton(
+                                      tooltip: '喜欢',
+                                      icon: Icon(
+                                        track.favorite
+                                            ? Icons.favorite_rounded
+                                            : Icons.favorite_border_rounded,
+                                        color: track.favorite
+                                            ? cs.primary
+                                            : null,
+                                      ),
+                                      onPressed: () => _toggleFav(track),
+                                    ),
+                                    IconButton(
+                                      tooltip: '移除',
+                                      icon: const Icon(
+                                        Icons.close_rounded,
+                                        size: 18,
+                                      ),
+                                      onPressed: () => _removeTrack(track),
+                                    ),
+                                  ],
+                                ),
+                                onTap: () => selected
+                                    ? _audio.toggle()
+                                    : _playTrack(visible, track),
+                              ),
+                            );
+                          },
+                        ),
+                ),
+              ],
+            ),
+    );
+  }
+}

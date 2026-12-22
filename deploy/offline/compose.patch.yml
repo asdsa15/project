@@ -8,7 +8,24 @@ services:
       AI_TOOLS_MODE: ${AI_TOOLS_MODE:-auto}
       AI_FEATURE_TOKEN_LIMITS: ${AI_FEATURE_TOKEN_LIMITS:-}
       LIFEOS_SECRET_KEY: ${LIFEOS_SECRET_KEY:-}
+      # §13.1 V2/V3：显式路径映射与保留份数（兼容旧变量名；留空则由代码取默认：新工具 7 份、旧配置 14 份保持）
+      LIFEOS_DB_PATH: /data/lifeos.db
+      LIFEOS_UPLOADS_DIR: /data/uploads
+      LIFEOS_BACKUP_DIR: /data/backups
+      BACKUP_KEEP: ${BACKUP_KEEP:-}
+      LIFEOS_BACKUP_KEEP: ${LIFEOS_BACKUP_KEEP:-}
+      # §13.4 V7 可选可观测性（默认关闭）
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-lifeos-server}
+      OTEL_SAMPLING_RATIO: ${OTEL_SAMPLING_RATIO:-0.1}
+      GLITCHTIP_DSN: ${GLITCHTIP_DSN:-}
+      # 2.4.0：阿里云市场快递查询 V2（在 /opt/lifeos/.env 中配置 EXPRESS_API_APPCODE 即可生效）
+      EXPRESS_API_APPCODE: ${EXPRESS_API_APPCODE:-}
+      EXPRESS_API_URL: ${EXPRESS_API_URL:-https://jmexpresv2.market.alicloudapi.com/express/query-v2}
+      EXPRESS_API_TIMEOUT_MS: ${EXPRESS_API_TIMEOUT_MS:-8000}
     volumes:
-      - ./upgrade-1.5.2/dist:/app/dist:ro
-      # 宿主机备份目录：.db 快照与 uploads 归档同时落到宿主机 ./backups（install.sh 会预先建目录并授权给容器内 node:node）
+      - ./upgrade-2.4.1/dist:/app/dist:ro
+      # 宿主机备份目录：.db 快照、uploads 归档与 manifest 批次同时落到宿主机 ./backups
+      # （install.sh 会预先建目录并授权给容器内 node:node）
       - ./backups:/data/backups

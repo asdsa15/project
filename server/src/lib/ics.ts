@@ -26,9 +26,12 @@
  * 家庭事件：
  * - `repeat_yearly = 1` 且非农历 → 全天 + `RRULE:FREQ=YEARLY`；
  * - 农历纪念日（`lunar_flag = 1`）的农历日期每年对应的公历日期不同，无法用公历 YEARLY 规则准确
- *   表达：只导出当天一次的全天事件，并在描述里提示用户按农历手动重复；
+ *   表达：只导出当天一次的全天事件，并在描述里写明农历日期与手动重复提示（保持既有导出契约与
+ *   RSS/订阅端 VEVENT 数量稳定；农历换算与 `anniversaries` 共用 `lib/lunar.ts`）；
  * - 其它 → 单次事件（无时间则全天）。
  */
+
+import { solarToLunar } from './lunar.js';
 
 export const BEIJING_TZ = 'Asia/Shanghai';
 
@@ -405,6 +408,8 @@ export function familyEventToIcsEvent(ev: FamilyEventExportRow): IcsEvent | null
   if (ev.notes) descParts.push(String(ev.notes));
   const recurring = repeatYearly && !lunar;
   if (repeatYearly && lunar) {
+    const ld = solarToLunar(start.date);
+    if (ld) descParts.push(`农历日期：${ld.label}（${ld.yearlyLabel}）`);
     descParts.push('农历纪念日：每年农历日期对应的公历日期不同，请在日历中按农历手动设置重复。');
   } else if (recurring) {
     descParts.push('每年重复');

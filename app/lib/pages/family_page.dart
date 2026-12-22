@@ -1,20 +1,48 @@
-import 'dart:convert';
+import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:image_picker/image_picker.dart';
 
-import '../data/china_region_tree.dart';
 import '../services/app_state.dart';
+import '../services/family_entry_prefs.dart';
 import '../theme/tokens.dart';
 import '../utils/footprint.dart';
 import '../utils/time_format.dart';
+import '../utils/trip_scope.dart';
 import '../widgets/common/common.dart';
 import 'assets_depreciation_page.dart';
+import 'family_chat_page.dart';
 import 'family_hub_page.dart';
 import 'travel_page.dart';
 
-/// Tab 3：家庭（全家共享空间：带图片的家庭留言板 / 周期订阅 / 证件保单；
-/// 购物/家务/纪念日/用药收进「家庭协作」二级页，旅游足迹收进独立「足迹」页）
+/// 家庭页「足迹」入口的统计行：与足迹页「全家」视图同一口径。
+///
+/// 只统计家庭可见且已发生的行程：
+/// - `visibility == 'self'` 的私人行程（无论属于谁）不计入家庭口径；
+/// - 未来计划（`start_date` 晚于今天）不计入「已点亮」；
+/// - `owner_id` 为空的历史家庭行仍属于家庭共享历史，按家庭可见计入。
+String familyTripStatLine(
+  List<Map<String, dynamic>> trips, {
+  String? currentMemberId,
+  DateTime? today,
+}) {
+  final scope = deriveTripScope(
+    TripScopeFilter(
+      trips: trips,
+      currentMemberId: currentMemberId,
+      view: kTripScopeAll,
+      today: today,
+    ),
+  );
+  final summary = summarizeTrips(
+    scope.occurredTrips,
+    kTravelKnownProvinceShortNames,
+  );
+  return '已点亮 ${summary.litProvinceCount} 省 · ${summary.cityCount} 城';
+}
+
+/// Tab 3：家庭首页（v1.7）。首行固定「家庭聊天」入口卡 → 独立全屏 FamilyChatPage；
+/// 其余入口：家庭协作（购物/家务/纪念日/用药）、足迹、家庭周期订阅、证件保单。
+/// 原聊天区/输入栏/提及/图片预览已迁出到 family_chat_page.dart。
 class FamilyPage extends StatefulWidget {
   final AppState state;
   final VoidCallback? onOpenDrawer;
@@ -25,77 +53,259 @@ class FamilyPage extends StatefulWidget {
 }
 
 class _FamilyPageState extends State<FamilyPage> {
-  int _tab = 0; // 0=留言板, 1=订阅, 2=证件
-  final _msgCtrl = TextEditingController();
-  final _msgFocus = FocusNode();
-  final _picker = ImagePicker();
-  bool _sending = false;
+  /// v2.3 家庭入口分区：默认展开「证件保单」（主入口）；订阅收在「更多」里，点开即切换面板。
+  String _panel = FamilyEntryCatalog.certs;
+  String _chatDraft = '';
+
+  /// v2.3 按成员（currentMember.id）保存本机入口排序 / 显隐 / 恢复默认。
+  FamilyEntryPrefs _entries = FamilyEntryPrefs.defaults();
+  String _entriesMemberId = '';
+
+  String get _memberId =>
+      (widget.state.currentMember?['id'] ?? '').toString().trim();
+
+  @override
+  void initState() {
+    super.initState();
+    widget.state.addListener(_onStateChanged);
+    unawaited(_reloadChatDraft());
+    unawaited(_loadEntries());
+  }
+
+  Future<void> _loadEntries() async {
+    final id = _memberId;
+    final loaded = await FamilyEntryPrefs.load(id);
+    if (!mounted) return;
+    setState(() {
+      _entries = loaded;
+      _entriesMemberId = id;
+    });
+  }
+
+  Future<void> _saveEntries() async {
+    await _entries.save(_memberId);
+  }
+
+  /// v2.3：家庭入口编辑（按人排序 / 显隐 / 恢复默认）；隐藏入口不撤销任何权限。
+  Future<void> _showEntriesSheet() async {
+    const scope = FamilyEntryScope.familyPage;
+    final labels = FamilyEntryCatalog.familyPageLabels;
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheet) {
+          void changed() {
+            setState(() {});
+            setSheet(() {});
+            unawaited(_saveEntries());
+          }
+
+          final cs = Theme.of(ctx).colorScheme;
+          final member = _memberId.isEmpty ? '本机' : _memberId;
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+              child: Column(
+                key: const ValueKey('family-entries-sheet'),
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text('编辑家庭入口', style: Theme.of(ctx).textTheme.titleMedium),
+                      ),
+                      TextButton(
+                        key: const ValueKey('family-entries-reset'),
+                        onPressed: () {
+                          setState(() {
+                            _entries.reset(scope);
+                            _panel = FamilyEntryCatalog.certs;
+                          });
+                          changed();
+                        },
+                        child: const Text('恢复默认'),
+                      ),
+                    ],
+                  ),
+                  Text(
+                    '按人保存在本机（当前：$member）；「家庭聊天」固定首位；隐藏入口不撤销权限，可随时在此恢复。',
+                    style: TextStyle(fontSize: 12, height: 1.4, color: cs.onSurfaceVariant),
+                  ),
+                  const SizedBox(height: 6),
+                  ...List<Widget>.generate(_entries.familyOrder.length, (i) {
+                    final id = _entries.familyOrder[i];
+                    return Row(
+                      key: ValueKey('family-entry-row-$id'),
+                      children: [
+                        Expanded(
+                          child: Text(
+                            labels[id] ?? id,
+                            style: const TextStyle(fontSize: 14),
+                          ),
+                        ),
+                        IconButton(
+                          key: ValueKey('family-entry-up-$id'),
+                          tooltip: '上移',
+                          onPressed: i == 0
+                              ? null
+                              : () {
+                                  _entries.move(scope, id, -1);
+                                  changed();
+                                },
+                          icon: const Icon(Icons.arrow_upward, size: 20),
+                        ),
+                        IconButton(
+                          key: ValueKey('family-entry-down-$id'),
+                          tooltip: '下移',
+                          onPressed: i == _entries.familyOrder.length - 1
+                              ? null
+                              : () {
+                                  _entries.move(scope, id, 1);
+                                  changed();
+                                },
+                          icon: const Icon(Icons.arrow_downward, size: 20),
+                        ),
+                        Switch(
+                          key: ValueKey('family-entry-toggle-$id'),
+                          value: !_entries.isHidden(scope, id),
+                          onChanged: (v) {
+                            setState(() {
+                              _entries.setHidden(scope, id, !v);
+                              if (!v && id == _panel) _panel = '';
+                            });
+                            changed();
+                          },
+                        ),
+                      ],
+                    );
+                  }),
+                  const SizedBox(height: 4),
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton(
+                      key: const ValueKey('family-entries-done'),
+                      onPressed: () => Navigator.of(ctx).pop(),
+                      child: const Text('完成'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant FamilyPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.state, widget.state)) {
+      oldWidget.state.removeListener(_onStateChanged);
+      widget.state.addListener(_onStateChanged);
+      _chatDraft = '';
+      unawaited(_reloadChatDraft());
+    }
+  }
 
   @override
   void dispose() {
-    _msgCtrl.dispose();
-    _msgFocus.dispose();
+    widget.state.removeListener(_onStateChanged);
     super.dispose();
   }
 
-  Future<void> _sendTextMessage() async {
-    final text = _msgCtrl.text.trim();
-    if (text.isEmpty) return;
-    // 立即清空输入框：postFamilyMessage 会先乐观上屏，不等任何全量同步；
-    // 这里也不再用 _sending 拦住下一条文字（_sending 仅表示图片上传中）。
-    _msgCtrl.clear();
+  void _onStateChanged() {
+    if (!mounted) return;
+    if (_memberId != _entriesMemberId) unawaited(_loadEntries());
+    setState(() {});
+  }
+
+  /// v1.7：家庭聊天本机草稿（用于入口卡副标题提示「草稿：…」）。
+  Future<void> _reloadChatDraft() async {
     try {
-      await widget.state.postFamilyMessage(text);
-    } catch (e) {
+      final draft = await widget.state.loadChatDraft();
       if (!mounted) return;
-      // 失败时把内容放回输入框（用户还没输入新内容时），方便直接重发。
-      if (_msgCtrl.text.trim().isEmpty) _msgCtrl.text = text;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('发送失败：$e')));
+      setState(() => _chatDraft = draft);
+    } catch (_) {
+      // 草稿读取失败不影响家庭首页其他内容。
     }
   }
 
-  /// 选图或拍照 → 本地压缩至 1080px / 72% 质量(~100KB) → 上传到独立文件卷 /api/uploads → 发留言
-  Future<void> _pickAndSendPhoto(ImageSource source) async {
-    if (_sending) return;
-    final file = await _picker.pickImage(
-      source: source,
-      maxWidth: 1080,
-      maxHeight: 1080,
-      imageQuality: 72,
+  Future<void> _openChat() async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => FamilyChatPage(state: widget.state)),
     );
-    if (file == null || !mounted) return;
-    setState(() => _sending = true);
-    final caption = _msgCtrl.text.trim();
-    try {
-      final bytes = await file.readAsBytes();
-      final uploaded = await widget.state.client.uploadImage(
-        base64Encode(bytes),
-        mime: 'image/jpeg',
-      );
-      final url = uploaded['url']?.toString();
-      await widget.state.postFamilyMessage(caption, imageUrl: url);
-      // 上传期间用户若已改了输入框，不要清掉新内容。
-      if (_msgCtrl.text.trim() == caption) _msgCtrl.clear();
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('发图失败：$e')));
-      }
-    } finally {
-      if (mounted) setState(() => _sending = false);
-    }
+    if (!mounted) return;
+    await _reloadChatDraft();
+    unawaited(widget.state.refreshMessages());
   }
 
-  /// 乐观置顶/取消置顶；失败时 AppState 已回滚，这里只提示。
-  Future<void> _togglePin(AppState s, Map<String, dynamic> m) async {
+  /// 成员抽屉 @TA：带上已有草稿 + `@name ` 直接进入聊天页（光标落在提及后）。
+  Future<void> _openChatWithMention(Map<String, dynamic> member) async {
+    final memberId = member['id']?.toString();
+    final memberName = (member['name'] ?? '').toString();
+    String draft = '';
     try {
-      await s.togglePinMessage(m);
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('置顶操作失败：$e')));
+      draft = await widget.state.loadChatDraft();
+    } catch (_) {
+      draft = '';
     }
+    if (!mounted) return;
+    String seed = '';
+    if (memberName.isNotEmpty && !draft.contains('@$memberName')) {
+      final base = draft.isEmpty || draft.endsWith(' ') || draft.endsWith('\n')
+          ? draft
+          : '$draft ';
+      seed = '$base@$memberName ';
+    }
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => FamilyChatPage(
+          state: widget.state,
+          initialText: seed.isNotEmpty ? seed : null,
+          initialMemberId: seed.isNotEmpty ? null : memberId,
+        ),
+      ),
+    );
+    if (!mounted) return;
+    await _reloadChatDraft();
+    unawaited(widget.state.refreshMessages());
+  }
+
+  /// 家庭聊天入口卡副标题：草稿/待发提醒优先，其次最近一条已确认消息摘要。
+  String _chatEntrySubtitle(AppState s) {
+    final draft = _chatDraft.trim();
+    final confirmed = s.latestFamilyMessage;
+    String? digest;
+    if (confirmed != null) {
+      final content = (confirmed['content'] ?? '').toString().trim();
+      final image = (confirmed['image_url'] ?? '').toString();
+      final author = (confirmed['author_name'] ?? '').toString();
+      final name = author.isNotEmpty ? author : '家人';
+      String body;
+      if (image.isNotEmpty) {
+        body = (content.isEmpty || content == '[图片]') ? '照片' : '照片 · $content';
+      } else {
+        body = content;
+      }
+      body = body.replaceAll('\n', ' ');
+      if (body.length > 24) body = '${body.substring(0, 24)}…';
+      final time = formatMessageTime(confirmed['created_at']);
+      digest = '$name：$body${time.isEmpty ? '' : ' · $time'}';
+    }
+    final pending = s.messages.where((m) => m['_local_pending'] == true).length;
+    final parts = <String>[];
+    if (draft.isNotEmpty) {
+      final short = draft.replaceAll('\n', ' ');
+      parts.add('草稿：${short.length > 18 ? '${short.substring(0, 18)}…' : short}');
+    }
+    if (pending > 0) parts.add('$pending 条待发送');
+    if (parts.isEmpty) return digest ?? '还没有消息，发一条让家人看到';
+    return parts.join(' · ');
   }
 
   Future<void> _addSubDialog() async {
@@ -253,6 +463,7 @@ class _FamilyPageState extends State<FamilyPage> {
         child: Padding(
           padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
           child: Column(
+            key: const ValueKey('family-add-sheet'),
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -337,22 +548,6 @@ class _FamilyPageState extends State<FamilyPage> {
               ),
             ),
           ],
-        ),
-      ),
-    );
-  }
-
-  void _previewImage(String url) {
-    showDialog<void>(
-      context: context,
-      builder: (ctx) => Dialog(
-        insetPadding: const EdgeInsets.all(12),
-        child: InteractiveViewer(
-          child: Image.network(
-            widget.state.client.fullUrl(url),
-            headers: widget.state.client.authHeaders,
-            fit: BoxFit.contain,
-          ),
         ),
       ),
     );
@@ -464,19 +659,7 @@ class _FamilyPageState extends State<FamilyPage> {
                               : TextButton(
                                   onPressed: () {
                                     Navigator.pop(context);
-                                    setState(() => _tab = 0);
-                                    final cur = _msgCtrl.text;
-                                    final prefix =
-                                        cur.isEmpty || cur.endsWith(' ')
-                                        ? ''
-                                        : ' ';
-                                    _msgCtrl.text = '$cur$prefix@$name ';
-                                    _msgCtrl.selection =
-                                        TextSelection.fromPosition(
-                                          TextPosition(
-                                            offset: _msgCtrl.text.length,
-                                          ),
-                                        );
+                                    unawaited(_openChatWithMention(m));
                                   },
                                   child: const Text('@TA'),
                                 ),
@@ -507,6 +690,20 @@ class _FamilyPageState extends State<FamilyPage> {
     final onlineCount = s.familyMembers
         .where((m) => m['is_online'] == true)
         .length;
+    final visible = _entries.visibleFor(FamilyEntryScope.familyPage);
+    final primary = visible
+        .where((id) => !FamilyEntryCatalog.familyPageMore.contains(id))
+        .toList(growable: false);
+    final more = visible
+        .where((id) => FamilyEntryCatalog.familyPageMore.contains(id))
+        .toList(growable: false);
+    final panelMode = _panel == FamilyEntryCatalog.subs &&
+            visible.contains(FamilyEntryCatalog.subs)
+        ? FamilyEntryCatalog.subs
+        : (_panel == FamilyEntryCatalog.certs &&
+                visible.contains(FamilyEntryCatalog.certs)
+            ? FamilyEntryCatalog.certs
+            : '');
 
     return Scaffold(
       endDrawer: _buildMembersEndDrawer(context, s),
@@ -519,88 +716,279 @@ class _FamilyPageState extends State<FamilyPage> {
             : null,
         title: const Text('家庭共享空间'),
         actions: [
+          // v1.9 O2：顶栏成员入口改为紧凑「图标 + 数字徽标」，不再贴边裁切；
+          // 完整文案放进 Tooltip / Semantics，窄屏也不会溢出。
           Builder(
-            builder: (ctx) => TextButton.icon(
-              onPressed: () => Scaffold.of(ctx).openEndDrawer(),
-              icon: Container(
-                width: 8,
-                height: 8,
-                decoration: BoxDecoration(
-                  color: onlineCount > 0
-                      ? const Color(0xFF10B981)
-                      : Colors.grey,
-                  shape: BoxShape.circle,
+            builder: (ctx) => Tooltip(
+              message: '成员($onlineCount在线)',
+              child: Semantics(
+                button: true,
+                label: '成员($onlineCount在线)',
+                child: TextButton(
+                  key: const ValueKey('family-members-entry'),
+                  onPressed: () => Scaffold.of(ctx).openEndDrawer(),
+                  style: TextButton.styleFrom(
+                    minimumSize: const Size(44, 40),
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  child: Badge(
+                    backgroundColor: onlineCount > 0
+                        ? const Color(0xFF10B981)
+                        : Colors.grey,
+                    textColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(horizontal: 5),
+                    label: Text(
+                      '$onlineCount',
+                      maxLines: 1,
+                      style: const TextStyle(fontSize: 10, height: 1.0),
+                    ),
+                    child: const Icon(Icons.group_outlined, size: 24),
+                  ),
                 ),
               ),
-              label: Text('成员($onlineCount在线)'),
             ),
           ),
         ],
       ),
-      floatingActionButton: _tab == 0 || !s.isConfigured
+      // v2.3：加号绑定当前展开的分区（证件保单默认 / 更多里的订阅），长按保留全部新增方式。
+      floatingActionButton: !s.isConfigured
           ? null
-          : FloatingActionButton(
-              onPressed: () => _showFamilyAddSheet(context),
-              child: const Icon(Icons.add),
+          : Semantics(
+              button: true,
+              label: panelMode == 'subs' ? '新增周期订阅（长按更多）' : '新增证件/保单（长按更多）',
+              child: GestureDetector(
+                key: const ValueKey('family-fab'),
+                onLongPress: () => _showFamilyAddSheet(context),
+                child: FloatingActionButton(
+                  onPressed: panelMode == 'subs' ? _addSubDialog : _addCertDialog,
+                  child: const Icon(Icons.add),
+                ),
+              ),
             ),
-      body: Column(
-        children: [
-          // 页头入口卡：家庭协作（购物/家务/纪念日/用药）与独立「足迹」页
+      body: RefreshIndicator(
+        onRefresh: s.syncAll,
+        child: ListView(
+          key: const ValueKey('family_scroll'),
+          padding: const EdgeInsets.only(bottom: 96),
+          children: [
+          // v1.7 C1 / v2.3：固定首位「家庭聊天」入口卡（不参与排序，始终保持第一）。
           Padding(
-            padding: const EdgeInsets.fromLTRB(kGapPage, 6, kGapPage, 2),
-            child: Column(
+            padding: const EdgeInsets.fromLTRB(kGapPage, 6, kGapPage, 0),
+            child: AppCard(
+              key: const ValueKey('family-entry-chat'),
+              color: Theme.of(context).colorScheme.primaryContainer,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              margin: EdgeInsets.zero,
+              onTap: _openChat,
+              child: _buildEntryRow(
+                context,
+                icon: Icons.chat_bubble_outline,
+                title: '家庭聊天',
+                subtitle: _chatEntrySubtitle(s),
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(kGapPage, 4, kGapPage, 0),
+            child: Row(
               children: [
-                AppCard(
-                  onTap: () => Navigator.push(
-                    context,
-                    MaterialPageRoute(builder: (_) => FamilyHubPage(state: s)),
-                  ),
-                  child: _buildEntryRow(
-                    context,
-                    icon: Icons.diversity_3_outlined,
-                    title: '家庭协作',
-                    subtitle: '购物 · 家务 · 纪念日 · 用药',
+                Expanded(
+                  child: Text(
+                    '家庭入口',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
                   ),
                 ),
-                AppCard(
-                  onTap: () => Navigator.push(
-                    context,
-                    MaterialPageRoute(builder: (_) => TravelPage(state: s)),
+                TextButton.icon(
+                  key: const ValueKey('family-entries-edit'),
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
                   ),
-                  child: _buildEntryRow(
-                    context,
-                    icon: Icons.flight_takeoff_outlined,
-                    title: '足迹',
-                    subtitle: _tripStatLine(s.trips),
-                  ),
+                  onPressed: _showEntriesSheet,
+                  icon: const Icon(Icons.tune, size: 16),
+                  label: const Text('排序/显隐'),
                 ),
               ],
             ),
           ),
+          // 主入口：协作、足迹、证件保单（按人排序/显隐）。
           Padding(
-            padding: const EdgeInsets.fromLTRB(kGapPage, 4, kGapPage, 6),
-            child: SegmentedButton<int>(
-              showSelectedIcon: false,
-              segments: const [
-                ButtonSegment(value: 0, label: Text('留言板')),
-                ButtonSegment(value: 1, label: Text('订阅')),
-                ButtonSegment(value: 2, label: Text('证件')),
-              ],
-              selected: {_tab},
-              onSelectionChanged: (v) => setState(() => _tab = v.first),
-            ),
+            padding: const EdgeInsets.fromLTRB(kGapPage, 0, kGapPage, 0),
+            child: _entryGroup(primary, s, panelMode),
           ),
-          Expanded(
-            child: _tab == 0
-                ? _buildBoard(s)
-                : RefreshIndicator(
-                    onRefresh: s.syncAll,
-                    child: _tab == 1 ? _buildSubs(s) : _buildCerts(s),
+          // 「更多」：订阅与其他模块（默认折叠在更多里，仍可一键展开）。
+          if (more.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(kGapPage, 2, kGapPage, 0),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.only(left: 4, bottom: 2),
+                    child: Text(
+                      '更多',
+                      key: const ValueKey('family-more-label'),
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      ),
+                    ),
                   ),
-          ),
-        ],
+                  _entryGroup(more, s, panelMode),
+                ],
+              ),
+            ),
+          if (panelMode.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(kGapPage, 2, kGapPage, 2),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      panelMode == 'subs'
+                          ? '家庭周期订阅（${s.subscriptions.length}）'
+                          : '证件保单（${s.certificates.length}）',
+                      key: const ValueKey('family-panel-title'),
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        color: Theme.of(context).colorScheme.onSurface,
+                      ),
+                    ),
+                  ),
+                  TextButton(
+                    key: const ValueKey('family-panel-close'),
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                    ),
+                    onPressed: () => setState(() => _panel = ''),
+                    child: const Text('收起'),
+                  ),
+                ],
+              ),
+            ),
+          if (panelMode.isEmpty)
+            Padding(
+              key: const ValueKey('family-panel-empty'),
+              padding: const EdgeInsets.all(16),
+              child: Text(
+                '点上方入口展开「证件保单」，或在「更多」里打开「家庭周期订阅」',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+              ),
+            )
+          else
+            panelMode == 'subs' ? _buildSubs(s) : _buildCerts(s),
+          ],
+        ),
       ),
     );
+  }
+
+  /// v2.3：家庭页可排序/显隐的入口卡（聊天固定首位，不在此列）。
+  Widget _entryGroup(List<String> ids, AppState s, String panel) {
+    if (ids.isEmpty) return const SizedBox.shrink();
+    return Card(
+      margin: const EdgeInsets.only(bottom: 8),
+      clipBehavior: Clip.antiAlias,
+      child: Column(children: [
+        for (final id in ids) ...[
+          if (id != ids.first) const Divider(height: 1, indent: 58, endIndent: 14),
+          _buildFamilyEntryCard(id, s, panel),
+        ],
+      ]),
+    );
+  }
+
+  Widget _entry({required Key key, required VoidCallback onTap, required Widget child}) =>
+      InkWell(key: key, onTap: onTap, child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9), child: child,
+      ));
+
+  Widget _buildFamilyEntryCard(String id, AppState s, String panel) {
+    switch (id) {
+      case FamilyEntryCatalog.hub:
+        return _entry(
+          key: const ValueKey('family-entry-hub'),
+          onTap: () => Navigator.push(
+            context,
+            MaterialPageRoute(builder: (_) => FamilyHubPage(state: s)),
+          ),
+          child: _buildEntryRow(
+            context,
+            icon: Icons.diversity_3_outlined,
+            title: '家庭协作',
+            subtitle: '购物 · 家务 · 纪念日 · 用药',
+          ),
+        );
+      case FamilyEntryCatalog.trips:
+        return _entry(
+          key: const ValueKey('family-entry-trips'),
+          onTap: () => Navigator.push(
+            context,
+            MaterialPageRoute(builder: (_) => TravelPage(state: s)),
+          ),
+          child: _buildEntryRow(
+            context,
+            icon: Icons.flight_takeoff_outlined,
+            title: '足迹',
+            subtitle: _tripStatLine(s),
+          ),
+        );
+      case FamilyEntryCatalog.certs:
+        final open = panel == 'certs';
+        return _entry(
+          key: const ValueKey('family-entry-certs'),
+          onTap: () => setState(() => _panel = open ? '' : 'certs'),
+          child: _buildEntryRow(
+            context,
+            icon: Icons.badge_outlined,
+            title: '证件保单',
+            subtitle: '${s.certificates.length} 项 · ${open ? '已展开，点按收起' : '点按展开到期提醒'}',
+          ),
+        );
+      case FamilyEntryCatalog.subs:
+        final open = panel == 'subs';
+        return _entry(
+          key: const ValueKey('family-entry-subs'),
+          onTap: () => setState(() => _panel = open ? '' : 'subs'),
+          child: _buildEntryRow(
+            context,
+            icon: Icons.subscriptions_outlined,
+            title: '家庭周期订阅',
+            subtitle: '${s.subscriptions.length} 项 · ${open ? '已展开，点按收起' : '下次扣费前提醒'}',
+          ),
+        );
+      case FamilyEntryCatalog.assets:
+        return _entry(
+          key: const ValueKey('family-entry-assets'),
+          onTap: () => Navigator.push(
+            context,
+            MaterialPageRoute(
+              builder: (_) => AssetsDepreciationPage(state: s),
+            ),
+          ),
+          child: _buildEntryRow(
+            context,
+            icon: Icons.devices_other_outlined,
+            title: '大件资产折旧',
+            subtitle: '家具家电等按月折旧',
+          ),
+        );
+      default:
+        return const SizedBox.shrink();
+    }
   }
 
   /// 页头入口卡的一行：图标 + 标题/副标题 + 右箭头。
@@ -614,8 +1002,8 @@ class _FamilyPageState extends State<FamilyPage> {
     return Row(
       children: [
         Container(
-          width: 40,
-          height: 40,
+          width: 34,
+          height: 34,
           decoration: BoxDecoration(
             color: cs.primaryContainer.withValues(alpha: 0.6),
             borderRadius: BorderRadius.circular(kRadiusControl),
@@ -649,469 +1037,11 @@ class _FamilyPageState extends State<FamilyPage> {
     );
   }
 
-  /// 足迹入口卡副标题：已点亮省份数 / 城市数（复用足迹页同一套汇总口径）。
-  String _tripStatLine(List<Map<String, dynamic>> trips) {
-    final known = ChinaRegionTree.instance.provinces
-        .map((p) => normalizeProvinceName(p.name))
-        .toList(growable: false);
-    final summary = summarizeTrips(trips, known);
-    return '已点亮 ${summary.litProvinceCount} 省 · ${summary.cityCount} 城';
-  }
-
-  Future<void> _pickMentionMember() async {
-    final members = widget.state.familyMembers;
-    if (members.isEmpty) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('暂无可 @ 的家庭成员，请先同步')));
-      return;
-    }
-    final chosen = await showModalBottomSheet<String>(
-      context: context,
-      showDragHandle: true,
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const ListTile(
-              title: Text(
-                '选择要 @ 提醒的家人',
-                style: TextStyle(fontWeight: FontWeight.bold),
-              ),
-            ),
-            ...members.map((m) {
-              final name = (m['name'] ?? '').toString();
-              return ListTile(
-                leading: CircleAvatar(
-                  radius: 16,
-                  child: Text(
-                    name.isNotEmpty
-                        ? String.fromCharCode(name.runes.first)
-                        : '家',
-                  ),
-                ),
-                title: Text('@$name'),
-                subtitle: Text(m['role'] == 'admin' ? '管理员' : '家庭成员'),
-                onTap: () => Navigator.pop(ctx, name),
-              );
-            }),
-          ],
-        ),
-      ),
-    );
-    if (chosen != null && chosen.isNotEmpty) {
-      final cur = _msgCtrl.text;
-      final prefix = cur.isEmpty || cur.endsWith(' ') ? '' : ' ';
-      _msgCtrl.text = '$cur$prefix@$chosen ';
-      _msgCtrl.selection = TextSelection.fromPosition(
-        TextPosition(offset: _msgCtrl.text.length),
+  /// 足迹入口卡副标题：已点亮省份数 / 城市数（复用足迹页「全家」同一套口径）。
+  String _tripStatLine(AppState s) => familyTripStatLine(
+        s.trips,
+        currentMemberId: s.currentMember?['id']?.toString(),
       );
-    }
-  }
-
-  Widget _buildMentionText(BuildContext context, String text) {
-    final cs = Theme.of(context).colorScheme;
-    final pattern = RegExp(r'(@[^\s@，。！？,!?]{1,16})');
-    final spans = <InlineSpan>[];
-    int last = 0;
-    for (final m in pattern.allMatches(text)) {
-      if (m.start > last) {
-        spans.add(TextSpan(text: text.substring(last, m.start)));
-      }
-      spans.add(
-        TextSpan(
-          text: m.group(1),
-          style: TextStyle(color: cs.primary, fontWeight: FontWeight.bold),
-        ),
-      );
-      last = m.end;
-    }
-    if (last < text.length) {
-      spans.add(TextSpan(text: text.substring(last)));
-    }
-    return Text.rich(
-      TextSpan(style: DefaultTextStyle.of(context).style, children: spans),
-    );
-  }
-
-  Widget _buildBoard(AppState s) {
-    final cs = Theme.of(context).colorScheme;
-    final myId = s.currentMember?['id']?.toString();
-    final myName = (s.currentMember?['name']?.toString() ?? '').trim();
-    return Column(
-      children: [
-        Expanded(
-          child: s.messages.isEmpty
-              ? AppEmptyState(
-                  icon: Icons.forum_outlined,
-                  title: '还没有家庭留言',
-                  message: '发句话或传张照片，让家人看见你的近况',
-                  actionLabel: '写留言',
-                  onAction: () => _msgFocus.requestFocus(),
-                )
-              : RefreshIndicator(
-                  onRefresh: s.syncAll,
-                  child: ListView.builder(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 8,
-                    ),
-                    itemCount: s.messages.length,
-                    itemBuilder: (_, i) {
-                      final m = s.messages[i];
-                      final isMine = m['owner_id']?.toString() == myId;
-                      final pinned = m['is_pinned'] == 1;
-                      final imgUrl = m['image_url']?.toString();
-                      final msgContent = m['content']?.toString() ?? '';
-                      final mentionsMe =
-                          myName.isNotEmpty && msgContent.contains('@$myName');
-                      final author = (m['author_name']?.toString() ?? '家人')
-                          .trim();
-                      final avatarChar = author.isNotEmpty
-                          ? String.fromCharCode(author.runes.first)
-                          : '家';
-                      // 服务端存 UTC，这里按本地时区显示（今天 HH:mm / 昨天 HH:mm / …）。
-                      final timeLabel = formatMessageTime(m['created_at']);
-
-                      final bubbleBg = isMine
-                          ? cs.primary
-                          : (Theme.of(context).brightness == Brightness.dark
-                                ? const Color(0xFF1E293B)
-                                : Colors.white);
-                      final bubbleFg = isMine ? Colors.white : cs.onSurface;
-
-                      return Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 6),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisAlignment: isMine
-                              ? MainAxisAlignment.end
-                              : MainAxisAlignment.start,
-                          children: [
-                            if (!isMine) ...[
-                              CircleAvatar(
-                                radius: 17,
-                                backgroundColor: cs.primary.withValues(
-                                  alpha: 0.14,
-                                ),
-                                child: Text(
-                                  avatarChar,
-                                  style: TextStyle(
-                                    color: cs.primary,
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 13,
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                            ],
-                            Flexible(
-                              child: Column(
-                                crossAxisAlignment: isMine
-                                    ? CrossAxisAlignment.end
-                                    : CrossAxisAlignment.start,
-                                children: [
-                                  Padding(
-                                    padding: const EdgeInsets.only(
-                                      bottom: 3,
-                                      left: 2,
-                                      right: 2,
-                                    ),
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        if (!isMine)
-                                          Text(
-                                            author,
-                                            style: const TextStyle(
-                                              fontSize: 11,
-                                              fontWeight: FontWeight.w600,
-                                              color: Colors.grey,
-                                            ),
-                                          ),
-                                        if (!isMine) const SizedBox(width: 6),
-                                        Text(
-                                          timeLabel,
-                                          style: const TextStyle(
-                                            fontSize: 10,
-                                            color: Colors.grey,
-                                          ),
-                                        ),
-                                        if (pinned) ...[
-                                          const SizedBox(width: 5),
-                                          Icon(
-                                            Icons.push_pin,
-                                            size: 12,
-                                            color: cs.primary,
-                                          ),
-                                        ],
-                                        if (mentionsMe) ...[
-                                          const SizedBox(width: 5),
-                                          Container(
-                                            padding: const EdgeInsets.symmetric(
-                                              horizontal: 6,
-                                              vertical: 1,
-                                            ),
-                                            decoration: BoxDecoration(
-                                              color: const Color(0xFFE11D48),
-                                              borderRadius:
-                                                  BorderRadius.circular(8),
-                                            ),
-                                            child: const Text(
-                                              '提到了你',
-                                              style: TextStyle(
-                                                fontSize: 10,
-                                                color: Colors.white,
-                                              ),
-                                            ),
-                                          ),
-                                        ],
-                                      ],
-                                    ),
-                                  ),
-                                  GestureDetector(
-                                    onLongPress: () {
-                                      showModalBottomSheet(
-                                        context: context,
-                                        showDragHandle: true,
-                                        builder: (ctx) => SafeArea(
-                                          child: Column(
-                                            mainAxisSize: MainAxisSize.min,
-                                            children: [
-                                              ListTile(
-                                                leading: const Icon(
-                                                  Icons.push_pin_outlined,
-                                                ),
-                                                title: Text(
-                                                  pinned ? '取消置顶' : '置顶这条留言',
-                                                ),
-                                                onTap: () {
-                                                  Navigator.pop(ctx);
-                                                  _togglePin(s, m);
-                                                },
-                                              ),
-                                              if (isMine || s.isAdmin)
-                                                ListTile(
-                                                  leading: const Icon(
-                                                    Icons.delete_outline,
-                                                    color: Colors.red,
-                                                  ),
-                                                  title: const Text(
-                                                    '删除留言',
-                                                    style: TextStyle(
-                                                      color: Colors.red,
-                                                    ),
-                                                  ),
-                                                  onTap: () {
-                                                    Navigator.pop(ctx);
-                                                    s.deleteItem(
-                                                      'messages',
-                                                      m['id'].toString(),
-                                                    );
-                                                  },
-                                                ),
-                                            ],
-                                          ),
-                                        ),
-                                      );
-                                    },
-                                    child: Container(
-                                      constraints: BoxConstraints(
-                                        maxWidth:
-                                            MediaQuery.of(context).size.width *
-                                            0.74,
-                                      ),
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 14,
-                                        vertical: 10,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        color: bubbleBg,
-                                        borderRadius: BorderRadius.only(
-                                          topLeft: const Radius.circular(16),
-                                          topRight: const Radius.circular(16),
-                                          bottomLeft: Radius.circular(
-                                            isMine ? 16 : 4,
-                                          ),
-                                          bottomRight: Radius.circular(
-                                            isMine ? 4 : 16,
-                                          ),
-                                        ),
-                                        border: isMine
-                                            ? null
-                                            : Border.all(
-                                                color: pinned
-                                                    ? cs.primary
-                                                    : (mentionsMe
-                                                          ? const Color(
-                                                              0xFFE11D48,
-                                                            )
-                                                          : const Color(
-                                                              0xFFE2E8F0,
-                                                            )),
-                                              ),
-                                      ),
-                                      child: Column(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.start,
-                                        children: [
-                                          if (msgContent != '[图片]')
-                                            DefaultTextStyle(
-                                              style: TextStyle(
-                                                color: bubbleFg,
-                                                fontSize: 14.5,
-                                                height: 1.4,
-                                              ),
-                                              child: isMine
-                                                  ? Text(msgContent)
-                                                  : _buildMentionText(
-                                                      context,
-                                                      msgContent,
-                                                    ),
-                                            ),
-                                          if (imgUrl != null &&
-                                              imgUrl.isNotEmpty)
-                                            Padding(
-                                              padding: EdgeInsets.only(
-                                                top: msgContent != '[图片]'
-                                                    ? 8
-                                                    : 0,
-                                              ),
-                                              child: GestureDetector(
-                                                onTap: () =>
-                                                    _previewImage(imgUrl),
-                                                child: ClipRRect(
-                                                  borderRadius:
-                                                      BorderRadius.circular(10),
-                                                  child: Image.network(
-                                                    s.client.fullUrl(imgUrl),
-                                                    headers:
-                                                        s.client.authHeaders,
-                                                    height: 170,
-                                                    width: double.infinity,
-                                                    fit: BoxFit.cover,
-                                                    errorBuilder: (_, _, _) =>
-                                                        const Text('[图片加载失败]'),
-                                                  ),
-                                                ),
-                                              ),
-                                            ),
-                                        ],
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            if (isMine) ...[
-                              const SizedBox(width: 8),
-                              CircleAvatar(
-                                radius: 17,
-                                backgroundColor: cs.primary,
-                                child: Text(
-                                  avatarChar,
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 13,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ],
-                        ),
-                      );
-                    },
-                  ),
-                ),
-        ),
-        Material(
-          color: Theme.of(context).brightness == Brightness.dark
-              ? const Color(0xFF1E293B)
-              : Colors.white,
-          elevation: 2,
-          child: SafeArea(
-            top: false,
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(8, 8, 10, 8),
-              child: Row(
-                children: [
-                  PopupMenuButton<ImageSource>(
-                    tooltip: '发送图片',
-                    enabled: s.isConfigured && !_sending,
-                    icon: Icon(
-                      Icons.add_photo_alternate_outlined,
-                      color: cs.primary,
-                    ),
-                    onSelected: _pickAndSendPhoto,
-                    itemBuilder: (_) => const [
-                      PopupMenuItem(
-                        value: ImageSource.gallery,
-                        child: Text('从相册选图（自动压缩）'),
-                      ),
-                      PopupMenuItem(
-                        value: ImageSource.camera,
-                        child: Text('拍照发送'),
-                      ),
-                    ],
-                  ),
-                  IconButton(
-                    tooltip: '@ 提及家人',
-                    icon: Icon(Icons.alternate_email, color: cs.primary),
-                    onPressed: s.isConfigured && !_sending
-                        ? _pickMentionMember
-                        : null,
-                  ),
-                  Expanded(
-                    child: TextField(
-                      controller: _msgCtrl,
-                      focusNode: _msgFocus,
-                      minLines: 1,
-                      maxLines: 3,
-                      decoration: InputDecoration(
-                        hintText: '发条家庭消息…（长按气泡可置顶/删除）',
-                        filled: true,
-                        fillColor:
-                            Theme.of(context).brightness == Brightness.dark
-                            ? const Color(0xFF0F172A)
-                            : const Color(0xFFF1F5F9),
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(22),
-                          borderSide: BorderSide.none,
-                        ),
-                        contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 16,
-                          vertical: 10,
-                        ),
-                        isDense: true,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  FilledButton(
-                    onPressed: s.isConfigured ? _sendTextMessage : null,
-                    style: FilledButton.styleFrom(
-                      shape: const CircleBorder(),
-                      padding: const EdgeInsets.all(12),
-                    ),
-                    child: _sending
-                        ? const SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: Colors.white,
-                            ),
-                          )
-                        : const Icon(Icons.send, size: 18),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ],
-    );
-  }
 
   Widget _buildSubs(AppState s) {
     if (s.subscriptions.isEmpty) {
@@ -1127,7 +1057,9 @@ class _FamilyPageState extends State<FamilyPage> {
     final today = DateTime(now.year, now.month, now.day);
 
     return ListView.builder(
-      padding: const EdgeInsets.fromLTRB(12, 6, 12, 84),
+      shrinkWrap: true,
+      physics: const NeverScrollableScrollPhysics(),
+      padding: const EdgeInsets.fromLTRB(12, 6, 12, 16),
       itemCount: s.subscriptions.length,
       itemBuilder: (_, i) {
         final sub = s.subscriptions[i];
@@ -1265,7 +1197,9 @@ class _FamilyPageState extends State<FamilyPage> {
     final today = DateTime(now.year, now.month, now.day);
 
     return ListView.builder(
-      padding: const EdgeInsets.fromLTRB(12, 6, 12, 84),
+      shrinkWrap: true,
+      physics: const NeverScrollableScrollPhysics(),
+      padding: const EdgeInsets.fromLTRB(12, 6, 12, 16),
       itemCount: s.certificates.length,
       itemBuilder: (_, i) {
         final c = s.certificates[i];

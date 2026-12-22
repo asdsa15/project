@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:lifeos_app/services/account_scope.dart';
 import 'package:lifeos_app/services/app_state.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -58,8 +59,18 @@ void main() {
       expect(s.courses.length, 1);
       expect(s.transactions.length, 2111);
       final prefs = await SharedPreferences.getInstance();
+      // 旧服务端无 instance：按 `|noinstance|<member>` 分区存储。
+      final scopeKey = AccountScope.scopeKeyFor(
+        serverUrl: s.serverUrl,
+        memberId: 'test',
+        instanceId: '',
+      );
+      final scopedKey = AccountScope.scopedKey(
+        'cache_transactions',
+        AccountScope.scopeIdOf(scopeKey),
+      );
       expect(
-        jsonDecode(prefs.getString('cache_transactions')!),
+        jsonDecode(prefs.getString(scopedKey)!),
         hasLength(2111),
       );
     },

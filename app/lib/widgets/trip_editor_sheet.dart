@@ -2,7 +2,10 @@
 //
 //  ① 搜索城市 → 选中城市后回填只读的「城市」字段（必填）；
 //  ② 行程标题（可选，默认城市名）→ 起止日期 → 照片（可选，≤6 张）→ 同行人 / 备注（可选）；
-//  ③ 主按钮「保存足迹」→ saveTripWithPhotos（upsertResource + syncAll）。
+//  ③ 主按钮「保存足迹」→ state.upsertLocalResource('trips', {...})（乐观更新 + 后台 outbox）。
+//  v1.7：新增「可见性：家庭可见 / 仅自己」与「同行家人」多选（写 visibility /
+//  companion_ids_json；编辑带 rev）。新建时默认可见性读 memberSettings['home_json']
+//  的 shareNewTripsByDefault（缺省 / 坏数据 → 家庭可见）。
 //
 // 「使用当前定位」只保留为搜索框内的快捷填充：把定位到的城市名填进搜索框并回填只读城市字段，
 // 不再作为独立录入方式；旧的「地图选点」「选择省份」入口已移除。
@@ -19,6 +22,7 @@ import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../data/china_region_tree.dart';
+import '../pages/life_planner/trip_import_page.dart';
 import '../services/api_client.dart';
 import '../services/app_state.dart';
 import '../services/location_service.dart';
@@ -26,6 +30,10 @@ import '../services/weather_service.dart';
 import '../theme/tokens.dart';
 import '../utils/china_cities.dart';
 import '../utils/footprint.dart';
+import '../utils/travel_stats.dart';
+import '../utils/trip_scope.dart';
+import 'common/common.dart';
+import 'common/region_cascade_fields.dart';
 import 'place_photo.dart';
 import 'place_services.dart';
 
@@ -214,6 +222,26 @@ class TravelEditorPage extends StatelessWidget {
           editing ? '编辑足迹' : '点亮城市',
           style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
         ),
+        actions: editing
+            ? null
+            : [
+                TextButton.icon(
+                  key: const ValueKey('travel-editor-import-sms'),
+                  onPressed: () {
+                    Navigator.of(context).pushReplacement<void, void>(
+                      MaterialPageRoute<void>(
+                        builder: (_) => TripImportPage(state: state),
+                      ),
+                    );
+                  },
+                  icon: const Icon(Icons.sms_outlined, size: 16),
+                  label: const Text('短信导入'),
+                  style: TextButton.styleFrom(
+                    textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                  ),
+                ),
+              ],
       ),
       body: SafeArea(
         top: false,
@@ -356,7 +384,57 @@ class _TripEditorFormState extends State<TripEditorForm> {
   List<String> _photos = [];
   bool _uploadingPhoto = false;
 
+  // v1.7 家庭共享：可见性与同行家人（member id 集合）。
+  String _visibility = 'family';
+  final Set<String> _companionMemberIds = <String>{};
+
+  // v2.0 足迹多状态与交通方式（缺省：游玩 / 其他）。
+  String _visitType = kTripVisitTypeDefault;
+  String _transportMode = kTripTransportModeDefault;
+
   bool get _editing => widget.existing != null;
+
+  String? get _myMemberId {
+    final id = (widget.state.currentMember?['id'] ?? '').toString().trim();
+    return id.isEmpty ? null : id;
+  }
+
+  /// 新行程默认是否家庭可见：读 memberSettings['home_json'].shareNewTripsByDefault，
+  /// 缺省 true；JSON 坏 / 字段缺失 / 类型异常一律容错为 true。
+  bool _shareNewTripsByDefault() {
+    final raw = widget.state.memberSettings?['home_json'];
+    dynamic v = raw;
+    if (v is String) {
+      final s = v.trim();
+      if (s.isEmpty) return true;
+      try {
+        v = jsonDecode(s);
+      } catch (_) {
+        return true;
+      }
+    }
+    if (v is! Map) return true;
+    final flag = v['shareNewTripsByDefault'];
+    if (flag == null) return true;
+    if (flag is bool) return flag;
+    if (flag is num) return flag != 0;
+    final s = flag.toString().trim().toLowerCase();
+    if (s == 'false' || s == '0' || s == 'no') return false;
+    return true;
+  }
+
+  /// 可作为「同行家人」的候选：家庭成员中排除 owner 自己。
+  List<Map<String, dynamic>> get _companionCandidates {
+    final me = _myMemberId;
+    final out = <Map<String, dynamic>>[];
+    final seen = <String>{};
+    for (final m in widget.state.familyMembers) {
+      final id = (m['id'] ?? '').toString().trim();
+      if (id.isEmpty || id == me || !seen.add(id)) continue;
+      out.add(m);
+    }
+    return out;
+  }
 
   static double? _toDouble(dynamic v) {
     if (v is num) return v.toDouble();
@@ -383,6 +461,17 @@ class _TripEditorFormState extends State<TripEditorForm> {
     _titleCtrl.text = meta.title;
     _companionsCtrl.text = meta.companions;
     _noteCtrl.text = meta.notes;
+
+    if (ex != null) {
+      _visibility = tripVisibilityOf(ex);
+      _companionMemberIds.addAll(parseCompanionIds(ex['companion_ids_json']));
+      _visitType = tripVisitTypeOf(ex);
+      _transportMode = tripTransportModeOf(ex);
+    } else {
+      _visibility = _shareNewTripsByDefault() ? 'family' : 'self';
+      _visitType = kTripVisitTypeDefault;
+      _transportMode = kTripTransportModeDefault;
+    }
 
     final rawProv = (ex?['province'] ?? '').toString().trim().isNotEmpty
         ? (ex!['province'] ?? '').toString()
@@ -734,25 +823,33 @@ class _TripEditorFormState extends State<TripEditorForm> {
   // 日期 / 保存
   // ---------------------------------------------------------------------------
 
-  Future<void> _pickDate({required bool start}) async {
+  /// 省市级联下拉选择：回填省份、城市、坐标并同步搜索框。
+  void _applyRegionSelection(AppRegionSelection? sel) {
     if (_saving) return;
-    final now = DateTime.now();
-    final initial = start ? _startDate : (_endDate ?? _startDate);
-    final picked = await showDatePicker(
-      context: context,
-      initialDate: initial.isAfter(DateTime(now.year + 2, 12, 31)) ? now : initial,
-      firstDate: DateTime(1950),
-      lastDate: DateTime(now.year + 2, 12, 31),
-      helpText: start ? '选择出发日期' : '选择返程日期（选填）',
-    );
-    if (picked == null || !mounted) return;
+    final prov = (sel?.province ?? '').trim();
+    final city = (sel?.city ?? '').trim();
+    final provNode = findProvinceNode(prov);
     setState(() {
-      if (start) {
-        _startDate = picked;
-        if (_endDate != null && _endDate!.isBefore(picked)) _endDate = null;
-      } else {
-        _endDate = picked.isBefore(_startDate) ? _startDate : picked;
+      _province = provNode;
+      _cityMissing = false;
+      if (city.isEmpty) {
+        _city = null;
+        _lat = null;
+        _lng = null;
+        return;
       }
+      _city = RegionNode('region', city);
+      final located = findChinaCity(city, preferProvince: prov.isEmpty ? null : prov);
+      _lat = located?.city.lat;
+      _lng = located?.city.lng;
+      _suppressSearch = true;
+      _searchCtrl.text = city;
+      _searchCtrl.selection = TextSelection.collapsed(offset: city.length);
+      _suppressSearch = false;
+      _query = '';
+      _results = const [];
+      _searching = false;
+      _searchError = null;
     });
   }
 
@@ -806,19 +903,29 @@ class _TripEditorFormState extends State<TripEditorForm> {
       final id = (ex?['id'] ?? '').toString().isNotEmpty
           ? ex!['id'].toString()
           : 'trip-${DateTime.now().microsecondsSinceEpoch}';
-      await saveTripWithPhotos(
-        widget.state,
-        existing: ex,
-        id: id,
-        cityName: cityName,
-        province: province,
-        startDate: _fmtDate(_startDate),
-        endDate: _endDate == null ? '' : _fmtDate(_endDate!),
-        notes: notes,
-        lat: lat,
-        lng: lng,
-        photos: _photos,
-      );
+      // v1.7：统一走 AppState.upsertLocalResource（乐观更新本地列表 + 缓存 + outbox），
+      // 不再走 saveTripWithPhotos（那会绕过本地列表直接 syncAll）。
+      final row = <String, dynamic>{
+        'id': id,
+        'city_name': cityName,
+        'province': province,
+        'start_date': _fmtDate(_startDate),
+        'end_date': _endDate == null ? '' : _fmtDate(_endDate!),
+        'notes': notes,
+        'lat': lat,
+        'lng': lng,
+        'photo_urls_json': encodePhotoUrls(_photos),
+        'visibility': _visibility == 'self' ? 'self' : 'family',
+        'companion_ids_json': jsonEncode(
+          _visibility == 'family' ? _companionMemberIds.toList(growable: false) : const <String>[],
+        ),
+        // v2.0 足迹多状态（六态）与航线交通方式（四态）。
+        'visit_type': normalizeTripVisitType(_visitType),
+        'transport_mode': normalizeTripTransportMode(_transportMode),
+        // 编辑已有行程带乐观锁 rev（服务端版本不一致会返回 409 当前行）。
+        if (ex != null) 'rev': (ex['rev'] as num?)?.toInt() ?? 1,
+      };
+      await widget.state.upsertLocalResource('trips', row);
       if (!mounted) return;
       _snack(_editing ? '已更新 $cityName 的足迹' : '已点亮 $cityName${province.isEmpty ? '' : ' · $province'}');
       Navigator.of(context).maybePop();
@@ -833,6 +940,159 @@ class _TripEditorFormState extends State<TripEditorForm> {
     final messenger = ScaffoldMessenger.maybeOf(context);
     messenger?.hideCurrentSnackBar();
     messenger?.showSnackBar(SnackBar(content: Text(msg), duration: const Duration(seconds: 3)));
+  }
+
+  // ---- v1.7 同行确认（本人回应邀请 / 隐藏名字 / 退出或重新加入同行）----------
+
+  /// 当前成员在该行程上的有效状态：无行/已软删 → owner 视为 confirmed（owner 天然参与），
+  /// 非 owner 视为未参与（''）；其余 offered / declined / confirmed 原样返回。
+  String _myParticipationStatus(String tripId, String memberId, {required bool isOwner}) {
+    if (tripId.isEmpty || memberId.isEmpty) return '';
+    final row = widget.state.tripParticipantRow(tripId, memberId);
+    var gone = row == null;
+    if (!gone) {
+      final del = (row['deleted_at'] ?? '').toString().trim();
+      gone = del.isNotEmpty && del != '0' && del != 'null';
+    }
+    if (gone) return isOwner ? kTripParticipantConfirmed : '';
+    return normalizeTripParticipantStatus(row?['status']);
+  }
+
+  String _memberNameById(String id) {
+    if (id.isEmpty) return '';
+    for (final m in widget.state.familyMembers) {
+      if ((m['id'] ?? '').toString().trim() == id) {
+        return memberDisplayName(m, fallback: '家人');
+      }
+    }
+    return '家人';
+  }
+
+  /// 同行确认操作统一入口：等结果（含离线排队 / 4xx 回滚 / 409 冲突刷新）并提示。
+  Future<void> _runParticipation(
+    Future<TripParticipantWriteResult> Function() action,
+    String fallback,
+  ) async {
+    if (_saving) return;
+    setState(() => _saving = true);
+    try {
+      final res = await action();
+      if (!mounted) return;
+      final msg = res.message ?? '';
+      _snack(msg.isNotEmpty ? msg : (res.ok ? fallback : '操作未完成，请稍后重试'));
+    } catch (e) {
+      if (mounted) _snack('$fallback失败：$e');
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  /// 编辑已有（非 legacy）家庭行程时显示：回应邀请、隐藏名字、退出/重新加入同行。
+  Widget _buildParticipationSection(ColorScheme cs) {
+    final ex = widget.existing;
+    final me = _myMemberId;
+    if (ex == null || me == null) return const SizedBox.shrink();
+    final rowId = tripRowId(ex);
+    if (rowId.isEmpty || isLegacyTrip(ex)) return const SizedBox.shrink();
+    final ownerId = tripOwnerIdOf(ex);
+    final isOwner = ownerId == me;
+    final status = _myParticipationStatus(rowId, me, isOwner: isOwner);
+    if (status.isEmpty) return const SizedBox.shrink();
+    final children = <Widget>[];
+    if (status == kTripParticipantOffered) {
+      final ownerName = _memberNameById(ownerId);
+      children.add(Text(
+        isOwner ? '你被邀请一起参加这段行程' : '$ownerName 邀请你一起参加这段行程，确认后才会出现在同行人里',
+        key: const ValueKey('travel-editor-participation-hint'),
+        style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+      ));
+      children.add(const SizedBox(height: 6));
+      children.add(Wrap(
+        spacing: 8,
+        runSpacing: 6,
+        children: [
+          FilledButton(
+            key: const ValueKey('travel-editor-accept'),
+            onPressed: _saving
+                ? null
+                : () => _runParticipation(
+                      () => widget.state.respondToTripInvitation(rowId, accept: true),
+                      '已确认参加',
+                    ),
+            child: const Text('确认参加'),
+          ),
+          OutlinedButton(
+            key: const ValueKey('travel-editor-decline'),
+            onPressed: _saving
+                ? null
+                : () => _runParticipation(
+                      () => widget.state.respondToTripInvitation(rowId, accept: false),
+                      '已回复：不参加',
+                    ),
+            child: const Text('不接受'),
+          ),
+        ],
+      ));
+    } else if (status == kTripParticipantDeclined) {
+      children.add(Text(
+        '你已退出这次同行，行程仍保留在你的足迹里',
+        key: const ValueKey('travel-editor-participation-hint'),
+        style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+      ));
+      children.add(Align(
+        alignment: Alignment.centerLeft,
+        child: TextButton(
+          key: const ValueKey('travel-editor-rejoin'),
+          onPressed: _saving
+              ? null
+              : () => _runParticipation(
+                    () => widget.state.respondToTripInvitation(rowId, accept: true),
+                    '重新加入同行',
+                  ),
+          child: const Text('重新加入同行'),
+        ),
+      ));
+    } else {
+      if (!isOwner) {
+        final hidden = widget.state.isTripCompanionHidden(rowId);
+        children.add(FilterChip(
+          key: const ValueKey('travel-editor-hide-me'),
+          avatar: Icon(hidden ? Icons.visibility_off_outlined : Icons.visibility_outlined, size: 16),
+          label: const Text('在同行名单中隐藏我的名字'),
+          selected: hidden,
+          onSelected: _saving
+              ? null
+              : (on) => _runParticipation(
+                    () => widget.state.setTripCompanionHidden(rowId, on),
+                    on ? '已隐藏名字' : '已显示名字',
+                  ),
+        ));
+        children.add(const SizedBox(height: 4));
+      }
+      children.add(Align(
+        alignment: Alignment.centerLeft,
+        child: TextButton(
+          key: const ValueKey('travel-editor-leave'),
+          onPressed: _saving
+              ? null
+              : () => _runParticipation(
+                    () => widget.state.leaveTripCompanionship(rowId),
+                    isOwner ? '已退出同行，行程仍保留' : '已退出这次同行',
+                  ),
+          child: Text(isOwner ? '退出同行（保留行程）' : '退出这次同行'),
+        ),
+      ));
+    }
+    return Padding(
+      padding: const EdgeInsets.only(top: 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const _FieldLabel(text: '同行确认', hint: '只有本人确认后，才会被算作同行人'),
+          ...children,
+        ],
+      ),
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -882,9 +1142,38 @@ class _TripEditorFormState extends State<TripEditorForm> {
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
-          Text(
-            _editing ? '编辑足迹' : '点亮足迹',
-            style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: cs.onSurface),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  _editing ? '编辑足迹' : '点亮足迹',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: cs.onSurface),
+                ),
+              ),
+              if (!_editing)
+                TextButton.icon(
+                  key: const ValueKey('travel-editor-import-sms'),
+                  onPressed: _saving
+                      ? null
+                      : () {
+                          final nav = Navigator.of(context);
+                          nav.pop();
+                          nav.push<void>(
+                            MaterialPageRoute<void>(
+                              builder: (_) => TripImportPage(state: widget.state),
+                            ),
+                          );
+                        },
+                  icon: const Icon(Icons.sms_outlined, size: 15),
+                  label: const Text('短信导入'),
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    textStyle: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                  ),
+                ),
+            ],
           ),
           const SizedBox(height: 2),
           Text(
@@ -1062,6 +1351,8 @@ class _TripEditorFormState extends State<TripEditorForm> {
   Widget _buildBody(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final editing = _editing;
+    final now = DateTime.now();
+    final lastDate = DateTime(now.year + 2, 12, 31);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
@@ -1072,12 +1363,21 @@ class _TripEditorFormState extends State<TripEditorForm> {
         const SizedBox(height: 6),
         _buildSearchFeedback(context),
         const SizedBox(height: 6),
+        AppRegionCascadeField(
+          provinceKey: const ValueKey('travel-editor-province'),
+          cityKey: const ValueKey('travel-editor-city-dropdown'),
+          province: _provinceShort,
+          city: _cityLabel,
+          enabled: !_saving,
+          onChanged: _applyRegionSelection,
+        ),
+        const SizedBox(height: 6),
         _ReadOnlyField(
           key: const ValueKey('travel-editor-city'),
           icon: Icons.location_city_rounded,
           label: '已选城市（必填）',
           value: _cityLabel.isEmpty
-              ? (_queryUnpicked ? '请从上方搜索结果中点选城市' : '还没有选择城市，先在上方搜索')
+              ? (_queryUnpicked ? '请从上方搜索结果中点选城市' : '还没有选择城市，先在上方搜索或选择省市')
               : '$_cityLabel${_provinceShort.isEmpty ? '' : ' · $_provinceShort'}',
           muted: _cityLabel.isEmpty,
           error: _cityMissing && _cityLabel.isEmpty ? '请先搜索并选择城市' : null,
@@ -1102,27 +1402,200 @@ class _TripEditorFormState extends State<TripEditorForm> {
         Row(
           children: [
             Expanded(
-              child: _DateField(
+              child: AppDatePickerField(
                 key: const ValueKey('travel-editor-start-date'),
                 label: '出发日期',
                 value: _fmtDate(_startDate),
-                icon: Icons.flight_takeoff_rounded,
-                onTap: _saving ? null : () => _pickDate(start: true),
+                clearable: false,
+                firstDate: DateTime(1950),
+                lastDate: lastDate,
+                prefixIcon: Icons.flight_takeoff_rounded,
+                onChanged: _saving
+                    ? (_) {}
+                    : (v) {
+                        final d = appParseYmd(v);
+                        if (d == null) return;
+                        setState(() {
+                          _startDate = d;
+                          if (_endDate != null && _endDate!.isBefore(d)) {
+                            _endDate = null;
+                          }
+                        });
+                      },
               ),
             ),
             const SizedBox(width: kGapItem),
             Expanded(
-              child: _DateField(
+              child: AppDatePickerField(
                 key: const ValueKey('travel-editor-end-date'),
-                label: '返程日期（选填）',
-                value: _endDate == null ? '未设置' : _fmtDate(_endDate!),
-                icon: Icons.flight_land_rounded,
-                muted: _endDate == null,
-                onTap: _saving ? null : () => _pickDate(start: false),
+                label: '返程日期',
+                value: _endDate == null ? null : _fmtDate(_endDate!),
+                hint: '未设置',
+                clearable: !_saving,
+                firstDate: DateTime(1950),
+                lastDate: lastDate,
+                prefixIcon: Icons.flight_land_rounded,
+                onChanged: _saving
+                    ? (_) {}
+                    : (v) {
+                        if (v == null) {
+                          setState(() => _endDate = null);
+                          return;
+                        }
+                        final d = appParseYmd(v);
+                        if (d == null) return;
+                        setState(() {
+                          _endDate = d.isBefore(_startDate) ? _startDate : d;
+                        });
+                      },
               ),
             ),
           ],
         ),
+        const SizedBox(height: 12),
+        const _FieldLabel(text: '出行类型', hint: '默认游玩，六态区分足迹颜色'),
+        Wrap(
+          key: const ValueKey('trip-visit-type'),
+          spacing: 6,
+          runSpacing: 4,
+          children: [
+            for (final type in kTripVisitTypes)
+              ChoiceChip(
+                key: ValueKey('trip-visit-type-$type'),
+                label: Text(visitTypeLabel(type)),
+                selected: _visitType == type,
+                showCheckmark: false,
+                visualDensity: VisualDensity.compact,
+                materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                labelStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                onSelected: _saving ? null : (_) => setState(() => _visitType = type),
+              ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        const _FieldLabel(text: '交通方式', hint: '用于年度航线样式'),
+        Wrap(
+          key: const ValueKey('trip-transport-mode'),
+          spacing: 6,
+          runSpacing: 4,
+          children: [
+            for (final mode in kTripTransportModes)
+              ChoiceChip(
+                key: ValueKey('trip-transport-mode-$mode'),
+                label: Text(transportModeLabel(mode)),
+                selected: _transportMode == mode,
+                showCheckmark: false,
+                visualDensity: VisualDensity.compact,
+                materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                labelStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                onSelected: _saving ? null : (_) => setState(() => _transportMode = mode),
+              ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        const _FieldLabel(text: '可见性', hint: '家庭可见时家人才能看到这段行程'),
+        Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          children: [
+            ChoiceChip(
+              key: const ValueKey('travel-editor-visibility-family'),
+              avatar: const Icon(Icons.family_restroom_outlined, size: 16),
+              label: const Text('家庭可见'),
+              selected: _visibility == 'family',
+              onSelected: _saving ? null : (_) => setState(() => _visibility = 'family'),
+            ),
+            ChoiceChip(
+              key: const ValueKey('travel-editor-visibility-self'),
+              avatar: const Icon(Icons.lock_outline, size: 16),
+              label: const Text('仅自己'),
+              selected: _visibility == 'self',
+              onSelected: _saving ? null : (_) => setState(() => _visibility = 'self'),
+            ),
+          ],
+        ),
+        if (_visibility == 'family') ...[
+          const SizedBox(height: 12),
+          const _FieldLabel(text: '同行家人', hint: '选填，会一起计入共同足迹'),
+          Builder(builder: (context) {
+            final candidates = _companionCandidates;
+            if (candidates.isEmpty) {
+              return Text(
+                '还没有其他家庭成员可以选',
+                style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+              );
+            }
+            // 已选中但对方还没确认（participants 行仍是 offered）的家人：只算邀请，不算同行。
+            final ex = widget.existing;
+            final rowId = ex == null ? '' : tripRowId(ex);
+            final pendingNames = <String>[];
+            if (rowId.isNotEmpty) {
+              for (final m in candidates) {
+                final mid = (m['id'] ?? '').toString().trim();
+                if (!_companionMemberIds.contains(mid)) continue;
+                final r = widget.state.tripParticipantRow(rowId, mid);
+                if (r == null) continue;
+                final del = (r['deleted_at'] ?? '').toString().trim();
+                if (del.isNotEmpty && del != '0' && del != 'null') continue;
+                if (normalizeTripParticipantStatus(r['status']) == kTripParticipantOffered) {
+                  pendingNames.add(memberDisplayName(m));
+                }
+              }
+            }
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    for (final m in candidates)
+                      Builder(builder: (_) {
+                        final mid = (m['id'] ?? '').toString().trim();
+                        final name = memberDisplayName(m);
+                        return FilterChip(
+                          key: ValueKey('travel-editor-companion-$mid'),
+                          avatar: CircleAvatar(
+                            radius: 9,
+                            backgroundColor: memberAvatarColor(name),
+                            child: Text(
+                              name.isEmpty ? '?' : name.characters.first,
+                              style: const TextStyle(
+                                fontSize: 9,
+                                color: Colors.white,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                          ),
+                          label: Text(name),
+                          selected: _companionMemberIds.contains(mid),
+                          onSelected: _saving
+                              ? null
+                              : (on) => setState(() {
+                                    if (on) {
+                                      _companionMemberIds.add(mid);
+                                    } else {
+                                      _companionMemberIds.remove(mid);
+                                    }
+                                  }),
+                        );
+                      }),
+                  ],
+                ),
+                if (pendingNames.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Text(
+                      '已邀请、等待对方确认：${pendingNames.join('、')}（确认前不计入同行人）',
+                      key: const ValueKey('travel-editor-pending-hint'),
+                      style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                    ),
+                  ),
+              ],
+            );
+          }),
+          _buildParticipationSection(cs),
+        ],
         const SizedBox(height: 12),
         const _FieldLabel(text: '照片', hint: '选填，最多 $_maxPhotos 张'),
         _PhotoGrid(
@@ -1343,81 +1816,6 @@ class _ReadOnlyField extends StatelessWidget {
             child: Text(error!, style: const TextStyle(fontSize: 11.5, color: kDanger)),
           ),
       ],
-    );
-  }
-}
-
-class _DateField extends StatelessWidget {
-  const _DateField({
-    super.key,
-    required this.label,
-    required this.value,
-    required this.icon,
-    this.onTap,
-    this.muted = false,
-  });
-
-  final String label;
-  final String value;
-  final IconData icon;
-  final VoidCallback? onTap;
-  final bool muted;
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(kRadiusControl),
-        child: Ink(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          decoration: BoxDecoration(
-            color: cs.surface,
-            borderRadius: BorderRadius.circular(kRadiusControl),
-            border: Border.all(color: kCardBorder(cs)),
-          ),
-          child: Row(
-            children: [
-              Icon(icon, size: 17, color: cs.primary),
-              const SizedBox(width: 7),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 10.5,
-                        height: 1.2,
-                        fontWeight: FontWeight.w600,
-                        color: cs.onSurfaceVariant,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      value,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 13.5,
-                        height: 1.2,
-                        fontWeight: FontWeight.w700,
-                        color: muted ? cs.onSurfaceVariant : cs.onSurface,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              Icon(Icons.expand_more_rounded, size: 16, color: cs.onSurfaceVariant),
-            ],
-          ),
-        ),
-      ),
     );
   }
 }

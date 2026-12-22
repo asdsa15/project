@@ -1,9 +1,12 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../services/app_state.dart';
+import '../services/capture_health.dart';
 import '../services/outbox.dart';
+import '../services/payment_inbox_service.dart';
 import '../utils/todo_group.dart';
 import '../services/native_bridge.dart';
 import '../theme/tokens.dart';
@@ -11,10 +14,22 @@ import '../utils/ledger_aa.dart' show decodeAaSplit;
 import '../utils/ledger_duplicates.dart';
 import '../utils/period.dart';
 import '../widgets/common/common.dart';
+import '../widgets/auto_record_guide_entry.dart';
+import '../widgets/ledger_seven_day_chart.dart';
+import '../widgets/todo_formatters.dart';
 import 'aa_settlement_page.dart';
+import 'auto_record_guide_page.dart';
 import 'recurring_page.dart';
 import 'family_hub_page.dart';
+import 'handoffs_page.dart';
+import 'payment_inbox_page.dart';
 import 'personal_extras_page.dart';
+import 'reconcile_page.dart';
+import 'reimbursements_page.dart';
+import 'wishlist_page.dart';
+import 'life_planner/bill_import_page.dart';
+import 'life_planner/budget_period_page.dart';
+import 'life_planner/life_planner_page.dart';
 import 'recycle_bin_page.dart' show recycleResourceLabel;
 
 const List<String> kExpenseCategories = ['餐饮', '交通', '购物', '日用', '娱乐', '医疗', '住房', '工资', '其他'];
@@ -23,7 +38,27 @@ const List<String> kExpenseCategories = ['餐饮', '交通', '购物', '日用',
 class ActionPage extends StatefulWidget {
   final AppState state;
   final VoidCallback? onOpenDrawer;
-  const ActionPage({super.key, required this.state, this.onOpenDrawer});
+
+  /// v1.8.1：全局搜索直达 —— 初始 Tab（0=待办 1=记账 2=目标 3=收集箱）。
+  final int initialTab;
+
+  /// v1.8.1：全局搜索直达 —— 需要滚动并高亮的条目 id（待办/账单/收集箱）。
+  final String? highlightId;
+
+  /// v1.8.1：桌面小组件「记一笔」深链 —— 每次递增即自动弹出记一笔弹窗（0 表示不触发）。
+  final int addTransactionSignal;
+
+  /// v1.9 O7：自动记账健康横幅的检查服务（测试注入用；缺省使用真实原生服务）。
+  final CaptureHealthService? healthBannerService;
+  const ActionPage({
+    super.key,
+    required this.state,
+    this.onOpenDrawer,
+    this.initialTab = 0,
+    this.highlightId,
+    this.addTransactionSignal = 0,
+    this.healthBannerService,
+  });
 
   @override
   State<ActionPage> createState() => _ActionPageState();
@@ -31,10 +66,158 @@ class ActionPage extends StatefulWidget {
 
 class _ActionPageState extends State<ActionPage> {
   int _tab = 0; // 0=待办, 1=私人记账, 2=目标, 3=收集箱
+  final GlobalKey _highlightAnchorKey = GlobalKey();
+  bool _highlightScrollScheduled = false;
   final _picker = ImagePicker();
   bool _recognizing = false;
   bool _importing = false;
   final Set<String> _ignoredDuplicateGroups = <String>{};
+  // v1.7：待办过滤 / 已完成折叠 / 完成按钮防重复，记账筛选，收集箱操作防重复。
+  String _todoFilter = 'all'; // all / open / done
+  bool _showCompleted = false;
+  final Set<String> _todoBusy = <String>{};
+  String _ledgerFilter = 'all'; // all / expense / income
+  // v2.2 P1：记账页常驻搜索（备注 / 分类 / 对方 / 金额），与筛选同源作用于列表与汇总。
+  final TextEditingController _ledgerSearchCtrl = TextEditingController();
+  String _ledgerQuery = '';
+  final Set<String> _inboxBusy = <String>{};
+  // v1.9 O7：记账页「待核对」横幅点击后滚动到待确认分区。
+  final GlobalKey _pendingAnchorKey = GlobalKey();
+  final ScrollController _ledgerScrollCtrl = ScrollController();
+  // v2.0：待核对批量确认防重复。
+  bool _confirmAllBusy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _tab = widget.initialTab.clamp(0, 3);
+    if (widget.addTransactionSignal > 0) _scheduleAddTransactionDialog();
+    widget.state.addListener(_onStateChanged);
+  }
+
+  @override
+  void dispose() {
+    widget.state.removeListener(_onStateChanged);
+    _ledgerScrollCtrl.dispose();
+    _ledgerSearchCtrl.dispose();
+    super.dispose();
+  }
+
+  /// v2.1 P1-B §8 D：根部不再监听 AppState，本页自行订阅（待办/记账/目标/收集箱数据刷新）。
+  void _onStateChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void didUpdateWidget(covariant ActionPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.state, widget.state)) {
+      oldWidget.state.removeListener(_onStateChanged);
+      widget.state.addListener(_onStateChanged);
+    }
+    if (oldWidget.initialTab != widget.initialTab) {
+      _tab = widget.initialTab.clamp(0, 3);
+    }
+    if (oldWidget.highlightId != widget.highlightId) {
+      _highlightScrollScheduled = false;
+    }
+    if (oldWidget.addTransactionSignal != widget.addTransactionSignal &&
+        widget.addTransactionSignal > 0) {
+      _scheduleAddTransactionDialog();
+    }
+  }
+
+  void _scheduleAddTransactionDialog() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _addTransactionDialog();
+    });
+  }
+
+  void _scheduleHighlightReveal() {
+    if (widget.highlightId == null || _highlightScrollScheduled) return;
+    _highlightScrollScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final ctx = _highlightAnchorKey.currentContext;
+      if (ctx != null) {
+        Scrollable.ensureVisible(
+          ctx,
+          alignment: 0.25,
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+        );
+      }
+    });
+  }
+
+  Widget _withHighlight(String id, Widget child) {
+    if (widget.highlightId == null || widget.highlightId != id) return child;
+    final cs = Theme.of(context).colorScheme;
+    return KeyedSubtree(
+      key: ValueKey('action-highlight-$id'),
+      child: Container(
+        key: _highlightAnchorKey,
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: cs.primary, width: 2),
+          color: cs.primaryContainer.withValues(alpha: 0.35),
+        ),
+        child: child,
+      ),
+    );
+  }
+
+  /// 列表底部滚动留白：FAB 高度 + 间距 + SafeArea 底部，最后一行不被悬浮按钮遮挡。
+  double _listBottomPadding() =>
+      actionListBottomPadding(safeAreaBottom: MediaQuery.paddingOf(context).bottom);
+
+  /// 待办完成切换：同一条待办在处理中时忽略重复点击。
+  Future<void> _toggleTodo(AppState s, Map<String, dynamic> t) async {
+    final id = t['id'].toString();
+    if (_todoBusy.contains(id)) return;
+    setState(() => _todoBusy.add(id));
+    try {
+      await s.toggleTodo(t);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('更新待办失败：$e')));
+      }
+    } finally {
+      if (mounted) setState(() => _todoBusy.remove(id));
+    }
+  }
+
+  Future<void> _deleteTransaction(AppState s, Map<String, dynamic> tx) async {
+    try {
+      await s.deleteItem('transactions', tx['id'].toString());
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('账单已删除')));
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('删除失败：$e')));
+      }
+    }
+  }
+
+  /// 收集箱操作：同一条目处理中时忽略重复点击。
+  Future<void> _runInboxAction(String id, Future<void> Function() action, String okMsg) async {
+    if (_inboxBusy.contains(id)) return;
+    setState(() => _inboxBusy.add(id));
+    try {
+      await action();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(okMsg)));
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('操作失败：$e')));
+      }
+    } finally {
+      if (mounted) setState(() => _inboxBusy.remove(id));
+    }
+  }
 
   Future<void> _addTodoDialog() async {
     final ctrl = TextEditingController();
@@ -74,7 +257,13 @@ class _ActionPageState extends State<ActionPage> {
     final String rawType = isEdit ? (editing['type']?.toString() ?? initialType) : initialType;
     String type = rawType == 'income' ? 'income' : 'expense';
     final String rawCategory = isEdit ? (editing['category']?.toString() ?? initialCategory) : initialCategory;
+    final bool rawCategoryEmpty = isEdit && rawCategory.trim().isEmpty;
     String category = kExpenseCategories.contains(rawCategory) ? rawCategory : '其他';
+    final String dialogInitialCategory = category;
+    bool learnRule = true;
+    String occurredDate = isEdit
+        ? appFormatYmd(parseLedgerTimestamp(editing['occurred_at'])?.toLocal() ?? DateTime.now())
+        : appFormatYmd(DateTime.now());
 
     // AA 分摊草稿：第一行固定是「我」（记账人自己的份额），其余是可增删的成员行。
     bool aaEnabled = false;
@@ -154,10 +343,36 @@ class _ActionPageState extends State<ActionPage> {
                         )
                         .toList(),
                   ),
+                  if (category != dialogInitialCategory) ...[
+                    const SizedBox(height: 4),
+                    CheckboxListTile(
+                      key: const ValueKey('ledger-learn-rule'),
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      controlAffinity: ListTileControlAffinity.leading,
+                      value: learnRule,
+                      onChanged: (v) => setD(() => learnRule = v ?? true),
+                      title: const Text('以后同类自动归为该分类', style: TextStyle(fontSize: 12.5)),
+                      subtitle: const Text('保存后按本次对方/备注关键词自动创建或更新分类规则', style: TextStyle(fontSize: 11)),
+                    ),
+                  ],
                   const SizedBox(height: 10),
                   TextField(
                     controller: noteCtrl,
                     decoration: const InputDecoration(labelText: '备注（商户/说明）', border: OutlineInputBorder(), isDense: true),
+                  ),
+                  const SizedBox(height: 10),
+                  AppDatePickerField(
+                    key: const ValueKey('ledger-date-field'),
+                    label: '日期',
+                    value: occurredDate,
+                    firstDate: DateTime(2000),
+                    clearable: false,
+                    onChanged: (v) {
+                      if (v != null && v.trim().isNotEmpty) {
+                        setD(() => occurredDate = v);
+                      }
+                    },
                   ),
                   const Divider(height: 22),
                   SwitchListTile(
@@ -209,11 +424,16 @@ class _ActionPageState extends State<ActionPage> {
                           children: [
                             Expanded(
                               flex: 4,
-                              child: TextField(
+                              child: KeyedSubtree(
                                 key: ValueKey('ledger-aa-name-$index'),
-                                controller: row.nameCtrl,
-                                decoration: const InputDecoration(isDense: true, border: OutlineInputBorder(), hintText: '姓名'),
-                                onChanged: (_) => setD(() {}),
+                                child: AppMemberDropdown(
+                                  state: widget.state,
+                                  value: row.nameCtrl.text.trim().isEmpty ? null : row.nameCtrl.text.trim(),
+                                  label: '成员',
+                                  hint: '选成员',
+                                  customLabel: '外部成员…',
+                                  onChanged: (v) => setD(() => row.nameCtrl.text = v ?? ''),
+                                ),
                               ),
                             ),
                             const SizedBox(width: 8),
@@ -333,7 +553,9 @@ class _ActionPageState extends State<ActionPage> {
                     'type': type,
                     'category': category,
                     'note': noteCtrl.text,
+                    'occurred_at': occurredDate,
                     'split_json': splitEntries == null ? null : jsonEncode(splitEntries),
+                    'learn_rule': learnRule && category != dialogInitialCategory,
                   });
                 },
                 child: Text(isEdit ? '保存修改' : '确认入账'),
@@ -354,7 +576,17 @@ class _ActionPageState extends State<ActionPage> {
       return;
     }
     final String finalType = result['type']?.toString() ?? type;
-    final String finalCategory = result['category']?.toString() ?? category;
+    final String finalCategoryRaw = result['category']?.toString() ?? category;
+    final bool categoryChanged = finalCategoryRaw.trim() != dialogInitialCategory.trim();
+    // 低置信度待核对交易分类为空时，未改分类不强行写成「其他」，保留空分类让规则/历史补全
+    final String finalCategory =
+        (isEdit && !categoryChanged && rawCategoryEmpty) ? '' : finalCategoryRaw;
+    final bool learnRuleNow = result['learn_rule'] == true &&
+        categoryChanged &&
+        finalCategoryRaw.trim().isNotEmpty;
+    final String finalOccurred = (result['occurred_at']?.toString().trim() ?? '').isNotEmpty
+        ? result['occurred_at'].toString().trim()
+        : occurredDate;
     try {
       if (isEdit) {
         // 更新是「最小键合并」：带上完整字段与 id，split_json 即使为 null 也要显式传入才能清空旧分摊。
@@ -364,7 +596,9 @@ class _ActionPageState extends State<ActionPage> {
           'type': finalType,
           'category': finalCategory,
           'note': note,
+          'occurred_at': finalOccurred,
           'split_json': splitJson,
+          if (categoryChanged) 'category_source': 'user',
         });
       } else {
         await widget.state.saveTransaction(<String, dynamic>{
@@ -372,10 +606,24 @@ class _ActionPageState extends State<ActionPage> {
           'type': finalType,
           'category': finalCategory,
           'note': note,
+          'occurred_at': finalOccurred,
           'source': 'manual',
           'confirm_status': 'confirmed',
           'split_json': ?splitJson,
         });
+      }
+      if (learnRuleNow) {
+        // v2.0 核对即学习：失败不阻塞保存（AppState.learnTxnRule 内部已兜底）
+        try {
+          await widget.state.learnTxnRule(
+            counterparty: isEdit ? editing['counterparty']?.toString() : null,
+            merchant: isEdit ? editing['merchant']?.toString() : null,
+            note: note,
+            category: finalCategoryRaw.trim(),
+          );
+        } catch (_) {
+          // ignore
+        }
       }
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(isEdit ? '账单已更新' : '已入账')));
@@ -479,8 +727,10 @@ class _ActionPageState extends State<ActionPage> {
         Text(label, style: const TextStyle(fontSize: 11, color: Colors.grey)),
         const SizedBox(height: 2),
         Text(
-          '$prefix¥${value.abs().toStringAsFixed(2)}',
+          '$prefix¥${formatMoney(value.abs())}',
           key: key,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
           style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: color),
         ),
       ],
@@ -492,14 +742,16 @@ class _ActionPageState extends State<ActionPage> {
     final cs = Theme.of(context).colorScheme;
     return Card(
       key: const ValueKey('ledger-month-overview'),
-      margin: const EdgeInsets.only(bottom: 10),
+      margin: const EdgeInsets.only(bottom: 4),
+      color: cs.primaryContainer,
+      elevation: 0,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+        padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('$monthKey 本月总览', style: Theme.of(context).textTheme.titleSmall),
-            const SizedBox(height: 8),
+            Text('$monthKey 本月总览', style: Theme.of(context).textTheme.labelMedium?.copyWith(color: cs.onPrimaryContainer)),
+            const SizedBox(height: 4),
             Row(
               children: [
                 Expanded(child: _monthStat('本月收入', income, const Color(0xFF10B981), const ValueKey('ledger-month-income'))),
@@ -513,40 +765,120 @@ class _ActionPageState extends State<ActionPage> {
     );
   }
 
+  Widget _buildLedgerFilterBar(List<Map<String, dynamic>> confirmed) {
+    final expenseCount = confirmed.where((tx) => !_isPositiveTx(tx)).length;
+    final incomeCount = confirmed.where(_isPositiveTx).length;
+    final filters = <(String, String, int)>[
+      ('all', '全部', confirmed.length),
+      ('expense', '支出', expenseCount),
+      ('income', '收入', incomeCount),
+    ];
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                for (final f in filters) ...[
+                  ChoiceChip(
+                    key: ValueKey('ledger-filter-${f.$1}'),
+                    label: Text('${f.$2} ${f.$3}'),
+                    selected: _ledgerFilter == f.$1,
+                    visualDensity: VisualDensity.compact,
+                    onSelected: (_) => setState(() => _ledgerFilter = f.$1),
+                  ),
+                  const SizedBox(width: 6),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(height: 6),
+          TextField(
+            key: const ValueKey('ledger-search-field'),
+            controller: _ledgerSearchCtrl,
+            onChanged: (v) => setState(() => _ledgerQuery = v),
+            textInputAction: TextInputAction.search,
+            style: const TextStyle(fontSize: 13),
+            decoration: InputDecoration(
+              hintText: '搜索备注 / 分类 / 金额',
+              hintStyle: const TextStyle(fontSize: 13),
+              prefixIcon: const Icon(Icons.search, size: 18),
+              prefixIconConstraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+              suffixIcon: _ledgerQuery.isEmpty
+                  ? null
+                  : IconButton(
+                      key: const ValueKey('ledger-search-clear'),
+                      tooltip: '清空搜索',
+                      padding: EdgeInsets.zero,
+                      visualDensity: VisualDensity.compact,
+                      icon: const Icon(Icons.close, size: 18),
+                      onPressed: () {
+                        _ledgerSearchCtrl.clear();
+                        setState(() => _ledgerQuery = '');
+                      },
+                    ),
+              isDense: true,
+              contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+              border: const OutlineInputBorder(),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// v2.2 P1：记账常驻区 —— 记一笔 / 待核对 / 工具；低频操作收进「工具」面板。
   Widget _buildLedgerShortcuts(AppState s) {
+    // v2.3 B1：统一数据源计数（本机通知 + 待确认流水 + 入站事件，按明确关联去重）。
+    final pendingTotal = s.pendingReviewCount;
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: Row(
         children: [
           Expanded(
-            child: OutlinedButton.icon(
-              key: const ValueKey('ledger-import'),
-              style: OutlinedButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 4), visualDensity: VisualDensity.compact),
-              onPressed: _importing ? null : _importTransactionsCsv,
-              icon: _importing
-                  ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
-                  : const Icon(Icons.file_upload_outlined, size: 17),
-              label: Text(_importing ? '导入中…' : '导入账单', style: const TextStyle(fontSize: 12)),
+            child: FilledButton.tonalIcon(
+              key: const ValueKey('ledger-quick-add'),
+              style: FilledButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                visualDensity: VisualDensity.compact,
+              ),
+              onPressed: s.isConfigured ? () => _addTransactionDialog() : null,
+              icon: const Icon(Icons.edit_note, size: 17),
+              label: const Text('记一笔', style: TextStyle(fontSize: 12)),
             ),
           ),
           const SizedBox(width: 6),
           Expanded(
             child: OutlinedButton.icon(
-              key: const ValueKey('ledger-recurring'),
-              style: OutlinedButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 4), visualDensity: VisualDensity.compact),
-              onPressed: () => Navigator.push(context, MaterialPageRoute<void>(builder: (_) => RecurringPage(state: s))),
-              icon: const Icon(Icons.event_repeat, size: 17),
-              label: const Text('周期账', style: TextStyle(fontSize: 12)),
+              key: const ValueKey('ledger-reconcile-entry'),
+              style: OutlinedButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                visualDensity: VisualDensity.compact,
+              ),
+              onPressed: () => Navigator.push(context, MaterialPageRoute<void>(builder: (_) => ReconcilePage(state: s))),
+              icon: const Icon(Icons.fact_check_outlined, size: 17),
+              label: Text(
+                pendingTotal > 0 ? '待核对 $pendingTotal' : '今日待核对',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 12),
+              ),
             ),
           ),
           const SizedBox(width: 6),
           Expanded(
             child: OutlinedButton.icon(
-              key: const ValueKey('ledger-aa'),
-              style: OutlinedButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 4), visualDensity: VisualDensity.compact),
-              onPressed: () => Navigator.push(context, MaterialPageRoute<void>(builder: (_) => AaSettlementPage(state: s))),
-              icon: const Icon(Icons.group_outlined, size: 17),
-              label: const Text('AA 结算', style: TextStyle(fontSize: 12)),
+              key: const ValueKey('ledger-tools-button'),
+              style: OutlinedButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                visualDensity: VisualDensity.compact,
+              ),
+              onPressed: () => _showLedgerToolsSheet(s),
+              icon: const Icon(Icons.apps_outlined, size: 17),
+              label: const Text('工具', style: TextStyle(fontSize: 12)),
             ),
           ),
         ],
@@ -936,12 +1268,12 @@ class _ActionPageState extends State<ActionPage> {
                 crossAxisSpacing: 10,
                 childAspectRatio: 2.5,
                 children: [
-                  _sheetAction(ctx, cs, Icons.checklist, '新增待办', () => _addTodoDialog()),
-                  _sheetAction(ctx, cs, Icons.edit_note, '手动记一笔', () => _addTransactionDialog()),
-                  _sheetAction(ctx, cs, Icons.camera_alt_outlined, '拍照 AI 记账', () => _recognizeFromImage(ImageSource.camera)),
-                  _sheetAction(ctx, cs, Icons.photo_library_outlined, '截图 AI 记账', () => _recognizeFromImage(ImageSource.gallery)),
-                  _sheetAction(ctx, cs, Icons.flag_outlined, '新增个人目标', () => _addGoalDialog()),
-                  _sheetAction(ctx, cs, Icons.inbox_outlined, '记入收集箱', () => _addInboxDialog()),
+                  _sheetAction(ctx, cs, Icons.checklist, '新增待办', () => _addTodoDialog(), key: const ValueKey('quick-add-todo')),
+                  _sheetAction(ctx, cs, Icons.edit_note, '手动记一笔', () => _addTransactionDialog(), key: const ValueKey('quick-add-transaction')),
+                  _sheetAction(ctx, cs, Icons.camera_alt_outlined, '拍照 AI 记账', () => _recognizeFromImage(ImageSource.camera), key: const ValueKey('quick-add-camera')),
+                  _sheetAction(ctx, cs, Icons.photo_library_outlined, '截图 AI 记账', () => _recognizeFromImage(ImageSource.gallery), key: const ValueKey('quick-add-gallery')),
+                  _sheetAction(ctx, cs, Icons.flag_outlined, '新增个人目标', () => _addGoalDialog(), key: const ValueKey('quick-add-goal')),
+                  _sheetAction(ctx, cs, Icons.inbox_outlined, '记入收集箱', () => _addInboxDialog(), key: const ValueKey('quick-add-inbox')),
                 ],
               ),
             ],
@@ -951,8 +1283,17 @@ class _ActionPageState extends State<ActionPage> {
     );
   }
 
-  Widget _sheetAction(BuildContext ctx, ColorScheme cs, IconData icon, String label, VoidCallback onTap) {
+  Widget _sheetAction(
+    BuildContext ctx,
+    ColorScheme cs,
+    IconData icon,
+    String label,
+    VoidCallback onTap, {
+    Key? key,
+    String? subtitle,
+  }) {
     return InkWell(
+      key: key,
       borderRadius: BorderRadius.circular(14),
       onTap: () {
         Navigator.pop(ctx);
@@ -968,8 +1309,140 @@ class _ActionPageState extends State<ActionPage> {
           children: [
             Icon(icon, color: cs.primary, size: 22),
             const SizedBox(width: 10),
-            Expanded(child: Text(label, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13))),
+            Expanded(
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5),
+                  ),
+                  if (subtitle != null)
+                    Text(
+                      subtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+                    ),
+                ],
+              ),
+            ),
           ],
+        ),
+      ),
+    );
+  }
+
+  /// v2.2 P1：各页加号绑定本页主操作（待办/记账/目标/收集箱），长按弹出其他快捷新增方式。
+  VoidCallback _fabPrimaryAction() => switch (_tab) {
+    0 => _addTodoDialog,
+    1 => () => _addTransactionDialog(),
+    2 => _addGoalDialog,
+    _ => _addInboxDialog,
+  };
+
+  String _fabPrimaryLabel() => switch (_tab) {
+    0 => '新增待办',
+    1 => '记一笔',
+    2 => '新增目标',
+    _ => '记入收集箱',
+  };
+
+  /// v2.2 P1：低频记账操作收进「工具」面板，常驻区只保留记一笔 / 待核对 / 工具。
+  Future<void> _showLedgerToolsSheet(AppState s) async {
+    final cs = Theme.of(context).colorScheme;
+    final nav = Navigator.of(context);
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('记账工具', style: Theme.of(ctx).textTheme.titleMedium),
+              const SizedBox(height: 12),
+              GridView.count(
+                crossAxisCount: 2,
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                mainAxisSpacing: 10,
+                crossAxisSpacing: 10,
+                childAspectRatio: 2.5,
+                children: [
+                  _sheetAction(
+                    ctx,
+                    cs,
+                    Icons.file_upload_outlined,
+                    '导入账单',
+                    _importing ? () {} : _importTransactionsCsv,
+                    key: const ValueKey('ledger-import'),
+                  ),
+                  _sheetAction(
+                    ctx,
+                    cs,
+                    Icons.event_repeat,
+                    '周期账',
+                    () => nav.push(MaterialPageRoute<void>(builder: (_) => RecurringPage(state: s))),
+                    key: const ValueKey('ledger-recurring'),
+                  ),
+                  _sheetAction(
+                    ctx,
+                    cs,
+                    Icons.group_outlined,
+                    'AA 结算',
+                    () => nav.push(MaterialPageRoute<void>(builder: (_) => AaSettlementPage(state: s))),
+                    key: const ValueKey('ledger-aa'),
+                  ),
+                  _sheetAction(
+                    ctx,
+                    cs,
+                    Icons.inbox_outlined,
+                    '支付收件箱',
+                    () => nav.push(MaterialPageRoute<void>(builder: (_) => const PaymentInboxPage())),
+                    key: const ValueKey('ledger-payment-inbox-entry'),
+                  ),
+                  _sheetAction(
+                    ctx,
+                    cs,
+                    Icons.upload_file_outlined,
+                    '账单向导',
+                    () => nav.push(MaterialPageRoute<void>(builder: (_) => BillImportPage(state: s))),
+                    key: const ValueKey('ledger-bill-import-wizard'),
+                  ),
+                  _sheetAction(
+                    ctx,
+                    cs,
+                    Icons.calendar_view_week_outlined,
+                    '预算周期',
+                    () => nav.push(MaterialPageRoute<void>(builder: (_) => BudgetPeriodPage(state: s))),
+                    key: const ValueKey('ledger-budget-period'),
+                  ),
+                  _sheetAction(
+                    ctx,
+                    cs,
+                    Icons.explore_outlined,
+                    '生活规划',
+                    () => nav.push(MaterialPageRoute<void>(builder: (_) => LifePlannerPage(state: s))),
+                    key: const ValueKey('ledger-life-planner'),
+                  ),
+                  _sheetAction(
+                    ctx,
+                    cs,
+                    Icons.receipt_long_outlined,
+                    '报销 / 垫付',
+                    () => nav.push(MaterialPageRoute<void>(builder: (_) => ReimbursementsPage(state: s))),
+                    key: const ValueKey('reimburse_entry'),
+                  ),
+                ],
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -978,6 +1451,7 @@ class _ActionPageState extends State<ActionPage> {
   @override
   Widget build(BuildContext context) {
     final s = widget.state;
+    if (widget.highlightId != null) _scheduleHighlightReveal();
     return Scaffold(
       appBar: AppBar(
         leading: widget.onOpenDrawer != null
@@ -1010,10 +1484,23 @@ class _ActionPageState extends State<ActionPage> {
           ],
         ],
       ),
-      floatingActionButton: s.isConfigured
-          ? FloatingActionButton(
-              onPressed: () => _showQuickAddSheet(context),
-              child: const Icon(Icons.add),
+      // v1.9 O1：待办为空时只保留空态大按钮，隐藏 FAB，避免两个主按钮重复。
+      // v2.4 R4：记账页常驻区已提供「记一笔」主按钮，隐藏重复的浮动按钮。
+      // v2.2 P1：其余分页 FAB 点击绑定当前分页主操作，长按弹出其他快捷新增方式。
+      floatingActionButton: s.isConfigured &&
+              _tab != 1 &&
+              !(_tab == 0 && s.todos.isEmpty)
+          ? Semantics(
+              button: true,
+              label: '${_fabPrimaryLabel()}（长按更多新增方式）',
+              child: GestureDetector(
+                key: const ValueKey('action-fab'),
+                onLongPress: () => _showQuickAddSheet(context),
+                child: FloatingActionButton(
+                  onPressed: _fabPrimaryAction(),
+                  child: const Icon(Icons.add),
+                ),
+              ),
             )
           : null,
       body: Column(
@@ -1073,97 +1560,387 @@ class _ActionPageState extends State<ActionPage> {
     }
   }
 
+  Widget _todoFilterBar(AppState s, int openCount, int doneCount) {
+    final filters = <(String, String, int)>[
+      ('all', '全部', openCount + doneCount),
+      ('open', '未完成', openCount),
+      ('done', '已完成', doneCount),
+    ];
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Row(
+        children: [
+          Expanded(
+            child: Row(
+              children: [
+                for (int i = 0; i < filters.length; i++) ...[
+                  if (i > 0) const SizedBox(width: 6),
+                  Flexible(
+                    child: ChoiceChip(
+                      key: ValueKey('todo-filter-${filters[i].$1}'),
+                      label: Text(
+                        '${filters[i].$2} ${filters[i].$3}',
+                        maxLines: 1,
+                        softWrap: false,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      selected: _todoFilter == filters[i].$1,
+                      showCheckmark: false,
+                      visualDensity: const VisualDensity(horizontal: -3, vertical: -3),
+                      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      labelPadding: const EdgeInsets.symmetric(horizontal: 2),
+                      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                      onSelected: (_) => setState(() => _todoFilter = filters[i].$1),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(width: 4),
+          IconButton(
+            key: const ValueKey('todo-quick-tools'),
+            tooltip: '快捷工具',
+            visualDensity: VisualDensity.compact,
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+            icon: const Icon(Icons.apps_rounded, size: 22),
+            onPressed: () => _showQuickToolsSheet(context),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 待办页顶部「快捷工具」：整齐宫格菜单，替代原先横向截断的 6 个 ActionChip。
+  Future<void> _showQuickToolsSheet(BuildContext context) async {
+    final s = widget.state;
+    final cs = Theme.of(context).colorScheme;
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text('快捷工具', style: Theme.of(ctx).textTheme.titleMedium),
+              const SizedBox(height: 12),
+              GridView.count(
+                crossAxisCount: 2,
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                mainAxisSpacing: 10,
+                crossAxisSpacing: 10,
+                childAspectRatio: 2.7,
+                children: [
+                  _sheetAction(
+                    ctx,
+                    cs,
+                    Icons.trending_down_rounded,
+                    '心愿与追价',
+                    () => _pushFromSheet(ctx, const WishlistPage()),
+                    key: const ValueKey('wishlist_entry'),
+                    subtitle: '${s.wishlist.length} 件心愿',
+                  ),
+                  _sheetAction(
+                    ctx,
+                    cs,
+                    Icons.local_shipping_outlined,
+                    '快递包裹',
+                    () => _pushFromSheet(ctx, PersonalExtrasPage(state: s, initialTab: 2)),
+                    key: const ValueKey('todo-quick-packages'),
+                    subtitle: '${s.packages.length} 个在途',
+                  ),
+                  _sheetAction(
+                    ctx,
+                    cs,
+                    Icons.handshake_outlined,
+                    '家庭交接',
+                    () => _pushFromSheet(ctx, HandoffsPage(state: s)),
+                    key: const ValueKey('todo-handoffs-entry'),
+                    subtitle: '邀请家人接手',
+                  ),
+                  _sheetAction(
+                    ctx,
+                    cs,
+                    Icons.school_outlined,
+                    '成绩 GPA',
+                    () => _pushFromSheet(ctx, PersonalExtrasPage(state: s, initialTab: 1)),
+                    key: const ValueKey('todo-quick-grades'),
+                    subtitle: '${s.grades.length} 条成绩',
+                  ),
+                  _sheetAction(
+                    ctx,
+                    cs,
+                    Icons.medication_outlined,
+                    '用药打卡',
+                    () => _pushFromSheet(ctx, FamilyHubPage(state: s, initialTab: 3)),
+                    key: const ValueKey('todo-quick-meds'),
+                    subtitle: '${s.medications.length} 种用药',
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _pushFromSheet(BuildContext sheetCtx, Widget page) {
+    Navigator.push(context, MaterialPageRoute<void>(builder: (_) => page));
+  }
+
   Widget _buildTodos(AppState s) {
     final now = DateTime.now();
     final groups = groupTodos(s.todos, now);
+    final openCount = groups.pinned.length + groups.overdue.length + groups.today.length + groups.later.length;
+    final doneCount = groups.completed.length;
     final sections = <(String, IconData, Color, List<Map<String, dynamic>>)>[
       ('已置顶', Icons.push_pin_outlined, const Color(0xFF2563EB), groups.pinned),
       ('逾期', Icons.error_outline, const Color(0xFFDC2626), groups.overdue),
       ('今天', Icons.today_outlined, const Color(0xFFD97706), groups.today),
       ('以后', Icons.event_outlined, Colors.grey, groups.later),
     ];
+    final showOpen = _todoFilter != 'done';
+    final showDone = _todoFilter != 'open' && doneCount > 0;
+    // 「已完成」在“全部”下默认折叠，“已完成”筛选下直接展开；用户可点标题切换。
+    final completedExpanded = _todoFilter == 'done' || _showCompleted;
+    // v2.3 B1：统一待核对任务作为「一件待办任务」置顶展示（不进 todos，不可勾选/共享）。
+    // 仅在「全部 / 未完成」下展示；「已完成」筛选只关心已完成事项。
+    final reviewBoard = s.reconcileBoard;
+    final showReviewTask = reviewBoard.count > 0 && showOpen;
 
     return ListView(
-      padding: const EdgeInsets.fromLTRB(12, 4, 12, 88),
+      key: const Key('todo-list'),
+      padding: EdgeInsets.fromLTRB(12, 4, 12, _listBottomPadding()),
       children: [
-        // 个人高频扩展工具条（心愿单 / 成绩 GPA / 快递，不再藏在侧边栏）
-        SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          padding: const EdgeInsets.only(bottom: 10),
-          child: Row(
-            children: [
-              ActionChip(
-                avatar: const Icon(Icons.favorite_border, size: 16, color: Color(0xFFE11D48)),
-                label: Text('心愿单 (${s.wishlist.length})'),
-                onPressed: () => Navigator.push(
-                  context,
-                  MaterialPageRoute(builder: (_) => PersonalExtrasPage(state: s, initialTab: 0)),
-                ),
+        // v1.8.1：顶部只留清爽的 1 行状态筛选 + 右侧紧凑「快捷工具」菜单；
+        // 心愿单与价格追踪已合并为统一入口「心愿与追价」（WishlistPage）。
+        _todoFilterBar(s, openCount, doneCount),
+        if (showReviewTask) _pendingReviewTodoCard(s),
+        if (s.todos.isEmpty && !showReviewTask)
+          // v1.9 O1：唯一空态（图标 + 文案 + 主按钮）；此时 FAB 已隐藏，只有一个主入口。
+          Padding(
+            padding: const EdgeInsets.only(top: 48),
+            child: Center(
+              child: Column(
+                children: [
+                  Icon(Icons.checklist_outlined, size: 48, color: Theme.of(context).colorScheme.onSurfaceVariant),
+                  const SizedBox(height: 10),
+                  const Text('还没有待办，先记下第一件要做的事', textAlign: TextAlign.center, style: TextStyle(color: Colors.grey)),
+                  const SizedBox(height: 14),
+                  FilledButton.icon(
+                    key: const ValueKey('todo-empty-add'),
+                    onPressed: _addTodoDialog,
+                    icon: const Icon(Icons.add, size: 18),
+                    label: const Text('新增待办'),
+                  ),
+                ],
               ),
-              const SizedBox(width: 8),
-              ActionChip(
-                avatar: const Icon(Icons.school_outlined, size: 16, color: Color(0xFF2563EB)),
-                label: Text('成绩 GPA (${s.grades.length})'),
-                onPressed: () => Navigator.push(
-                  context,
-                  MaterialPageRoute(builder: (_) => PersonalExtrasPage(state: s, initialTab: 1)),
-                ),
-              ),
-              const SizedBox(width: 8),
-              ActionChip(
-                avatar: const Icon(Icons.local_shipping_outlined, size: 16, color: Color(0xFFD97706)),
-                label: Text('快递 (${s.packages.length})'),
-                onPressed: () => Navigator.push(
-                  context,
-                  MaterialPageRoute(builder: (_) => PersonalExtrasPage(state: s, initialTab: 2)),
-                ),
-              ),
-              const SizedBox(width: 8),
-              ActionChip(
-                avatar: const Icon(Icons.medication_outlined, size: 16, color: Color(0xFF059669)),
-                label: Text('用药 (${s.medications.length})'),
-                onPressed: () => Navigator.push(
-                  context,
-                  MaterialPageRoute(builder: (_) => FamilyHubPage(state: s, initialTab: 3)),
-                ),
-              ),
-            ],
-          ),
-        ),
-        if (s.todos.isEmpty)
-          const Padding(
-            padding: EdgeInsets.only(top: 72),
-            child: Center(child: Text('还没有待办，点右下角 + 新增', style: TextStyle(color: Colors.grey))),
+            ),
           )
+        else if (s.todos.isEmpty) ...[
+          // 仅剩「核对账单」任务卡时隐藏普通空态，仍保留新增待办按钮。
+          Padding(
+            padding: const EdgeInsets.only(top: 10),
+            child: Center(
+              child: TextButton.icon(
+                key: const ValueKey('todo-empty-add'),
+                onPressed: _addTodoDialog,
+                icon: const Icon(Icons.add, size: 18),
+                label: const Text('新增待办'),
+              ),
+            ),
+          ),
+        ]
         else ...[
+          // v1.9 O1：空态提示与「已完成」分区互斥显示——
+          // 「全部」下未完成清空时直接展示已完成的折叠分区（FAB 仍是唯一新增入口）；
+          // 仅「未完成」筛选下无内容时才显示纯文案提示，不再放第二个「新增待办」大按钮。
+          if (_todoFilter == 'open' && openCount == 0)
+            _todoEmptyHint(
+              key: const ValueKey('todo-all-done'),
+              icon: Icons.task_alt,
+              text: '没有未完成的待办',
+            ),
+          if (_todoFilter == 'done' && doneCount == 0)
+            _todoEmptyHint(
+              key: const ValueKey('todo-no-done'),
+              icon: Icons.check_circle_outline,
+              text: '还没有已完成的待办',
+            ),
           for (final section in sections)
-            if (section.$4.isNotEmpty) ...[
+            if (showOpen && section.$4.isNotEmpty) ...[
               _todoSectionHeader(section.$1, section.$2, section.$3, section.$4.length),
               ...section.$4.map((t) => _todoCard(s, t, false, now: now)),
             ],
-          if (groups.completed.isNotEmpty) ...[
-            _todoSectionHeader('已完成', Icons.check_circle_outline, Colors.grey, groups.completed.length),
-            ...groups.completed.map((t) => _todoCard(s, t, true, now: now)),
+          if (showDone) ...[
+            _todoSectionHeader(
+              '已完成',
+              Icons.check_circle_outline,
+              Colors.grey,
+              doneCount,
+              key: const ValueKey('todo-completed-toggle'),
+              trailing: Icon(completedExpanded ? Icons.expand_less : Icons.expand_more, size: 20, color: Colors.grey),
+              onTap: _todoFilter == 'done' ? null : () => setState(() => _showCompleted = !_showCompleted),
+            ),
+            if (completedExpanded) ...groups.completed.map((t) => _todoCard(s, t, true, now: now)),
           ],
         ],
       ],
     );
   }
 
-  Widget _todoSectionHeader(String title, IconData icon, Color color, int count) {
+  /// v2.3：待办页顶部的「核对账单」私有任务卡（按一件任务计）。
+  /// 数据来自 AppState.reconcileBoard（本机通知优先 + 待确认流水 + 入站事件，按明确关联去重），
+  /// 不写入普通 todos，不可勾选/共享/生成家庭任务；点开进入统一的核对页逐条处理。
+  Widget _pendingReviewTodoCard(AppState s) {
+    final board = s.reconcileBoard;
+    final cs = Theme.of(context).colorScheme;
     return Padding(
+      padding: const EdgeInsets.only(bottom: 4),
+      child: Material(
+        key: const ValueKey('todo-reconcile-card'),
+        color: cs.secondaryContainer,
+        borderRadius: BorderRadius.circular(kRadiusCard),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          key: const ValueKey('todo-reconcile-open'),
+          onTap: () async {
+            await Navigator.push<void>(
+              context,
+              MaterialPageRoute<void>(builder: (_) => ReconcilePage(state: s)),
+            );
+            if (!mounted) return;
+            // 返回后刷新统一列表与账单流水（确认/忽略都可能改变本机通知与待确认流水）。
+            unawaited(s.syncPendingPaymentReviews());
+            unawaited(s.refreshReconcileLight());
+            unawaited(s.syncAll());
+          },
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 10, 10, 10),
+            child: Row(
+              children: [
+                Container(
+                  width: 36,
+                  height: 36,
+                  decoration: BoxDecoration(
+                    color: cs.onSecondaryContainer.withValues(alpha: 0.08),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Icon(Icons.fact_check_outlined, size: 20, color: cs.onSecondaryContainer),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '核对账单 · ${board.count} 笔',
+                        key: const ValueKey('todo-reconcile-title'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 14.5,
+                          fontWeight: FontWeight.w700,
+                          color: cs.onSecondaryContainer,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        '本机通知 ${board.localCount} · 待确认流水 ${board.flowCount}',
+                        key: const ValueKey('todo-reconcile-subtitle'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: cs.onSecondaryContainer.withValues(alpha: 0.8),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  '去核对',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: cs.onSecondaryContainer,
+                  ),
+                ),
+                Icon(Icons.chevron_right_rounded, size: 18, color: cs.onSecondaryContainer),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _todoEmptyHint({
+    required Key key,
+    required IconData icon,
+    required String text,
+    String? actionLabel,
+    VoidCallback? onAction,
+  }) {
+    return Padding(
+      key: key,
+      padding: const EdgeInsets.symmetric(vertical: 28),
+      child: Center(
+        child: Column(
+          children: [
+            Icon(icon, size: 40, color: Colors.grey),
+            const SizedBox(height: 10),
+            Text(text, style: const TextStyle(color: Colors.grey)),
+            if (actionLabel != null && onAction != null) ...[
+              const SizedBox(height: 10),
+              FilledButton.tonalIcon(
+                onPressed: onAction,
+                icon: const Icon(Icons.add, size: 18),
+                label: Text(actionLabel),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _todoSectionHeader(
+    String title,
+    IconData icon,
+    Color color,
+    int count, {
+    Key? key,
+    Widget? trailing,
+    VoidCallback? onTap,
+  }) {
+    final row = Padding(
       padding: const EdgeInsets.fromLTRB(4, 10, 4, 6),
       child: Row(
         children: [
           Icon(icon, size: 15, color: color),
           const SizedBox(width: 5),
-          Text(
-            '$title（$count）',
-            style: Theme.of(context).textTheme.labelLarge?.copyWith(color: color, fontWeight: FontWeight.w600),
+          Expanded(
+            child: Text(
+              '$title（$count）',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: Theme.of(context).textTheme.labelLarge?.copyWith(color: color, fontWeight: FontWeight.w600),
+            ),
           ),
+          ?trailing,
         ],
       ),
     );
+    if (onTap == null) return KeyedSubtree(key: key, child: row);
+    return InkWell(key: key, borderRadius: BorderRadius.circular(8), onTap: onTap, child: row);
   }
 
   Widget _todoChip(String label, Color color, {IconData? icon}) {
@@ -1198,29 +1975,49 @@ class _ActionPageState extends State<ActionPage> {
         ? const Color(0xFFDC2626)
         : (isToday ? const Color(0xFFD97706) : Colors.grey);
     final badgeColor = isShared ? const Color(0xFFF59E0B) : cs.primary;
+    final id = t['id'].toString();
+    final busy = _todoBusy.contains(id);
 
-    return Card(
+    return _withHighlight(
+      id,
+      Card(
+      key: ValueKey('todo-card-$id'),
       child: InkWell(
         borderRadius: BorderRadius.circular(16),
-        onTap: () => s.toggleTodo(t),
+        onTap: busy ? null : () => _toggleTodo(s, t),
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          padding: const EdgeInsets.fromLTRB(6, 10, 6, 10),
           child: Row(
             children: [
-              Icon(
-                done ? Icons.check_circle : Icons.radio_button_unchecked,
-                color: done
-                    ? const Color(0xFF10B981)
-                    : (isOverdue ? const Color(0xFFDC2626) : (isFocus ? cs.primary : Colors.grey.shade400)),
-                size: 24,
+              IconButton(
+                key: ValueKey('todo-toggle-$id'),
+                tooltip: done ? '标记为未完成' : '标记为完成',
+                onPressed: busy ? null : () => _toggleTodo(s, t),
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.all(4),
+                constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+                icon: busy
+                    ? const SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: CircularProgressIndicator(strokeWidth: 2.2),
+                      )
+                    : Icon(
+                        done ? Icons.check_circle : Icons.radio_button_unchecked,
+                        color: done
+                            ? const Color(0xFF10B981)
+                            : (isOverdue ? const Color(0xFFDC2626) : (isFocus ? cs.primary : Colors.grey.shade400)),
+                        size: 24,
+                      ),
               ),
-              const SizedBox(width: 12),
+              const SizedBox(width: 6),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
                       t['title']?.toString() ?? '',
+                      softWrap: true,
                       style: TextStyle(
                         fontSize: 15,
                         fontWeight: done ? FontWeight.normal : FontWeight.w500,
@@ -1240,6 +2037,7 @@ class _ActionPageState extends State<ActionPage> {
                         if (dueText != null) ...[
                           Text(
                             dueText,
+                            softWrap: true,
                             style: TextStyle(
                               fontSize: 11,
                               color: dueColor,
@@ -1253,27 +2051,243 @@ class _ActionPageState extends State<ActionPage> {
                 ),
               ),
               IconButton(
+                tooltip: '删除待办',
                 icon: Icon(Icons.delete_outline, size: 20, color: Colors.grey.shade500),
-                onPressed: () => s.deleteItem('todos', t['id'].toString()),
+                onPressed: busy ? null : () => s.deleteItem('todos', id),
               ),
             ],
+          ),
+        ),
+      ),
+    ),
+    );
+  }
+
+  /// v1.9 O7：待核对横幅（有本机待确认流水则滚动定位；否则进入统一核对页）。
+  Widget _buildPendingBanner(int count) {
+    final cs = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Material(
+        key: const ValueKey('ledger-pending-banner'),
+        color: cs.tertiaryContainer,
+        borderRadius: BorderRadius.circular(12),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: () async {
+            if (_pendingAnchorKey.currentContext != null) {
+              _scrollToPending();
+              return;
+            }
+            await Navigator.push<void>(
+              context,
+              MaterialPageRoute<void>(
+                builder: (_) => ReconcilePage(state: widget.state),
+              ),
+            );
+            if (!mounted) return;
+            unawaited(widget.state.syncPendingPaymentReviews());
+            unawaited(widget.state.refreshReconcileLight());
+            unawaited(widget.state.syncAll());
+          },
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            child: Row(
+              children: [
+                Icon(Icons.pending_actions_outlined, size: 20, color: cs.onTertiaryContainer),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '$count 笔待核对',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w600,
+                      color: cs.onTertiaryContainer,
+                    ),
+                  ),
+                ),
+                Text(
+                  '去确认',
+                  style: TextStyle(fontSize: 12, color: cs.onTertiaryContainer.withValues(alpha: 0.85)),
+                ),
+                Icon(Icons.chevron_right_rounded, size: 18, color: cs.onTertiaryContainer),
+              ],
+            ),
           ),
         ),
       ),
     );
   }
 
+  /// v2.0：待核对交易卡片元信息（来源渠道解析 / 规则版本 / 置信度 / 候选分类；字段缺失容错）。
+  String _pendingMetaLine(Map<String, dynamic> tx) {
+    final src = categorySourceLabel(tx['category_source']);
+    final note = (tx['note'] ?? '').toString();
+    final ruleVer = RegExp(r'payment-rules-[\d.]+').firstMatch(note)?.group(0) ?? '';
+    final confRaw = tx['category_confidence'];
+    final double? conf = confRaw is num
+        ? confRaw.toDouble()
+        : (confRaw is String ? double.tryParse(confRaw.trim()) : null);
+    final candRaw = tx['candidate_categories'];
+    final candidates = candRaw is List
+        ? candRaw.map((e) => e.toString().trim()).where((e) => e.isNotEmpty).toList()
+        : const <String>[];
+    final parts = <String>[];
+    if (src.isNotEmpty || tx['source'] == 'auto_notification') {
+      parts.add('来源 ${src.isNotEmpty ? src : '解析'}');
+    }
+    if (ruleVer.isNotEmpty) parts.add('规则 $ruleVer');
+    if (conf != null && conf.isFinite) parts.add('置信度 ${(conf.clamp(0.0, 1.0) * 100).round()}%');
+    if (candidates.isNotEmpty) parts.add('候选 ${candidates.join('/')}');
+    return parts.join(' · ');
+  }
+
+  /// v2.2 P1：待核对撤销 —— 单笔确认后 SnackBar 提供撤销，通过现有 saveTransaction
+  /// 把 confirm_status 恢复为 pending（只写 confirm_status，不改其它字段）。
+  Future<void> _confirmPendingTransaction(AppState s, Map<String, dynamic> tx) async {
+    final id = tx['id']?.toString() ?? '';
+    if (id.isEmpty) return;
+    try {
+      await s.confirmTransaction(tx);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('确认失败：$e')));
+      }
+      return;
+    }
+    if (!mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(
+      SnackBar(
+        content: const Text('已确认入账'),
+        action: SnackBarAction(
+          key: ValueKey('ledger-undo-confirm-$id'),
+          label: '撤销',
+          onPressed: () async {
+            try {
+              await s.saveTransaction({'id': id, 'confirm_status': 'pending'});
+              if (!mounted) return;
+              ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已撤销确认，恢复为待核对')));
+            } catch (e) {
+              if (!mounted) return;
+              ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('撤销失败：$e')));
+            }
+          },
+        ),
+      ),
+    );
+  }
+
+  Future<void> _confirmAllPending(AppState s, List<Map<String, dynamic>> pending) async {
+    if (pending.isEmpty || _confirmAllBusy) return;
+    setState(() => _confirmAllBusy = true);
+    final confirmedIds = <String>[];
+    for (final tx in pending) {
+      final id = tx['id']?.toString() ?? '';
+      try {
+        await s.confirmTransaction(tx);
+        if (id.isNotEmpty) confirmedIds.add(id);
+      } catch (_) {
+        // 单条失败不阻塞其余条目
+      }
+    }
+    if (!mounted) return;
+    setState(() => _confirmAllBusy = false);
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text('已确认 ${confirmedIds.length} 笔待核对'),
+        action: confirmedIds.isEmpty
+            ? null
+            : SnackBarAction(
+                key: const ValueKey('ledger-undo-confirm-all'),
+                label: '撤销',
+                onPressed: () async {
+                  var reverted = 0;
+                  for (final id in confirmedIds) {
+                    try {
+                      await s.saveTransaction({'id': id, 'confirm_status': 'pending'});
+                      reverted += 1;
+                    } catch (_) {
+                      // 单条回退失败不影响其余条目
+                    }
+                  }
+                  if (!mounted) return;
+                  ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('已撤销 $reverted 笔确认，恢复为待核对')));
+                },
+              ),
+      ),
+    );
+  }
+
+  Future<void> _rejectTransactionAsBill(AppState s, Map<String, dynamic> tx) async {
+    try {
+      await s.rejectTransactionAsBill(tx);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已删除并拉黑该来源，后续同类通知不再入账')));
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('操作失败：$e')));
+      }
+    }
+  }
+
+  void _scrollToPending() {
+    final ctx = _pendingAnchorKey.currentContext;
+    if (ctx != null) {
+      Scrollable.ensureVisible(
+        ctx,
+        alignment: 0.12,
+        duration: const Duration(milliseconds: 240),
+        curve: Curves.easeOutCubic,
+      );
+      return;
+    }
+    if (!_ledgerScrollCtrl.hasClients) return;
+    final pos = _ledgerScrollCtrl.position;
+    final target = 220.0.clamp(pos.minScrollExtent, pos.maxScrollExtent).toDouble();
+    _ledgerScrollCtrl.animateTo(
+      target,
+      duration: const Duration(milliseconds: 240),
+      curve: Curves.easeOutCubic,
+    );
+  }
+
   Widget _buildLedger(AppState s) {
     final cs = Theme.of(context).colorScheme;
-    final myId = s.currentMember?['id']?.toString();
-    final pendingMine = s.transactions
-        .where((tx) => tx['confirm_status'] == 'pending' && tx['owner_id']?.toString() == myId)
-        .toList();
-    final confirmed = s.transactions.where((tx) => tx['confirm_status'] != 'pending').toList();
+    final pendingMine = List<Map<String, dynamic>>.of(s.pendingTransactions)
+      ..sort(_compareTxDesc);
+    // v2.3 B1：待核对总数统一由 reconcileBoard 计算（本机通知优先、按明确关联去重，
+    // 纯同步重试/已删/已结/他人不计），与核对页、待办卡、首页摘要共用同一数据源。
+    final pendingTotal = s.pendingReviewCount;
+    final confirmed = s.transactions
+        .where((tx) => tx['confirm_status'] != 'pending')
+        .toList()
+      ..sort(_compareTxDesc);
+    // v1.7：筛选后的列表与顶部汇总 / 本月总览使用同一份数据，避免“汇总显示全部、列表只显示一部分”。
+    // v2.2 P1：搜索与筛选同源作用，汇总 / 本月总览与列表保持一致。
+    final filtered = confirmed.where((tx) {
+      switch (_ledgerFilter) {
+        case 'expense':
+          return !_isPositiveTx(tx);
+        case 'income':
+          return _isPositiveTx(tx);
+        default:
+          return true;
+      }
+    }).toList();
+    final visible = _ledgerQuery.trim().isEmpty
+        ? filtered
+        : filtered.where((tx) => ledgerTransactionMatchesQuery(tx, _ledgerQuery)).toList();
 
     double totalExpense = 0;
     double totalIncome = 0;
-    for (final tx in confirmed) {
+    for (final tx in visible) {
       final amt = (tx['amount'] as num?)?.toDouble() ?? 0;
       // 正向入账（收入或退款）计入收入侧；退款本轮映射为 income + 分类「退款」自动命中，
       // 未来后端直接返回 type 'refund' 时也按正数计入收入，不再被误算作支出。
@@ -1289,7 +2303,7 @@ class _ActionPageState extends State<ActionPage> {
     final monthKey = monthKeyLocal(DateTime.now());
     double monthIncome = 0;
     double monthExpense = 0;
-    for (final tx in confirmed) {
+    for (final tx in visible) {
       final at = parseLedgerTimestamp(tx['occurred_at']);
       if (at == null || monthKeyLocal(at) != monthKey) continue;
       final amt = (tx['amount'] as num?)?.toDouble() ?? 0;
@@ -1300,20 +2314,52 @@ class _ActionPageState extends State<ActionPage> {
       }
     }
     final monthBalance = monthIncome - monthExpense;
+    // v2.4：近 7 日真实已确认支出柱形图（不造假数据，点柱查看日期与金额）。
+    final today = DateTime.now();
+    final todayStart = DateTime(today.year, today.month, today.day);
+    final sevenDayTotals = List<double>.filled(7, 0);
+    for (final tx in visible) {
+      if (_isPositiveTx(tx)) continue;
+      final at = parseLedgerTimestamp(tx['occurred_at']);
+      if (at == null) continue;
+      final day = DateTime(at.year, at.month, at.day);
+      final diff = todayStart.difference(day).inDays;
+      if (diff >= 0 && diff < 7) {
+        final amt = (tx['amount'] as num?)?.toDouble() ?? 0;
+        sevenDayTotals[6 - diff] += amt;
+      }
+    }
+    final sevenDayPoints = <DailyExpensePoint>[
+      for (var i = 0; i < 7; i++)
+        () {
+          final d = todayStart.subtract(Duration(days: 6 - i));
+          return DailyExpensePoint(
+            date: d,
+            label: '${d.day}',
+            amount: sevenDayTotals[i],
+            isToday: i == 6,
+          );
+        }(),
+    ];
     final dupGroups = findDuplicateGroups(s.transactions)
         .where((g) => !_ignoredDuplicateGroups.contains(_duplicateGroupKey(g)))
         .toList();
 
     return ListView(
-      padding: const EdgeInsets.fromLTRB(12, 4, 12, 88),
+      key: const Key('ledger-list'),
+      controller: _ledgerScrollCtrl,
+      padding: EdgeInsets.fromLTRB(12, 4, 12, _listBottomPadding()),
       children: [
         // 渐变财务总览看板卡片
         Container(
-          margin: const EdgeInsets.only(bottom: 10),
-          padding: const EdgeInsets.all(18),
+          margin: const EdgeInsets.only(bottom: 5),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
           decoration: BoxDecoration(
             gradient: LinearGradient(
-              colors: [cs.primary, cs.primary.withValues(alpha: 0.78)],
+              colors: [
+                Color.alphaBlend(Colors.black.withValues(alpha: 0.26), cs.primary),
+                Color.alphaBlend(Colors.black.withValues(alpha: 0.48), cs.primary),
+              ],
               begin: Alignment.topLeft,
               end: Alignment.bottomRight,
             ),
@@ -1324,18 +2370,62 @@ class _ActionPageState extends State<ActionPage> {
             children: [
               Row(
                 children: [
-                  Text('个人私人账本（仅本人可见）', style: TextStyle(color: Colors.white.withValues(alpha: 0.85), fontSize: 12)),
-                  const Spacer(),
+                  Expanded(child: Text('个人私人账本（仅本人可见）', style: TextStyle(color: Colors.white.withValues(alpha: 0.9), fontSize: 12))),
                   Icon(Icons.lock_outline, size: 15, color: Colors.white.withValues(alpha: 0.85)),
                 ],
               ),
               const SizedBox(height: 10),
-              Text(
-                '¥${totalExpense.toStringAsFixed(2)}',
-                style: const TextStyle(color: Colors.white, fontSize: 28, fontWeight: FontWeight.bold, letterSpacing: -0.5),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Expanded(
+                    flex: 5,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '¥${formatMoney(totalExpense)}',
+                          key: const ValueKey('ledger-total-expense'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(color: Colors.white, fontSize: 28, fontWeight: FontWeight.bold, letterSpacing: -0.5),
+                        ),
+                        Text('累计支出', style: TextStyle(color: Colors.white.withValues(alpha: 0.8), fontSize: 12)),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    flex: 4,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        Text(
+                          '近7日支出',
+                          style: TextStyle(color: Colors.white.withValues(alpha: 0.72), fontSize: 10),
+                        ),
+                        const SizedBox(height: 2),
+                        LedgerSevenDayMiniChart(
+                          points: sevenDayPoints,
+                          onTapDay: (p) {
+                            ScaffoldMessenger.of(context)
+                              ..hideCurrentSnackBar()
+                              ..showSnackBar(
+                                SnackBar(
+                                  content: Text(
+                                    '${p.date.month}月${p.date.day}日 支出 ¥${formatMoney(p.amount)}',
+                                  ),
+                                  duration: const Duration(seconds: 2),
+                                ),
+                              );
+                          },
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
               ),
-              Text('累计支出', style: TextStyle(color: Colors.white.withValues(alpha: 0.8), fontSize: 12)),
-              const SizedBox(height: 14),
+              const SizedBox(height: 6),
               Row(
                 children: [
                   Expanded(
@@ -1343,7 +2433,13 @@ class _ActionPageState extends State<ActionPage> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text('累计收入', style: TextStyle(color: Colors.white.withValues(alpha: 0.78), fontSize: 11)),
-                        Text('¥${totalIncome.toStringAsFixed(2)}', style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w600)),
+                        Text(
+                          '¥${formatMoney(totalIncome)}',
+                          key: const ValueKey('ledger-total-income'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w600),
+                        ),
                       ],
                     ),
                   ),
@@ -1353,7 +2449,10 @@ class _ActionPageState extends State<ActionPage> {
                       children: [
                         Text('账面结余', style: TextStyle(color: Colors.white.withValues(alpha: 0.78), fontSize: 11)),
                         Text(
-                          '${balance >= 0 ? '+' : ''}¥${balance.toStringAsFixed(2)}',
+                          '${balance >= 0 ? '+' : '-'}¥${formatMoney(balance.abs())}',
+                          key: const ValueKey('ledger-total-balance'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w600),
                         ),
                       ],
@@ -1376,6 +2475,106 @@ class _ActionPageState extends State<ActionPage> {
         ),
         _buildMonthOverview(monthKey, monthIncome, monthExpense, monthBalance),
         _buildLedgerShortcuts(s),
+        // v1.9 O7 / P1：待核对横幅置顶，点击滚动到待确认分区。
+        if (pendingTotal > 0) _buildPendingBanner(pendingTotal),
+        // 自动记账健康提醒：移到筛选栏下方、快捷入口上方（顶部轻量条），
+        // 避免停留在首屏底部时被右下角 FAB 遮挡。
+        AutoRecordHealthBanner(service: widget.healthBannerService),
+        _buildLedgerFilterBar(confirmed),
+        // v2.3 引导：常驻操作下方的自动记账入口（横幅关闭后仍可进入四步引导）。
+        AutoRecordGuideEntry(service: widget.healthBannerService),
+        // v1.9 O7：待确认分区上移并加锚点，横幅点击可定位；待核对条目首屏可见。
+        if (pendingMine.isNotEmpty) ...[
+          KeyedSubtree(
+            key: _pendingAnchorKey,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(4, 8, 4, 4),
+              child: Row(
+                children: [
+                  Expanded(child: Text('待确认自动记账', style: Theme.of(context).textTheme.titleSmall)),
+                  TextButton(
+                    key: const ValueKey('ledger-confirm-all-pending'),
+                    onPressed: _confirmAllBusy ? null : () => _confirmAllPending(s, pendingMine),
+                    child: const Text('全部确认'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          ...pendingMine.map((tx) {
+            final amt = (tx['amount'] as num?)?.toDouble() ?? 0;
+            final isRefund = _isRefundTx(tx);
+            final isPositive = _isPositiveTx(tx);
+            final catRaw = (tx['category'] ?? '').toString().trim();
+            final catLabel = isRefund ? '退款' : (catRaw.isEmpty ? '待分类' : catRaw);
+            final txId = tx['id'].toString();
+            final meta = _pendingMetaLine(tx);
+            final noteText = (tx['note'] ?? '').toString();
+            return Card(
+              key: ValueKey('ledger-pending-$txId'),
+              color: Theme.of(context).colorScheme.secondaryContainer,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(12, 8, 8, 4),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '$catLabel ${isPositive ? '+' : '-'}¥${formatMoney(amt)}',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: isRefund
+                                ? const TextStyle(color: Color(0xFF10B981), fontWeight: FontWeight.w600)
+                                : const TextStyle(fontWeight: FontWeight.w600),
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (noteText.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 2),
+                        child: Text(noteText, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12.5)),
+                      ),
+                    if (meta.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 2),
+                        child: Text(
+                          meta,
+                          key: ValueKey('ledger-pending-meta-$txId'),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 11, color: Theme.of(context).colorScheme.onSecondaryContainer.withValues(alpha: 0.8)),
+                        ),
+                      ),
+                    Wrap(
+                      alignment: WrapAlignment.end,
+                      spacing: 4,
+                      children: [
+                        TextButton(
+                          key: ValueKey('ledger-not-bill-$txId'),
+                          onPressed: () => _rejectTransactionAsBill(s, tx),
+                          child: const Text('这不是账单'),
+                        ),
+                        TextButton(
+                          key: ValueKey('ledger-ignore-pending-$txId'),
+                          onPressed: () => s.deleteItem('transactions', txId),
+                          child: const Text('忽略'),
+                        ),
+                        FilledButton(
+                          key: ValueKey('ledger-confirm-pending-$txId'),
+                          onPressed: () => _confirmPendingTransaction(s, tx),
+                          child: const Text('确认'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            );
+          }),
+        ],
         if (dupGroups.isNotEmpty) _buildDuplicateBanner(dupGroups),
         _buildBudgetCard(s),
         if (s.isAdmin && s.showAdminFamilyLedger && s.adminFamilyTx != null)
@@ -1404,99 +2603,138 @@ class _ActionPageState extends State<ActionPage> {
               ),
             ),
           ),
-        if (pendingMine.isNotEmpty) ...[
+        if (visible.isEmpty)
           Padding(
-            padding: const EdgeInsets.fromLTRB(4, 8, 4, 4),
-            child: Text('待确认自动记账', style: Theme.of(context).textTheme.titleSmall),
-          ),
-          ...pendingMine.map((tx) {
-            final amt = (tx['amount'] as num?)?.toDouble() ?? 0;
-            final isRefund = _isRefundTx(tx);
-            final isPositive = _isPositiveTx(tx);
-            final catLabel = isRefund ? '退款' : '${tx['category'] ?? '自动记账'}';
-            return Card(
-              color: Theme.of(context).colorScheme.secondaryContainer,
-              child: ListTile(
-                title: Text(
-                  '$catLabel ${isPositive ? '+' : '-'}¥${amt.toStringAsFixed(2)}',
-                  style: isRefund
-                      ? const TextStyle(color: Color(0xFF10B981), fontWeight: FontWeight.w600)
-                      : null,
-                ),
-                subtitle: Text('${tx['note'] ?? ''}'),
-                trailing: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    TextButton(onPressed: () => s.deleteItem('transactions', tx['id'].toString()), child: const Text('忽略')),
-                    FilledButton(onPressed: () => s.confirmTransaction(tx), child: const Text('确认')),
-                  ],
-                ),
+            padding: const EdgeInsets.symmetric(vertical: 40),
+            child: Center(
+              child: Text(
+                confirmed.isEmpty
+                    ? '暂无个人账单，点右下角 + 手动记账或拍照 AI 识图记账'
+                    : (_ledgerQuery.trim().isNotEmpty ? '没有匹配「${_ledgerQuery.trim()}」的账单' : '当前筛选下暂无账单'),
+                textAlign: TextAlign.center,
               ),
-            );
-          }),
-        ],
-        if (confirmed.isEmpty)
-          const Padding(
-            padding: EdgeInsets.symmetric(vertical: 40),
-            child: Center(child: Text('暂无个人账单，点右下角 + 手动记账或拍照 AI 识图记账')),
+            ),
           )
         else
-          ...confirmed.map((tx) {
+          ...visible.map((tx) {
             final isRefund = _isRefundTx(tx);
             final isPositive = _isPositiveTx(tx);
             final amt = (tx['amount'] as num?)?.toDouble() ?? 0;
             final cat = isRefund ? '退款' : (tx['category'] ?? '其他').toString();
+            final rawCatTrim = (tx['category'] ?? '').toString().trim();
+            final srcLabel = rawCatTrim.isNotEmpty && !isRefund ? categorySourceLabel(tx['category_source']) : '';
             final note = (tx['note'] ?? '').toString();
             final occurred = (tx['occurred_at'] ?? '').toString();
-            final dateLabel = occurred.length >= 10 ? occurred.substring(0, 10) : occurred;
+            final parsedAt = parseLedgerTimestamp(occurred)?.toLocal();
+            final String dateLabel;
+            if (parsedAt != null) {
+              final ymd = appFormatYmd(parsedAt);
+              final hasTime = occurred.contains('T') || occurred.contains(':');
+              if (hasTime) {
+                final hh = parsedAt.hour.toString().padLeft(2, '0');
+                final mm = parsedAt.minute.toString().padLeft(2, '0');
+                dateLabel = '$ymd $hh:$mm';
+              } else {
+                dateLabel = ymd;
+              }
+            } else {
+              dateLabel = occurred.length >= 10 ? occurred.substring(0, 10) : occurred;
+            }
+            final txId = tx['id'].toString();
             final style = isRefund
                 ? (Icons.assignment_return_outlined, const Color(0xFF10B981))
                 : _categoryStyle(cat, isPositive);
-            return Card(
-              child: ListTile(
+            final compactBtnStyle = TextButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              minimumSize: const Size(0, 32),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            );
+            return _withHighlight(
+              txId,
+              Card(
+              key: ValueKey('ledger-tx-$txId'),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(12),
                 onTap: () => _addTransactionDialog(editing: tx),
-                contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-                leading: CircleAvatar(
-                  backgroundColor: style.$2.withValues(alpha: 0.14),
-                  child: Icon(style.$1, color: style.$2, size: 20),
-                ),
-                title: Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        note.isNotEmpty ? note : cat,
-                        style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 15),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 10, 8, 4),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.only(top: 2),
+                        child: CircleAvatar(
+                          backgroundColor: style.$2.withValues(alpha: 0.14),
+                          child: Icon(style.$1, color: style.$2, size: 20),
+                        ),
                       ),
-                    ),
-                    Text(
-                      '${isPositive ? '+' : '-'}¥${amt.toStringAsFixed(2)}',
-                      style: TextStyle(
-                        fontWeight: FontWeight.bold,
-                        fontSize: 16,
-                        color: isPositive ? const Color(0xFF10B981) : const Color(0xFFE11D48),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    note.isNotEmpty ? note : cat,
+                                    style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 15),
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Flexible(
+                                  child: FittedBox(
+                                    fit: BoxFit.scaleDown,
+                                    alignment: Alignment.centerRight,
+                                    child: Text(
+                                      '${isPositive ? '+' : '-'}¥${formatMoney(amt)}',
+                                      style: TextStyle(
+                                        fontWeight: FontWeight.bold,
+                                        fontSize: 16,
+                                        color: isPositive ? const Color(0xFF10B981) : const Color(0xFFE11D48),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            Text(
+                              '$cat · $dateLabel${srcLabel.isNotEmpty ? ' · $srcLabel' : ''}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 12, color: Colors.grey),
+                            ),
+                            Row(
+                              children: [
+                                const Spacer(),
+                                TextButton.icon(
+                                  key: ValueKey('ledger-edit-$txId'),
+                                  style: compactBtnStyle,
+                                  onPressed: () => _addTransactionDialog(editing: tx),
+                                  icon: const Icon(Icons.edit_outlined, size: 16),
+                                  label: const Text('编辑', style: TextStyle(fontSize: 12)),
+                                ),
+                                TextButton.icon(
+                                  key: ValueKey('ledger-delete-$txId'),
+                                  style: compactBtnStyle,
+                                  onPressed: () => _deleteTransaction(s, tx),
+                                  icon: const Icon(Icons.delete_outline, size: 16),
+                                  label: const Text('删除', style: TextStyle(fontSize: 12)),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
                       ),
-                    ),
-                  ],
-                ),
-                subtitle: Text('$cat · $dateLabel', style: const TextStyle(fontSize: 12, color: Colors.grey)),
-                trailing: IconButton(
-                  icon: Icon(Icons.delete_outline, size: 20, color: Colors.grey.shade500),
-                  onPressed: () async {
-                    try {
-                      await s.deleteItem('transactions', tx['id'].toString());
-                      if (mounted) {
-                        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('账单已删除')));
-                      }
-                    } catch (e) {
-                      if (mounted) {
-                        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('删除失败：$e')));
-                      }
-                    }
-                  },
+                    ],
+                  ),
                 ),
               ),
+            ),
             );
           }),
       ],
@@ -1651,19 +2889,50 @@ class _ActionPageState extends State<ActionPage> {
 
   Widget _buildInbox(AppState s) {
     if (s.inbox.isEmpty) {
-      return const Center(child: Text('收集箱为空，点右下角 + 可存文字、链接或图片'));
+      // v1.9 O4：统一空态（图标 + 主文案 + 说明 + 主按钮），去掉「点右下角 +」冗余提示。
+      return ListView(
+        key: const Key('inbox-list'),
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: EdgeInsets.fromLTRB(0, 24, 0, _listBottomPadding()),
+        children: [
+          AppEmptyState(
+            key: const ValueKey('inbox-empty'),
+            icon: Icons.inbox_outlined,
+            title: '收集箱还是空的',
+            message: '把想记的文字、链接或图片存在这里，稍后再整理',
+            actionLabel: '记入收集箱',
+            actionKey: const ValueKey('inbox-empty-add'),
+            onAction: _addInboxDialog,
+          ),
+        ],
+      );
     }
     final cs = Theme.of(context).colorScheme;
     return ListView.builder(
-      padding: const EdgeInsets.only(bottom: 84, top: 4),
+      key: const Key('inbox-list'),
+      physics: const AlwaysScrollableScrollPhysics(),
+      // 末尾留白 = SafeArea 底部 + FAB 高度 + 间距 + 额外留白，最后一行不被 FAB 遮挡。
+      padding: EdgeInsets.fromLTRB(0, 4, 0, _listBottomPadding()),
       itemCount: s.inbox.length,
       itemBuilder: (_, i) {
         final item = s.inbox[i];
+        final id = item['id'].toString();
+        final busy = _inboxBusy.contains(id);
         final processed = item['processed_at'] != null && item['processed_at'].toString().isNotEmpty;
         final imgUrl = (item['image_url'] ?? '').toString();
         final linkUrl = (item['url'] ?? '').toString();
         final content = (item['content'] ?? '').toString();
-        return Card(
+        final timeLabel = formatInboxTime(item['created_at']);
+        final compactBtnStyle = TextButton.styleFrom(
+          visualDensity: VisualDensity.compact,
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          minimumSize: const Size(0, 32),
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        );
+        return _withHighlight(
+          id,
+          Card(
+          key: ValueKey('inbox-item-$id'),
           margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
           child: Padding(
             padding: const EdgeInsets.fromLTRB(12, 10, 8, 8),
@@ -1689,6 +2958,7 @@ class _ActionPageState extends State<ActionPage> {
                     Expanded(
                       child: Text(
                         content,
+                        softWrap: true,
                         style: TextStyle(
                           fontSize: 14.5,
                           decoration: processed ? TextDecoration.lineThrough : null,
@@ -1697,8 +2967,9 @@ class _ActionPageState extends State<ActionPage> {
                       ),
                     ),
                     IconButton(
+                      tooltip: '删除',
                       icon: const Icon(Icons.delete_outline, size: 20),
-                      onPressed: () => s.deleteItem('inbox', item['id'].toString()),
+                      onPressed: busy ? null : () => _runInboxAction(id, () => s.deleteItem('inbox', id), '已删除'),
                     ),
                   ],
                 ),
@@ -1707,6 +2978,7 @@ class _ActionPageState extends State<ActionPage> {
                     padding: const EdgeInsets.only(top: 6),
                     child: ActionChip(
                       avatar: Icon(Icons.open_in_new, size: 15, color: cs.primary),
+                      tooltip: linkUrl,
                       label: Text(linkUrl, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12, color: cs.primary)),
                       visualDensity: VisualDensity.compact,
                       onPressed: () async {
@@ -1745,42 +3017,62 @@ class _ActionPageState extends State<ActionPage> {
                   ),
                 Row(
                   children: [
-                    Text(
-                      '${item['created_at']?.toString().substring(0, 16) ?? ''}${processed ? ' · 已转化' : ''}',
-                      style: const TextStyle(fontSize: 11, color: Colors.grey),
+                    Expanded(
+                      child: Text(
+                        '$timeLabel${processed ? ' · 已转化' : ''}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 11, color: Colors.grey),
+                      ),
                     ),
-                    const Spacer(),
                     if (!processed) ...[
                       TextButton(
-                        style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
-                        onPressed: () async {
-                          await s.convertInboxToTodo(item);
-                          if (mounted) {
-                            ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已转为待办')));
-                          }
-                        },
+                        style: compactBtnStyle,
+                        onPressed: busy ? null : () => _runInboxAction(id, () => s.convertInboxToTodo(item), '已转为待办'),
                         child: const Text('转待办'),
                       ),
                       TextButton(
-                        style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
-                        onPressed: () async {
-                          await s.convertInboxToGoal(item);
-                          if (mounted) {
-                            ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已转为目标')));
-                          }
-                        },
+                        style: compactBtnStyle,
+                        onPressed: busy ? null : () => _runInboxAction(id, () => s.convertInboxToGoal(item), '已转为目标'),
                         child: const Text('转目标'),
                       ),
                     ],
+                    if (busy)
+                      const Padding(
+                        padding: EdgeInsets.only(left: 6),
+                        child: SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2)),
+                      ),
                   ],
                 ),
               ],
             ),
           ),
+        ),
         );
       },
     );
   }
+}
+
+/// 按发生时间倒序排列（时间靠前/最新在最上方；同时间按创建时间、ID 倒序稳定排序）。
+int _compareTxDesc(Map<String, dynamic> a, Map<String, dynamic> b) {
+  final ta = parseLedgerTimestamp(a['occurred_at']) ??
+      parseLedgerTimestamp(a['created_at']);
+  final tb = parseLedgerTimestamp(b['occurred_at']) ??
+      parseLedgerTimestamp(b['created_at']);
+  if (ta != null && tb != null) {
+    final cmp = tb.compareTo(ta);
+    if (cmp != 0) return cmp;
+  } else if (tb != null) {
+    return 1;
+  } else if (ta != null) {
+    return -1;
+  }
+  final ca = (a['created_at'] ?? '').toString();
+  final cb = (b['created_at'] ?? '').toString();
+  final cCmp = cb.compareTo(ca);
+  if (cCmp != 0) return cCmp;
+  return (b['id'] ?? '').toString().compareTo((a['id'] ?? '').toString());
 }
 
 /// 退款识别：本轮后端 transactions.type 只允许 expense/income，退款先映射为
@@ -1792,6 +3084,31 @@ bool _isRefundTx(Map<String, dynamic> tx) =>
 /// 正向入账（收入或退款）：金额前显示 '+'，用收入同款绿色；其余按支出展示。
 bool _isPositiveTx(Map<String, dynamic> tx) =>
     tx['type'] == 'income' || tx['type'] == 'refund';
+
+/// v2.2 P1：记账搜索匹配（备注 / 分类 / 对方 / 金额，大小写不敏感；空查询视为匹配）。
+bool ledgerTransactionMatchesQuery(Map<String, dynamic> tx, String rawQuery) {
+  final q = rawQuery.trim().toLowerCase();
+  if (q.isEmpty) return true;
+  if (q.startsWith('¥') || q.startsWith('￥')) {
+    final stripped = q.substring(1).trim();
+    if (stripped.isEmpty) return true;
+    return _ledgerAmountTexts(tx).any((e) => e.contains(stripped));
+  }
+  final fields = <String>[
+    (tx['note'] ?? '').toString(),
+    (tx['category'] ?? '').toString(),
+    (tx['counterparty'] ?? '').toString(),
+    (tx['merchant'] ?? '').toString(),
+  ];
+  if (fields.any((f) => f.toLowerCase().contains(q))) return true;
+  return _ledgerAmountTexts(tx).any((e) => e.contains(q));
+}
+
+List<String> _ledgerAmountTexts(Map<String, dynamic> tx) {
+  final amt = (tx['amount'] as num?)?.toDouble() ?? 0;
+  final fixed = amt.toStringAsFixed(2);
+  return <String>[fixed, formatMoney(amt), amt == amt.roundToDouble() ? amt.round().toString() : fixed];
+}
 
 // -----------------------------------------------------------------------------
 // 1.5.0 outbox：顶部待同步胶囊 + 失败重试 bottom sheet（只读 outbox / 调 flushOutbox）

@@ -268,8 +268,21 @@ String tripFingerprint(Map<String, dynamic>? trip) {
 
 bool tripHasPhoto(Map<String, dynamic>? trip) => tripPhotoUrls(trip).isNotEmpty;
 
+/// 行程保存时的乐观锁冲突（服务端 409 `rev_conflict`：该行程已被其他成员或设备修改）。
+/// 抛出前已尽力 `syncAll()` 拉取服务端最新行（含最新 rev）；界面应提示用户刷新后重试。
+class TripSaveConflictException implements Exception {
+  const TripSaveConflictException(this.id, [this.message = '行程已被其他成员修改，请刷新后重试']);
+  final String id;
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
 /// 一次旅行写库的统一入口：新增/编辑都带 photo_urls_json，然后 syncAll。
 /// 注意：不走 AppState.updateTrip/addTrip（它们不接受额外字段），直接 upsertResource。
+/// 编辑已有行程时必须带当前行 `rev`（缺省 1）；服务端 rev 不一致返回 409 rev_conflict，
+/// 这里会先 syncAll 刷新本地再抛 [TripSaveConflictException]。
 Future<void> saveTripWithPhotos(
   AppState state, {
   Map<String, dynamic>? existing,
@@ -296,6 +309,8 @@ Future<void> saveTripWithPhotos(
     // 保持旧行为：未传坐标时沿用原值
     row['lat'] = lat ?? existing['lat'];
     row['lng'] = lng ?? existing['lng'];
+    // v1.7 乐观锁：更新已有行程带当前 rev（与服务端 rev 不一致 → 409 rev_conflict）。
+    row['rev'] = (existing['rev'] as num?)?.toInt() ?? 1;
   } else {
     if (endDate.trim().isNotEmpty) row['end_date'] = endDate.trim();
     if (lat != null) row['lat'] = lat;
@@ -303,6 +318,23 @@ Future<void> saveTripWithPhotos(
   }
   // 编辑时即使用户删光了照片也写 '[]'，让服务端知道要清空；新增时也写，便于统一。
   row['photo_urls_json'] = encodePhotoUrls(cleanPhotos);
-  await state.client.upsertResource('trips', row);
+  try {
+    await state.client.upsertResource('trips', row);
+  } on ApiException catch (e) {
+    if (e.statusCode == 409 && existing != null) {
+      // 版本冲突：先拉一次最新数据刷新本地（表单/列表可拿到新的 rev），再提示用户重试。
+      try {
+        await state.syncAll();
+      } catch (_) {
+        // 刷新失败不掩盖冲突本身。
+      }
+      final msg = e.message.trim();
+      throw TripSaveConflictException(
+        id,
+        msg.isEmpty ? '行程已被其他成员修改，请刷新后重试' : msg,
+      );
+    }
+    rethrow;
+  }
   await state.syncAll();
 }

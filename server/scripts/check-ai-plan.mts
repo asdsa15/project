@@ -57,6 +57,7 @@ const { PLAN_SCENES, PLAN_ALLOWED_ACTIONS, PLAN_SCENE_HINT, PLAN_INSTRUCTIONS, r
   '../src/lib/ai-plan.js'
 );
 const { finalizeAssistantText, runAssistantTurn, TOOL_MODE_INSTRUCTIONS } = await import('../src/lib/citations.js');
+const { resetLlmLayerForTests } = await import('../src/lib/llm.js');
 
 let passed = 0;
 const failures: string[] = [];
@@ -829,6 +830,10 @@ await check('未配置：POST /api/ai/chat 与 /api/ai/plan 均 503 llm_not_conf
 env.LLM_API_KEY = 'sk-plan-check-key';
 env.LLM_BASE_URL = upstreamBase;
 env.LLM_MODEL = 'mock-plan-model';
+process.env['LLM_API_KEY'] = env.LLM_API_KEY;
+process.env['LLM_BASE_URL'] = env.LLM_BASE_URL;
+process.env['LLM_MODEL'] = env.LLM_MODEL;
+resetLlmLayerForTests();
 
 await check('配置服务端 Key 后：列表 llm_configured=true、llm_source=server、model=生效模型', async () => {
   const r = await api('GET', '/api/ai/conversations');
@@ -883,6 +888,7 @@ await check('plan 非流式（meal）：返回 feature=plan/scene=meal、2 条 s
     goal: '今晚吃什么',
     scene: 'auto',
     stream: false,
+    web_search: false,
     conversation_id: 'plan-check-meal',
   });
   assert.equal(r.status, 200, r.text.slice(0, 300));
@@ -960,6 +966,7 @@ await check('plan 流式 SSE（budget）：meta→delta→replace→done，事�
     goal: '这个月为什么超支',
     scene: 'auto',
     stream: true,
+    web_search: false,
     conversation_id: 'plan-check-budget-sse',
   });
   assert.equal(r.status, 200, r.text.slice(0, 300));

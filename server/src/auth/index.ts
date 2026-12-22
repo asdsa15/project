@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { getDb, nowIso } from '../db/index.js';
 import { env } from '../config.js';
+import { HttpError } from '../lib/sync.js';
 
 export type Member = {
   id: string;
@@ -83,6 +84,16 @@ export async function authenticate(req: FastifyRequest, reply: FastifyReply): Pr
 
   req.member = member;
   touchMemberLastSeen(member.id);
+}
+
+/**
+ * v1.8.1 统一管理员鉴权守卫：所有 /api/admin/* 与成员写接口统一调用。
+ * 非管理员一律 HttpError(403, 'forbidden', ...)；message 缺省为通用中文提示，可传入更具体的文案。
+ */
+export function requireAdmin(req: Pick<FastifyRequest, 'member'>, message = '仅管理员可执行此操作'): void {
+  if (!req.member || req.member.role !== 'admin') {
+    throw new HttpError(403, 'forbidden', message);
+  }
 }
 
 /**

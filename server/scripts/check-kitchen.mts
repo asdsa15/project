@@ -47,6 +47,7 @@ const kitchen = await import('../src/lib/kitchen.js');
 const citations = await import('../src/lib/citations.js');
 const aiTools = await import('../src/lib/ai-tools.js');
 const recognize = await import('../src/lib/recognize.js');
+const { resetLlmLayerForTests } = await import('../src/lib/llm.js');
 const { buildLifeContext, detectLifeIntents } = await import('../src/lib/ai-data.js');
 const { commitActionCore, undoActionCore } = await import('../src/routes/actions.js');
 
@@ -81,11 +82,19 @@ function fakeLlmOn(): void {
   env.LLM_API_KEY = 'test-key';
   env.LLM_BASE_URL = 'http://127.0.0.1:1/v1';
   env.LLM_MODEL = 'test-model';
+  process.env['LLM_API_KEY'] = env.LLM_API_KEY;
+  process.env['LLM_BASE_URL'] = env.LLM_BASE_URL;
+  process.env['LLM_MODEL'] = env.LLM_MODEL;
+  resetLlmLayerForTests();
 }
 function fakeLlmOff(): void {
   env.LLM_API_KEY = '';
   env.LLM_BASE_URL = '';
   env.LLM_MODEL = '';
+  process.env['LLM_API_KEY'] = '';
+  process.env['LLM_BASE_URL'] = '';
+  process.env['LLM_MODEL'] = '';
+  resetLlmLayerForTests();
 }
 async function expectHttpError(fn: () => Promise<unknown>, status: number, code: string): Promise<void> {
   let err: Json | null = null;

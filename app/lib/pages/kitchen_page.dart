@@ -6,8 +6,11 @@ import 'package:image_picker/image_picker.dart';
 import '../services/api_client.dart';
 import '../services/app_state.dart';
 import '../utils/kitchen.dart';
+import '../utils/kitchen_insights.dart' show formatQtyNumber, normalizeMinQty;
 import '../utils/recognize_fields.dart';
+import '../widgets/common/app_picker_fields.dart';
 import '../widgets/recognize_fill_button.dart' show kRecognizeMaxImageBytes;
+import 'pantry_insights_page.dart';
 
 /// 厨房识图选图实现；默认用 ImagePicker 压缩选图（测试可注入替身）。
 typedef KitchenImagePicker = Future<XFile?> Function(ImageSource source);
@@ -230,6 +233,16 @@ class _KitchenPageState extends State<KitchenPage>
       appBar: AppBar(
         title: const Text('家庭厨房'),
         actions: [
+          IconButton(
+            key: const ValueKey('kitchen_insights_entry'),
+            tooltip: '库存预警',
+            icon: const Icon(Icons.notifications_active_outlined),
+            onPressed: () => Navigator.of(context).push(
+              MaterialPageRoute<void>(
+                builder: (_) => PantryInsightsPage(state: _state),
+              ),
+            ),
+          ),
           IconButton(
             key: const ValueKey('kitchen-refresh'),
             tooltip: '刷新',
@@ -1215,10 +1228,10 @@ class _PantryFormSheetState extends State<_PantryFormSheet> {
   final GlobalKey<FormState> _formKey = GlobalKey<FormState>();
   late final TextEditingController _name;
   late final TextEditingController _qty;
-  late final TextEditingController _category;
-  late final TextEditingController _location;
+  late final TextEditingController _minQty;
+  String _category = '';
+  String _location = '';
   late final TextEditingController _note;
-  late final TextEditingController _expiryCtrl;
   DateTime? _expiry;
   bool _saving = false;
   String? _error;
@@ -1229,47 +1242,38 @@ class _PantryFormSheetState extends State<_PantryFormSheet> {
     final m = widget.initial;
     _name = TextEditingController(text: m?['name']?.toString() ?? '');
     _qty = TextEditingController(text: m?['qty']?.toString() ?? '');
-    _category = TextEditingController(text: m?['category']?.toString() ?? '');
-    _location = TextEditingController(text: m?['location']?.toString() ?? '');
+    final initialMinQty = normalizeMinQty(m?['min_qty']);
+    _minQty = TextEditingController(
+      text: initialMinQty > 0 ? formatQtyNumber(initialMinQty) : '',
+    );
+    _category = (m?['category']?.toString() ?? '').trim();
+    _location = (m?['location']?.toString() ?? '').trim();
     _note = TextEditingController(text: m?['note']?.toString() ?? '');
     _expiry = parseDateText(m?['expiry_date']?.toString());
-    _expiryCtrl = TextEditingController(
-      text: _expiry == null ? '' : formatDate(_expiry!),
-    );
   }
 
   @override
   void dispose() {
     _name.dispose();
     _qty.dispose();
-    _category.dispose();
-    _location.dispose();
+    _minQty.dispose();
     _note.dispose();
-    _expiryCtrl.dispose();
     super.dispose();
   }
 
-  Future<void> _pickExpiry() async {
-    final now = dateOnly(DateTime.now());
-    final first = DateTime(now.year - 5);
-    final last = DateTime(now.year + 20, 12, 31);
-    final initial = _expiry == null
-        ? now
-        : (_expiry!.isBefore(first)
-              ? first
-              : (_expiry!.isAfter(last) ? last : _expiry!));
-    final picked = await showDatePicker(
-      context: context,
-      initialDate: initial,
-      firstDate: first,
-      lastDate: last,
-      helpText: '选择到期日',
-    );
-    if (picked == null || !mounted) return;
-    setState(() {
-      _expiry = dateOnly(picked);
-      _expiryCtrl.text = formatDate(_expiry!);
-    });
+  /// 下拉选项：内置建议 + 当前自定义值（编辑回填或手输过的旧数据不丢）。
+  List<AppDropdownOption<String>> _optionsWith(
+    List<String> presets,
+    String current,
+  ) {
+    final out = <AppDropdownOption<String>>[
+      for (final p in presets) AppDropdownOption<String>(value: p, label: p),
+    ];
+    final cur = current.trim();
+    if (cur.isNotEmpty && !presets.contains(cur)) {
+      out.add(AppDropdownOption<String>(value: cur, label: cur));
+    }
+    return out;
   }
 
   Future<void> _save() async {
@@ -1283,10 +1287,11 @@ class _PantryFormSheetState extends State<_PantryFormSheet> {
       id: widget.initial?['id']?.toString(),
       name: _name.text,
       qty: _qty.text,
-      category: _category.text,
+      category: _category,
       expiryDate: _expiry == null ? '' : formatDate(_expiry!),
-      location: _location.text,
+      location: _location,
       note: _note.text,
+      minQty: double.tryParse(_minQty.text.trim()) ?? 0,
     );
     try {
       await widget.state.savePantryItem(body);
@@ -1305,8 +1310,7 @@ class _PantryFormSheetState extends State<_PantryFormSheet> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final editing = widget.initial != null;
-    final category = _category.text.trim();
-    final location = _location.text.trim();
+    final now = dateOnly(DateTime.now());
     return Padding(
       padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
       child: SafeArea(
@@ -1368,98 +1372,76 @@ class _PantryFormSheetState extends State<_PantryFormSheet> {
                       ),
                       const SizedBox(width: 10),
                       Expanded(
-                        child: TextFormField(
+                        child: AppDatePickerField(
                           key: const ValueKey('pantry-expiry'),
-                          controller: _expiryCtrl,
-                          readOnly: true,
-                          onTap: _saving ? null : _pickExpiry,
-                          decoration: InputDecoration(
-                            labelText: '到期日',
-                            hintText: '未设置',
-                            border: const OutlineInputBorder(),
-                            suffixIcon: _expiry == null
-                                ? const Icon(Icons.event_outlined, size: 18)
-                                : IconButton(
-                                    key: const ValueKey('pantry-expiry-clear'),
-                                    tooltip: '清除到期日',
-                                    icon: const Icon(Icons.close, size: 16),
-                                    onPressed: _saving
-                                        ? null
-                                        : () => setState(() {
-                                            _expiry = null;
-                                            _expiryCtrl.clear();
-                                          }),
-                                  ),
-                          ),
+                          label: '到期日',
+                          value: _expiry == null
+                              ? null
+                              : formatDate(_expiry!),
+                          hint: '未设置',
+                          clearable: !_saving,
+                          firstDate: DateTime(now.year - 5),
+                          lastDate: DateTime(now.year + 20, 12, 31),
+                          onChanged: _saving
+                              ? (_) {}
+                              : (v) {
+                                  final d = parseDateText(v);
+                                  setState(() => _expiry = d == null ? null : dateOnly(d));
+                                },
                         ),
                       ),
                     ],
                   ),
                   const SizedBox(height: 10),
                   TextFormField(
-                    key: const ValueKey('pantry-category'),
-                    controller: _category,
-                    maxLength: 20,
+                    key: const ValueKey('pantry-min-qty'),
+                    controller: _minQty,
+                    keyboardType: const TextInputType.numberWithOptions(
+                      decimal: true,
+                    ),
+                    maxLength: 12,
                     decoration: const InputDecoration(
-                      labelText: '分类（可选）',
-                      hintText: '如 蔬菜',
+                      labelText: '最低库存（可选）',
+                      hintText: '如 2；留空或 0 不启用低库存提醒',
                       border: OutlineInputBorder(),
                       counterText: '',
                     ),
-                    onChanged: (_) => setState(() {}),
-                  ),
-                  const SizedBox(height: 6),
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 4,
-                    children: [
-                      for (final c in kPantryCategories)
-                        ChoiceChip(
-                          label: Text(c, style: const TextStyle(fontSize: 12)),
-                          visualDensity: VisualDensity.compact,
-                          materialTapTargetSize:
-                              MaterialTapTargetSize.shrinkWrap,
-                          selected: category == c,
-                          onSelected: _saving
-                              ? null
-                              : (on) => setState(
-                                  () => _category.text = on ? c : '',
-                                ),
-                        ),
-                    ],
+                    validator: (v) {
+                      final t = (v ?? '').trim();
+                      if (t.isEmpty) return null;
+                      final n = double.tryParse(t);
+                      if (n == null || !n.isFinite || n <= 0) {
+                        return '请输入大于 0 的数字（可留空）';
+                      }
+                      return null;
+                    },
                   ),
                   const SizedBox(height: 10),
-                  TextFormField(
-                    key: const ValueKey('pantry-location'),
-                    controller: _location,
-                    maxLength: 20,
-                    decoration: const InputDecoration(
-                      labelText: '存放位置（可选）',
-                      hintText: '如 冷藏',
-                      border: OutlineInputBorder(),
-                      counterText: '',
-                    ),
-                    onChanged: (_) => setState(() {}),
+                  AppDropdownField<String>(
+                    key: const ValueKey('pantry-category'),
+                    label: '分类',
+                    value: _category.trim().isEmpty ? null : _category.trim(),
+                    hint: '如 蔬菜',
+                    items: _optionsWith(kPantryCategories, _category),
+                    allowCustom: true,
+                    customDialogTitle: '自定义食材分类',
+                    clearable: !_saving,
+                    enabled: !_saving,
+                    onChanged: (v) => setState(() => _category = (v ?? '').trim()),
                   ),
-                  const SizedBox(height: 6),
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 4,
-                    children: [
-                      for (final l in kPantryLocations)
-                        ChoiceChip(
-                          label: Text(l, style: const TextStyle(fontSize: 12)),
-                          visualDensity: VisualDensity.compact,
-                          materialTapTargetSize:
-                              MaterialTapTargetSize.shrinkWrap,
-                          selected: location == l,
-                          onSelected: _saving
-                              ? null
-                              : (on) => setState(
-                                  () => _location.text = on ? l : '',
-                                ),
-                        ),
-                    ],
+                  const SizedBox(height: 10),
+                  AppDropdownField<String>(
+                    key: const ValueKey('pantry-location'),
+                    label: '存放位置',
+                    value: _location.trim().isEmpty ? null : _location.trim(),
+                    hint: '如 冷藏',
+                    items: _optionsWith(kPantryLocations, _location),
+                    allowCustom: true,
+                    customDialogTitle: '自定义存放位置',
+                    clearable: !_saving,
+                    enabled: !_saving,
+                    prefixIcon: Icons.kitchen_outlined,
+                    onChanged: (v) => setState(() => _location = (v ?? '').trim()),
                   ),
                   const SizedBox(height: 10),
                   TextFormField(
@@ -1794,7 +1776,7 @@ class _RecipeFormSheet extends StatefulWidget {
 class _RecipeFormSheetState extends State<_RecipeFormSheet> {
   final GlobalKey<FormState> _formKey = GlobalKey<FormState>();
   late final TextEditingController _name;
-  late final TextEditingController _category;
+  String _category = '';
   late final TextEditingController _steps;
   late final TextEditingController _notes;
   late final List<_IngredientRow> _rows;
@@ -1807,7 +1789,7 @@ class _RecipeFormSheetState extends State<_RecipeFormSheet> {
     super.initState();
     final m = widget.initial;
     _name = TextEditingController(text: m?['name']?.toString() ?? '');
-    _category = TextEditingController(text: m?['category']?.toString() ?? '');
+    _category = (m?['category']?.toString() ?? '').trim();
     _steps = TextEditingController(text: m?['steps']?.toString() ?? '');
     _notes = TextEditingController(text: m?['notes']?.toString() ?? '');
     _favorite = _intOf(m?['is_favorite']) == 1;
@@ -1820,13 +1802,23 @@ class _RecipeFormSheetState extends State<_RecipeFormSheet> {
   @override
   void dispose() {
     _name.dispose();
-    _category.dispose();
     _steps.dispose();
     _notes.dispose();
     for (final r in _rows) {
       r.dispose();
     }
     super.dispose();
+  }
+
+  List<AppDropdownOption<String>> _categoryOptions() {
+    final out = <AppDropdownOption<String>>[
+      for (final c in kRecipeCategories) AppDropdownOption<String>(value: c, label: c),
+    ];
+    final cur = _category.trim();
+    if (cur.isNotEmpty && !kRecipeCategories.contains(cur)) {
+      out.add(AppDropdownOption<String>(value: cur, label: cur));
+    }
+    return out;
   }
 
   void _addRow() {
@@ -1866,7 +1858,7 @@ class _RecipeFormSheetState extends State<_RecipeFormSheet> {
     final body = buildRecipeBody(
       id: widget.initial?['id']?.toString(),
       name: _name.text,
-      category: _category.text,
+      category: _category,
       ingredients: ingredients,
       steps: _steps.text,
       notes: _notes.text,
@@ -1889,7 +1881,6 @@ class _RecipeFormSheetState extends State<_RecipeFormSheet> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final editing = widget.initial != null;
-    final category = _category.text.trim();
     return Padding(
       padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
       child: SafeArea(
@@ -1933,37 +1924,17 @@ class _RecipeFormSheetState extends State<_RecipeFormSheet> {
                     },
                   ),
                   const SizedBox(height: 10),
-                  TextFormField(
+                  AppDropdownField<String>(
                     key: const ValueKey('recipe-category'),
-                    controller: _category,
-                    maxLength: 20,
-                    decoration: const InputDecoration(
-                      labelText: '分类（可选）',
-                      hintText: '如 家常菜',
-                      border: OutlineInputBorder(),
-                      counterText: '',
-                    ),
-                    onChanged: (_) => setState(() {}),
-                  ),
-                  const SizedBox(height: 6),
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 4,
-                    children: [
-                      for (final c in kRecipeCategories)
-                        ChoiceChip(
-                          label: Text(c, style: const TextStyle(fontSize: 12)),
-                          visualDensity: VisualDensity.compact,
-                          materialTapTargetSize:
-                              MaterialTapTargetSize.shrinkWrap,
-                          selected: category == c,
-                          onSelected: _saving
-                              ? null
-                              : (on) => setState(
-                                  () => _category.text = on ? c : '',
-                                ),
-                        ),
-                    ],
+                    label: '分类',
+                    value: _category.trim().isEmpty ? null : _category.trim(),
+                    hint: '如 家常菜',
+                    items: _categoryOptions(),
+                    allowCustom: true,
+                    customDialogTitle: '自定义菜谱分类',
+                    clearable: !_saving,
+                    enabled: !_saving,
+                    onChanged: (v) => setState(() => _category = (v ?? '').trim()),
                   ),
                   const SizedBox(height: 12),
                   Row(

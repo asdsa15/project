@@ -87,6 +87,95 @@ function windowSince(hours: number): string {
   return new Date(Date.now() - hours * 3600000).toISOString();
 }
 
+/* -------------------------------------------------------------------------- */
+/* v1.8.1 按成员治理配置（member_quotas）：独立窗口限额 + 是否允许个人 BYOK       */
+/* -------------------------------------------------------------------------- */
+
+export type MemberQuotaRow = {
+  owner_id: string;
+  window_token_limit: number | null;
+  allow_byok: number;
+  updated_at: string;
+};
+
+const quotasTableReady = new WeakSet<object>();
+
+/** 幂等建表：最小测试库/旧库即便没跑迁移也能用（与 schema.sql / db 迁移一致）。 */
+export function ensureMemberQuotasTable(db: ReturnType<typeof getDb> = getDb()): void {
+  if (quotasTableReady.has(db)) return;
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS member_quotas (
+        owner_id           TEXT PRIMARY KEY REFERENCES members(id),
+        window_token_limit REAL,
+        allow_byok         INTEGER NOT NULL DEFAULT 1,
+        updated_at         TEXT NOT NULL
+      );
+    `);
+    quotasTableReady.add(db);
+  } catch {
+    /* 只读库/迁移期：读取侧按默认值兜底 */
+  }
+}
+
+/** 读取成员治理配置；无记录或表不存在时返回安全默认值（limit=null 用全局、allow_byok=true）。 */
+export function getMemberQuota(
+  ownerId: string,
+  db: ReturnType<typeof getDb> = getDb(),
+): { window_token_limit: number | null; allow_byok: boolean } {
+  try {
+    ensureMemberQuotasTable(db);
+    const row = db
+      .prepare(`SELECT owner_id, window_token_limit, allow_byok, updated_at FROM member_quotas WHERE owner_id = ?`)
+      .get(ownerId) as MemberQuotaRow | undefined;
+    if (!row) return { window_token_limit: null, allow_byok: true };
+    const rawLimit = row.window_token_limit;
+    const limit = typeof rawLimit === 'number' && Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : null;
+    return { window_token_limit: limit, allow_byok: Number(row.allow_byok) !== 0 };
+  } catch {
+    return { window_token_limit: null, allow_byok: true };
+  }
+}
+
+/** 成员是否允许使用个人 BYOK Key（默认允许）。 */
+export function isMemberByokAllowed(ownerId: string, db: ReturnType<typeof getDb> = getDb()): boolean {
+  return getMemberQuota(ownerId, db).allow_byok;
+}
+
+/** 成员当前生效的窗口 token 限额：成员独立限额优先，否则全局 AI_WINDOW_TOKEN_LIMIT。 */
+export function getEffectiveWindowTokenLimit(ownerId: string, db: ReturnType<typeof getDb> = getDb()): number {
+  const q = getMemberQuota(ownerId, db);
+  return q.window_token_limit !== null ? q.window_token_limit : env.AI_WINDOW_TOKEN_LIMIT;
+}
+
+/** 管理员写入成员治理配置（仅更新传入字段；window_token_limit=null 清空回退全局）。 */
+export function setMemberQuota(
+  ownerId: string,
+  patch: { window_token_limit?: number | null; allow_byok?: boolean },
+  db: ReturnType<typeof getDb> = getDb(),
+): { window_token_limit: number | null; allow_byok: boolean } {
+  ensureMemberQuotasTable(db);
+  const existing = getMemberQuota(ownerId, db);
+  const nextLimit =
+    patch.window_token_limit === undefined
+      ? existing.window_token_limit
+      : patch.window_token_limit === null
+        ? null
+        : patch.window_token_limit;
+  const nextAllow = patch.allow_byok === undefined ? existing.allow_byok : patch.allow_byok;
+  const ts = nowIso();
+  db.prepare(
+    `INSERT INTO member_quotas (owner_id, window_token_limit, allow_byok, updated_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(owner_id) DO UPDATE SET
+       window_token_limit = excluded.window_token_limit,
+       allow_byok         = excluded.allow_byok,
+       updated_at         = excluded.updated_at`,
+  ).run(ownerId, nextLimit, nextAllow ? 1 : 0, ts);
+  return { window_token_limit: nextLimit, allow_byok: nextAllow };
+}
+
+
 /** 窗口内全部 AI 用量（旧口径：ai_messages + model_usage 全部，用于全局限额与旧字段）。 */
 export function getWindowTokensUsed(owner: string): number {
   const since = windowSince(env.AI_WINDOW_HOURS);
@@ -151,7 +240,8 @@ export function getQuotaSummary(owner: string): QuotaSummary {
     };
   });
   const windowUsed = getWindowTokensUsed(owner);
-  const windowLimit = env.AI_WINDOW_TOKEN_LIMIT;
+  // v1.8.1：按成员独立限额优先（管理员通过 PUT /api/admin/members/:id/quota 配置），否则用全局默认
+  const windowLimit = getEffectiveWindowTokenLimit(owner);
   return {
     window_hours: env.AI_WINDOW_HOURS,
     window_used: windowUsed,
@@ -179,7 +269,8 @@ export async function withQuota<T>(owner: string, feature: string, run: () => Pr
       group === 'recognize' ? '已有识图请求正在进行，请稍后再试' : '已有 AI 请求正在进行，请稍后再试',
     );
   }
-  if (getWindowTokensUsed(owner) >= env.AI_WINDOW_TOKEN_LIMIT) {
+  const effectiveLimit = getEffectiveWindowTokenLimit(owner);
+  if (getWindowTokensUsed(owner) >= effectiveLimit) {
     throw new HttpError(429, 'quota_exceeded', `近 ${env.AI_WINDOW_HOURS} 小时 AI 配额已用完`);
   }
   const limits = getFeatureLimits();

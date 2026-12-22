@@ -34,9 +34,10 @@ globalThis.fetch = (async () => {
 }) as unknown as typeof fetch;
 
 const { buildApp, bootstrapAdmin } = await import('../src/app.js');
-const { closeDb } = await import('../src/db/index.js');
+const { closeDb, getDb } = await import('../src/db/index.js');
 const { env } = await import('../src/config.js');
 const { getUploadsDir, MAX_PHOTO_BYTES } = await import('../src/routes/media.js');
+const { recordUploadOwner } = await import('../src/lib/upload-access.js');
 
 type Json = Record<string, any>;
 bootstrapAdmin();
@@ -209,6 +210,75 @@ await check('旧 /api/uploads 小图 → 201（仍可用）；2MB+1 → 413 imag
   });
   assert.equal(bigRes.statusCode, 413, bigRes.body.slice(0, 300));
   assert.equal(bigRes.json().error, 'image_too_large');
+});
+
+// ===========================================================================
+section('6. O7 图片 ETag + private, no-cache 鉴权缓存（304 复用 / 撤权立即 404）');
+const addMemberRes = await app.inject({
+  method: 'POST',
+  url: '/api/members',
+  headers: HEADERS,
+  payload: { name: 'ETag测试成员', role: 'member' },
+});
+const memberKey = String(addMemberRes.json().api_key ?? '');
+const memberHeaders = { 'x-api-key': memberKey, 'content-type': 'application/json' };
+const adminMeRes = await app.inject({ method: 'GET', url: '/api/me', headers: { 'x-api-key': ADMIN_KEY } });
+const adminId = String(adminMeRes.json().member?.id ?? '');
+await check('已创建普通成员（用于验证对象级撤权后 304 不得绕过鉴权）', () => {
+  assert.equal(addMemberRes.statusCode, 201, addMemberRes.body);
+  assert.ok(memberKey.length > 10);
+  assert.ok(adminId.length > 0);
+});
+let etagFile = '';
+let etagValue = '';
+await check('授权首次获取 → 200 + ETag + Cache-Control: private, no-cache + Vary: X-API-Key + Content-Length', async () => {
+  const up = await uploadPhoto(TINY_PNG, 'image/png', memberHeaders);
+  assert.equal(up.status, 201, JSON.stringify(up.body));
+  etagFile = up.body.filename;
+  const res = await app.inject({ method: 'GET', url: `/api/uploads/${etagFile}`, headers: { 'x-api-key': memberKey } });
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(res.rawPayload, tinyBytes);
+  etagValue = String(res.headers['etag'] ?? '');
+  assert.ok(/^"[0-9a-f]{64}"$/.test(etagValue), `应返回强 ETag，实际：${etagValue}`);
+  assert.match(String(res.headers['cache-control']), /private/);
+  assert.match(String(res.headers['cache-control']), /no-cache/);
+  assert.equal(String(res.headers['vary']), 'X-API-Key');
+  assert.equal(Number(res.headers['content-length']), tinyBytes.length);
+});
+await check('带匹配 If-None-Match → 304 无正文（仍带 ETag / private,no-cache / Vary）', async () => {
+  const res = await app.inject({
+    method: 'GET',
+    url: `/api/uploads/${etagFile}`,
+    headers: { 'x-api-key': memberKey, 'if-none-match': etagValue },
+  });
+  assert.equal(res.statusCode, 304);
+  assert.equal(res.rawPayload.length, 0);
+  assert.equal(String(res.headers['etag']), etagValue);
+  assert.match(String(res.headers['cache-control']), /private/);
+  assert.match(String(res.headers['cache-control']), /no-cache/);
+  assert.equal(String(res.headers['vary']), 'X-API-Key');
+});
+await check('If-None-Match 不匹配 → 200 返回完整内容', async () => {
+  const res = await app.inject({
+    method: 'GET',
+    url: `/api/uploads/${etagFile}`,
+    headers: { 'x-api-key': memberKey, 'if-none-match': '"deadbeef"' },
+  });
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(res.rawPayload, tinyBytes);
+});
+await check('撤权后即使携带匹配 If-None-Match 也立即 404（绝不返回 304 泄露存在性）', async () => {
+  // 把上传者改为管理员（模拟授权对象变更/撤销）：普通成员既非上传者也无可见引用 → 必须 404
+  recordUploadOwner(getDb(), etagFile, adminId);
+  const res = await app.inject({
+    method: 'GET',
+    url: `/api/uploads/${etagFile}`,
+    headers: { 'x-api-key': memberKey, 'if-none-match': etagValue },
+  });
+  assert.equal(res.statusCode, 404);
+  const body = res.json() as Json;
+  assert.equal(body.error, 'not_found');
+  assert.equal(res.rawPayload.includes(Buffer.from(tinyBytes)), false);
 });
 
 // ---- 收尾：清理临时目录（含上传文件） ----

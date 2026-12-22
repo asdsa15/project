@@ -41,6 +41,25 @@ class NativeBridge {
   static Future<void> ackPayment(String hash) =>
       _channel.invokeMethod<void>('ackPayment', hash);
 
+  /// v1.9：确认/忽略本机待核对通知后，从原生 review_queue_json 中移除该条
+  /// （MainActivity 已处理 'ackPaymentReview'）。
+  ///
+  /// v2.3 B3：**不再吞掉原生异常** —— 调用方（[NativePaymentReviewService]）需要在
+  /// ack 失败时保留「待移除记录」，下次只重试 ack 而不再写账。旧调用方仍可走
+  /// [ackPaymentReview]（内部容错）保持兼容。
+  static Future<void> ackPaymentReviewStrict(String reviewId) async {
+    await _channel.invokeMethod<void>('ackPaymentReview', reviewId);
+  }
+
+  /// 兼容旧行为：方法缺失/异常时容错忽略（本地缓存由调用方决定）。
+  static Future<void> ackPaymentReview(String reviewId) async {
+    try {
+      await ackPaymentReviewStrict(reviewId);
+    } catch (_) {
+      // 非 Android / 旧版原生未实现：忽略
+    }
+  }
+
   static Future<List<Map<String, dynamic>>> drainPendingPayments() async {
     try {
       final raw = await _channel.invokeMethod<String>('drainPendingPayments') ?? '[]';

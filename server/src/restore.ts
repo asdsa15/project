@@ -1,26 +1,32 @@
 /**
- * LifeOS 数据恢复脚本（1.5.0 数据可靠性）
+ * LifeOS 数据恢复脚本（数据可靠性 + v1.6 §13.1 V1）
  * ---------------------------------------------------------------------------
  * 从备份恢复数据库与 uploads 附件目录。只在服务进程已停止时运行：
  *
- *   node dist/restore.js --backup <备份文件> [--db <目标 lifeos.db>] [--data-dir <数据目录>]
+ *   node dist/restore.js --backup <备份> [--db <目标 lifeos.db>] [--data-dir <数据目录>]
  *                        [--uploads-dir <目录>] [--uploads-archive <xxx-uploads.tar.gz>]
- *                        [--force] [--skip-uploads] [--no-keep-old] [--dry-run]
+ *                        [--force] [--skip-uploads|--db-only] [--no-keep-old] [--dry-run]
  *
- * 备份文件支持两种：
- *   1) backupDbWithInfo() 产出的 `lifeos-*.db` 快照；uploads 取同目录同戳的 `lifeos-*-uploads.tar.gz`
- *      （也可用 --uploads-archive 显式指定）。
- *   2) packBackupBundle() 产出的单文件 `lifeos-backup-*.tar.gz`（内含 lifeos.db 与 uploads/...）。
+ * 「备份」支持全部新旧格式：
+ *   1) backupDbWithInfo() 产出的 `lifeos-*.db` 快照 + 同戳 `lifeos-*-uploads.tar.gz`
+ *      （也可用 --uploads-archive 显式指定）；旧格式缺 uploads 归档时保持兼容：给出警告并只恢复数据库；
+ *   2) packBackupBundle() 产出的单文件 `lifeos-backup-*.tar.gz`（内含 lifeos.db 与 uploads/...）；
+ *   3) 定时任务/backup-run 生成的批次目录 `lifeos-YYYYMMDD-HHMMSS/`（也可直接传其中的 manifest.json）：
+ *      复用 verifyBackup 校验 manifest 工具/格式/版本、文件路径（拒绝绝对路径、..、符号链接等）、
+ *      大小与 SHA-256；批次缺少 uploads 或附件不完整时整套恢复失败，只有显式 --skip-uploads / --db-only
+ *      才跳过 uploads 校验并只恢复数据库。
  *
  * 行为：
- *   - 恢复前先对备份做 PRAGMA integrity_check 与 tar 条目路径校验（拒绝绝对路径、..、符号链接/硬链接）；
+ *   - 恢复前校验备份库 PRAGMA integrity_check、关键表（至少含 members）与附件数量/字节；
+ *     归档/批次条目路径校验（拒绝绝对路径、..、符号链接/硬链接）；
+ *   - 数据库与 uploads 一起写入目标目录下的暂存路径，校验通过后再替换；
  *   - 目标库已存在时必须带 --force；旧库（连同 -wal/-shm）与旧 uploads 目录会改名保留为
  *     `*.pre-restore-<时间戳>`，不直接删除（--no-keep-old 时不保留）；
- *   - 新库/新 uploads 先写到目标目录下的暂存路径，再重命名替换；替换后复验 integrity_check，
- *     失败时自动回滚到旧库/旧 uploads；
- *   - 备份里没有 uploads 归档时只恢复数据库并给出警告，不会清空现有 uploads（--skip-uploads 同理）。
+ *   - 替换后复验 integrity_check，任一步失败成对回滚旧库与旧 uploads；
+ *   - 单元/脚本可直接 import 本模块的 parseRestoreArgs / restoreBackup / runRestoreCli（导入时不自动执行）。
  *
- * 默认目标路径取 env.DB_PATH（缺省 ./data/lifeos.db），uploads 为目标库同级的 uploads 目录。
+ * 默认目标路径取 env.LIFEOS_DB_PATH > env.DB_PATH（缺省 ./data/lifeos.db），uploads 默认取
+ * env.LIFEOS_UPLOADS_DIR > env.UPLOAD_DIR > 目标库同级 uploads。
  * 退出码：0 成功；1 校验/执行失败；2 参数错误。
  */
 import Database from 'better-sqlite3';
@@ -28,23 +34,27 @@ import {
   closeSync,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
   readSync,
+  readdirSync,
   renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import { env } from './config.js';
+import { KEY_TABLES, sha256File, verifyBackup, type BackupManifest } from './lib/backup.js';
 
 // ---------------------------------------------------------------------------
 // 参数
 // ---------------------------------------------------------------------------
-interface RestoreOptions {
+export interface RestoreOptions {
   backup: string;
   targetDb: string;
   uploadsDir: string;
@@ -55,17 +65,47 @@ interface RestoreOptions {
   dryRun: boolean;
 }
 
+export interface RestoreLogger {
+  log: (message: string) => void;
+  warn: (message: string) => void;
+}
+
+export interface RestoreKeyTable {
+  name: string;
+  rows: number | null;
+}
+
+export interface RestoreResult {
+  ok: boolean;
+  dry_run: boolean;
+  format: 'db' | 'bundle' | 'batch';
+  backup: string;
+  target_db: string;
+  uploads_dir: string;
+  uploads_restored: boolean;
+  uploads_files: number;
+  uploads_bytes: number;
+  tables: number;
+  key_tables: RestoreKeyTable[];
+  missing_key_tables: string[];
+  foreign_key_violations: number;
+  warnings: string[];
+  old_db_kept: string | null;
+  old_uploads_kept: string | null;
+}
+
 const USAGE = [
   '用法:',
-  '  node dist/restore.js --backup <lifeos-*.db | lifeos-backup-*.tar.gz> [选项]',
+  '  node dist/restore.js --backup <lifeos-*.db | lifeos-backup-*.tar.gz | 批次目录> [选项]',
   '',
   '选项:',
-  '  --backup <file>           必填。数据库快照（.db）或打包备份（.tar.gz）',
-  '  --db <file>               目标数据库路径，默认取环境变量 DB_PATH（缺省 ./data/lifeos.db）',
+  '  --backup <path>           必填。数据库快照（.db）、打包备份（.tar.gz）或调度批次目录（lifeos-YYYYMMDD-HHMMSS）',
+  '  --db <file>               目标数据库路径，默认取环境变量 LIFEOS_DB_PATH / DB_PATH（缺省 ./data/lifeos.db）',
   '  --data-dir <dir>          数据目录；等价于 --db <dir>/lifeos.db 且默认 uploads 为 <dir>/uploads',
-  '  --uploads-dir <dir>       uploads 恢复目标目录，默认是目标库同级的 uploads 目录',
+  '  --uploads-dir <dir>       uploads 恢复目标目录，默认是目标库同级的 uploads 目录（或 LIFEOS_UPLOADS_DIR）',
   '  --uploads-archive <file>  .db 快照配套的 uploads 归档（默认找 <快照去 .db>-uploads.tar.gz）',
-  '  --skip-uploads            只恢复数据库，不碰 uploads 目录',
+  '  --skip-uploads            只恢复数据库，不碰 uploads 目录（批次目录同时跳过 uploads 校验）',
+  '  --db-only                 --skip-uploads 的等价别名',
   '  --force                   目标库已存在时允许覆盖（旧文件会改名保留，不直接删除）',
   '  --no-keep-old             不保留 pre-restore 旧库/旧 uploads（默认保留）',
   '  --dry-run                 只校验备份并打印将要做什么，不改动任何目标文件',
@@ -74,13 +114,25 @@ const USAGE = [
   '重要：请先停止 LifeOS 服务进程（含 Docker 容器）再执行本脚本。',
 ].join('\n');
 
+export class RestoreError extends Error {}
+
 function fail(message: string): never {
   throw new RestoreError(message);
 }
 
-class RestoreError extends Error {}
+function errText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
 
-function parseArgs(argv: string[]): RestoreOptions | 'help' {
+function envNonEmpty(name: string): string | undefined {
+  const v = process.env[name];
+  if (v === undefined) return undefined;
+  const t = v.trim();
+  return t === '' ? undefined : t;
+}
+
+/** CLI/测试/脚本共用的参数解析；返回 'help' 或正式选项。参数非法抛 RestoreError（CLI 退出码 2）。 */
+export function parseRestoreArgs(argv: string[]): RestoreOptions | 'help' {
   let backup: string | null = null;
   let db: string | null = null;
   let dataDir: string | null = null;
@@ -127,6 +179,7 @@ function parseArgs(argv: string[]): RestoreOptions | 'help' {
         force = true;
         break;
       case '--skip-uploads':
+      case '--db-only':
         skipUploads = true;
         break;
       case '--no-keep-old':
@@ -142,8 +195,13 @@ function parseArgs(argv: string[]): RestoreOptions | 'help' {
   if (!backup) fail(`缺少必填参数 --backup\n\n${USAGE}`);
   if (db && dataDir) fail('--db 与 --data-dir 不能同时指定');
 
-  const targetDb = resolve(db ?? (dataDir ? join(dataDir, 'lifeos.db') : env.DB_PATH));
-  const targetUploadsDir = resolve(uploadsDir ?? join(dirname(targetDb), 'uploads'));
+  const defaultDb = envNonEmpty('LIFEOS_DB_PATH') ?? envNonEmpty('DB_PATH') ?? env.DB_PATH;
+  const targetDb = resolve(db ?? (dataDir ? join(dataDir, 'lifeos.db') : defaultDb));
+  const defaultUploadsEnv = envNonEmpty('LIFEOS_UPLOADS_DIR') ?? envNonEmpty('UPLOAD_DIR');
+  // --uploads-dir 显式指定优先；--data-dir 显式指定时默认 <data-dir>/uploads（与环境变量无关）；
+  // 其余情况默认 LIFEOS_UPLOADS_DIR > UPLOAD_DIR > 目标库同级的 uploads。
+  const defaultUploads = dataDir ? join(dataDir, 'uploads') : (defaultUploadsEnv ?? join(dirname(targetDb), 'uploads'));
+  const targetUploadsDir = resolve(uploadsDir ?? defaultUploads);
   const targetUploadsArchive = uploadsArchive ? resolve(uploadsArchive) : null;
   if (skipUploads && targetUploadsArchive) fail('--skip-uploads 与 --uploads-archive 不能同时指定');
   return {
@@ -269,19 +327,52 @@ function sqliteHeaderOk(buf: Buffer): boolean {
   return buf.length >= 16 && buf.subarray(0, 16).toString('latin1') === 'SQLite format 3\u0000';
 }
 
-function checkSqlite(path: string, label: string): { ok: true; tables: number } | { ok: false; detail: string } {
+interface SqliteInspection {
+  ok: true;
+  tables: number;
+  key_tables: RestoreKeyTable[];
+  missing_key_tables: string[];
+  foreign_key_violations: number;
+}
+
+function inspectSqlite(
+  path: string,
+  label: string,
+): SqliteInspection | { ok: false; detail: string } {
   let db: Database.Database | null = null;
   try {
     db = new Database(path, { readonly: true, fileMustExist: true });
-    const raw = db.pragma('integrity_check') as Array<{ integrity_check: string }>;
-    const lines = raw.map((r) => r.integrity_check);
+    const raw = db.pragma('integrity_check') as Array<Record<string, unknown>>;
+    const lines = raw.map((r) => String(Object.values(r)[0]));
     if (lines.length !== 1 || lines[0] !== 'ok') {
       return { ok: false, detail: `${label} integrity_check 未通过：${lines.slice(0, 5).join('; ')}` };
     }
     const tables = (db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table'").get() as { n: number }).n;
-    return { ok: true, tables };
+    const keyTables: RestoreKeyTable[] = [];
+    for (const name of KEY_TABLES) {
+      const found = db.prepare(`SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = ?`).get(name);
+      if (!found) {
+        keyTables.push({ name, rows: null });
+        continue;
+      }
+      const c = (db.prepare(`SELECT COUNT(*) AS c FROM "${name}"`).get() as { c: number }).c;
+      keyTables.push({ name, rows: Number(c) || 0 });
+    }
+    let fkRows = 0;
+    try {
+      fkRows = (db.pragma('foreign_key_check') as unknown[]).length;
+    } catch {
+      fkRows = 0; // 旧库/非 LifeOS 库可能不支持，仅提示
+    }
+    return {
+      ok: true,
+      tables,
+      key_tables: keyTables,
+      missing_key_tables: keyTables.filter((t) => t.rows === null).map((t) => t.name),
+      foreign_key_violations: fkRows,
+    };
   } catch (err) {
-    return { ok: false, detail: `${label} 无法作为 SQLite 打开：${err instanceof Error ? err.message : String(err)}` };
+    return { ok: false, detail: `${label} 无法作为 SQLite 打开：${errText(err)}` };
   } finally {
     db?.close();
   }
@@ -316,100 +407,270 @@ function readBackupUploadsArchive(archivePath: string): UploadsArchiveEntry[] {
   try {
     tar = gunzipSync(raw);
   } catch (err) {
-    fail(`uploads 归档解压失败：${archivePath}（${err instanceof Error ? err.message : String(err)}）`);
+    fail(`uploads 归档解压失败：${archivePath}（${errText(err)}）`);
   }
   return collectUploadsEntries(tar);
 }
 
 // ---------------------------------------------------------------------------
-// 主流程
+// uploads 来源计划（归档内存条目 或 批次目录）
 // ---------------------------------------------------------------------------
-function main(): number {
-  let opts: RestoreOptions | 'help';
-  try {
-    opts = parseArgs(process.argv.slice(2));
-  } catch (err) {
-    console.error(`[restore] ${err instanceof Error ? err.message : String(err)}`);
-    return 2;
+type UploadsPlan =
+  | { kind: 'entries'; label: string; entries: UploadsArchiveEntry[] }
+  | {
+      kind: 'dir';
+      label: string;
+      sourceDir: string;
+      expectedCount: number;
+      expectedBytes: number;
+    };
+
+// ---------------------------------------------------------------------------
+// 恢复主流程
+// ---------------------------------------------------------------------------
+interface RestoreSource {
+  format: 'db' | 'bundle' | 'batch';
+  display: string;
+  dbSourcePath: string | null;
+  dbSourceBytes: Buffer | null;
+  uploadsPlan: UploadsPlan | null;
+  warnings: string[];
+  manifestDbSha?: string;
+  manifestDbSize?: number;
+}
+
+/**
+ * 可编程恢复入口：成功返回结果并抛 RestoreError 表示失败（失败前已回滚目标）。
+ * 不调用 process.exit，不修改 argv。
+ */
+export function restoreBackup(opts: RestoreOptions, logger: RestoreLogger = console): RestoreResult {
+  if (!existsSync(opts.backup)) fail(`备份文件不存在：${opts.backup}`);
+  const st = lstatSync(opts.backup);
+  const isManifestPath = st.isFile() && basename(opts.backup).toLowerCase() === 'manifest.json';
+  if (st.isDirectory() || isManifestPath) {
+    return restoreBatch(opts, logger);
   }
-  if (opts === 'help') {
-    console.log(USAGE);
-    return 0;
-  }
-  if (!existsSync(opts.backup)) {
-    console.error(`[restore] 备份文件不存在：${opts.backup}`);
-    return 1;
-  }
-  const backupSize = statSync(opts.backup).size;
+  if (!st.isFile()) fail(`备份路径既不是文件也不是批次目录：${opts.backup}`);
+
+  const backupSize = st.size;
   const backupRaw = readFileSync(opts.backup);
   const backupIsBundle = isGzip(backupRaw);
   if (!backupIsBundle && !sqliteHeaderOk(backupRaw)) {
-    console.error(`[restore] 无法识别的备份格式（既不是 SQLite 快照也不是 tar.gz 打包备份）：${opts.backup}`);
-    return 1;
+    fail(`无法识别的备份格式（既不是 SQLite 快照也不是 tar.gz 打包备份）：${opts.backup}`);
   }
-  console.log(`[restore] 备份：${opts.backup}（${backupSize} 字节，${backupIsBundle ? '打包备份 tar.gz' : 'SQLite 快照'}）`);
-  console.log(`[restore] 目标库：${opts.targetDb}`);
-  console.log(`[restore] 目标 uploads：${opts.skipUploads ? '（--skip-uploads，不恢复）' : opts.uploadsDir}`);
+  logger.log(
+    `[restore] 备份：${opts.backup}（${backupSize} 字节，${backupIsBundle ? '打包备份 tar.gz' : 'SQLite 快照'}）`,
+  );
+  logger.log(`[restore] 目标库：${opts.targetDb}`);
+  logger.log(`[restore] 目标 uploads：${opts.skipUploads ? '（--skip-uploads，不恢复）' : opts.uploadsDir}`);
 
-  // ---- 1. 校验备份（在触碰目标之前完成） ----
+  const warnings: string[] = [];
+  let dbSourcePath: string | null = null;
+  let dbSourceBytes: Buffer | null = null;
+  let uploadsPlan: UploadsPlan | null = null;
+
+  if (backupIsBundle) {
+    let tar: Buffer;
+    try {
+      tar = gunzipSync(backupRaw);
+    } catch (err) {
+      fail(`打包备份解压失败：${errText(err)}`);
+    }
+    const entries = parseTar(tar);
+    const dbEntries = entries.filter((e) => e.type === 'file' && (e.name === 'lifeos.db' || e.name === './lifeos.db'));
+    if (dbEntries.length !== 1) fail('打包备份里应恰好包含一个 lifeos.db');
+    dbSourceBytes = dbEntries[0]!.data;
+    const uploadsEntries = collectUploadsEntries(tar, true);
+    if (!opts.skipUploads) {
+      uploadsPlan = {
+        kind: 'entries',
+        label: uploadsEntries.length > 0 ? '打包备份内 uploads/' : '打包备份内 uploads/（空）',
+        entries: uploadsEntries,
+      };
+    }
+  } else {
+    if (!sqliteHeaderOk(backupRaw)) fail('快照文件不是 SQLite 数据库');
+    dbSourcePath = opts.backup;
+    if (!opts.skipUploads) {
+      const archivePath = opts.uploadsArchive ?? opts.backup.replace(/\.db$/i, '') + '-uploads.tar.gz';
+      if (existsSync(archivePath)) {
+        uploadsPlan = { kind: 'entries', label: archivePath, entries: readBackupUploadsArchive(archivePath) };
+      } else if (opts.uploadsArchive) {
+        fail(`指定的 uploads 归档不存在：${opts.uploadsArchive}`);
+      } else {
+        const message = `未找到 uploads 归档 ${archivePath}；本次只恢复数据库，现有 uploads 保持不变。`;
+        warnings.push(message);
+        logger.warn(`[restore] 警告：${message}`);
+      }
+    }
+  }
+
+  return finishRestore(opts, logger, {
+    format: backupIsBundle ? 'bundle' : 'db',
+    display: opts.backup,
+    dbSourcePath,
+    dbSourceBytes,
+    uploadsPlan,
+    warnings,
+  });
+}
+
+function restoreBatch(opts: RestoreOptions, logger: RestoreLogger): RestoreResult {
+  if (opts.uploadsArchive) fail('批次目录备份不支持 --uploads-archive（uploads 已包含在批次目录内）');
+  const isDir = lstatSync(opts.backup).isDirectory();
+  const batchDir = isDir ? opts.backup : dirname(opts.backup);
+  logger.log(`[restore] 备份：${batchDir}（调度批次目录）`);
+  logger.log(`[restore] 目标库：${opts.targetDb}`);
+  logger.log(`[restore] 目标 uploads：${opts.skipUploads ? '（--skip-uploads/--db-only，不恢复）' : opts.uploadsDir}`);
+
+  // 复用 verifyBackup：manifest 工具/格式/版本、文件路径（拒绝绝对路径/.. /符号链接/硬链接）、大小、SHA-256
+  const verified = verifyBackup(batchDir);
+  let manifest: BackupManifest | null = verified.manifest;
+  const warnings: string[] = [];
+  if (opts.skipUploads) {
+    if (!manifest) {
+      fail(`批次目录校验未通过（verifyBackup）：\n          - ${verified.errors.join('\n          - ')}`);
+    }
+    const dbErrors = verified.errors.filter((e) => !e.toLowerCase().includes('uploads'));
+    if (dbErrors.length > 0) {
+      fail(`批次目录校验未通过（verifyBackup）：\n          - ${dbErrors.join('\n          - ')}`);
+    }
+    if (!verified.ok) {
+      const msg = '--skip-uploads/--db-only：已跳过 uploads 校验与恢复，现有 uploads 保持不变。';
+      warnings.push(msg);
+      logger.warn(`[restore] 警告：${msg}`);
+    }
+  } else if (!verified.ok || !manifest) {
+    fail(`批次目录校验未通过（verifyBackup）：\n          - ${verified.errors.join('\n          - ')}`);
+  }
+  const m = manifest!;
+  logger.log(
+    `[restore] 批次 manifest 校验通过：tool=${m.tool} format=${m.format} app=${m.app.name}@${m.app.version} schema_v=${m.schema.user_version}`,
+  );
+
+  const dbSourcePath = join(batchDir, m.db.file);
+  let uploadsPlan: UploadsPlan | null = null;
+  if (!opts.skipUploads) {
+    uploadsPlan = {
+      kind: 'dir',
+      label: `${batchDir}${'/'}uploads/（manifest 记录 ${m.uploads.file_count} 个 / ${m.uploads.total_bytes} 字节）`,
+      sourceDir: join(batchDir, m.uploads.dir),
+      expectedCount: m.uploads.file_count,
+      expectedBytes: m.uploads.total_bytes,
+    };
+  }
+  return finishRestore(opts, logger, {
+    format: 'batch',
+    display: batchDir,
+    dbSourcePath,
+    dbSourceBytes: null,
+    uploadsPlan,
+    warnings,
+    manifestDbSha: m.db.sha256,
+    manifestDbSize: m.db.size,
+  });
+}
+
+/** 逐文件复制批次 uploads 到暂存目录（不跟随 symlink；verifyBackup 已确认无链接/多余条目） */
+function stageUploadsDir(
+  sourceDir: string,
+  destDir: string,
+): { files: number; bytes: number } {
+  let files = 0;
+  let bytes = 0;
+  let srcStat: ReturnType<typeof lstatSync>;
+  try {
+    srcStat = lstatSync(sourceDir);
+  } catch {
+    fail(`uploads 批次源目录不存在：${sourceDir}`);
+  }
+  if (srcStat.isSymbolicLink() || !srcStat.isDirectory()) {
+    fail(`uploads 批次源路径不是普通目录：${sourceDir}`);
+  }
+  const walk = (dir: string, relPrefix: string): void => {
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      const from = join(dir, ent.name);
+      const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+      const st2 = lstatSync(from);
+      if (st2.isSymbolicLink()) fail(`uploads 批次含符号链接条目（不支持）：${rel}`);
+      if (st2.isDirectory()) {
+        walk(from, rel);
+        continue;
+      }
+      if (!st2.isFile()) fail(`uploads 批次含非常规文件（不支持）：${rel}`);
+      const to = join(destDir, ...rel.split('/'));
+      mkdirSync(dirname(to), { recursive: true });
+      copyFileSync(from, to);
+      const copied = statSync(to);
+      files += 1;
+      bytes += copied.size;
+    }
+  };
+  walk(sourceDir, '');
+  return { files, bytes };
+}
+
+function finishRestore(opts: RestoreOptions, logger: RestoreLogger, src: RestoreSource): RestoreResult {
   const targetDir = dirname(opts.targetDb);
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const stagingDir = join(targetDir, `.lifeos-restore-${process.pid}-${Date.now()}`);
-
-  // 提取源到内存：bundle 里直接是 lifeos.db 与 uploads/...；.db 需要另找 uploads 归档
-  let dbSourcePath: string | null = null; // 非空表示直接使用该文件（.db 快照）
-  let dbSourceBytes: Buffer | null = null; // 非空表示从 bundle 内存解出
-  let uploadsEntries: UploadsArchiveEntry[] | null = null;
-  let uploadsSourceLabel: string | null = null;
+  const warnings = [...src.warnings];
 
   try {
-    if (backupIsBundle) {
-      let tar: Buffer;
-      try {
-        tar = gunzipSync(backupRaw);
-      } catch (err) {
-        fail(`打包备份解压失败：${err instanceof Error ? err.message : String(err)}`);
-      }
-      const entries = parseTar(tar);
-      const dbEntries = entries.filter((e) => e.type === 'file' && (e.name === 'lifeos.db' || e.name === './lifeos.db'));
-      if (dbEntries.length !== 1) fail('打包备份里应恰好包含一个 lifeos.db');
-      dbSourceBytes = dbEntries[0]!.data;
-      uploadsEntries = collectUploadsEntries(tar, true);
-      uploadsSourceLabel = uploadsEntries.length > 0 ? '打包备份内 uploads/' : null;
-    } else {
-      if (!sqliteHeaderOk(backupRaw)) fail('快照文件不是 SQLite 数据库');
-      dbSourcePath = opts.backup;
-      if (!opts.skipUploads) {
-        const archivePath =
-          opts.uploadsArchive ?? opts.backup.replace(/\.db$/i, '') + '-uploads.tar.gz';
-        if (existsSync(archivePath)) {
-          uploadsEntries = readBackupUploadsArchive(archivePath);
-          uploadsSourceLabel = archivePath;
-        } else if (opts.uploadsArchive) {
-          fail(`指定的 uploads 归档不存在：${opts.uploadsArchive}`);
-        } else {
-          console.warn(`[restore] 警告：未找到 uploads 归档 ${archivePath}；本次只恢复数据库，现有 uploads 保持不变。`);
-        }
-      }
-    }
-
-    // 备份数据库完整性检查：bundle 的内存内容写到临时文件校验，.db 直接只读打开校验
-    let backupCheck: ReturnType<typeof checkSqlite>;
-    if (dbSourcePath) {
-      backupCheck = checkSqlite(dbSourcePath, '备份库');
+    // ---- 1. 备份校验（全部在触碰目标之前完成） ----
+    let check: ReturnType<typeof inspectSqlite>;
+    let probePath: string | null = null;
+    if (src.dbSourcePath) {
+      check = inspectSqlite(src.dbSourcePath, '备份库');
     } else {
       mkdirSync(stagingDir, { recursive: true });
-      const probe = join(stagingDir, 'probe.db');
-      writeFileSync(probe, dbSourceBytes!);
-      backupCheck = checkSqlite(probe, '备份库');
+      probePath = join(stagingDir, 'probe.db');
+      writeFileSync(probePath, src.dbSourceBytes!);
+      if (src.manifestDbSize !== undefined && src.manifestDbSize !== statSync(probePath).size) {
+        fail(`备份数据库大小与 manifest 不一致（manifest ${src.manifestDbSize}，实际 ${statSync(probePath).size}）`);
+      }
+      if (src.manifestDbSha !== undefined && sha256File(probePath) !== src.manifestDbSha) {
+        fail('备份数据库 sha256 与 manifest 不一致（文件可能被篡改或损坏）');
+      }
+      check = inspectSqlite(probePath, '备份库');
     }
-    if (!backupCheck.ok) fail(backupCheck.detail);
-    console.log(`[restore] 备份库 integrity_check 通过（${backupCheck.tables} 张表）`);
+    if (!check.ok) fail(check.detail);
+    if (check.missing_key_tables.includes('members')) {
+      fail('备份库缺少关键表 members（不是有效的 LifeOS 数据库），已拒绝恢复');
+    }
+    logger.log(`[restore] 备份库 integrity_check 通过（${check.tables} 张表）`);
+    const presentKeyTables = check.key_tables.filter((t) => t.rows !== null);
+    const keySummary = presentKeyTables
+      .slice(0, 6)
+      .map((t) => `${t.name}=${t.rows}`)
+      .join(', ');
+    logger.log(
+      `[restore] 关键表检查：${presentKeyTables.length}/${KEY_TABLES.length} 张存在${keySummary ? `（${keySummary}）` : ''}` +
+        (check.missing_key_tables.length > 0 ? `；旧库缺少：${check.missing_key_tables.join(', ')}` : ''),
+    );
+    if (check.foreign_key_violations > 0) {
+      const msg = `备份库 foreign_key_check 发现 ${check.foreign_key_violations} 行违例（仅提示，不阻止恢复）`;
+      warnings.push(msg);
+      logger.warn(`[restore] 警告：${msg}`);
+    }
 
-    const willRestoreUploads = !opts.skipUploads && uploadsEntries !== null;
-    if (willRestoreUploads) {
-      const bytes = uploadsEntries!.reduce((sum, e) => sum + e.data.length, 0);
-      console.log(`[restore] uploads 归档校验通过：${uploadsSourceLabel}，${uploadsEntries!.length} 个文件 / ${bytes} 字节`);
+    let uploadsFiles = 0;
+    let uploadsBytes = 0;
+    const willRestoreUploads = !opts.skipUploads && src.uploadsPlan !== null;
+    if (willRestoreUploads && src.uploadsPlan) {
+      if (src.uploadsPlan.kind === 'entries') {
+        uploadsFiles = src.uploadsPlan.entries.length;
+        uploadsBytes = src.uploadsPlan.entries.reduce((sum, e) => sum + e.data.length, 0);
+        logger.log(
+          `[restore] uploads 归档校验通过：${src.uploadsPlan.label}，${uploadsFiles} 个文件 / ${uploadsBytes} 字节`,
+        );
+      } else {
+        uploadsFiles = src.uploadsPlan.expectedCount;
+        uploadsBytes = src.uploadsPlan.expectedBytes;
+        logger.log(
+          `[restore] uploads 批次校验通过：${src.uploadsPlan.label}`,
+        );
+      }
     }
 
     // 目标冲突与运行态提示
@@ -423,42 +684,104 @@ function main(): number {
     }
     const oldDb = `${opts.targetDb}.pre-restore-${stamp}`;
     const oldUploads = `${opts.uploadsDir}.pre-restore-${stamp}`;
+    const dbPlanLabel =
+      src.format === 'bundle' ? 'bundle 内 lifeos.db' : src.format === 'batch' ? `批次内 ${basename(src.display)}` : opts.backup;
+
+    const baseResult = (): RestoreResult => ({
+      ok: true,
+      dry_run: opts.dryRun,
+      format: src.format,
+      backup: opts.backup,
+      target_db: opts.targetDb,
+      uploads_dir: opts.uploadsDir,
+      uploads_restored: false,
+      uploads_files: 0,
+      uploads_bytes: 0,
+      tables: check.tables,
+      key_tables: check.key_tables,
+      missing_key_tables: check.missing_key_tables,
+      foreign_key_violations: check.foreign_key_violations,
+      warnings,
+      old_db_kept: null,
+      old_uploads_kept: null,
+    });
 
     if (opts.dryRun) {
-      console.log('[restore] --dry-run：校验全部通过，未做任何改动。计划：');
-      console.log(`  - 数据库：${backupIsBundle ? 'bundle 内 lifeos.db' : opts.backup} → ${opts.targetDb}`);
+      logger.log('[restore] --dry-run：校验全部通过，未做任何改动。计划：');
+      logger.log(`  - 数据库：${dbPlanLabel} → ${opts.targetDb}`);
       if (existsSync(opts.targetDb)) {
-        console.log(`    ${opts.force ? '旧库将改名保留' : '目标已存在（正式执行需 --force）'}：${oldDb}`);
+        logger.log(`    ${opts.force ? '旧库将改名保留' : '目标已存在（正式执行需 --force）'}：${oldDb}`);
       }
       if (willRestoreUploads) {
-        console.log(`  - uploads：${uploadsSourceLabel} → ${opts.uploadsDir}（${uploadsEntries!.length} 个文件）`);
-        if (existsSync(opts.uploadsDir)) console.log(`    ${opts.keepOld ? '旧目录将改名保留' : '旧目录将被删除（--no-keep-old）'}：${oldUploads}`);
+        const label = src.uploadsPlan!.label;
+        logger.log(
+          `  - uploads：${label} → ${opts.uploadsDir}（${uploadsFiles} 个文件${src.uploadsPlan!.kind === 'entries' ? ` / ${uploadsBytes} 字节` : ''}）`,
+        );
+        if (existsSync(opts.uploadsDir)) {
+          logger.log(`    ${opts.keepOld ? '旧目录将改名保留' : '旧目录将被删除（--no-keep-old）'}：${oldUploads}`);
+        }
       } else {
-        console.log('  - uploads：不恢复（现有 uploads 保持不变）');
+        logger.log('  - uploads：不恢复（现有 uploads 保持不变）');
       }
-      return 0;
+      return baseResult();
     }
 
-    // ---- 2. 在目标目录暂存新文件 ----
+    // ---- 2. 在目标目录暂存新文件（数据库与 uploads 一起暂存、校验后再替换） ----
     mkdirSync(targetDir, { recursive: true });
     mkdirSync(stagingDir, { recursive: true });
+    if (probePath && existsSync(probePath)) rmSync(probePath, { force: true });
     const stagedDb = join(stagingDir, 'lifeos.db');
-    if (dbSourcePath) copyFileSync(dbSourcePath, stagedDb);
-    else writeFileSync(stagedDb, dbSourceBytes!);
+    if (src.dbSourcePath) {
+      copyFileSync(src.dbSourcePath, stagedDb);
+      if (src.format === 'batch') {
+        const copiedSize = statSync(stagedDb).size;
+        if (src.manifestDbSize !== undefined && copiedSize !== src.manifestDbSize) {
+          fail(`暂存的数据库副本大小与 manifest 不一致（manifest ${src.manifestDbSize}，实际 ${copiedSize}）`);
+        }
+        if (src.manifestDbSha && sha256File(stagedDb) !== src.manifestDbSha) {
+          fail('暂存的数据库副本 sha256 与 manifest 不一致（备份可能在校验后被修改）');
+        }
+      }
+    } else {
+      writeFileSync(stagedDb, src.dbSourceBytes!);
+    }
+    const stagedCheck = inspectSqlite(stagedDb, '暂存备份库');
+    if (!stagedCheck.ok) fail(stagedCheck.detail);
 
     let stagedUploadsDir: string | null = null;
-    if (willRestoreUploads) {
+    if (willRestoreUploads && src.uploadsPlan) {
       stagedUploadsDir = join(stagingDir, 'uploads');
       mkdirSync(stagedUploadsDir, { recursive: true });
-      for (const entry of uploadsEntries!) {
-        const dest = join(stagedUploadsDir, ...entry.rel.split('/'));
-        mkdirSync(dirname(dest), { recursive: true });
-        writeFileSync(dest, entry.data);
+      if (src.uploadsPlan.kind === 'entries') {
+        for (const entry of src.uploadsPlan.entries) {
+          const dest = join(stagedUploadsDir, ...entry.rel.split('/'));
+          mkdirSync(dirname(dest), { recursive: true });
+          writeFileSync(dest, entry.data);
+        }
+        uploadsFiles = src.uploadsPlan.entries.length;
+        uploadsBytes = src.uploadsPlan.entries.reduce((sum, e) => sum + e.data.length, 0);
+      } else {
+        const copied = stageUploadsDir(src.uploadsPlan.sourceDir, stagedUploadsDir);
+        if (copied.files !== src.uploadsPlan.expectedCount || copied.bytes !== src.uploadsPlan.expectedBytes) {
+          fail(
+            `uploads 附件数量/字节与 manifest 不一致：期望 ${src.uploadsPlan.expectedCount} 个 / ${src.uploadsPlan.expectedBytes} 字节，` +
+              `暂存得到 ${copied.files} 个 / ${copied.bytes} 字节`,
+          );
+        }
+        uploadsFiles = copied.files;
+        uploadsBytes = copied.bytes;
       }
     }
 
-    // ---- 3. 替换目标（失败则回滚） ----
-    const swapped = { oldDbMoved: false, walMoved: false, shmMoved: false, dbPlaced: false, oldUploadsMoved: false, uploadsPlaced: false };
+    // ---- 3. 替换目标（失败则成对回滚数据库与 uploads） ----
+    const swapped: SwapState = {
+      oldDbMoved: false,
+      walMoved: false,
+      shmMoved: false,
+      dbPlaced: false,
+      oldUploadsMoved: false,
+      uploadsPlaced: false,
+    };
     const moveIfExists = (from: string, to: string): boolean => {
       if (!existsSync(from)) return false;
       renameSync(from, to);
@@ -484,16 +807,10 @@ function main(): number {
     }
 
     // ---- 4. 恢复后复验；失败自动回滚 ----
-    const after = checkSqlite(opts.targetDb, '恢复后的目标库');
+    const after = inspectSqlite(opts.targetDb, '恢复后的目标库');
     if (!after.ok) {
       rollback(swapped, opts.targetDb, oldDb, opts.uploadsDir, oldUploads);
       fail(`${after.detail}；已回滚到恢复前状态`);
-    }
-    let uploadsFiles = 0;
-    let uploadsBytes = 0;
-    if (swapped.uploadsPlaced) {
-      uploadsFiles = uploadsEntries!.length;
-      uploadsBytes = uploadsEntries!.reduce((sum, e) => sum + e.data.length, 0);
     }
 
     // 恢复已通过复验：--no-keep-old 时再清理改名保留的旧库/旧 uploads（失败时清理是宽松的，仅告警）
@@ -502,7 +819,7 @@ function main(): number {
         try {
           fn();
         } catch (err) {
-          console.warn(`[restore] 警告：清理旧文件失败：${err instanceof Error ? err.message : String(err)}`);
+          logger.warn(`[restore] 警告：清理旧文件失败：${errText(err)}`);
         }
       };
       if (swapped.oldDbMoved) {
@@ -523,16 +840,59 @@ function main(): number {
       }
     }
 
-    console.log('[restore] 恢复完成：');
-    console.log(`  - 数据库：${opts.targetDb}（integrity_check ok，${after.tables} 张表）`);
-    if (swapped.uploadsPlaced) console.log(`  - uploads：${opts.uploadsDir}（${uploadsFiles} 个文件 / ${uploadsBytes} 字节）`);
-    else console.log(`  - uploads：未改动（${opts.uploadsDir}）`);
-    if (swapped.oldDbMoved) console.log(`  - 恢复前旧库已保留：${oldDb}${swapped.walMoved ? `（含 ${oldDb}-wal/-shm）` : ''}`);
-    if (swapped.oldUploadsMoved) console.log(`  - 恢复前旧 uploads 已保留：${oldUploads}`);
-    console.log('  - 请重启 LifeOS 服务并检查登录、最近记账与附件显示是否正常。');
-    return 0;
+    logger.log('[restore] 恢复完成：');
+    logger.log(`  - 数据库：${opts.targetDb}（integrity_check ok，${after.tables} 张表）`);
+    if (swapped.uploadsPlaced) {
+      logger.log(`  - uploads：${opts.uploadsDir}（${uploadsFiles} 个文件 / ${uploadsBytes} 字节）`);
+    } else {
+      logger.log(`  - uploads：未改动（${opts.uploadsDir}）`);
+    }
+    if (swapped.oldDbMoved) {
+      logger.log(`  - 恢复前旧库已保留：${oldDb}${swapped.walMoved ? `（含 ${oldDb}-wal/-shm）` : ''}`);
+    }
+    if (swapped.oldUploadsMoved) logger.log(`  - 恢复前旧 uploads 已保留：${oldUploads}`);
+    logger.log('  - 请重启 LifeOS 服务并检查登录、最近记账与附件显示是否正常。');
+
+    return {
+      ...baseResult(),
+      uploads_restored: swapped.uploadsPlaced,
+      uploads_files: swapped.uploadsPlaced ? uploadsFiles : 0,
+      uploads_bytes: swapped.uploadsPlaced ? uploadsBytes : 0,
+      tables: after.tables,
+      old_db_kept: swapped.oldDbMoved ? oldDb : null,
+      old_uploads_kept: swapped.oldUploadsMoved ? oldUploads : null,
+    };
   } finally {
     rmSync(stagingDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * CLI 入口（参数解析 → 执行 → 返回退出码 0/1/2），供进程入口与测试调用。
+ */
+export function runRestoreCli(
+  argv: string[],
+  io: { out?: (line: string) => void; err?: (line: string) => void } = {},
+): number {
+  const out = io.out ?? ((line: string) => console.log(line));
+  const err = io.err ?? ((line: string) => console.error(line));
+  let opts: RestoreOptions | 'help';
+  try {
+    opts = parseRestoreArgs(argv);
+  } catch (e) {
+    err(`[restore] ${errText(e)}`);
+    return 2;
+  }
+  if (opts === 'help') {
+    out(USAGE);
+    return 0;
+  }
+  try {
+    restoreBackup(opts, { log: out, warn: err });
+    return 0;
+  } catch (e) {
+    err(`[restore] 恢复失败：${errText(e)}`);
+    return 1;
   }
 }
 
@@ -572,13 +932,22 @@ function rollback(
   if (swapped.shmMoved) quietly(() => renameSync(`${oldDb}-shm`, `${targetDb}-shm`));
 }
 
-let code: number;
-try {
-  code = main();
-} catch (err) {
-  console.error(`[restore] 恢复失败：${err instanceof Error ? err.message : String(err)}`);
-  code = 1;
+/** 判断是否作为 CLI 直接执行（被 import 时不自动运行） */
+function isDirectExecution(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    const a = pathToFileURL(resolve(entry)).href;
+    const b = import.meta.url;
+    return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+  } catch {
+    return false;
+  }
 }
-process.exitCode = code;
-// 显式退出，避免 better-sqlite3 / zlib 句柄让进程悬挂
-if (code !== 0) process.exit(code);
+
+if (isDirectExecution()) {
+  const code = runRestoreCli(process.argv.slice(2));
+  process.exitCode = code;
+  // 显式退出，避免 better-sqlite3 / zlib 句柄让进程悬挂
+  if (code !== 0) process.exit(code);
+}

@@ -7,7 +7,10 @@
  *
  * 约定：
  *   - 用户私有表一律 `owner_id = ?`；家庭共享表（chores / family_events / shopping_items /
- *     medications / subscriptions / assets / trips）不加 owner 过滤；
+ *     medications / subscriptions / assets）不加 owner 过滤；
+ *   - trips 是「家庭共享 + 个人私密」混合表：一律经 lib/trip-visibility.ts 的
+ *     tripVisibilityWhere(ownerId) 过滤（历史空 visibility/空 owner 行按家庭可见，'self' 仅本人可见），
+ *     计数 / 去重城市 / 明细 / 衍生统计必须使用同一谓词与同一参数；
  *   - 业务表一律 `deleted_at IS NULL`；transactions 还要求 `confirm_status = 'confirmed'`；
  *   - 每个域查询独立 try/catch，缺表/缺列时返回「暂无…」而不是抛错；
  *   - 所有时间范围都换算成北京时间半开区间（复用 lib/period.ts）。
@@ -22,6 +25,12 @@ import {
   shanghaiWeekYmdRange,
   shanghaiYmd,
 } from './period.js';
+import { tripVisibilityWhere } from './trip-visibility.js';
+import {
+  computePeriodFinance,
+  loadOwnerReimbLedger,
+  summarizeReceivables,
+} from '../modules/v19/reimburse.js';
 
 type DB = Database.Database;
 
@@ -663,43 +672,32 @@ function buildFinance(ctx: BuildCtx): Section {
 
   const whereBase = `owner_id = ? AND deleted_at IS NULL AND confirm_status = 'confirmed' AND occurred_at >= ? AND occurred_at < ?`;
   const segExpense: Array<{ expense: number }> = [];
+  // v1.9 统一财务口径：月总结/分类统计走 `computePeriodFinance`（净消费 + 普通收入），
+  // 待报销应收单独成行、不计入支出/收入，详见 modules/v19/reimburse.ts。
+  let receivablesSummary: ReturnType<typeof summarizeReceivables> | null = null;
+  try {
+    receivablesSummary = summarizeReceivables(loadOwnerReimbLedger(db, ctx.ownerId));
+  } catch {
+    receivablesSummary = null;
+  }
 
   for (const seg of segs) {
     try {
-      const totals = (
-        category
-          ? db
-              .prepare(
-                `SELECT COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) AS expense,
-                        COALESCE(SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END), 0) AS income,
-                        COUNT(*) AS cnt
-                   FROM transactions WHERE ${whereBase} AND category = ?`,
-              )
-              .get(ctx.ownerId, seg.fromUtc, seg.toUtc, category)
-          : db
-              .prepare(
-                `SELECT COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) AS expense,
-                        COALESCE(SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END), 0) AS income,
-                        COUNT(*) AS cnt
-                   FROM transactions WHERE ${whereBase}`,
-              )
-              .get(ctx.ownerId, seg.fromUtc, seg.toUtc)
-      ) as { expense: number; income: number; cnt: number } | undefined;
-      const totalExpenseAll = num(totals?.expense);
-      const totalIncome = num(totals?.income);
-      const totalCnt = num(totals?.cnt);
-
-      const catRows = db
-        .prepare(
-          `SELECT COALESCE(category, '未分类') AS category, COALESCE(SUM(amount), 0) AS amount, COUNT(*) AS cnt
-             FROM transactions
-            WHERE ${whereBase} AND type = 'expense'
-            GROUP BY COALESCE(category, '未分类')
-            ORDER BY amount DESC, category ASC`,
-        )
-        .all(ctx.ownerId, seg.fromUtc, seg.toUtc) as Array<{ category: string; amount: number; cnt: number }>;
-      const monthExpense = catRows.reduce((s, r) => s + num(r.amount), 0);
-      const totalExpense = monthExpense > 0 ? monthExpense : totalExpenseAll;
+      // 缺表（极旧/裸库）→ 沿用旧行为：整个账本段查询失败被 catch，最终输出「暂无可用」。
+      const txTable = db.prepare(`SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'transactions'`).get();
+      if (!txTable) throw new Error('transactions table missing');
+      const fin = computePeriodFinance(db, ctx.ownerId, seg.fromUtc, seg.toUtc);
+      const catRows: Array<{ category: string; amount: number; cnt: number }> = fin.categories
+        .map((c) => ({ category: c.category, amount: num(c.amount), cnt: num(c.count) }))
+        .sort((a, b) => b.amount - a.amount || (a.category < b.category ? -1 : a.category > b.category ? 1 : 0));
+      // 净消费口径的期间支出 / 普通收入（结算到账、退款单独处理，不计普通收入）
+      const totalExpenseAll = round2(fin.expense);
+      const totalIncome = round2(fin.income);
+      const catIncome = category ? fin.income_categories.find((c) => c.category === category) : undefined;
+      const totalCnt = category
+        ? num(catRows.find((r) => r.category === category)?.cnt ?? 0) + num(catIncome?.count ?? 0)
+        : fin.expense_count + fin.income_count;
+      const totalExpense = totalExpenseAll;
 
       let line: string;
       let segExp: number;
@@ -709,7 +707,7 @@ function buildFinance(ctx: BuildCtx): Section {
         const cnt = row ? num(row.cnt) : 0;
         const share = totalExpense > 0 ? Math.round((exp / totalExpense) * 100) : 0;
         segExp = exp;
-        line = `- 账本｜${seg.title}：${category} 支出 ${fmtMoney(exp)} / 收入 ${fmtMoney(totalIncome)}（${cnt} 笔，占总支出的 ${share}%）`;
+        line = `- 账本｜${seg.title}：${category} 支出 ${fmtMoney(exp)} / 收入 ${fmtMoney(num(catIncome?.amount ?? 0))}（${cnt} 笔，占总支出的 ${share}%）`;
       } else {
         const topN = ctx.broad ? 3 : 5;
         segExp = totalExpense;
@@ -764,6 +762,13 @@ function buildFinance(ctx: BuildCtx): Section {
     } catch {
       // 该月/该段查询失败（缺表、缺列等）→ 跳过，最后若无任何概览行则给出「暂无」。
     }
+  }
+
+  // v1.9：待报销应收单独列示（不计入支出/收入）；无未结清应收时不追加，旧输出保持不变。
+  if (receivablesSummary && receivablesSummary.total_cents > 0) {
+    overview.push(
+      `- 应收｜待报销应收 ${fmtMoney(receivablesSummary.total)}（${receivablesSummary.outstanding_count} 笔未结清，单独列示，不计入支出/收入）`,
+    );
   }
 
   if (overview.length === 0) {
@@ -1254,11 +1259,20 @@ function buildHealth(ctx: BuildCtx): Section {
   const to = ctx.today;
 
   let metricsOk = false;
-  let metricsRows: Array<{ metric_date: string; sleep_duration_min: number | null; screen_time_min: number | null }> = [];
+  let metricsRows: Array<{
+    metric_date: string;
+    sleep_duration_min: number | null;
+    screen_time_min: number | null;
+    // v1.6 C 手环/健康（可选：老库/最小测试库可能尚未迁移这些列，SELECT * 取到即用）
+    steps?: number | null;
+    resting_hr?: number | null;
+    sleep_score?: number | null;
+    sleep_minutes?: number | null;
+  }> = [];
   try {
     metricsRows = db
       .prepare(
-        `SELECT metric_date, sleep_duration_min, screen_time_min FROM daily_metrics
+        `SELECT * FROM daily_metrics
           WHERE owner_id = ? AND deleted_at IS NULL AND metric_date >= ? AND metric_date <= ?
           ORDER BY metric_date DESC LIMIT 7`,
       )
@@ -1298,6 +1312,17 @@ function buildHealth(ctx: BuildCtx): Section {
     .filter((r) => r.screen_time_min !== null && r.screen_time_min !== undefined)
     .map((r) => num(r.screen_time_min));
   const avg = (arr: number[]): number | null => (arr.length > 0 ? arr.reduce((a, b) => a + b, 0) / arr.length : null);
+  // v1.6 C 手环/健康：只读汇总近 7 天实际有值的步数/静息心率/睡眠评分（缺失不补零；无任何值时保持原文案不变）
+  const wristVals = (key: 'steps' | 'resting_hr' | 'sleep_score'): number[] =>
+    metricsRows.filter((r) => r[key] !== null && r[key] !== undefined).map((r) => num(r[key] as number));
+  const wristParts: string[] = [];
+  const avgSteps = avg(wristVals('steps'));
+  const avgHr = avg(wristVals('resting_hr'));
+  const avgSleepScore = avg(wristVals('sleep_score'));
+  if (avgSteps !== null) wristParts.push(`步数均值 ${Math.round(avgSteps)} 步`);
+  if (avgHr !== null) wristParts.push(`静息心率均值 ${Math.round(avgHr)} 次/分`);
+  if (avgSleepScore !== null) wristParts.push(`睡眠评分均值 ${Math.round(avgSleepScore)} 分`);
+  const wristPart = wristParts.length > 0 ? `；近 7 天手环/健康 ${wristParts.join('、')}` : '';
   const takenToday = medsRows.filter((m) => medsTakenOn(m, ctx.today)).length;
   const medsPart = medsOk && medsRows.length > 0 ? `；今日用药已打卡 ${takenToday}/${medsRows.length} 项` : '';
   const latest = metricsRows[0];
@@ -1306,7 +1331,7 @@ function buildHealth(ctx: BuildCtx): Section {
     overview.push(
       `- 健康｜近 7 天睡眠均值 ${fmtAvgMinutes(avg(sleepVals))}、屏幕均值 ${fmtAvgMinutes(avg(screenVals))}；最近记录（${String(latest.metric_date).slice(5)}）睡眠 ${fmtMinutes(
         latest.sleep_duration_min,
-      )}、屏幕 ${fmtMinutes(latest.screen_time_min)}${medsPart}`,
+      )}、屏幕 ${fmtMinutes(latest.screen_time_min)}${medsPart}${wristPart}`,
     );
     for (const r of metricsRows.slice(0, 7)) {
       details.push(`  · ${String(r.metric_date).slice(5)} 睡眠 ${fmtMinutes(r.sleep_duration_min)}，屏幕 ${fmtMinutes(r.screen_time_min)}`);
@@ -1522,9 +1547,13 @@ function buildTrips(ctx: BuildCtx): Section {
   const details: string[] = [];
   let items = 0;
   try {
+    // P0 隐私修复：只聚合当前成员可见的行程（家庭可见/历史旧数据 + 本人全部；不含他人 'self' 私人行程）。
+    // 计数、去重城市、明细都复用同一可见性谓词，参数顺序为 [ownerId, ownerId]。
+    const vis = tripVisibilityWhere(ctx.ownerId);
+    const visibleWhere = `deleted_at IS NULL AND ${vis.sql}`;
     const totals = ctx.db
-      .prepare(`SELECT COUNT(*) AS trips, COUNT(DISTINCT city_name) AS cities FROM trips WHERE deleted_at IS NULL`)
-      .get() as { trips: number; cities: number } | undefined;
+      .prepare(`SELECT COUNT(*) AS trips, COUNT(DISTINCT city_name) AS cities FROM trips WHERE ${visibleWhere}`)
+      .get(ctx.ownerId) as { trips: number; cities: number } | undefined;
     const tripCount = num(totals?.trips);
     const cityCount = num(totals?.cities);
     items = tripCount;
@@ -1535,9 +1564,9 @@ function buildTrips(ctx: BuildCtx): Section {
       const rows = ctx.db
         .prepare(
           `SELECT city_name, province, country, start_date, end_date FROM trips
-            WHERE deleted_at IS NULL ORDER BY start_date DESC LIMIT 3`,
+            WHERE ${visibleWhere} ORDER BY start_date DESC LIMIT 3`,
         )
-        .all() as Array<{ city_name: string; province: string | null; country: string | null; start_date: string; end_date: string | null }>;
+        .all(ctx.ownerId) as Array<{ city_name: string; province: string | null; country: string | null; start_date: string; end_date: string | null }>;
       for (const r of rows) {
         const region = r.province && r.province !== r.city_name ? `（${trimText(r.province, 8)}）` : '';
         const span = r.end_date ? `${String(r.start_date).slice(5, 10)}～${String(r.end_date).slice(5, 10)}` : String(r.start_date).slice(5, 10);

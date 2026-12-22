@@ -1,0 +1,1935 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+
+import '../services/api_client.dart';
+import '../services/app_state.dart';
+import '../services/payment_inbox_service.dart';
+import '../theme/tokens.dart';
+import '../utils/payment_review_ui.dart';
+import '../utils/reconcile_cards.dart';
+import '../utils/reconcile_merge.dart';
+
+/// 今日待核对（v1.7）：服务端 needs_me / system_retrying + 本机发件箱合并展示。
+///
+/// 页面还展示「今日净消费」，并支持对每类条目直接处理：
+/// - 待确认入账的支付事件：确认入账 / 补金额并入账 / 忽略（不记账）；
+/// - 待确认账单：确认入账；
+/// - 疑似重复：删除后到的那一笔（去重）/ 保留两笔（仅本机本次会话暂存）；
+/// - 本机发件箱失败条目：重试同步；
+/// - 其余条目：稍后处理（本机本次会话暂存）。
+/// 所有真实写操作都调用服务端已有接口，成功后刷新；服务端没有的能力不会伪造成功。
+///
+/// 无参即可构造（`const ReconcilePage()`）；测试或嵌入时可注入 [state] / [client]。
+class ReconcilePage extends StatefulWidget {
+  final AppState? state;
+  final LifeOsApiClient? client;
+
+  const ReconcilePage({super.key, this.state, this.client});
+
+  @override
+  State<ReconcilePage> createState() => _ReconcilePageState();
+}
+
+class _ReconcilePageState extends State<ReconcilePage> {
+  AppState? _state;
+  late LifeOsApiClient _client;
+  Listenable? _listenable;
+  Map<String, dynamic>? _data;
+  bool _loading = true;
+  String? _error;
+  int _requestSeq = 0;
+
+  /// 正在处理中的条目（防重复点击）。
+  final Set<String> _busy = <String>{};
+
+  /// 「稍后处理 / 保留两笔」：仅本机、本次会话内不再提示（服务端无对应接口）。
+  final Set<String> _snoozed = <String>{};
+
+  /// 已通过服务端接口处理成功、正在等待列表刷新的条目（立即从列表隐藏）。
+  final Set<String> _handled = <String>{};
+
+  @override
+  void initState() {
+    super.initState();
+    _state = widget.state ?? AppState.activeInstance;
+    _client =
+        widget.client ??
+        _state?.client ??
+        LifeOsApiClient(baseUrl: '', apiKey: '');
+    final s = _state;
+    if (s != null) {
+      // 同时监听 AppState（服务端数据）与本机发件箱（入队/重试/失败）。
+      _listenable = Listenable.merge(<Listenable>[s, s.outbox]);
+    }
+    _fetch(initial: true);
+  }
+
+  Future<void> _fetch({
+    bool initial = false,
+    bool silent = false,
+    bool tolerant = false,
+  }) async {
+    final seq = ++_requestSeq;
+    if (!initial && !silent) {
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+    }
+    try {
+      final res = await _client.getReconcileToday();
+      if (!mounted || seq != _requestSeq) return;
+      setState(() {
+        _data = res;
+        _loading = false;
+        _error = null;
+        _handled.clear();
+      });
+    } on ApiException catch (e) {
+      if (!mounted || seq != _requestSeq) return;
+      if (tolerant && _data != null) return;
+      setState(() {
+        _loading = false;
+        _error = _reconcileErrorText(e);
+      });
+    } catch (_) {
+      if (!mounted || seq != _requestSeq) return;
+      if (tolerant && _data != null) return;
+      setState(() {
+        _loading = false;
+        _error = '加载失败，请检查网络后重试';
+      });
+    }
+  }
+
+  ReconcileMergeResult _merged(AppState? state) {
+    return mergeReconcile(
+      serverResponse: _data,
+      outboxEntries: state?.outbox.entries ?? const [],
+    );
+  }
+
+  /// v2.3 B1：统一数据源面板（本机 paymentReviews → 服务端事件/流水 → 发件箱）。
+  ReconcileBoard _board(AppState? state, ReconcileMergeResult legacy) {
+    final board = buildReconcileBoard(
+      localReviews: state?.paymentReviews,
+      serverResponse: _data,
+      outboxEntries: state?.outbox.entries ?? const [],
+      pendingTransactions: state?.transactions,
+      currentMemberId: state?.currentMember?['id']?.toString(),
+    );
+    // 只有明确关联（同一流水/事件/source_id）才视为已被旧条目覆盖；
+    // 同额不同 ID 不会命中，仍会作为独立卡片展示。
+    final ids = <String>{};
+    for (final it in <ReconcileItem>[...legacy.needsMe, ...legacy.retrying]) {
+      ids.add(it.id);
+      final sid = it.sourceId ?? '';
+      if (sid.isNotEmpty) {
+        ids.add(sid);
+        ids.add('payment_event:$sid');
+        ids.add('transaction:$sid');
+      }
+    }
+    bool covered(ReconcileCard c) {
+      // 与 _extraCard 最终落卡的条目 ID 保持完全一致：extra 卡会以
+      // `transaction:<txnId>` / `payment_event:<eventId>` / `card.key` 渲染。
+      // 旧列表已含同一 ID（含旧版响应只有 key=payment_event:1、无 source_id，
+      // 由 reconcile_cards 从 key 补全出 eventId 的情况）时不能再渲染第二遍，
+      // 否则 Widget Key 重复会破坏列表树。
+      final extraId = c.txnId.isNotEmpty
+          ? 'transaction:${c.txnId}'
+          : (c.eventId.isNotEmpty ? 'payment_event:${c.eventId}' : c.key);
+      if (ids.contains(extraId)) return true;
+      if (c.txnId.isNotEmpty && ids.contains(c.txnId)) return true;
+      if (c.eventId.isNotEmpty && ids.contains(c.eventId)) return true;
+      // 其它服务端条目：统一卡 key 为 `server:<旧条目 id>`，旧列表已有同一 id 时不再重复展示。
+      if (c.key.startsWith('server:') &&
+          ids.contains(c.key.substring('server:'.length))) {
+        return true;
+      }
+      return ids.contains(c.key);
+    }
+    final local = board.cards.where((c) => c.isLocal).toList(growable: false);
+    final extra =
+        board.cards.where((c) => !c.isLocal && !covered(c)).toList(growable: false);
+    return ReconcileBoard(cards: <ReconcileCard>[...local, ...extra], retrying: board.retrying);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final listenable = _listenable;
+    if (listenable == null) {
+      return _buildScaffold(context, _merged(_state));
+    }
+    return AnimatedBuilder(
+      animation: listenable,
+      builder: (context, _) => _buildScaffold(context, _merged(_state)),
+    );
+  }
+
+  bool _hidden(String id) => _snoozed.contains(id) || _handled.contains(id);
+
+  Widget _buildScaffold(BuildContext context, ReconcileMergeResult result) {
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    final today = (() {
+      final raw = _data?['date']?.toString() ?? '';
+      if (raw.isNotEmpty) return raw;
+      final now = DateTime.now();
+      return '${now.year.toString().padLeft(4, '0')}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
+    })();
+
+    final needsMe =
+        result.needsMe.where((e) => !_hidden(e.id)).toList(growable: false);
+    final retrying =
+        result.retrying.where((e) => !_hidden(e.id)).toList(growable: false);
+    // v2.3 B1：本机通知卡永远先显示（不依赖服务端接口成败）；服务端返回后
+    // 再把未被旧列表覆盖的事件/流水卡接在后面，避免同一流水重复成两张卡。
+    final board = _board(_state, result);
+    final localCards = board.cards.where((c) => c.isLocal).toList(growable: false);
+    final extraCards = board.cards.where((c) => !c.isLocal).toList(growable: false);
+    final hasContent = localCards.isNotEmpty ||
+        extraCards.isNotEmpty ||
+        needsMe.isNotEmpty ||
+        retrying.isNotEmpty;
+    final isEmpty = !hasContent;
+
+    final Widget body;
+    if (_loading && !hasContent) {
+      body = SizedBox(
+        height: 380,
+        child: Center(
+          child: Column(
+            key: const Key('reconcile_loading'),
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const CircularProgressIndicator(),
+              const SizedBox(height: 14),
+              Text(
+                '正在核对今日账目…',
+                style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
+              ),
+            ],
+          ),
+        ),
+      );
+    } else if (_error != null && !hasContent) {
+      body = SizedBox(
+        height: 380,
+        child: Center(
+          child: Column(
+            key: const Key('reconcile_error'),
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.cloud_off_outlined, size: 56, color: cs.outlineVariant),
+              const SizedBox(height: 12),
+              Text('核对结果加载失败', style: tt.titleMedium),
+              const SizedBox(height: 6),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 32),
+                child: Text(
+                  _error!,
+                  textAlign: TextAlign.center,
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                  style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                ),
+              ),
+              const SizedBox(height: 16),
+              FilledButton.icon(
+                key: const Key('reconcile_retry_button'),
+                onPressed: _loading ? null : () => _fetch(),
+                icon: const Icon(Icons.refresh, size: 18),
+                label: const Text('重试'),
+              ),
+            ],
+          ),
+        ),
+      );
+    } else {
+      body = Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _netCard(context, cs, tt, today),
+          if (_loading)
+            const Padding(
+              padding: EdgeInsets.only(bottom: 6),
+              child: LinearProgressIndicator(
+                key: Key('reconcile_loading'),
+                minHeight: 2,
+              ),
+            ),
+          if (_error != null)
+            Padding(
+              key: const Key('reconcile_error'),
+              padding: const EdgeInsets.only(top: 8),
+              child: Row(
+                children: [
+                  Icon(Icons.cloud_off_outlined, size: 16, color: cs.error),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      '服务端核对结果加载失败，本机待核对仍可处理',
+                      style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant),
+                    ),
+                  ),
+                  TextButton(
+                    key: const Key('reconcile_retry_button'),
+                    onPressed: _loading ? null : () => _fetch(),
+                    child: const Text('重试'),
+                  ),
+                ],
+              ),
+            ),
+          if (_snoozed.isNotEmpty) _snoozedBanner(context, cs, tt),
+          if (isEmpty)
+            _emptyState(context)
+          else ...[
+            Padding(
+              padding: const EdgeInsets.only(top: 10, bottom: 2),
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.today_outlined,
+                    size: 15,
+                    color: cs.onSurfaceVariant,
+                  ),
+                  const SizedBox(width: 4),
+                  Text(
+                    '核对日期 $today',
+                    style: tt.labelMedium?.copyWith(color: cs.onSurfaceVariant),
+                  ),
+                  const Spacer(),
+                  Text(
+                    '下拉可刷新',
+                    style: tt.labelSmall?.copyWith(color: cs.outline),
+                  ),
+                ],
+              ),
+            ),
+            if (localCards.isNotEmpty || extraCards.isNotEmpty) ...[
+              _sectionHeader(
+                context,
+                key: const Key('reconcile_unified_header'),
+                title: '待我核对',
+                count: localCards.length + extraCards.length,
+                color: cs.tertiary,
+                subtitle: '本机通知与待确认流水 · 逐条核对后入账',
+              ),
+              for (final c in localCards) _localReviewCard(context, c),
+              for (final c in extraCards) _extraCard(context, c),
+            ],
+            if (needsMe.isNotEmpty) ...[
+              _sectionHeader(
+                context,
+                key: const Key('reconcile_needs_me_header'),
+                title: '需要我处理',
+                count: needsMe.length,
+                color: cs.primary,
+                subtitle: '核对并补全后，这些条目会自动消失',
+              ),
+              for (final item in needsMe) _itemCard(context, item),
+            ],
+            if (retrying.isNotEmpty) ...[
+              _sectionHeader(
+                context,
+                key: const Key('reconcile_retrying_header'),
+                title: '系统重试中',
+                count: retrying.length,
+                color: cs.outline,
+                subtitle: '本机待同步条目会在这里等待自动重试，无需重复操作',
+              ),
+              for (final item in retrying)
+                _itemCard(context, item, retrying: true),
+            ],
+          ],
+        ],
+      );
+    }
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('今日待核对'),
+        actions: [
+          IconButton(
+            tooltip: '刷新',
+            onPressed: _loading ? null : () => _fetch(silent: true),
+            icon: const Icon(Icons.refresh),
+          ),
+        ],
+      ),
+      body: RefreshIndicator(
+        onRefresh: () => _fetch(silent: true),
+        child: ListView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          padding: EdgeInsets.fromLTRB(
+            16,
+            4,
+            16,
+            32 + MediaQuery.paddingOf(context).bottom,
+          ),
+          children: [body],
+        ),
+      ),
+    );
+  }
+
+  /// 今日净消费：消费 − 退款；还信用卡/内部划转与普通收入、红包不计入。
+  Widget _netCard(
+    BuildContext context,
+    ColorScheme cs,
+    TextTheme tt,
+    String today,
+  ) {
+    final summary = summarizeDayConsumption(
+      _state?.transactions ?? const <dynamic>[],
+      beijingDate: today,
+    );
+    final net = summary.net;
+    final netText = net < 0 ? '-¥${formatYuan(-net)}' : '¥${formatYuan(net)}';
+    final subStyle = tt.labelSmall?.copyWith(color: cs.onSurfaceVariant);
+    return Card(
+      key: const Key('reconcile_net_card'),
+      margin: const EdgeInsets.only(top: 10, bottom: 4),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.savings_outlined, size: 16, color: cs.primary),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    '今日净消费',
+                    style: tt.labelLarge?.copyWith(fontWeight: FontWeight.w700),
+                  ),
+                ),
+                Text('$today', style: subStyle),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Flexible(
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      netText,
+                      key: const Key('reconcile_net_amount'),
+                      style: tt.headlineSmall?.copyWith(
+                        fontWeight: FontWeight.w800,
+                        color: cs.onSurface,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 3),
+                  child: Text('净消费 = 消费 − 退款', style: subStyle),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              '今日支出 ¥${formatYuan(summary.expense)} − 退款 ¥${formatYuan(summary.refund)}',
+              style: tt.labelMedium?.copyWith(color: cs.onSurface),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              '仅统计今日已确认流水；还信用卡/内部划转（¥${formatYuan(summary.creditCardRepayment)}）'
+              '与普通收入、红包不计入净消费',
+              style: subStyle,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _snoozedBanner(BuildContext context, ColorScheme cs, TextTheme tt) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Row(
+        children: [
+          Icon(Icons.snooze_outlined, size: 16, color: cs.onSurfaceVariant),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              '已稍后处理 ${_snoozed.length} 项，本次会话内不再提示',
+              style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant),
+            ),
+          ),
+          TextButton(
+            key: const Key('reconcile_restore_snoozed'),
+            onPressed: _restoreSnoozed,
+            child: const Text('全部恢复'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _emptyState(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    return SizedBox(
+      height: 380,
+      child: Center(
+        child: Column(
+          key: const Key('reconcile_empty'),
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 96,
+              height: 96,
+              decoration: BoxDecoration(
+                color: cs.primaryContainer.withValues(alpha: 0.55),
+                shape: BoxShape.circle,
+              ),
+              child: Icon(
+                Icons.fact_check_outlined,
+                size: 48,
+                color: cs.onPrimaryContainer,
+              ),
+            ),
+            const SizedBox(height: 16),
+            Text(
+              '今天没有需要核对的账',
+              style: tt.titleMedium?.copyWith(fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              '账目都核对清楚了，有新的待核对项会出现在这里',
+              textAlign: TextAlign.center,
+              style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _sectionHeader(
+    BuildContext context, {
+    required Key key,
+    required String title,
+    required int count,
+    required Color color,
+    required String subtitle,
+  }) {
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    return Padding(
+      key: key,
+      padding: const EdgeInsets.only(top: 14, bottom: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 4,
+                height: 16,
+                decoration: BoxDecoration(
+                  color: color,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                title,
+                style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(width: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                decoration: BoxDecoration(
+                  color: color.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  '$count',
+                  style: tt.labelSmall?.copyWith(
+                    color: color,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            subtitle,
+            style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Color _reasonColor(ColorScheme cs, ReconcileItem item) {
+    if (item.isRetrying) return cs.outline;
+    switch (item.reason) {
+      case kReasonDuplicateSuspect:
+      case kReasonNeedsAmount:
+        return kWarning;
+      case kReasonRecognitionFailed:
+      case 'payment_failed':
+      case 'retry_failed':
+      case kReasonOutboxFailed:
+        return kDanger;
+      default:
+        return cs.primary;
+    }
+  }
+
+  String _hintFor(ReconcileItem item) {
+    if (item.isRetrying) return '正在等待自动重试，无需手动操作';
+    switch (item.reason) {
+      case kReasonNeedsAmount:
+        return '补全金额即可按当前方向入账，也可忽略不记账';
+      case kReasonDuplicateSuspect:
+        return '确认是否为重复记账：删除后到的那一笔，或保留两笔';
+      case kReasonNeedsCategory:
+        return '需要选分类：请到收支页为这笔账选择分类';
+      case kReasonRecognitionFailed:
+      case 'ocr_failed':
+        return '识别失败，请检查并手动补录';
+      case 'payment_pending':
+        return '确认后按当前方向记入流水；不是你的账可忽略不记账';
+      case 'bill_pending':
+        return '自动记账生成的待确认账单：确认入账，或稍后处理';
+      case kReasonOutboxFailed:
+        return '本机提交失败，可直接重试同步或前往待同步列表处理';
+      default:
+        if (item.source == 'server' && item.isNeedsMe) {
+          return '暂不支持在此页直接处理，需在收支页核对';
+        }
+        return '核对并处理后刷新查看';
+    }
+  }
+
+  /// 处理按钮：真实写操作走服务端接口；服务端暂无的能力只做本机暂存并如实说明。
+  List<Widget> _actionsFor(BuildContext context, ReconcileItem item) {
+    final cs = Theme.of(context).colorScheme;
+    if (item.isRetrying) return const <Widget>[];
+    final disabled = _busy.contains(item.id) || _handled.contains(item.id);
+    final id = item.id;
+    final btns = <Widget>[];
+
+    Widget btn(
+      String suffix,
+      String label,
+      VoidCallback onTap, {
+      bool primary = false,
+      bool danger = false,
+    }) {
+      final key = Key('reconcile_act_${suffix}_$id');
+      final child = Text(label, maxLines: 1, overflow: TextOverflow.ellipsis);
+      final onPressed = disabled ? null : onTap;
+      if (danger) {
+        return TextButton(
+          key: key,
+          onPressed: onPressed,
+          style: TextButton.styleFrom(foregroundColor: cs.error),
+          child: child,
+        );
+      }
+      return primary
+          ? FilledButton.tonal(key: key, onPressed: onPressed, child: child)
+          : TextButton(key: key, onPressed: onPressed, child: child);
+    }
+
+    if (item.source == 'outbox') {
+      btns.add(
+        btn('retry', '重试同步', () => _onRetryOutbox(context, item), primary: true),
+      );
+      btns.add(btn('snooze', '稍后处理', () => _snooze(item)));
+      return btns;
+    }
+    if (item.source != 'server') {
+      btns.add(btn('snooze', '稍后处理', () => _snooze(item)));
+      return btns;
+    }
+
+    final isPayment =
+        id.startsWith('payment_event:') ||
+        item.reason == 'payment_pending' ||
+        item.reason == kReasonNeedsAmount;
+    final isTxn = id.startsWith('transaction:');
+    if (isPayment) {
+      final missingAmount = item.reason == kReasonNeedsAmount || !item.hasAmount;
+      if (!missingAmount) {
+        btns.add(
+          btn(
+            'confirm',
+            '确认入账',
+            () => _onConfirmPayment(context, item),
+            primary: true,
+          ),
+        );
+      }
+      btns.add(
+        btn(
+          'amount',
+          '补金额并入账',
+          () => _onAmount(context, item),
+          primary: missingAmount,
+        ),
+      );
+      btns.add(btn('ignore', '忽略（不记账）', () => _onIgnorePayment(context, item)));
+      btns.add(btn('snooze', '稍后处理', () => _snooze(item)));
+    } else if (isTxn) {
+      if (item.reason == kReasonDuplicateSuspect) {
+        btns.add(
+          btn(
+            'delete',
+            '删除这笔（去重）',
+            () => _onDeleteDuplicate(context, item),
+            danger: true,
+          ),
+        );
+        btns.add(btn('keep', '保留两笔', () => _onKeepBoth(context, item)));
+        btns.add(btn('snooze', '稍后处理', () => _snooze(item)));
+      } else if (item.reason == 'bill_pending') {
+        btns.add(
+          btn(
+            'confirm',
+            '确认入账',
+            () => _onConfirmBill(context, item),
+            primary: true,
+          ),
+        );
+        btns.add(btn('snooze', '稍后处理', () => _snooze(item)));
+      } else {
+        btns.add(btn('snooze', '稍后处理', () => _snooze(item)));
+      }
+    } else {
+      btns.add(btn('snooze', '稍后处理', () => _snooze(item)));
+    }
+    return btns;
+  }
+
+  Widget _itemCard(
+    BuildContext context,
+    ReconcileItem item, {
+    bool retrying = false,
+  }) {
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    final color = _reasonColor(cs, item);
+    final titleStyle = tt.titleSmall?.copyWith(
+      fontWeight: FontWeight.w600,
+      color: retrying ? cs.onSurfaceVariant : cs.onSurface,
+    );
+    final hasAmount = item.hasAmount;
+    // 「金额待补」只用于「需要我处理」里的服务端条目；
+    // 系统重试中的条目（含本机发件箱 pending）和本机 failed 同步条目
+    // 没有金额是正常的，不代表需要用户补金额，不显示该徽标。
+    final showMissingAmount = !hasAmount && !retrying && item.source != 'outbox';
+    final detail = item.detail?.trim() ?? '';
+    final showDetail = detail.isNotEmpty && detail != item.title;
+    final buttons = retrying ? const <Widget>[] : _actionsFor(context, item);
+    final busy = _busy.contains(item.id);
+
+    return Card(
+      key: Key('reconcile_item_${item.id}'),
+      margin: const EdgeInsets.only(bottom: kGapItem),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: Text(
+                    item.title.isEmpty ? item.reasonLabel : item.title,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: titleStyle,
+                  ),
+                ),
+                const SizedBox(width: 10),
+                if (hasAmount)
+                  Text(
+                    '¥${formatYuan(item.amount!)}',
+                    style: tt.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w700,
+                      color: retrying ? cs.onSurfaceVariant : cs.onSurface,
+                    ),
+                  )
+                else if (showMissingAmount)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 3,
+                    ),
+                    decoration: BoxDecoration(
+                      color: kWarning.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: kWarning.withValues(alpha: 0.35)),
+                    ),
+                    child: const Text(
+                      '金额待补',
+                      style: TextStyle(
+                        color: kWarning,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+            if (showDetail)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(
+                  detail,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                ),
+              ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 3,
+                  ),
+                  decoration: BoxDecoration(
+                    color: color.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(color: color.withValues(alpha: 0.3)),
+                  ),
+                  child: Text(
+                    item.reasonLabel,
+                    style: TextStyle(
+                      color: color,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                if (item.source == 'outbox')
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 3,
+                    ),
+                    decoration: BoxDecoration(
+                      color: cs.surfaceContainerHighest,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      '本机发件箱',
+                      style: TextStyle(
+                        color: cs.onSurfaceVariant,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ),
+                if (item.date != null && item.date!.isNotEmpty)
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.schedule,
+                        size: 13,
+                        color: cs.onSurfaceVariant,
+                      ),
+                      const SizedBox(width: 3),
+                      Text(
+                        item.date!,
+                        style: tt.labelSmall?.copyWith(
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(
+                  retrying ? Icons.sync : Icons.info_outline,
+                  size: 14,
+                  color: cs.onSurfaceVariant,
+                ),
+                const SizedBox(width: 4),
+                Expanded(
+                  child: Text(
+                    _hintFor(item),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant),
+                  ),
+                ),
+              ],
+            ),
+            if (buttons.isNotEmpty) ...[
+              const SizedBox(height: 4),
+              Wrap(
+                spacing: 2,
+                runSpacing: 2,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  if (busy)
+                    Padding(
+                      padding: const EdgeInsets.only(left: 8, right: 6),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const SizedBox(
+                            width: 12,
+                            height: 12,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
+                          const SizedBox(width: 5),
+                          Text(
+                            '处理中…',
+                            style: tt.labelSmall?.copyWith(
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ...buttons,
+                ],
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // v2.3 B1/B2：统一卡片（本机人工核对通知 + 仅存在于统一源的流水/事件）
+  // ---------------------------------------------------------------------------
+
+  Widget _reviewReasonChips(
+    BuildContext context,
+    List<String> labels, {
+    required Color color,
+  }) {
+    return Wrap(
+      spacing: 6,
+      runSpacing: 4,
+      children: [
+        for (final l in labels)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+            decoration: BoxDecoration(
+              color: color.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(color: color.withValues(alpha: 0.3)),
+            ),
+            child: Text(
+              l,
+              style: TextStyle(color: color, fontSize: 12, fontWeight: FontWeight.w600),
+            ),
+          ),
+      ],
+    );
+  }
+
+  /// 本机人工核对通知卡：保留来源/原因/账户标识；点「核对入账」打开确认面板，
+  /// 填/改金额、方向、类型（消费/收入 ↔ 内部互转）、分类后才能入账。
+  Widget _localReviewCard(BuildContext context, ReconcileCard card) {
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    final id = card.reviewId;
+    final busy = _busy.contains('review:$id');
+    final kind = card.kindHint == 'transfer' ? 'transfer' : 'payment';
+    final effect = paymentReviewEffectText(
+      card.direction == 'expense' || card.direction == 'income' ? card.direction : null,
+      kind,
+    );
+    final srcParts = <String>[
+      if (card.sourceLabel.isNotEmpty) card.sourceLabel,
+      if (card.accountLabel.isNotEmpty) card.accountLabel,
+    ];
+    final timeText = card.occurredAt.isEmpty ? '' : reconcileTimeText(card.occurredAt);
+    return Card(
+      key: Key('reconcile_local_$id'),
+      margin: const EdgeInsets.only(bottom: kGapItem),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: Text(
+                    card.title.isEmpty ? '待核对通知' : card.title,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: tt.titleSmall?.copyWith(
+                      fontWeight: FontWeight.w600,
+                      color: cs.onSurface,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                if (card.hasAmount)
+                  Text(
+                    '¥${formatMoney(card.amount!)}',
+                    style: tt.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w700,
+                      color: cs.onSurface,
+                    ),
+                  )
+                else
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: kWarning.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: kWarning.withValues(alpha: 0.35)),
+                    ),
+                    child: const Text(
+                      '金额待补',
+                      style: TextStyle(color: kWarning, fontSize: 12, fontWeight: FontWeight.w600),
+                    ),
+                  ),
+              ],
+            ),
+            if (card.detail.isNotEmpty && card.detail != card.title)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(
+                  card.detail,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                ),
+              ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                _reviewReasonChips(context, card.reasonLabels, color: cs.tertiary),
+                if (timeText.isNotEmpty)
+                  Text(
+                    timeText,
+                    key: Key('reconcile_local_time_$id'),
+                    style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant),
+                  ),
+              ],
+            ),
+            if (srcParts.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(
+                  '来源：${srcParts.join(' · ')}',
+                  key: Key('reconcile_local_source_$id'),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant),
+                ),
+              ),
+            const SizedBox(height: 8),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(Icons.info_outline, size: 14, color: cs.onSurfaceVariant),
+                const SizedBox(width: 4),
+                Expanded(
+                  child: Text(
+                    '核对后：$effect',
+                    key: Key('reconcile_local_effect_$id'),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Wrap(
+              spacing: 2,
+              runSpacing: 2,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                FilledButton.tonal(
+                  key: Key('reconcile_review_process_$id'),
+                  onPressed: busy ? null : () => _openReviewSheet(context, card),
+                  child: const Text('核对入账'),
+                ),
+                TextButton(
+                  key: Key('reconcile_review_ignore_$id'),
+                  onPressed: busy ? null : () => _confirmIgnoreReview(context, card),
+                  style: TextButton.styleFrom(foregroundColor: cs.error),
+                  child: const Text('忽略（不记账）'),
+                ),
+                if (busy)
+                  Padding(
+                    padding: const EdgeInsets.only(left: 8),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const SizedBox(
+                          width: 12,
+                          height: 12,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                        const SizedBox(width: 5),
+                        Text('处理中…', style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant)),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 仅存在于统一源（未被服务端 reconcile 旧列表覆盖）的流水/事件卡：
+  /// 复用原来针对 payment_event / transaction 的处理按钮与接口。
+  Widget _extraCard(BuildContext context, ReconcileCard card) {
+    final id = card.txnId.isNotEmpty
+        ? 'transaction:${card.txnId}'
+        : (card.eventId.isNotEmpty ? 'payment_event:${card.eventId}' : card.key);
+    final sid = card.txnId.isNotEmpty ? card.txnId : card.eventId;
+    final reason = card.reason.isEmpty ? 'payment_pending' : card.reason;
+    final item = ReconcileItem(
+      id: id,
+      source: 'server',
+      title: card.title.isEmpty ? card.reasonLabel : card.title,
+      amount: card.amount,
+      date: card.date,
+      reason: reason,
+      status: kReconcileNeedsMe,
+      detail: card.detail.isEmpty ? null : card.detail,
+      sourceId: sid.isEmpty ? null : sid,
+    );
+    return _itemCard(context, item);
+  }
+
+  Future<void> _openReviewSheet(BuildContext context, ReconcileCard card) async {
+    final st = _state;
+    if (st == null) {
+      _snack('未连接账本状态，无法确认入账，请返回记账页后重试');
+      return;
+    }
+    final id = card.reviewId;
+    final busyId = 'review:$id';
+    await showModalBottomSheet<bool>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (sheetCtx) => Padding(
+        padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(sheetCtx).bottom),
+        child: _PaymentReviewSheet(
+          card: card,
+          onSubmit: (data) async {
+            await st.resolvePaymentReview(
+              id,
+              amount: data.amountCents / 100,
+              type: data.direction,
+              kind: data.kind,
+              category: data.category,
+              occurredAt: data.occurredAt,
+              categorySource: 'user',
+            );
+          },
+          onDone: () {
+            if (!mounted) return;
+            _snack('已入账');
+          },
+        ),
+      ),
+    );
+    if (!mounted) return;
+    // 处理成功（或状态被别处改掉）后统一刷新本页与全局状态；失败时表单仍在弹层内保留。
+    if (!st.paymentReviews.any((r) => (r['review_id'] ?? '').toString() == id) &&
+        !_busy.contains(busyId)) {
+      setState(() {});
+      unawaited(_fetch(silent: true, tolerant: true));
+      unawaited(st.refreshReconcileLight());
+    }
+  }
+
+  Future<void> _confirmIgnoreReview(BuildContext context, ReconcileCard card) async {
+    final st = _state;
+    if (st == null) {
+      _snack('未连接账本状态，无法忽略，请返回记账页后重试');
+      return;
+    }
+    final ok = await _confirmDialog(
+      context,
+      title: '忽略这笔待核对？',
+      message: paymentReviewIgnoreImpact(kind: card.kindHint),
+      confirmLabel: '确认忽略',
+      danger: true,
+    );
+    if (ok != true) return;
+    final id = card.reviewId;
+    final busyId = 'review:$id';
+    if (_busy.contains(busyId)) return;
+    setState(() => _busy.add(busyId));
+    String msg = '已忽略';
+    var success = false;
+    try {
+      await st.dismissPaymentReview(id);
+      success = true;
+      msg = '已忽略（不记账）';
+    } on ApiException catch (e) {
+      msg = _actionErrorText(e);
+    } catch (_) {
+      msg = '忽略失败，请稍后重试';
+    }
+    if (!mounted) return;
+    setState(() => _busy.remove(busyId));
+    _snack(success ? msg : '忽略失败：$msg');
+    if (success) {
+      unawaited(_fetch(silent: true, tolerant: true));
+      unawaited(st.refreshReconcileLight());
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 动作：确认/弹窗/调用/反馈
+  // ---------------------------------------------------------------------------
+
+  void _snack(String msg) {
+    if (!mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  String _sidOf(ReconcileItem item, String prefix) {
+    final sid = (item.sourceId ?? '').trim();
+    if (sid.isNotEmpty) return sid;
+    return item.id.startsWith(prefix) ? item.id.substring(prefix.length) : '';
+  }
+
+  Future<bool> _confirmDialog(
+    BuildContext context, {
+    required String title,
+    required String message,
+    required String confirmLabel,
+    bool danger = false,
+  }) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) {
+        final cs = Theme.of(ctx).colorScheme;
+        return AlertDialog(
+          title: Text(title),
+          content: SingleChildScrollView(child: Text(message)),
+          actions: [
+            TextButton(
+              key: const Key('reconcile_dialog_cancel'),
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              key: const Key('reconcile_dialog_confirm'),
+              style: danger
+                  ? FilledButton.styleFrom(
+                      backgroundColor: cs.error,
+                      foregroundColor: cs.onError,
+                    )
+                  : null,
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: Text(confirmLabel),
+            ),
+          ],
+        );
+      },
+    );
+    return ok == true;
+  }
+
+  Future<int?> _amountDialog(BuildContext context, ReconcileItem item) {
+    // 控制器由弹窗自己的 State 持有，随路由真正卸载时再释放；否则退场
+    // 动画期间 TextField 仍会用到已 dispose 的 controller。
+    return showDialog<int>(
+      context: context,
+      builder: (ctx) => _ReconcileAmountDialog(item: item),
+    );
+  }
+
+  Future<void> _onConfirmPayment(
+    BuildContext context,
+    ReconcileItem item,
+  ) async {
+    if (_busy.contains(item.id)) return;
+    final sid = _sidOf(item, 'payment_event:');
+    if (sid.isEmpty) {
+      _snack('缺少支付事件编号，无法确认入账');
+      return;
+    }
+    final amountHint = item.hasAmount ? '按 ¥${formatYuan(item.amount!)} ' : '';
+    final ok = await _confirmDialog(
+      context,
+      title: '确认入账',
+      message: '将「${item.title}」$amountHint按该笔当前方向记入流水，确认吗？',
+      confirmLabel: '确认入账',
+    );
+    if (!ok || !mounted) return;
+    await _runAction(
+      item,
+      () async {
+        await _client.resolvePaymentEvent(sid);
+      },
+      success: '已确认入账',
+    );
+  }
+
+  Future<void> _onAmount(BuildContext context, ReconcileItem item) async {
+    if (_busy.contains(item.id)) return;
+    final sid = _sidOf(item, 'payment_event:');
+    if (sid.isEmpty) {
+      _snack('缺少支付事件编号，无法补金额');
+      return;
+    }
+    final cents = await _amountDialog(context, item);
+    if (cents == null || !mounted) return;
+    await _runAction(
+      item,
+      () async {
+        await _client.resolvePaymentEvent(sid, amountCents: cents);
+      },
+      success: '已补金额并入账：¥${formatYuan(cents / 100)}',
+    );
+  }
+
+  Future<void> _onIgnorePayment(
+    BuildContext context,
+    ReconcileItem item,
+  ) async {
+    if (_busy.contains(item.id)) return;
+    final sid = _sidOf(item, 'payment_event:');
+    if (sid.isEmpty) {
+      _snack('缺少支付事件编号，无法忽略');
+      return;
+    }
+    final ok = await _confirmDialog(
+      context,
+      title: '忽略（不记账）',
+      message: '忽略后「${item.title}」不会记入收支，也不会生成流水；之后仍可在支付收件箱里查看。',
+      confirmLabel: '忽略不记账',
+      danger: true,
+    );
+    if (!ok || !mounted) return;
+    await _runAction(
+      item,
+      () async {
+        await _client.ignorePaymentEvent(sid);
+      },
+      success: '已忽略，不记入收支',
+    );
+  }
+
+  Future<void> _onConfirmBill(BuildContext context, ReconcileItem item) async {
+    if (_busy.contains(item.id)) return;
+    final sid = _sidOf(item, 'transaction:');
+    if (sid.isEmpty) {
+      _snack('缺少账单编号，无法确认入账');
+      return;
+    }
+    final amountHint =
+        item.hasAmount ? '（¥${formatYuan(item.amount!)}）' : '';
+    final ok = await _confirmDialog(
+      context,
+      title: '确认入账',
+      message: '确认「${item.title}」$amountHint为有效账单？确认后会计入今日收支统计。',
+      confirmLabel: '确认入账',
+    );
+    if (!ok || !mounted) return;
+    await _runAction(
+      item,
+      () async {
+        await _client.confirmPendingTransaction(sid);
+      },
+      success: '已确认入账',
+    );
+  }
+
+  Future<void> _onDeleteDuplicate(
+    BuildContext context,
+    ReconcileItem item,
+  ) async {
+    if (_busy.contains(item.id)) return;
+    final sid = _sidOf(item, 'transaction:');
+    if (sid.isEmpty) {
+      _snack('缺少账单编号，无法去重');
+      return;
+    }
+    final amountHint =
+        item.hasAmount ? '（¥${formatYuan(item.amount!)}）' : '';
+    final ok = await _confirmDialog(
+      context,
+      title: '删除这笔（去重）',
+      message: '将把「${item.title}」$amountHint移入回收站，保留更早的那一笔；删除后可在回收站恢复。',
+      confirmLabel: '删除这笔',
+      danger: true,
+    );
+    if (!ok || !mounted) return;
+    await _runAction(
+      item,
+      () async {
+        await _client.deleteResource('transactions', sid);
+      },
+      success: '已删除这笔，保留更早的一笔',
+    );
+  }
+
+  /// 服务端暂无「忽略疑似重复 / 保留两笔」接口：只在本机本次会话内暂存，不伪造成功。
+  void _onKeepBoth(BuildContext context, ReconcileItem item) {
+    if (_busy.contains(item.id)) return;
+    setState(() => _snoozed.add(item.id));
+    _snack('已在本机标记保留两笔，本次会话内不再提示（服务端暂无忽略疑似重复的接口，下次进入仍会提示）');
+  }
+
+  Future<void> _onRetryOutbox(
+    BuildContext context,
+    ReconcileItem item,
+  ) async {
+    final state = _state;
+    if (state == null) {
+      _snack('本机离线队列不可用，请稍后重试');
+      return;
+    }
+    await _runAction(
+      item,
+      () async {
+        await state.outbox.retryFailed();
+      },
+      success: '已重新提交本机待同步条目',
+    );
+  }
+
+  void _snooze(ReconcileItem item) {
+    if (_busy.contains(item.id)) return;
+    setState(() => _snoozed.add(item.id));
+    _snack('已稍后处理，本次会话内不再提示');
+  }
+
+  void _restoreSnoozed() {
+    setState(() => _snoozed.clear());
+    _snack('已恢复稍后处理的条目');
+  }
+
+  Future<void> _runAction(
+    ReconcileItem item,
+    Future<void> Function() call, {
+    required String success,
+  }) async {
+    if (_busy.contains(item.id)) return;
+    setState(() => _busy.add(item.id));
+    try {
+      await call();
+      if (!mounted) return;
+      setState(() {
+        _busy.remove(item.id);
+        _handled.add(item.id);
+      });
+      _snack(success);
+      await _fetch(silent: true, tolerant: true);
+      final st = _state;
+      if (st != null && st.isConfigured) {
+        unawaited(st.syncAll());
+        unawaited(st.refreshReconcileLight());
+      }
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() => _busy.remove(item.id));
+      _snack(_actionErrorText(e));
+      if (e.statusCode == 409 || e.statusCode == 404 || e.statusCode == 400) {
+        await _fetch(silent: true, tolerant: true);
+      }
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _busy.remove(item.id));
+      _snack('处理失败，请检查网络后重试');
+    }
+  }
+
+  String _actionErrorText(ApiException e) {
+    switch (e.code) {
+      case 'version_conflict':
+        return '该条目已被更新，已为你刷新，请重试';
+      case 'event_ignored':
+        return '该支付事件已被忽略，已刷新列表';
+      case 'already_resolved':
+        return '该条目已处理过，已刷新列表';
+      case 'amount_required':
+        return '该笔缺少金额，请先补金额';
+      case 'invalid_amount':
+        return '金额格式不正确，请输入大于 0 且最多两位小数的金额';
+      case 'forbidden':
+        return '没有权限处理该条目（仅记录人可确认或删除）';
+      case 'not_found':
+        return '条目不存在或已被删除，已刷新列表';
+    }
+    final msg = e.message.trim();
+    if (msg.isNotEmpty && msg != (e.code ?? '')) return msg;
+    return '处理失败（${e.statusCode}），请稍后重试';
+  }
+}
+
+String _reconcileErrorText(ApiException e) {
+  final msg = e.message.trim();
+  if (e.statusCode == 401 || e.statusCode == 403) {
+    return '没有权限查看待核对数据，请检查登录状态';
+  }
+  if (msg.isNotEmpty && msg != (e.code ?? '')) return msg;
+  return '服务暂不可用（${e.statusCode}），请稍后重试';
+}
+
+/// 金额千分位 + 两位小数（纯函数，供本页与测试使用）。
+String formatYuan(num value) {
+  final v = value.toDouble();
+  final neg = v < -0.004999;
+  final fixed = v.abs().toStringAsFixed(2);
+  final parts = fixed.split('.');
+  final intPart = parts.first;
+  final buf = StringBuffer();
+  for (var i = 0; i < intPart.length; i++) {
+    if (i > 0 && (intPart.length - i) % 3 == 0) buf.write(',');
+    buf.write(intPart[i]);
+  }
+  final decimals = parts.length > 1 ? parts[1] : '00';
+  return '${neg ? '-' : ''}${buf.toString()}.$decimals';
+}
+
+/// 「补金额并入账」弹窗：由自己的 State 持有并释放 TextEditingController，
+/// 避免在路由退场动画期间 controller 已被外层 dispose 而抛
+/// “A TextEditingController was used after being disposed”。
+class _ReconcileAmountDialog extends StatefulWidget {
+  final ReconcileItem item;
+
+  const _ReconcileAmountDialog({required this.item});
+
+  @override
+  State<_ReconcileAmountDialog> createState() => _ReconcileAmountDialogState();
+}
+
+class _ReconcileAmountDialogState extends State<_ReconcileAmountDialog> {
+  final TextEditingController _controller = TextEditingController();
+  String? _errorText;
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final cents = parseYuanToCents(_controller.text);
+    if (cents == null) {
+      setState(() => _errorText = '请输入大于 0 的金额，最多两位小数');
+      return;
+    }
+    Navigator.of(context).pop(cents);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    return AlertDialog(
+      title: const Text('补金额并入账'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '「${widget.item.title}」',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: tt.bodyMedium,
+            ),
+            const SizedBox(height: 4),
+            Text(
+              '补全金额后按该笔当前方向生成流水，仅影响本次入账金额。',
+              style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              key: const Key('reconcile_amount_input'),
+              controller: _controller,
+              autofocus: true,
+              keyboardType: const TextInputType.numberWithOptions(decimal: true),
+              decoration: InputDecoration(
+                prefixText: '¥ ',
+                hintText: '0.00',
+                errorText: _errorText,
+                border: const OutlineInputBorder(),
+              ),
+              onSubmitted: (_) => _submit(),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          key: const Key('reconcile_dialog_cancel'),
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const Key('reconcile_dialog_confirm'),
+          onPressed: _submit,
+          child: const Text('补金额并入账'),
+        ),
+      ],
+    );
+  }
+}
+
+/// 本机待核对通知提交载荷：最终类型/方向/金额/分类/发生时间。
+class PaymentReviewSubmit {
+  const PaymentReviewSubmit({
+    required this.amountCents,
+    required this.direction,
+    required this.kind,
+    required this.category,
+    this.occurredAt,
+  });
+
+  final int amountCents;
+  final String direction;
+  final String kind;
+  final String category;
+  final DateTime? occurredAt;
+}
+
+/// v2.3 B2：核对入账面板——确认前明确显示「计入支出 / 计入收入 / 内部互转不计收支」；
+/// 提交最终类型（消费/收入 ↔ 内部互转）、方向、金额、分类、发生时间；
+/// 失败时保留表单内容与原因（离线由 AppState 写入发件箱并标待同步）。
+class _PaymentReviewSheet extends StatefulWidget {
+  const _PaymentReviewSheet({
+    required this.card,
+    required this.onSubmit,
+    required this.onDone,
+  });
+
+  final ReconcileCard card;
+  final Future<void> Function(PaymentReviewSubmit data) onSubmit;
+  final VoidCallback onDone;
+
+  @override
+  State<_PaymentReviewSheet> createState() => _PaymentReviewSheetState();
+}
+
+class _PaymentReviewSheetState extends State<_PaymentReviewSheet> {
+  late final TextEditingController _amountCtrl;
+  final TextEditingController _categoryCtrl = TextEditingController();
+  String _direction = '';
+  bool _transfer = false;
+  bool _busy = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    final c = widget.card;
+    _amountCtrl = TextEditingController(
+      text: c.amount == null ? '' : formatYuanFromCents((c.amount! * 100).round()),
+    );
+    _direction = c.direction == 'income' ? 'income' : (c.direction == 'expense' ? 'expense' : '');
+    _transfer = c.kindHint == 'transfer';
+    final seedCat = c.category.trim();
+    if (seedCat.isNotEmpty) {
+      _categoryCtrl.text = seedCat;
+    } else if (_transfer) {
+      _categoryCtrl.text = '转账';
+    }
+  }
+
+  @override
+  void dispose() {
+    _amountCtrl.dispose();
+    _categoryCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_busy) return;
+    final cents = parseYuanInputToCents(_amountCtrl.text);
+    if (cents == null || cents <= 0) {
+      setState(() => _error = '请输入正确的金额（大于 0，最多两位小数）');
+      return;
+    }
+    final kind = paymentReviewFinalKind(direction: _direction, transfer: _transfer);
+    if (kind == null) {
+      setState(() => _error = '请选择方向（支出 / 收入）');
+      return;
+    }
+    final dir = _direction.isEmpty ? 'expense' : _direction;
+    final rawCat = _categoryCtrl.text.trim();
+    final category = rawCat.isEmpty ? (_transfer ? '转账' : '其他') : rawCat;
+    final occurred = widget.card.occurredAt.isEmpty
+        ? null
+        : DateTime.tryParse(widget.card.occurredAt);
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      await widget.onSubmit(
+        PaymentReviewSubmit(
+          amountCents: cents,
+          direction: dir,
+          kind: kind,
+          category: category,
+          occurredAt: occurred,
+        ),
+      );
+      if (!mounted) return;
+      Navigator.of(context).pop(true);
+      widget.onDone();
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _error = e.message.trim().isEmpty ? '入账失败，请稍后重试' : e.message.trim();
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _error = '入账失败，请稍后重试（表单内容已保留）';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    final c = widget.card;
+    final dirForEffect = _direction == 'expense' || _direction == 'income' ? _direction : null;
+    final effectKind = _transfer ? 'transfer' : 'payment';
+    final effect = paymentReviewEffectText(dirForEffect, effectKind);
+    final cents = parseYuanInputToCents(_amountCtrl.text);
+    final srcParts = <String>[
+      if (c.sourceLabel.isNotEmpty) c.sourceLabel,
+      if (c.accountLabel.isNotEmpty) c.accountLabel,
+    ];
+
+    return SingleChildScrollView(
+      key: const Key('reconcile_review_sheet'),
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '核对入账',
+                  style: tt.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+                ),
+              ),
+              TextButton(
+                key: const Key('reconcile_review_close'),
+                onPressed: _busy ? null : () => Navigator.of(context).pop(false),
+                child: const Text('关闭'),
+              ),
+            ],
+          ),
+          if (c.title.isNotEmpty)
+            Text(
+              c.title,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w600),
+            ),
+          if (srcParts.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                '来源：${srcParts.join(' · ')}',
+                key: const Key('reconcile_review_source'),
+                style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant),
+              ),
+            ),
+          const SizedBox(height: 10),
+          TextField(
+            key: const Key('reconcile_review_amount'),
+            controller: _amountCtrl,
+            enabled: !_busy,
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            onChanged: (_) => setState(() {}),
+            decoration: const InputDecoration(
+              labelText: '金额（元）',
+              prefixText: '¥ ',
+              isDense: true,
+              border: OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: 10),
+          Text('方向', style: tt.labelMedium?.copyWith(color: cs.onSurfaceVariant)),
+          const SizedBox(height: 4),
+          Wrap(
+            spacing: 8,
+            children: [
+              ChoiceChip(
+                key: const Key('reconcile_review_dir_expense'),
+                label: const Text('支出'),
+                selected: _direction == 'expense',
+                onSelected: _busy ? null : (_) => setState(() => _direction = 'expense'),
+              ),
+              ChoiceChip(
+                key: const Key('reconcile_review_dir_income'),
+                label: const Text('收入'),
+                selected: _direction == 'income',
+                onSelected: _busy ? null : (_) => setState(() => _direction = 'income'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text('类型', style: tt.labelMedium?.copyWith(color: cs.onSurfaceVariant)),
+          const SizedBox(height: 4),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              ChoiceChip(
+                key: const Key('reconcile_review_kind_payment'),
+                label: const Text('消费 / 收入（计入收支）'),
+                selected: !_transfer,
+                onSelected: _busy
+                    ? null
+                    : (_) {
+                        setState(() {
+                          _transfer = false;
+                          if (_categoryCtrl.text.trim() == '转账') _categoryCtrl.text = '其他';
+                        });
+                      },
+              ),
+              ChoiceChip(
+                key: const Key('reconcile_review_kind_transfer'),
+                label: const Text('内部互转（不计收支）'),
+                selected: _transfer,
+                onSelected: _busy
+                    ? null
+                    : (_) {
+                        setState(() {
+                          _transfer = true;
+                          final cat = _categoryCtrl.text.trim();
+                          if (cat.isEmpty || cat == '其他') _categoryCtrl.text = '转账';
+                        });
+                      },
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Container(
+            key: const Key('reconcile_review_effect'),
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              color: cs.secondaryContainer,
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Text(
+              effect,
+              style: tt.titleSmall?.copyWith(
+                color: cs.onSecondaryContainer,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            paymentReviewConfirmImpact(
+              direction: _transfer ? 'expense' : dirForEffect,
+              kind: effectKind,
+              amount: cents == null ? null : cents / 100,
+            ),
+            key: const Key('reconcile_review_impact'),
+            style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            key: const Key('reconcile_review_category'),
+            controller: _categoryCtrl,
+            enabled: !_busy,
+            onChanged: (_) => setState(() {}),
+            decoration: InputDecoration(
+              labelText: '分类',
+              hintText: _transfer ? '转账' : '其他',
+              isDense: true,
+              border: const OutlineInputBorder(),
+            ),
+          ),
+          if (c.occurredAt.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(
+                '发生时间：${reconcileTimeText(c.occurredAt)}',
+                key: const Key('reconcile_review_time'),
+                style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant),
+              ),
+            ),
+          if (_error != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 10),
+              child: Text(
+                _error!,
+                key: const Key('reconcile_review_error'),
+                style: tt.bodySmall?.copyWith(color: cs.error),
+              ),
+            ),
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              Expanded(
+                child: OutlinedButton(
+                  key: const Key('reconcile_review_cancel'),
+                  onPressed: _busy ? null : () => Navigator.of(context).pop(false),
+                  child: const Text('稍后处理'),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: FilledButton(
+                  key: const Key('reconcile_review_submit'),
+                  onPressed: _busy ? null : _submit,
+                  child: _busy
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Text('确认入账'),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}

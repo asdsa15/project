@@ -68,6 +68,12 @@ class _FakeApi extends LifeOsApiClient {
     bool usePersonalData = true,
     String contextMode = 'auto',
     List<String>? images,
+    String? contextReportId,
+    String? profileId,
+    String? mode,
+    List<Map<String, dynamic>>? documents,
+    double? temperature,
+    int? historyRounds,
   }) {
     chatCalls.add({
       'conversation_id': conversationId,
@@ -76,6 +82,10 @@ class _FakeApi extends LifeOsApiClient {
       'use_personal_data': usePersonalData,
       'context_mode': contextMode,
       'images': images,
+      'context_report_id': contextReportId,
+      'profile_id': profileId,
+      'mode': mode,
+      'documents': documents,
     });
     return Stream<Map<String, dynamic>>.fromIterable(chatEvents);
   }
@@ -345,15 +355,19 @@ void main() {
       ];
       await _pumpChat(tester, state, messages: messages, conversationId: 'conv-1');
 
-      expect(find.text('AI 提议新建待办'), findsNWidgets(2));
+      // v1.8 起 todo 提案由 ProposalEditCard 渲染（旧确认卡仅保留给其它类型）。
+      expect(find.text('AI 提议新建待办'), findsNothing);
+      expect(find.text('AI 提案 · 新建待办'), findsNWidgets(2));
+      expect(find.byKey(const ValueKey('proposal_edit_card_p1')), findsOneWidget);
+      expect(find.byKey(const ValueKey('proposal_edit_card_p2')), findsOneWidget);
       expect(find.textContaining('买牛奶'), findsOneWidget);
       expect(find.textContaining('交实验报告'), findsOneWidget);
-      expect(find.text('确认保存'), findsNWidgets(2));
+      expect(find.text('确认提交'), findsNWidgets(2));
       expect(find.text('全部确认（2）'), findsOneWidget);
       expect(await _handledKeys(), isEmpty);
 
       // 确认第一条（p1）
-      await tester.tap(find.text('确认保存').first);
+      await tester.tap(find.text('确认提交').first);
       await tester.pumpAndSettle();
 
       expect(api.commitCalls.length, 1);
@@ -369,8 +383,9 @@ void main() {
       expect(firstAction.containsKey('proposal_id'), isFalse);
 
       // 只有第一条变成已处理，第二条仍可确认
-      expect(find.text('已处理'), findsOneWidget);
-      expect(find.text('确认保存'), findsOneWidget);
+      expect(find.text('已处理'), findsNothing);
+      expect(find.text('已提交 · 回执 #saved-1'), findsOneWidget);
+      expect(find.text('确认提交'), findsOneWidget);
       expect(find.text('全部确认（2）'), findsNothing);
       expect(find.textContaining('全部确认'), findsNothing);
       var keys = await _handledKeys();
@@ -385,15 +400,17 @@ void main() {
       expect(receipts[0]['result_id'], 'saved-1');
 
       // 确认第二条（p2）
-      await tester.tap(find.text('确认保存'));
+      await tester.tap(find.text('确认提交'));
       await tester.pumpAndSettle();
 
       expect(api.commitCalls.length, 2);
       expect(api.commitCalls[1]['proposal_id'], 'p2');
       final secondAction = Map<String, dynamic>.from(api.commitCalls[1]['action'] as Map);
       expect(secondAction['title'], '交实验报告');
-      expect(find.text('已处理'), findsNWidgets(2));
-      expect(find.text('确认保存'), findsNothing);
+      expect(find.text('已处理'), findsNothing);
+      expect(find.text('已提交 · 回执 #saved-1'), findsOneWidget);
+      expect(find.text('已提交 · 回执 #saved-2'), findsOneWidget);
+      expect(find.text('确认提交'), findsNothing);
 
       keys = await _handledKeys();
       expect(keys, containsAll(<String>['msg:m1|prop:p1', 'msg:m1|prop:p2']));
@@ -427,7 +444,9 @@ void main() {
       ];
       await _pumpChat(tester, state, messages: messages, conversationId: 'conv-1');
 
-      expect(find.text('AI 提议新建待办'), findsOneWidget);
+      // v1.8：待办走 ProposalEditCard，心愿单仍走旧确认卡。
+      expect(find.text('AI 提议新建待办'), findsNothing);
+      expect(find.text('AI 提案 · 新建待办'), findsOneWidget);
       expect(find.text('AI 提议加入心愿单'), findsOneWidget);
       expect(find.text('全部确认（2）'), findsOneWidget);
       expect(find.byKey(const ValueKey('ai-batch-confirm-0')), findsOneWidget);
@@ -464,7 +483,9 @@ void main() {
 
       // 界面与回执：全部变为已处理，批量按钮消失
       expect(find.text('已确认 2 项'), findsOneWidget);
-      expect(find.text('已处理'), findsNWidgets(2));
+      expect(find.text('已处理'), findsOneWidget); // 心愿单（旧确认卡）
+      expect(find.text('已提交 · 回执 #batch-p1'), findsOneWidget); // 待办（可编辑提案卡只读回执）
+      expect(find.text('已提交 · 回执 #batch-p2'), findsNothing);
       expect(find.text('确认保存'), findsNothing);
       expect(find.textContaining('全部确认'), findsNothing);
 
@@ -481,7 +502,14 @@ void main() {
       expect(byPid['p2']!['result_id'], 'batch-p2');
 
       // 撤销：调 undoAction 并按回执更新为 undone（仍保持已处理，不可重复确认）
-      await tester.tap(find.text('撤销'));
+      // 批量撤销入口在「已确认 2 项」SnackBar 上；待办卡片自身另有单条撤销按钮，
+      // 因此这里按祖先 SnackBar 精确定位批量撤销。
+      final batchUndoAction = find.descendant(
+        of: find.byType(SnackBar),
+        matching: find.text('撤销'),
+      );
+      expect(batchUndoAction, findsOneWidget);
+      await tester.tap(batchUndoAction);
       await tester.pumpAndSettle();
 
       expect(api.undoIds, ['batch-p1', 'batch-p2']);
@@ -568,16 +596,16 @@ void main() {
   });
 
   // -------------------------------------------------------------------------
-  // 规划入口：三枚胶囊走 streamAiPlan
+  // 规划入口：A1 合同下三枚胶囊只生成可编辑草稿，点发送才走 streamAiPlan
   // -------------------------------------------------------------------------
   group('AI 对话页 · 规划入口', () {
     const entries = <(String, String, String)>[
-      ('ai-plan-week', '这周怎么安排', 'week'),
-      ('ai-plan-budget', '这个月为什么超支', 'budget'),
-      ('ai-plan-meal', '今晚吃什么', 'meal'),
+      ('ai-plan-week', '根据我的待办、课表和预算，帮我规划这一周', 'week'),
+      ('ai-plan-budget', '分析我这个月的支出，找出超支原因并给出调整建议', 'budget'),
+      ('ai-plan-meal', '根据冰箱库存和饮食偏好，推荐今晚吃什么', 'meal'),
     ];
     for (final entry in entries) {
-      testWidgets('规划入口 ${entry.$3} 调用 streamAiPlan(goal, scene)', (tester) async {
+      testWidgets('规划入口 ${entry.$3} 只填草稿，点发送才调用 streamAiPlan(goal, scene)', (tester) async {
         final api = _FakeApi()
           ..planEvents = [
             {
@@ -605,6 +633,19 @@ void main() {
         await tester.ensureVisible(chip);
         await tester.pumpAndSettle();
         await tester.tap(chip);
+        await tester.pumpAndSettle();
+
+        // A1：点模板只填入可编辑草稿并挂上规划场景，不自动发任何请求。
+        final field = tester.widget<TextField>(
+          find.byKey(const ValueKey('ai-chat-input')),
+        );
+        expect(field.controller!.text, entry.$2);
+        expect(find.byKey(const ValueKey('ai-draft-plan-chip')), findsOneWidget);
+        expect(api.planCalls, isEmpty);
+        expect(api.chatCalls, isEmpty);
+
+        // 用户确认发送后才走规划流。
+        await tester.tap(find.byKey(const ValueKey('ai-chat-send')));
         await tester.pumpAndSettle();
 
         expect(api.planCalls.length, 1);
@@ -876,6 +917,13 @@ void main() {
       };
     final state = _FakeAppState(api);
     await tester.pumpWidget(MaterialApp(home: ProfilePage(state: state)));
+    await tester.pumpAndSettle();
+
+    // v1.8：「AI 助手设置」移入「我的 › AI 助手与记忆」二级页，先点入口行走入。
+    final aiRow = find.byKey(const ValueKey('profile_v18_ai_row'));
+    await tester.ensureVisible(aiRow);
+    await tester.pumpAndSettle();
+    await tester.tap(aiRow);
     await tester.pumpAndSettle();
 
     final entry = find.text('AI 助手设置');

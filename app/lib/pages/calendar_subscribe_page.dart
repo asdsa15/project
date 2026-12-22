@@ -31,6 +31,10 @@ class _CalendarSubscribePageState extends State<CalendarSubscribePage> {
   /// ICS 订阅地址（服务端按成员可见性导出课程 / 考试 / 家庭纪念日）。
   String get _icsUrl => '$_base/api/export/ics?token=$_token';
 
+  /// 完整日程订阅：可导出共享订阅、提醒与本人纪念日（可配合 from/to/types 参数）。
+  String get _calendarExportUrl =>
+      '$_base/api/calendar/export.ics?token=$_token';
+
   /// Web 看板地址（浏览器直接打开，一页查看今日待办 / 简报 / 记账 / 购物）。
   String get _dashboardUrl => '$_base/dashboard?token=$_token';
 
@@ -94,6 +98,16 @@ class _CalendarSubscribePageState extends State<CalendarSubscribePage> {
                   buttonLabel: '复制看板地址',
                   onCopy: () => _copy(_dashboardUrl),
                   tonal: true,
+                ),
+                _AddressCard(
+                  icon: Icons.event_note_outlined,
+                  title: '完整日程订阅（提醒 / 续费 / 纪念日）',
+                  description:
+                      '默认导出今天起 90 天内的共享订阅、提醒和本人纪念日；可在地址后追加 from、to、types、alarm 参数，范围最长 730 天。',
+                  url: _calendarExportUrl,
+                  buttonKey: const Key('calendar-copy-calendar-export'),
+                  buttonLabel: '复制完整日程地址',
+                  onCopy: () => _copy(_calendarExportUrl),
                 ),
               ],
               const AppSectionTitle('使用说明'),

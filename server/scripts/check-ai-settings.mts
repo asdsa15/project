@@ -71,6 +71,7 @@ const {
   quotaFeatureGroup,
 } = await import('../src/lib/quota.js');
 const { HttpError } = await import('../src/lib/sync.js');
+const { resetLlmLayerForTests } = await import('../src/lib/llm.js');
 
 let passed = 0;
 const failures: string[] = [];
@@ -109,6 +110,10 @@ function setServerLlm(apiKey: string | undefined, baseUrl: string | undefined, m
   env.LLM_API_KEY = apiKey;
   env.LLM_BASE_URL = baseUrl;
   env.LLM_MODEL = model;
+  process.env['LLM_API_KEY'] = apiKey ?? '';
+  process.env['LLM_BASE_URL'] = baseUrl ?? '';
+  process.env['LLM_MODEL'] = model ?? '';
+  resetLlmLayerForTests();
 }
 
 // ===== 本机临时 OpenAI 兼容上游 =====

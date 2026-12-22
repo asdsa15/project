@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- LifeOS v2.0 桌面小组件文案（独立文件，避免与其它代理新增的 strings.xml 冲突）。 -->
+<resources>
+    <string name="widget_label">LifeOS 今日</string>
+    <string name="widget_description">LifeOS 今日小组件：今日前 2 条安排、本月预算进度与待核对件数，并可一键记一笔或拍一拍。</string>
+    <string name="widget_empty">打开 LifeOS 记录今天</string>
+    <string name="widget_no_schedule">今天还没有安排</string>
+    <string name="widget_updated_default">尚未同步</string>
+    <string name="widget_action_add">记一笔</string>
+    <string name="widget_action_scan">拍一拍</string>
+    <string name="widget_budget_summary">本月预算 · 剩余 %1$s / 总 %2$s</string>
+    <string name="widget_budget_percent">%1$s 已用</string>
+    <string name="widget_budget_over">已超支 %1$s</string>
+    <string name="widget_reconcile_pending">%1$d 笔待核对</string>
+    <string name="widget_reconcile_clear">已清</string>
+</resources>

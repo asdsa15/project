@@ -40,7 +40,7 @@ function safeJsonParse(raw: string | null): unknown {
  *  - region_used: 生成本简报时实际使用的地区快照 {city, province, district}（缺省为 ''）；
  *                 客户端据此判断本地所选地区是否与服务端简报一致、是否需要刷新
  */
-function formatBriefing(row: BriefingRow) {
+export function formatBriefing(row: BriefingRow) {
   const parsedTopicFocus = safeJsonParse(row.topic_focus_json);
   const topicFocus: TopicFocusGroup[] = Array.isArray(parsedTopicFocus) ? (parsedTopicFocus as TopicFocusGroup[]) : [];
   return {
@@ -66,6 +66,8 @@ function formatBriefing(row: BriefingRow) {
     news_summary: safeJsonParse(row.news_summary_json),
     topic_focus: topicFocus,
     ai_deals: safeJsonParse(row.ai_deals_json),
+    // v1.8 融合型晨间行动简报：当日安排/待核对/固定扣款/临期物品/一句可执行建议；历史行无数据时为 null
+    personal_digest: row.personal_digest ?? null,
     created_at: row.created_at,
     updated_at: row.updated_at,
   };
@@ -155,6 +157,7 @@ export async function registerBriefingRoutes(app: FastifyInstance): Promise<void
       auto_oil_todo_created: result.autoOilTodoCreated,
       errors: result.errors,
       weather_meta: result.weatherMeta ?? null,
+      personal_digest: result.personalDigest ?? result.row.personal_digest ?? null,
       briefing: formatBriefing(result.row),
     };
   });

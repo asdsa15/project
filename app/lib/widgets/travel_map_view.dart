@@ -109,7 +109,24 @@ class _TravelMapViewState extends State<TravelMapView> {
     }
   }
 
-  List<Map<String, dynamic>> get _allTrips => widget.state?.trips ?? widget.trips;
+  /// 当前视图范围内的行程：只认调用方传入的 [widget.trips]（调用方已按视图/分人
+  /// 口径过滤，如足迹页传入 `deriveTripScope(...).occurredTrips`）。不再回读
+  /// `state.trips` 全量，否则统计/时间线/城市弹层会把范围外的行程混进来。
+  List<Map<String, dynamic>> get _scopedTrips => widget.trips;
+
+  /// 在 [_scopedTrips] 上叠加当前年度筛选；所选年份已无记录时回退到全部年份，
+  /// 与年度时间线高亮的「全部年份」保持一致。
+  List<Map<String, dynamic>> _filteredTrips() {
+    final allTrips = _scopedTrips;
+    final activeYear = (_yearFilter != null &&
+            allTrips.any((t) => parseIsoDate((t['start_date'] ?? '').toString())?.year == _yearFilter))
+        ? _yearFilter
+        : null;
+    if (activeYear == null) return allTrips;
+    return allTrips
+        .where((t) => parseIsoDate((t['start_date'] ?? '').toString())?.year == activeYear)
+        .toList();
+  }
   List<String> get _knownShortNames => _geo?.shortNames ?? const <String>[];
 
   // ---------------------------------------------------------------------------
@@ -198,7 +215,8 @@ class _TravelMapViewState extends State<TravelMapView> {
     final picked = await Navigator.of(context).push<String>(
       MaterialPageRoute(
         builder: (_) => _FullMapPage(
-          trips: _allTrips,
+          // 全屏地图只展示当前视图范围（含年度筛选）内的行程，与主视图统计一致。
+          trips: _filteredTrips(),
           state: widget.state,
           geo: _geo,
           onCityTap: _handleCityTap,
@@ -241,7 +259,7 @@ class _TravelMapViewState extends State<TravelMapView> {
 
   @override
   Widget build(BuildContext context) {
-    final allTrips = _allTrips;
+    final allTrips = _scopedTrips;
     final known = _knownShortNames;
     final geo = _geo;
 
@@ -253,9 +271,7 @@ class _TravelMapViewState extends State<TravelMapView> {
     }
     final years = yearCounts.keys.toList()..sort((a, b) => b.compareTo(a));
     final activeYear = (_yearFilter != null && yearCounts.containsKey(_yearFilter)) ? _yearFilter : null;
-    final filtered = activeYear == null
-        ? allTrips
-        : allTrips.where((t) => parseIsoDate((t['start_date'] ?? '').toString())?.year == activeYear).toList();
+    final filtered = _filteredTrips();
 
     final summary = summarizeTrips(filtered, known);
     final aggs = _aggregateCities(filtered);

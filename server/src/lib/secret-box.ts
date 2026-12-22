@@ -25,10 +25,11 @@ const KEY_FILE_NAME = '.lifeos-secret.key';
 
 /** 主密钥文件路径：DB 同目录下的绝对路径；内存库落在 cwd/data。 */
 export function secretKeyFilePath(): string {
-  if (env.DB_PATH === ':memory:') {
+  const dbPath = (process.env['LIFEOS_DB_PATH'] || process.env['DB_PATH'] || env.DB_PATH).trim();
+  if (dbPath === ':memory:') {
     return resolve(join(process.cwd(), 'data', KEY_FILE_NAME));
   }
-  return resolve(join(dirname(resolve(env.DB_PATH)), KEY_FILE_NAME));
+  return resolve(join(dirname(resolve(dbPath)), KEY_FILE_NAME));
 }
 
 function readOrCreateKeyFile(): Buffer {

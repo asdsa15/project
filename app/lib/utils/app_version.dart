@@ -1,7 +1,13 @@
 /// 本地 App 版本与「检查更新」比较逻辑（纯 Dart，可单测）。
 ///
 /// [kAppVersion] 需与 `pubspec.yaml` 的 `version:` 保持一致（发布时一起改）。
-const String kAppVersion = '1.5.2';
+const String kAppVersion = '2.4.1';
+
+/// 构建号（与 `pubspec.yaml` 的 `version: x.y.z+构建号` 保持一致）。
+const int kAppBuildNumber = 27;
+
+/// 展示/诊断用完整构建标识：`2.2.0+23`。
+const String kAppBuildTag = '$kAppVersion+$kAppBuildNumber';
 
 enum AppUpdateStatus {
   /// 服务端版本比本地新，提示更新。
@@ -28,9 +34,8 @@ String normalizeVersion(String raw) {
   var rest = match.group(0)!.trim();
   if (rest.startsWith('v') || rest.startsWith('V')) rest = rest.substring(1);
   final rawParts = rest.split('.');
-  return [
-    for (var i = 0; i < 3; i++) i < rawParts.length ? rawParts[i] : '0',
-  ].join('.');
+  return [for (var i = 0; i < 3; i++) i < rawParts.length ? rawParts[i] : '0']
+      .join('.');
 }
 
 /// 取前三段数字（缺省补 0），忽略 `+构建号`、`-beta` 之类后缀。
@@ -70,10 +75,7 @@ AppUpdateStatus evaluateUpdate({
 }
 
 /// 给「检查更新」弹窗用的一句话结论。
-String updateSummary({
-  required String local,
-  required String remote,
-}) {
+String updateSummary({required String local, required String remote}) {
   final l = normalizeVersion(local);
   final r = normalizeVersion(remote);
   switch (evaluateUpdate(local: local, remote: remote)) {

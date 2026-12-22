@@ -1,0 +1,328 @@
+/**
+ * LifeOS v1.7 P1.3 · 今日待核对（GET /api/reconcile/today）——只读聚合，不写任何表。
+ *
+ * 数据来源（按现有表结构的实际状态取值，详见 server/notes-v17-p13.md）：
+ *  1) payment_events.status = 'pending'（待补金额/待处理）→ kind 'payment_pending'，needs_me。
+ *     若表上将来出现系统重试态（status = 'retry'/'retrying'，或 retry_count > 0 / next_retry_at 非空）→
+ *     kind 'payment_retry'，status 'system_retrying'。当前 schema 无这些列/状态，故 retrying_count 恒为 0；
+ *     客户端发件箱重试由 App 自行合并，不在服务端。
+ *  2) transactions.confirm_status = 'pending' 且未删除 → kind 'bill_pending'，needs_me。
+ *  3) 疑似重复（同成员、未删除、kind <> 'transfer' 的流水）：
+ *       A. 同金额（分）、同方向（type），发生时间相差 ≤ 10 分钟 → 只标记后发生的；
+ *       B. 同商户（counterparty 去空白、忽略大小写，非空）、同北京日（date(occurred_at,'+8 hours')）≥ 2 笔 → 只标记后发生的（按发生时间、created_at、id 排序）。
+ *     命中任一 → kind 'duplicate_suspect'（status needs_me）。同一交易若既待确认又疑似重复，只出一条，优先 duplicate_suspect。
+ *  4) 去重：已被待处理支付事件 linked_txn_id 指向的交易不再单独列出；items.key 为 'payment_event:<id>' / 'transaction:<id>'。
+ *  5) “今天”：date 为北京今日；未结清的待办（待确认、疑似重复）不按发生日期截断——积压项同样需要今天处理。
+ *     所有金额统一为元（payment_events.amount_cents ÷ 100）、两位小数精度；事件 amount_cents 为空（待补金额）时不输出 amount。
+ */
+import type { FastifyInstance } from 'fastify';
+import { getDb } from '../../db/index.js';
+import { shanghaiToday } from '../../lib/recurring.js';
+import { shanghaiMonthRangeUtc } from '../../lib/period.js';
+import {
+  computePeriodFinance,
+  loadOwnerReimbLedger,
+  summarizeReceivables,
+} from '../v19/reimburse.js';
+
+type ReconcileStatus = 'needs_me' | 'system_retrying';
+type ReconcileItem = {
+  key: string;
+  kind: string;
+  title: string;
+  amount?: number;
+  occurred_at?: string;
+  status: ReconcileStatus;
+  source_id?: string;
+  detail?: string;
+};
+
+type PaymentEventRow = {
+  id: string;
+  owner_id: string;
+  kind: string;
+  direction: string;
+  status: string;
+  amount_cents: number | null;
+  needs_amount: number;
+  channel: string;
+  merchant: string | null;
+  counterparty: string | null;
+  note: string | null;
+  occurred_at: string;
+  linked_txn_id: string | null;
+  deleted_at: string | null;
+  retry_count?: number | null;
+  next_retry_at?: string | null;
+};
+
+type TxRow = {
+  id: string;
+  amount: number;
+  type: string;
+  kind: string;
+  confirm_status: string;
+  counterparty: string | null;
+  note: string | null;
+  category: string | null;
+  occurred_at: string;
+  created_at: string;
+  bj_day: string | null;
+};
+
+const TEN_MIN_MS = 10 * 60 * 1000;
+
+function tableColumns(table: string): Set<string> {
+  const rows = getDb().prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  return new Set(rows.map((r) => r.name));
+}
+
+function firstNonEmpty(...values: Array<string | null | undefined>): string | null {
+  for (const v of values) {
+    if (typeof v === 'string' && v.trim() !== '') return v.trim();
+  }
+  return null;
+}
+
+/** 解析时间为毫秒时间戳；无时区后缀的串按 UTC 解释（与 SQLite date() 一致）。无法解析返回 null。 */
+function parseTs(raw: unknown): number | null {
+  if (typeof raw !== 'string' || raw.trim() === '') return null;
+  let s = raw.trim();
+  if (!/([zZ]|[+-]\d\d:?\d\d)$/.test(s)) s = `${s.replace(' ', 'T')}Z`;
+  const ms = Date.parse(s);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function centsOf(amount: unknown): number | null {
+  const n = Number(amount);
+  if (!Number.isFinite(n)) return null;
+  return Math.round(n * 100);
+}
+
+/**
+ * 收集成员当前全部「待核对」条目（/api/reconcile/today 与每日个人摘要的 pending_reconcile_count 共用同一口径）：
+ * 待处理支付事件（不限发生日期，含跨日积压；status ∈ pending/retry/retrying）+ 待确认账单 + 疑似重复。
+ * 已被待处理事件关联的交易只由事件代表；只读，不写任何表。调用方按 item.status 区分 needs_me / system_retrying。
+ * 说明：客户端本机通知/发件箱里的待核对项不在服务端数据范围内，由客户端自行合并，不在此函数中虚构。
+ */
+export function collectReconcileItems(db: ReturnType<typeof getDb>, ownerId: string): ReconcileItem[] {
+    const items: ReconcileItem[] = [];
+
+    // ---- 1) 支付收件箱待处理事件 ----
+    const peCols = tableColumns('payment_events');
+    const hasRetryCount = peCols.has('retry_count');
+    const hasNextRetry = peCols.has('next_retry_at');
+    const extraSelect = `${hasRetryCount ? '' : ', NULL AS retry_count'}${hasNextRetry ? '' : ', NULL AS next_retry_at'}`;
+    const events = db
+      .prepare(
+        `SELECT *${extraSelect} FROM payment_events
+          WHERE owner_id = ? AND deleted_at IS NULL AND status IN ('pending','retry','retrying')
+          ORDER BY occurred_at ASC, id ASC`,
+      )
+      .all(ownerId) as PaymentEventRow[];
+
+    const linkedByEvent = new Set<string>();
+    for (const ev of events) {
+      if (ev.linked_txn_id) linkedByEvent.add(ev.linked_txn_id);
+      const retrying =
+        ev.status === 'retry' ||
+        ev.status === 'retrying' ||
+        Number(ev.retry_count ?? 0) > 0 ||
+        (ev.next_retry_at !== null && ev.next_retry_at !== undefined);
+      const title =
+        firstNonEmpty(ev.merchant, ev.counterparty, ev.note) ?? (ev.kind === 'red_packet' ? '红包待补金额' : '支付事件待处理');
+      const item: ReconcileItem = {
+        key: `payment_event:${ev.id}`,
+        kind: retrying ? 'payment_retry' : 'payment_pending',
+        title,
+        occurred_at: ev.occurred_at,
+        status: retrying ? 'system_retrying' : 'needs_me',
+        source_id: ev.id,
+        detail: retrying
+          ? `支付事件系统重试中${Number(ev.retry_count ?? 0) > 0 ? `（第 ${Number(ev.retry_count)} 次）` : ''}`
+          : ev.needs_amount === 1
+            ? '支付收件箱：待补金额后入账'
+            : '支付收件箱：待确认入账',
+      };
+      // payment_events.amount_cents 本身即“分”；接口统一输出“元”，待补金额（NULL）时不输出 amount。
+      const cents =
+        ev.amount_cents === null || ev.amount_cents === undefined || !Number.isFinite(Number(ev.amount_cents))
+          ? null
+          : Math.round(Number(ev.amount_cents));
+      if (cents !== null) item.amount = cents / 100;
+      items.push(item);
+    }
+
+    // ---- 2) 交易：疑似重复 + 待确认 ----
+    const txns = db
+      .prepare(
+        `SELECT id, amount, type, kind, confirm_status, counterparty, note, category, occurred_at, created_at,
+                date(occurred_at, '+8 hours') AS bj_day
+           FROM transactions
+          WHERE owner_id = ? AND deleted_at IS NULL
+          ORDER BY occurred_at ASC, created_at ASC, id ASC`,
+      )
+      .all(ownerId) as TxRow[];
+
+    const dupReasons = new Map<string, string[]>();
+    const addReason = (id: string, reason: string): void => {
+      const cur = dupReasons.get(id);
+      if (cur) {
+        if (!cur.includes(reason)) cur.push(reason);
+      } else {
+        dupReasons.set(id, [reason]);
+      }
+    };
+
+    // 参与重复判定的流水：内部划转/还信用卡（kind='transfer'）不是消费，不参与也不被标记。
+    const candidates = txns
+      .filter((t) => t.kind !== 'transfer')
+      .map((t) => ({ row: t, ts: parseTs(t.occurred_at), cents: centsOf(t.amount) }));
+
+    // 规则 A：同金额、同方向、时间差 ≤ 10 分钟 → 只标记后发生的
+    const byAmountType = new Map<string, Array<{ row: TxRow; ts: number; cents: number | null }>>();
+    for (const c of candidates) {
+      if (c.ts === null || c.cents === null) continue;
+      const key = `${c.row.type}|${c.cents}`;
+      const list = byAmountType.get(key);
+      if (list) list.push(c as { row: TxRow; ts: number; cents: number });
+      else byAmountType.set(key, [c as { row: TxRow; ts: number; cents: number }]);
+    }
+    for (const list of byAmountType.values()) {
+      list.sort((a, b) => a.ts - b.ts || a.row.created_at.localeCompare(b.row.created_at) || a.row.id.localeCompare(b.row.id));
+      for (let i = 1; i < list.length; i++) {
+        const cur = list[i] as (typeof list)[number];
+        for (let j = i - 1; j >= 0; j--) {
+          const prev = list[j] as (typeof list)[number];
+          if (cur.ts - prev.ts > TEN_MIN_MS) break;
+          // 与更早的一笔相差 ≤10 分钟：当前这笔是“后发生/多余”的
+          addReason(cur.row.id, '10 分钟内同额同方向流水疑似重复');
+          break;
+        }
+      }
+    }
+
+    // 规则 B：同商户、同北京日 ≥ 2 笔 → 只标记后发生的（按发生时间、created_at、id 排序，最早的保留）
+    const byMerchantDay = new Map<string, Array<{ row: TxRow; ts: number | null; cents: number | null; ord: number }>>();
+    candidates.forEach((c, idx) => {
+      const cp = (c.row.counterparty ?? '').trim().toLowerCase();
+      if (cp === '' || !c.row.bj_day) return;
+      const key = `${c.row.bj_day}|${cp}`;
+      const entry = { row: c.row, ts: c.ts, cents: c.cents, ord: idx };
+      const list = byMerchantDay.get(key);
+      if (list) list.push(entry);
+      else byMerchantDay.set(key, [entry]);
+    });
+    for (const list of byMerchantDay.values()) {
+      if (list.length < 2) continue;
+      list.sort((a, b) => {
+        const ta = a.ts ?? Number.MAX_SAFE_INTEGER;
+        const tb = b.ts ?? Number.MAX_SAFE_INTEGER;
+        return ta - tb || a.row.created_at.localeCompare(b.row.created_at) || a.row.id.localeCompare(b.row.id) || a.ord - b.ord;
+      });
+      for (let i = 1; i < list.length; i++) {
+        addReason((list[i] as (typeof list)[number]).row.id, '同商户同日多笔疑似重复');
+      }
+    }
+
+    for (const t of txns) {
+      // 已挂到待处理支付事件上的交易由事件条目代表，不重复列出
+      if (linkedByEvent.has(t.id)) continue;
+      const reasons = dupReasons.get(t.id);
+      const cents = centsOf(t.amount);
+      const baseTitle = firstNonEmpty(t.counterparty, t.note, t.category);
+      if (reasons && reasons.length > 0) {
+        const item: ReconcileItem = {
+          key: `transaction:${t.id}`,
+          kind: 'duplicate_suspect',
+          title: baseTitle ?? '疑似重复账单',
+          occurred_at: t.occurred_at,
+          status: 'needs_me',
+          source_id: t.id,
+          detail: `疑似重复：${reasons.join('；')}`,
+        };
+        if (cents !== null) item.amount = cents / 100;
+        items.push(item);
+      } else if (t.confirm_status === 'pending') {
+        const item: ReconcileItem = {
+          key: `transaction:${t.id}`,
+          kind: 'bill_pending',
+          title: baseTitle ?? '待确认账单',
+          occurred_at: t.occurred_at,
+          status: 'needs_me',
+          source_id: t.id,
+          detail: '账单待确认',
+        };
+        if (cents !== null) item.amount = cents / 100;
+        items.push(item);
+      }
+    }
+
+    // 排序：需要我处理的在前，系统重试中在后；组内按发生时间倒序（最新在前），再按 key 稳定排序。
+    const statusOrder: Record<ReconcileStatus, number> = { needs_me: 0, system_retrying: 1 };
+    items.sort((a, b) => {
+      const byStatus = statusOrder[a.status] - statusOrder[b.status];
+      if (byStatus !== 0) return byStatus;
+      const ta = parseTs(a.occurred_at) ?? 0;
+      const tb = parseTs(b.occurred_at) ?? 0;
+      return tb - ta || a.key.localeCompare(b.key);
+    });
+    return items;
+}
+
+export function registerReconcileRoutes(app: FastifyInstance): void {
+  app.get('/api/reconcile/today', async (req) => {
+    const member = req.member;
+    const db = getDb();
+    const date = shanghaiToday(new Date()).ymd;
+    const items = collectReconcileItems(db, member.id);
+    const needsMeCount = items.filter((i) => i.status === 'needs_me').length;
+    const retryingCount = items.filter((i) => i.status === 'system_retrying').length;
+    // ---- 4) v1.9 统一财务口径：本月已花（个人真实消费/净消费）+ 普通收入 + 待报销应收（单独列示） ----
+    // 与 reports.ts / ai-data.ts 复用 modules/v19/reimburse.ts 的同一聚合：
+    // 月度已花 = 原始支出 − 可报销部分(E) + 核销转个人承担(W) − 关联退款；报销到账不计普通收入。
+    // 待核对 items 仍按现金流原始金额列示（待确认账单的金额尚未入账，不做净额调整）。
+    let monthFinance: {
+      month: string;
+      month_spent: number;
+      month_income: number;
+      month_refund: number;
+      month_cash_expense: number;
+      month_reimbursed_offset: number;
+      month_written_off_added: number;
+      receivables: number;
+      receivables_cents: number;
+      receivables_count: number;
+      finance_basis: 'net_consumption';
+    } | null = null;
+    try {
+      const monthKey = date.slice(0, 7);
+      const [mFrom, mTo] = shanghaiMonthRangeUtc(monthKey);
+      const fin = computePeriodFinance(db, member.id, mFrom, mTo);
+      const ledger = loadOwnerReimbLedger(db, member.id);
+      const recv = summarizeReceivables(ledger);
+      monthFinance = {
+        month: monthKey,
+        month_spent: fin.expense,
+        month_income: fin.income,
+        month_refund: fin.refund_total,
+        month_cash_expense: fin.cash_expense,
+        month_reimbursed_offset: fin.reimbursed_offset,
+        month_written_off_added: fin.written_off_added,
+        receivables: recv.total,
+        receivables_cents: recv.total_cents,
+        receivables_count: recv.outstanding_count,
+        finance_basis: 'net_consumption',
+      };
+    } catch {
+      monthFinance = null;
+    }
+    return {
+      date,
+      items,
+      needs_me_count: needsMeCount,
+      retrying_count: retryingCount,
+      ...(monthFinance ?? {}),
+    };
+  });
+}

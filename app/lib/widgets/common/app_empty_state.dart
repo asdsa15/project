@@ -18,6 +18,7 @@ class AppEmptyState extends StatelessWidget {
     this.message,
     this.actionLabel,
     this.onAction,
+    this.actionKey,
     this.compact = false,
   });
 
@@ -35,6 +36,9 @@ class AppEmptyState extends StatelessWidget {
 
   /// 主按钮回调。
   final VoidCallback? onAction;
+
+  /// 主按钮 Key（可选，便于测试/深链定位）。
+  final Key? actionKey;
 
   /// 紧凑单行形态，默认 false。
   final bool compact;
@@ -60,6 +64,7 @@ class AppEmptyState extends StatelessWidget {
 
     final Widget? action = _hasAction
         ? FilledButton(
+            key: actionKey,
             onPressed: onAction,
             style: compact
                 ? FilledButton.styleFrom(

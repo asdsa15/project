@@ -8,8 +8,9 @@
 受管位置（相对仓库根）：
   app/pubspec.yaml                   version: X.Y.Z+N（唯一来源）
   app/lib/utils/app_version.dart     const String kAppVersion = 'X.Y.Z';
+                                     const int kAppBuildNumber = N;
   app/test/decor_actions_test.dart   expect(kAppVersion, 'X.Y.Z');（不同步会让 flutter test 失败）
-  server/src/app.ts                  version: 'X.Y.Z' 共 3 处（GET /healthz、/api/app/version、/），
+  server/src/app.ts                  version: 'X.Y.Z' 共 4 处（GET /healthz、/api/app/version、/、/api/admin/overview），
                                      另要求 changelog 字段仍在（changelog 正文不带版本号，--set 不改文案/build_date）
   deploy/package.py                  VERSION = 'X.Y.Z'（决定 release/<V>/、归档名与 upgrade-<V>/ 前缀）
   deploy/offline/install.sh          非注释行的全部 x.y.z 版本号（VERSION/ARCHIVE/UPGRADE_DIR、健康检查、pre-<v> 备份名、提示语）
@@ -130,13 +131,48 @@ class RegexTarget(Target):
 
 
 @dataclass
-class AppTsTarget(Target):
-    rel: str = 'server/src/app.ts'
-    min_hits: int = 3
-    PAT = re.compile(r"(?m)^([ \t]*version:[ \t]*')([^']*)(')")
-    EXPECTED = 3
+class BuildNumberTarget(Target):
+    """App 内展示的构建号，必须与 pubspec 的 `version: X.Y.Z+N` 保持一致。"""
+
+    rel: str = 'app/lib/utils/app_version.dart'
+    min_hits: int = 1
+    pattern: str = r'(?m)^(const int kAppBuildNumber = )(\d+)(;)'
+
+    def _compiled(self) -> re.Pattern[str]:
+        return re.compile(self.pattern)
 
     def scan(self, text: str) -> list[Hit]:
+        hits: list[Hit] = []
+        for m in self._compiled().finditer(text):
+            hits.append(Hit(self.rel, text.count('\n', 0, m.start(2)) + 1, m.group(2)))
+        return self._require(hits)
+
+    def rewrite(self, text: str, old_version: str, new_version: str, new_build: int) -> str:
+        if len(list(self._compiled().finditer(text))) != len(self.scan(text)):
+            raise VersionError(f'{self.rel} 的 kAppBuildNumber 结构无法识别')
+        return self._compiled().sub(lambda m: m.group(1) + str(new_build) + m.group(3), text)
+
+
+@dataclass
+class AppTsTarget(Target):
+    rel: str = 'server/src/app.ts'
+    min_hits: int = 4
+    # v2.3 起 server/src/app.ts 收敛为单一 `const APP_VERSION = 'X.Y.Z';` 并由 4 处响应引用；
+    # 仍兼容旧版 4 处字面量 `version: '...'` 写法。
+    CONST_PAT = re.compile(r"(?m)^(const APP_VERSION = ')([^']*)(')")
+    PAT = re.compile(r"(?m)^([ \t]*version:[ \t]*')([^']*)(')")
+    EXPECTED = 4
+
+    def scan(self, text: str) -> list[Hit]:
+        consts = list(self.CONST_PAT.finditer(text))
+        if consts:
+            hits = [Hit(self.rel, text.count('\n', 0, m.start(2)) + 1, m.group(2)) for m in consts]
+            refs = len(re.findall(r"version:\s*APP_VERSION", text))
+            if refs < self.EXPECTED:
+                raise VersionError(f'{self.rel} 中 version: APP_VERSION 引用应不少于 {self.EXPECTED} 处，实际 {refs} 处')
+            if 'changelog:' not in text:
+                raise VersionError(f'{self.rel} 丢失 changelog 字段（/api/app/version 响应）')
+            return hits
         hits: list[Hit] = []
         for m in self.PAT.finditer(text):
             hits.append(Hit(self.rel, text.count('\n', 0, m.start(2)) + 1, m.group(2)))
@@ -148,6 +184,8 @@ class AppTsTarget(Target):
 
     def rewrite(self, text: str, old_version: str, new_version: str, new_build: int) -> str:
         self.scan(text)
+        if list(self.CONST_PAT.finditer(text)):
+            return self.CONST_PAT.sub(lambda m: m.group(1) + new_version + m.group(3), text, count=1)
         return self.PAT.sub(lambda m: m.group(1) + new_version + m.group(3), text)
 
 
@@ -184,6 +222,7 @@ def build_targets() -> list[Target]:
             rel='app/lib/utils/app_version.dart',
             pattern=r"(const String kAppVersion = ')([^']*)(')(;)",
         ),
+        BuildNumberTarget(),
         RegexTarget(
             rel='app/test/decor_actions_test.dart',
             pattern=r"(expect\(kAppVersion, ')([^']*)('\))",
@@ -228,10 +267,11 @@ def check(root: Path) -> tuple[int, list[str]]:
             continue
         for hit in hits:
             total += 1
-            ok = hit.value == version
+            expected = str(build) if isinstance(target, BuildNumberTarget) else version
+            ok = hit.value == expected
             lines.append(f'{"OK  " if ok else "DIFF"}  {hit.rel}:{hit.line}  {hit.value}')
             if not ok:
-                problems.append(f'{hit.rel}:{hit.line} 为 {hit.value}，期望 {version}')
+                problems.append(f'{hit.rel}:{hit.line} 为 {hit.value}，期望 {expected}')
     if problems:
         lines.append('')
         lines.append(f'版本号不一致（基准 app/pubspec.yaml = {version}+{build}），共 {len(problems)} 处：')

@@ -239,9 +239,13 @@ void main() {
     ]);
 
     // 第一张图就是最新的 p2，且带 X-API-Key。
-    final firstProvider =
-        tester.widget<Image>(find.byType(Image).first).image as NetworkImage;
-    expect(firstProvider.headers?['X-API-Key'], 'test-key');
+    // 页面传了 cacheWidth 时 Flutter 会把 NetworkImage 包进 ResizeImage，
+    // 因此先解包再校验底层 NetworkImage 的鉴权头。
+    final rawProvider = tester.widget<Image>(find.byType(Image).first).image;
+    final firstNetwork =
+        (rawProvider is ResizeImage ? rawProvider.imageProvider : rawProvider)
+            as NetworkImage;
+    expect(firstNetwork.headers?['X-API-Key'], 'test-key');
 
     // 说明文字：有 caption 显示 caption，空 caption 显示占位。
     expect(find.text('海边日落'), findsOneWidget);

@@ -98,7 +98,19 @@ export async function registerResourceRoutes(app: FastifyInstance): Promise<void
       }
     });
 
-    if (!def.writable) continue;
+    if (!def.writable) {
+      // v1.7：task-handoffs 仅允许自定义路由写入；通用 upsert/sync/delete/restore 一律 405
+      if (def.path === 'task-handoffs') {
+        const rejectReadonly = async () => {
+          throw new HttpError(405, 'readonly', `${def.path} 仅支持自定义接口写入，通用资源写入已禁用`);
+        };
+        app.put(base, rejectReadonly);
+        app.post(`${base}/sync`, rejectReadonly);
+        app.delete(`${base}/:id`, rejectReadonly);
+        app.post(`${base}/:id/restore`, rejectReadonly);
+      }
+      continue;
+    }
 
     app.put(base, async (req, reply) => {
       const body = UpsertBody.safeParse(req.body);
@@ -131,7 +143,7 @@ export async function registerResourceRoutes(app: FastifyInstance): Promise<void
           results.push({ ...upsertRow(def, req.member, row as Record<string, unknown>), id: row.id, ok: true });
         } catch (err) {
           if (err instanceof HttpError) {
-            results.push({ id: row.id, ok: false, code: err.code, message: err.message });
+            results.push({ ...(err.extra ?? {}), id: row.id, ok: false, code: err.code, message: err.message });
           } else {
             return sendResourceUnavailable(reply, def.path, err);
           }

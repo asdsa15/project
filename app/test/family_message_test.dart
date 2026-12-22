@@ -1,11 +1,14 @@
-// 家庭留言发送链路：乐观插入立即反馈，只发单条 upsert（不触发全量 syncAll / isSyncing）。
-// 本机假 HttpServer 只实现 /api/messages（PUT/GET），若客户端误调 syncAll 其它路由会被记录。
+// 家庭留言发送链路（v1.7 / 契约 C1–C3）：本机假 HttpServer 实现 /api/messages（PUT/GET）。
+// 新语义要点：
+// - 发送失败不清空列表：本机行保留在时间线末尾（状态 failed），可原地重试；
+// - 重试复用原消息 ID：服务端 upsert 幂等，列表只有一行；
+// - 置顶只改置顶字段，不改顺序、不改作者与时间。
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lifeos_app/services/app_state.dart';
-import 'package:lifeos_app/utils/time_format.dart';
+import 'package:lifeos_app/services/family_chat_queue.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class _FakeMessagesApi {
@@ -15,6 +18,11 @@ class _FakeMessagesApi {
   final Map<String, Map<String, dynamic>> stored = {};
   int putDelayMs = 0;
   bool failPut = false;
+  bool reverseGet = false;
+  String ownerId = 'mem1';
+  String authorName = '小明';
+  static const String serverStamp = '2026-12-20T04:34:05.000Z';
+  int _seq = 0;
 
   int get port => _server!.port;
 
@@ -38,6 +46,9 @@ class _FakeMessagesApi {
     req.response.headers.contentType = ContentType.json;
     if (path == '/api/messages' && req.method == 'PUT') {
       puts.add(body);
+      // 服务端在收到请求时就确定了归属成员。
+      final owner = ownerId;
+      final author = authorName;
       if (putDelayMs > 0) {
         await Future<void>.delayed(Duration(milliseconds: putDelayMs));
       }
@@ -49,16 +60,32 @@ class _FakeMessagesApi {
       }
       final id = body['id'].toString();
       final existing = stored[id];
-      // 服务端真实落库时间与客户端本地时间不同，用于验证回包/后台刷新后的校正。
-      final serverStamp = '2026-12-20T04:34:05.000Z';
+      final prevPin = existing?['is_pinned'] ?? 0;
+      final newPin = body.containsKey('is_pinned')
+          ? (body['is_pinned'] == 1 ? 1 : 0)
+          : prevPin;
+      final pinTouched = newPin != prevPin;
+      final pinChanger = pinTouched && newPin == 1
+          ? owner
+          : (pinTouched ? null : existing?['pinned_by']);
+      // 同 ID 的 upsert 幂等：不会新增第二行。
       final row = <String, dynamic>{
         ...?existing,
         'id': id,
-        'owner_id': 'mem1',
-        'author_name': '小明',
-        'content': body['content'],
-        'image_url': body['image_url'],
-        'is_pinned': body['is_pinned'] ?? 0,
+        'seq': existing?['seq'] ?? (++_seq),
+        'owner_id': existing?['owner_id'] ?? owner,
+        'author_name': existing?['author_name'] ?? author,
+        'content': body.containsKey('content')
+            ? body['content']
+            : existing?['content'],
+        'image_url': body.containsKey('image_url')
+            ? body['image_url']
+            : existing?['image_url'],
+        'is_pinned': newPin,
+        'pinned_by': pinChanger,
+        'pinned_at': newPin == 1
+            ? (existing?['pinned_at'] ?? serverStamp)
+            : null,
         'created_at': existing?['created_at'] ?? serverStamp,
         'updated_at': serverStamp,
       };
@@ -69,19 +96,30 @@ class _FakeMessagesApi {
         'id': id,
         'action': existing == null ? 'inserted' : 'updated',
         'updated_at': serverStamp,
+        'row': row,
       }));
       await req.response.close();
       return;
     }
     if (path == '/api/messages' && req.method == 'GET') {
       final rows = stored.values.toList();
-      req.response.write(jsonEncode({
-        'resource': 'messages',
-        'count': rows.length,
-        'cursor': null,
-        'rows': rows,
-        'next_offset': null,
-      }));
+      if (reverseGet) {
+        req.response.write(jsonEncode({
+          'resource': 'messages',
+          'count': rows.length,
+          'cursor': null,
+          'rows': rows.reversed.toList(),
+          'next_offset': null,
+        }));
+      } else {
+        req.response.write(jsonEncode({
+          'resource': 'messages',
+          'count': rows.length,
+          'cursor': null,
+          'rows': rows,
+          'next_offset': null,
+        }));
+      }
       await req.response.close();
       return;
     }
@@ -110,113 +148,160 @@ AppState _newState(_FakeMessagesApi api) {
   return state;
 }
 
+Map<String, dynamic> _serverRow(
+  String id, {
+  String content = '',
+  String createdAt = '2026-12-20T01:00:00.000Z',
+  int isPinned = 0,
+}) =>
+    <String, dynamic>{
+      'id': id,
+      'seq': 1,
+      'owner_id': 'mem1',
+      'author_name': '小明',
+      'content': content,
+      'image_url': null,
+      'is_pinned': isPinned,
+      'pinned_by': null,
+      'pinned_at': null,
+      'created_at': createdAt,
+      'updated_at': createdAt,
+    };
+
 void main() {
   group('AppState 家庭留言（假 HttpServer）', () {
-    test('发送：先乐观显示（isSyncing=false、只发一条 PUT），回包/后台刷新后校正，不触发 syncAll',
-        () async {
-      final api = _FakeMessagesApi()
-        ..putDelayMs = 400
-        ..stored['old-1'] = {
-          'id': 'old-1',
-          'owner_id': 'mem1',
-          'author_name': '小明',
-          'content': '旧消息',
-          'image_url': null,
-          'is_pinned': 0,
-          'created_at': '2026-12-19T10:00:00.000Z',
-          'updated_at': '2026-12-19T10:00:00.000Z',
-        };
+    test('发送：先落盘再发一条 PUT，回包/后台刷新只发 messages 路由，不触发 syncAll', () async {
+      final api = _FakeMessagesApi();
       await api.start();
       addTearDown(api.close);
       final state = _newState(api);
-      addTearDown(state.dispose);
-      state.messages = [Map<String, dynamic>.from(api.stored['old-1']!)];
-      var notifications = 0;
-      state.addListener(() => notifications++);
+      expect(state.messages, isEmpty);
 
-      final sw = Stopwatch()..start();
-      final future = state.postFamilyMessage('能看见吗?');
-      // 尚未等服务器回包：乐观消息已经可见，且没有进入全量同步转圈。
-      expect(state.isSyncing, isFalse);
-      expect(state.messages, hasLength(2));
-      final optimistic = state.messages.first;
-      expect(optimistic['content'], '能看见吗?');
-      expect(optimistic['author_name'], '小明');
-      expect(optimistic['owner_id'], 'mem1');
-      expect(optimistic['is_pinned'], 0);
-      expect(optimistic['_local_pending'], isTrue);
-      final localStamp = optimistic['created_at'].toString();
-      expect(localStamp.endsWith('Z'), isTrue);
-      expect(parseServerTime(localStamp), isNotNull);
-      expect(notifications, greaterThanOrEqualTo(1));
-      final localId = optimistic['id'];
-      expect(localId, isNotEmpty);
-      // 乐观行已同步写入本地缓存（杀进程重开也能看到）。
-      final prefs = await SharedPreferences.getInstance();
-      var cached = prefs.getString('cache_messages');
-      for (var i = 0;
-          i < 100 && (cached == null || !cached.contains('能看见吗?'));
-          i++) {
-        await Future<void>.delayed(const Duration(milliseconds: 5));
-        cached = prefs.getString('cache_messages');
-      }
-      expect(cached, contains('能看见吗?'));
-      // 等服务端收到这条 PUT（仍在延迟回包中）：只允许这一条请求，没有 /api/todos 等全量同步。
-      await _waitFor(() => api.puts.isNotEmpty, reason: '应发出单条 upsert');
-      expect(api.paths, ['PUT /api/messages']);
-      expect(state.messages.first['_local_pending'], isTrue);
+      await state.postFamilyMessage('今晚七点吃饭');
 
-      await future;
-      sw.stop();
-      // 发送完成：仅等这一条 upsert（假服务端延迟 400ms），远小于全量 syncAll 多轮请求。
-      expect(sw.elapsedMilliseconds, lessThan(2000));
-      expect(state.isSyncing, isFalse);
       expect(api.puts, hasLength(1));
-      expect(api.puts.single['content'], '能看见吗?');
-      expect(api.puts.single['is_pinned'], 0);
-      expect(api.puts.single['id'], localId);
+      final id = api.puts.single['id'].toString();
+      expect(id, isNotEmpty);
+      expect(api.puts.single['content'], '今晚七点吃饭');
+      expect(api.stored.keys, [id]);
 
-      // 后台只刷新 messages，最终与服务端真实行对齐（去掉 _local_pending，created_at 用服务端时间）。
       await _waitFor(
-        () =>
-            state.messages.length == 2 &&
-            state.messages.every((m) => m['_local_pending'] != true) &&
-            state.messages.any(
-              (m) =>
-                  m['id'] == localId &&
-                  m['created_at'] == '2026-12-20T04:34:05.000Z',
-            ),
-        reason: '后台刷新后应移除本地挂起标记',
+        () => api.paths.contains('GET /api/messages') && state.lastMessagesSyncedAt != null,
+        reason: '后台刷新 messages 完成',
       );
-      final synced = state.messages.firstWhere((m) => m['id'] == localId);
-      expect(synced['created_at'], '2026-12-20T04:34:05.000Z');
-      expect(synced['author_name'], '小明');
-      expect(
-        api.paths.toSet(),
-        {'PUT /api/messages', 'GET /api/messages'},
-        reason: '发送链路不应触碰 messages 之外的任何资源',
-      );
+      expect(state.messages, hasLength(1));
+      final m = state.messages.single;
+      expect(m['id'], id);
+      expect(m['content'], '今晚七点吃饭');
+      expect(m['author_name'], '小明');
+      // 以服务端落库时间与回包为准。
+      expect(m['created_at'], _FakeMessagesApi.serverStamp);
+      expect(m['seq'], 1);
+      expect(m.containsKey('_local_pending'), isFalse);
+      expect(m.containsKey('_local_status'), isFalse);
+      expect(api.paths.toSet(), {'PUT /api/messages', 'GET /api/messages'});
       expect(state.todos, isEmpty);
+
+      final q = await FamilyChatQueue.load(state.chatInstanceId, 'mem1');
+      expect(q.entries, isEmpty, reason: '已发送消息从待发队列移除');
     });
 
-    test('发送失败：撤回乐观行、通知界面并把错误抛给页面提示', () async {
+    test('发送失败：不清空列表，本地行保留在末尾并可重试；重试复用原 ID 仅一行', () async {
       final api = _FakeMessagesApi()..failPut = true;
       await api.start();
       addTearDown(api.close);
       final state = _newState(api);
-      addTearDown(state.dispose);
-      var notifications = 0;
-      state.addListener(() => notifications++);
 
-      await expectLater(
-        state.postFamilyMessage('这条会失败'),
-        throwsA(isA<Exception>()),
+      await state.postFamilyMessage('会失败的消息');
+      await _waitFor(
+        () => state.messages.length == 1 && state.messages.single['_local_status'] == 'failed',
+        reason: '失败状态落到本地行',
       );
-      expect(state.messages, isEmpty);
-      expect(notifications, greaterThanOrEqualTo(2));
-      final prefs = await SharedPreferences.getInstance();
-      expect(prefs.getString('cache_messages'), '[]');
-      expect(state.isSyncing, isFalse);
+      final failed = state.messages.single;
+      final id = failed['id'] as String;
+      expect(id, isNotEmpty);
+      expect(failed['content'], '会失败的消息');
+      expect(failed['_local_pending'], isTrue);
+      expect(failed['_local_status'], 'failed');
+      expect(failed['_local_error'], isNotNull);
+      expect(api.stored, isEmpty);
+      expect(state.messages, hasLength(1), reason: '失败不再清空列表');
+
+      final q = await FamilyChatQueue.load(state.chatInstanceId, 'mem1');
+      expect(q.entries.map((e) => e.id).toList(), [id]);
+      expect(q.entries.single.status, FamilyChatStatus.failed);
+
+      // 失败后刷新（服务端没有这条）：本地行仍在列表末尾。
+      await state.refreshMessages();
+      expect(state.messages.map((m) => m['id']).toList(), [id]);
+      expect(state.messages.single['_local_status'], 'failed');
+
+      // 重试：复用原 ID。
+      api.failPut = false;
+      final getsBefore = api.paths.where((p) => p == 'GET /api/messages').length;
+      await state.retryFamilyMessage(id);
+      await _waitFor(
+        () =>
+            api.paths.where((p) => p == 'GET /api/messages').length > getsBefore &&
+            state.messages.length == 1 &&
+            state.messages.single['_local_pending'] != true,
+        reason: '重试成功并刷新完成',
+      );
+
+      expect(api.puts, hasLength(2));
+      expect(api.puts.map((p) => p['id']).toSet(), {id}, reason: '两次 PUT 使用同一 ID');
+      expect(api.stored.keys.toList(), [id], reason: '服务端同 ID upsert 幂等');
+      expect(state.messages, hasLength(1), reason: '重试不在列表新增第二行');
+      final ok = state.messages.single;
+      expect(ok['id'], id);
+      expect(ok['content'], '会失败的消息');
+      expect(ok['_local_status'], isNull);
+      expect(ok.containsKey('_local_pending'), isFalse);
+      expect(ok['author_name'], '小明');
+      expect(ok['seq'], isNotNull);
+      final q2 = await FamilyChatQueue.load(state.chatInstanceId, 'mem1');
+      expect(q2.entries, isEmpty);
+    });
+
+    test('v1.9 O3：断网/5xx 失败（failed）项回到前台 flush 自动同 ID 补发，成功后清理本地 pending', () async {
+      final api = _FakeMessagesApi()..failPut = true;
+      await api.start();
+      addTearDown(api.close);
+      final state = _newState(api);
+
+      await state.postFamilyMessage('离线发送呢?');
+      await _waitFor(
+        () =>
+            state.messages.length == 1 &&
+            state.messages.single['_local_pending'] == true &&
+            state.messages.single['_local_status'] == 'failed',
+        reason: '离线发送失败落为本地 failed 行',
+      );
+      final id = state.messages.single['id'].toString();
+      final q = await FamilyChatQueue.load(state.chatInstanceId, 'mem1');
+      expect(q.entries.single.status, FamilyChatStatus.failed);
+      expect(q.entries.single.rejected, isFalse);
+
+      // 服务端恢复可达：不手动重试，直接 flush（App 回到前台/刷新成功时触发）。
+      api.failPut = false;
+      final putsBefore = api.puts.length;
+      await state.flushPendingChatMessages();
+      await _waitFor(
+        () =>
+            api.puts.length > putsBefore &&
+            api.stored.containsKey(id) &&
+            state.messages.length == 1 &&
+            state.messages.single['_local_pending'] != true &&
+            state.messages.single['_local_status'] == null,
+        reason: 'flush 自动补发成功并清除本地 pending 行',
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      expect(api.puts.where((p) => p['id'] == id).length, 2, reason: '失败一次 + flush 补发一次，同一 ID');
+      expect(api.stored.keys.toSet(), {id});
+      expect(state.messages.single['content'], '离线发送呢?');
+      expect(state.messages.single['seq'], isNotNull);
+      final after = await FamilyChatQueue.load(state.chatInstanceId, 'mem1');
+      expect(after.entries, isEmpty, reason: '发送成功后队列项移除');
     });
 
     test('图片消息：无文字时 content 记为 [图片]，并携带 image_url', () async {
@@ -224,101 +309,79 @@ void main() {
       await api.start();
       addTearDown(api.close);
       final state = _newState(api);
-      addTearDown(state.dispose);
 
-      await state.postFamilyMessage('', imageUrl: 'https://example.com/a.jpg');
-      await _waitFor(() => state.messages.isNotEmpty && state.messages.first['_local_pending'] != true);
+      await state.postFamilyMessage('', imageUrl: 'https://img.example/a.jpg');
+      expect(api.puts, hasLength(1));
       expect(api.puts.single['content'], '[图片]');
-      expect(api.puts.single['image_url'], 'https://example.com/a.jpg');
-      expect(state.messages.single['image_url'], 'https://example.com/a.jpg');
-      // 等后台刷新落地，避免测试结束时还有在途请求。
-      await Future<void>.delayed(const Duration(milliseconds: 80));
-      expect(state.messages.single['created_at'], '2026-12-20T04:34:05.000Z');
+      expect(api.puts.single['image_url'], 'https://img.example/a.jpg');
+
+      await _waitFor(
+        () => api.paths.contains('GET /api/messages') && state.messages.isNotEmpty && state.messages.single['_local_pending'] != true,
+        reason: '图片消息确认',
+      );
+      expect(state.messages.single['content'], '[图片]');
+      expect(state.messages.single['image_url'], 'https://img.example/a.jpg');
     });
 
-    test('置顶：乐观改状态与排序，只发单条 upsert（不 syncAll、不置 isSyncing）', () async {
-      final api = _FakeMessagesApi()
-        ..putDelayMs = 300
-        ..stored['m1'] = {
-          'id': 'm1',
-          'owner_id': 'mem1',
-          'author_name': '小明',
-          'content': '较新',
-          'image_url': null,
-          'is_pinned': 0,
-          'created_at': '2026-12-20T03:00:00.000Z',
-          'updated_at': '2026-12-20T03:00:00.000Z',
-        }
-        ..stored['m2'] = {
-          'id': 'm2',
-          'owner_id': 'mem1',
-          'author_name': '小明',
-          'content': '较旧',
-          'image_url': null,
-          'is_pinned': 0,
-          'created_at': '2026-12-19T03:00:00.000Z',
-          'updated_at': '2026-12-19T03:00:00.000Z',
-        };
+    test('置顶：只发 {id,is_pinned}，不重排、不改作者/时间；再点取消', () async {
+      final api = _FakeMessagesApi();
+      api.stored['m1'] = _serverRow('m1', content: '旧消息', createdAt: '2026-12-20T01:00:00.000Z');
+      api.stored['m2'] = _serverRow('m2', content: '新消息', createdAt: '2026-12-20T02:00:00.000Z');
       await api.start();
       addTearDown(api.close);
       final state = _newState(api);
-      addTearDown(state.dispose);
-      state.messages = [
-        Map<String, dynamic>.from(api.stored['m1']!),
-        Map<String, dynamic>.from(api.stored['m2']!),
-      ];
-      expect(state.messages.first['id'], 'm1');
-
-      final future = state.togglePinMessage(state.messages.last); // 置顶较旧的 m2
-      expect(state.isSyncing, isFalse);
-      expect(state.messages.first['id'], 'm2');
-      expect(state.messages.first['is_pinned'], 1);
-      await _waitFor(() => api.puts.length == 1, reason: '应发出单条置顶 upsert');
-      expect(api.paths, ['PUT /api/messages']);
-
-      await future;
-      expect(api.puts.single, {'id': 'm2', 'is_pinned': 1});
-      await _waitFor(() => api.stored['m2']!['is_pinned'] == 1);
-      expect(state.messages.first['id'], 'm2');
-      expect(state.messages.first['is_pinned'], 1);
-
-      // 再点一次取消置顶：只发单条 upsert。
-      await state.togglePinMessage(state.messages.first);
-      expect(api.puts.last, {'id': 'm2', 'is_pinned': 0});
-      await _waitFor(() => api.stored['m2']!['is_pinned'] == 0);
-      expect(
-        api.paths.toSet(),
-        {'PUT /api/messages'},
-        reason: '置顶链路不应触碰 messages 之外的任何资源',
-      );
-    });
-
-    test('置顶失败：恢复原状态与顺序并把错误抛给页面', () async {
-      final api = _FakeMessagesApi()..failPut = true;
-      await api.start();
-      addTearDown(api.close);
-      final state = _newState(api);
-      addTearDown(state.dispose);
-      state.messages = [
-        {
-          'id': 'm1',
-          'content': '较新',
-          'is_pinned': 0,
-          'created_at': '2026-12-20T03:00:00.000Z',
-        },
-        {
-          'id': 'm2',
-          'content': '较旧',
-          'is_pinned': 0,
-          'created_at': '2026-12-19T03:00:00.000Z',
-        },
-      ];
-      await expectLater(
-        state.togglePinMessage(state.messages.last),
-        throwsA(isA<Exception>()),
-      );
+      await state.refreshMessages();
       expect(state.messages.map((m) => m['id']).toList(), ['m1', 'm2']);
-      expect(state.messages.every((m) => m['is_pinned'] == 0), isTrue);
+      final before = Map<String, dynamic>.from(state.messages.first);
+      api.puts.clear();
+      api.paths.clear();
+
+      await state.togglePinMessage(state.messages.first);
+
+      expect(state.messages.map((m) => m['id']).toList(), ['m1', 'm2'], reason: '置顶不重排');
+      final pinned = state.messages.first;
+      expect(pinned['is_pinned'], 1);
+      expect(pinned['pinned_by'], 'mem1');
+      expect(pinned['pinned_at'], isNotNull);
+      expect(pinned['author_name'], before['author_name'], reason: '置顶不改作者');
+      expect(pinned['created_at'], before['created_at']);
+      expect(pinned['content'], before['content']);
+      expect(pinned['seq'], before['seq']);
+      expect(api.puts, hasLength(1));
+      expect(api.puts.single, {'id': 'm1', 'is_pinned': 1}, reason: '置顶只发 id 与 is_pinned');
+      expect(api.paths, ['PUT /api/messages'], reason: '置顶不触发 syncAll/刷新');
+      expect(state.pinnedMessages.map((m) => m['id']).toList(), ['m1']);
+
+      await state.togglePinMessage(state.messages.first);
+      expect(state.messages.map((m) => m['id']).toList(), ['m1', 'm2']);
+      expect(state.messages.first['is_pinned'], 0);
+      expect(state.messages.first['pinned_by'], isNull);
+      expect(api.puts, hasLength(2));
+      expect(api.puts.last, {'id': 'm1', 'is_pinned': 0});
+      expect(state.pinnedMessages, isEmpty);
+    });
+
+    test('置顶失败：只回滚置顶字段，顺序与作者保持不变，错误抛给页面', () async {
+      final api = _FakeMessagesApi();
+      api.stored['m1'] = _serverRow('m1', content: '旧消息', createdAt: '2026-12-20T01:00:00.000Z');
+      api.stored['m2'] = _serverRow('m2', content: '新消息', createdAt: '2026-12-20T02:00:00.000Z');
+      await api.start();
+      addTearDown(api.close);
+      final state = _newState(api);
+      await state.refreshMessages();
+      final before = Map<String, dynamic>.from(state.messages.first);
+      api.failPut = true;
+
+      await expectLater(state.togglePinMessage(state.messages.first), throwsA(anything));
+
+      expect(state.messages.map((m) => m['id']).toList(), ['m1', 'm2']);
+      final row = state.messages.first;
+      expect(row['is_pinned'], 0);
+      expect(row['pinned_by'], isNull);
+      expect(row['pinned_at'], isNull);
+      expect(row['author_name'], before['author_name']);
+      expect(row['content'], before['content']);
+      expect(row['created_at'], before['created_at']);
     });
   });
 }

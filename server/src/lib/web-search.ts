@@ -17,6 +17,12 @@ export type SearchHit = {
   source: string;
   /** 结果标注的发布日期/时刻（ISO 字符串或 YYYY-MM-DD）；无法确定时为 null */
   published_at?: string | null;
+  /** 提供该结果的检索提供方（searxng / bing / 360 / baidu / direct 等；可选，旧调用方无需关心） */
+  provider?: string;
+  /** 结果类别（general/news/finance/medical/legal/policy/weather/...；可选） */
+  category?: string;
+  /** true = 抓取正文失败，仅保留搜索摘要（S1） */
+  summary_only?: boolean;
 };
 
 /**
@@ -121,7 +127,7 @@ function stripHtml(html: string): string {
 }
 
 /** 给单个引擎加硬性截止时间：即使底层连接卡住，也不会拖垮整体搜索 */
-function withDeadline<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+export function withDeadline<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const guard = new Promise<T>((resolve) => {
     timer = setTimeout(() => resolve(fallback), ms);
@@ -131,7 +137,7 @@ function withDeadline<T>(promise: Promise<T>, ms: number, fallback: T): Promise<
   });
 }
 
-async function fetchHtml(url: string, timeoutMs = 8000): Promise<string> {
+export async function fetchHtml(url: string, timeoutMs = 8000): Promise<string> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -405,29 +411,190 @@ export async function webSearch(query: string, limit = 6): Promise<SearchHit[]> 
   return merged;
 }
 
-/** 校验用户输入的自定义 URL 是否为公网安全地址（防止 SSRF） */
+function privateIpv4(host: string): boolean {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!m) return false;
+  const parts = m.slice(1).map(Number);
+  if (parts.some((n) => !Number.isFinite(n) || n < 0 || n > 255)) return true;
+  const [a, b] = parts as [number, number, number, number];
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10/8
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64/10
+  if (a === 127) return true; // loopback
+  if (a === 169 && b === 254) return true; // link-local / cloud metadata (169.254.169.254)
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16/12
+  if (a === 192 && b === 168) return true; // 192.168/16
+  if (a === 192 && b === 0 && parts[2] === 0) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a >= 224) return true; // multicast / reserved / broadcast
+  return false;
+}
+
+function privateIpv6(host: string): boolean {
+  const h = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  if (!h.includes(':')) return false;
+  const lower = h.toLowerCase();
+  if (lower === '::' || lower === '::1' || lower === '0:0:0:0:0:0:0:1' || lower === '0:0:0:0:0:0:0:0') return true;
+  // IPv4-mapped / compatible: ::ffff:127.0.0.1 / ::127.0.0.1
+  const v4 = /(?:^|:)(?:ffff:)?(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(lower);
+  if (v4) return privateIpv4(v4[1]!);
+  const first = lower.split(':')[0] ?? '';
+  const firstVal = parseInt(first || '0', 16);
+  if (!Number.isFinite(firstVal)) return true;
+  if ((firstVal & 0xfe00) === 0xfc00) return true; // fc00::/7 unique local
+  if ((firstVal & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  if ((firstVal & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+  if ((firstVal & 0xffc0) === 0xfec0) return true; // site-local deprecated
+  return false;
+}
+
+/** 校验 URL 是否为公网安全地址（防止 SSRF）：仅 http/https、禁止凭据、禁止私网/回环/链路本地/元数据地址 */
 export function isSafePublicUrl(raw: string): boolean {
   try {
     const u = new URL(raw.trim());
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
-    const host = u.hostname.toLowerCase();
+    if (u.username || u.password) return false;
+    const host = u.hostname.toLowerCase().replace(/\.$/, '');
+    if (!host) return false;
     if (
       host === 'localhost' ||
-      host === '::1' ||
+      host.endsWith('.localhost') ||
       host.endsWith('.local') ||
-      /^127\./.test(host) ||
-      /^10\./.test(host) ||
-      /^192\.168\./.test(host) ||
-      /^100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\./.test(host) ||
-      /^169\.254\./.test(host) ||
-      /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+      host.endsWith('.internal') ||
+      host.endsWith('.lan') ||
+      host === 'metadata' ||
+      host === 'metadata.google.internal' ||
+      host === 'instance-data'
     ) {
       return false;
     }
+    if (privateIpv4(host)) return false;
+    if (privateIpv6(host)) return false;
     return true;
   } catch {
     return false;
   }
+}
+
+export class UnsafeUrlError extends Error {
+  code: 'unsafe_url' | 'unsafe_redirect' | 'too_many_redirects' | 'too_large';
+  constructor(code: UnsafeUrlError['code'], message: string) {
+    super(message);
+    this.code = code;
+    this.name = 'UnsafeUrlError';
+  }
+}
+
+export type SafeFetchOptions = {
+  timeoutMs?: number;
+  maxRedirects?: number;
+  maxBytes?: number;
+  headers?: Record<string, string>;
+  /** 测试注入 fetch（默认全局 fetch） */
+  fetchImpl?: typeof fetch;
+  method?: 'GET' | 'POST';
+  body?: string;
+};
+
+export type SafeFetchResult = {
+  text: string;
+  status: number;
+  contentType: string;
+  finalUrl: string;
+  bytes: number;
+  redirects: number;
+};
+
+/**
+ * 安全抓取公网 URL（S1）：复用并加强 isSafePublicUrl：
+ *  - 只允许 http/https，拒绝 URL 内凭据；
+ *  - 手工跟随重定向（最多 maxRedirects 跳），每一跳目标都重新做公网安全校验，跳往私网/回环/元数据地址立即拒绝；
+ *  - 硬性超时与最大响应体限制，防止拖垮调用方。
+ */
+export async function fetchSafeCustomUrl(rawUrl: string, opts: SafeFetchOptions = {}): Promise<SafeFetchResult> {
+  const doFetch = opts.fetchImpl ?? fetch;
+  const maxRedirects = opts.maxRedirects ?? 3;
+  const maxBytes = opts.maxBytes ?? 2 * 1024 * 1024;
+  const timeoutMs = opts.timeoutMs ?? 9000;
+  let current = rawUrl.trim();
+  if (!isSafePublicUrl(current)) throw new UnsafeUrlError('unsafe_url', '目标是私网/回环/非公网地址或包含凭据，已拒绝读取');
+  let redirects = 0;
+  for (;;) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await doFetch(current, {
+        method: opts.method ?? 'GET',
+        headers: {
+          'User-Agent': UA,
+          Accept: 'application/rss+xml, application/atom+xml, application/xml, application/json, text/html, text/plain, */*',
+          'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+          ...(opts.headers ?? {}),
+        },
+        redirect: 'manual',
+        ...(opts.body !== undefined ? { body: opts.body } : {}),
+        signal: controller.signal,
+      });
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.get('location');
+        if (!loc) throw new UnsafeUrlError('unsafe_redirect', `HTTP ${res.status} 重定向缺少 Location`);
+        if (redirects >= maxRedirects) throw new UnsafeUrlError('too_many_redirects', '重定向次数过多');
+        let next: string;
+        try {
+          next = new URL(loc, current).toString();
+        } catch {
+          throw new UnsafeUrlError('unsafe_redirect', '重定向地址无效');
+        }
+        if (!isSafePublicUrl(next)) throw new UnsafeUrlError('unsafe_redirect', '重定向目标为私网/回环/不安全地址，已拒绝');
+        current = next;
+        redirects += 1;
+        continue;
+      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const contentType = String(res.headers.get('content-type') ?? '');
+      const reader = res.body?.getReader();
+      let bytes = 0;
+      let text = '';
+      if (reader) {
+        const chunks: Uint8Array[] = [];
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value) continue;
+          bytes += value.byteLength;
+          if (bytes > maxBytes) {
+            try {
+              await reader.cancel();
+            } catch {
+              /* ignore */
+            }
+            throw new UnsafeUrlError('too_large', '响应内容过大，已中止读取');
+          }
+          chunks.push(value);
+        }
+        const merged = new Uint8Array(bytes);
+        let off = 0;
+        for (const c of chunks) {
+          merged.set(c, off);
+          off += c.byteLength;
+        }
+        text = new TextDecoder('utf-8').decode(merged);
+      } else {
+        const buf = new Uint8Array(await res.arrayBuffer());
+        bytes = buf.byteLength;
+        if (bytes > maxBytes) throw new UnsafeUrlError('too_large', '响应内容过大，已中止读取');
+        text = new TextDecoder('utf-8').decode(buf);
+      }
+      return { text, status: res.status, contentType, finalUrl: current, bytes, redirects };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
+
+/** 导出：供其他模块按同一规则清洗 HTML（不导出命名实体表） */
+export function stripHtmlTags(html: string): string {
+  return stripHtml(html);
 }
 
 /** 安全抓取用户自定义 RSS/网页链接，提取标题列表供简报 AI 整合 */
@@ -438,7 +605,13 @@ export async function fetchCustomUrlItems(
   if (!isSafePublicUrl(rawUrl)) return [];
   const u = new URL(rawUrl.trim());
   const sourceName = `自定义·${u.hostname.replace(/^www\./, '')}`;
-  const text = await fetchHtml(u.toString(), 9000);
+  let text: string;
+  try {
+    const fetched = await fetchSafeCustomUrl(u.toString(), { timeoutMs: 9000 });
+    text = fetched.text;
+  } catch {
+    return [];
+  }
 
   if (/<(item|entry)\b/i.test(text)) {
     const out: Array<{ title: string; link: string; source: string }> = [];

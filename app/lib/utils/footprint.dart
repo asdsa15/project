@@ -1,6 +1,8 @@
 // 足迹（trips）相关的纯函数：省份名称归一、点亮统计、日期区间展示。
 // 不依赖 Flutter，方便单元测试；地图与新增/编辑表单共用同一套口径。
 
+import 'dart:math' as math;
+
 import '../data/china_region_tree.dart';
 
 // 把省份全称/简称归一为地图与行政区划树使用的简称：
@@ -209,6 +211,19 @@ FootprintSummary summarizeTrips(
     tripCount: trips.length,
     totalProvinces: known.length,
   );
+}
+
+/// 两点间球面大圆距离（公里，haversine 公式）。非法坐标返回 0。
+double haversineKm(double lat1, double lng1, double lat2, double lng2) {
+  if (!lat1.isFinite || !lng1.isFinite || !lat2.isFinite || !lng2.isFinite) return 0;
+  const earthRadiusKm = 6371.0088;
+  double rad(double deg) => deg * math.pi / 180.0;
+  final dLat = rad(lat2 - lat1);
+  final dLng = rad(lng2 - lng1);
+  final a = math.sin(dLat / 2) * math.sin(dLat / 2) +
+      math.cos(rad(lat1)) * math.cos(rad(lat2)) * math.sin(dLng / 2) * math.sin(dLng / 2);
+  final c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a));
+  return earthRadiusKm * c;
 }
 
 /// 展示用的日期区间：`2026-05-01` + `2026-05-05` → `2026-05-01 – 05-05`；

@@ -1,14 +1,79 @@
-import 'dart:convert';
+﻿import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import '../services/app_state.dart';
 import '../utils/course_time.dart';
+import '../utils/homework_model.dart';
 import '../utils/recognize_fields.dart';
 import '../widgets/recognize_fill_button.dart';
 
+/// 课表是否展示该课程：只认本人 owner_id。
+/// 尚未选择家庭成员时，仅兼容展示没有任何归属的旧本地课程，绝不混入他人课程。
+bool scheduleIsMyCourse(Map<String, dynamic> c, String? myId) {
+  final owner = (c['owner_id'] ?? '').toString().trim();
+  final me = (myId ?? '').trim();
+  if (me.isEmpty) return owner.isEmpty;
+  return owner == me;
+}
+
+/// 近 [days] 天内（按自然日，含今天与第 7 天）待提交的作业截止提示，按截止时间升序。
+/// 已提交/已批改、无截止日期、超出窗口的作业不提示。
+List<HomeworkItem> scheduleUpcomingHomework(
+  List<Map<String, dynamic>> homework, {
+  DateTime? now,
+  int days = 7,
+}) {
+  final n = now ?? DateTime.now();
+  final today = DateTime.utc(n.year, n.month, n.day);
+  final result = <HomeworkItem>[];
+  for (final row in homework) {
+    final item = HomeworkItem.fromRow(row);
+    if (item.status != kHomeworkStatusPending) continue;
+    final due = item.dueAt;
+    if (due == null) continue;
+    final diff = DateTime.utc(due.year, due.month, due.day)
+        .difference(today)
+        .inDays;
+    if (diff < 0 || diff > days) continue;
+    result.add(item);
+  }
+  result.sort((a, b) {
+    final c = a.dueAt!.compareTo(b.dueAt!);
+    return c != 0 ? c : a.title.compareTo(b.title);
+  });
+  return result;
+}
+
+/// 作业截止提示的倒计时文案（按自然日差）。
+String scheduleHomeworkCountdown(HomeworkItem item, DateTime now) {
+  final due = item.dueAt;
+  if (due == null) return '';
+  final days = item.daysUntil(now) ?? 0;
+  if (days < 0) return '已截止';
+  if (days == 0) {
+    return due.isBefore(now) ? '已截止' : '今天截止';
+  }
+  return '还有 $days 天';
+}
+
+/// 考试节点类型（v2.0 §4.5.3 #5）：报名 / 缴费 / 准考证打印 / 考试。
+const Map<String, String> kExamNodeTypeLabels = <String, String>{
+  'exam': '考试',
+  'registration': '报名',
+  'payment': '缴费',
+  'admission_ticket': '准考证打印',
+};
+
+/// 旧数据缺 node_type 时默认按 exam（考试）展示。
+String examNodeTypeLabel(dynamic raw) {
+  final key = (raw ?? '').toString().trim();
+  return kExamNodeTypeLabels[key] ?? kExamNodeTypeLabels['exam']!;
+}
+
 class SchedulePage extends StatefulWidget {
   final AppState state;
-  const SchedulePage({super.key, required this.state});
+  final int initialTab;
+  const SchedulePage({super.key, required this.state, this.initialTab = 0});
 
   @override
   State<SchedulePage> createState() => _SchedulePageState();
@@ -16,7 +81,7 @@ class SchedulePage extends StatefulWidget {
 
 class _SchedulePageState extends State<SchedulePage> {
   final ImagePicker _picker = ImagePicker();
-  int _tab = 0; // 0=课表 1=考试倒计时
+  int _tab = 0; // 0=课表 1=考试倒计时/节点
   late int _viewWeek;
   bool _recognizing = false;
 
@@ -26,6 +91,7 @@ class _SchedulePageState extends State<SchedulePage> {
   @override
   void initState() {
     super.initState();
+    _tab = widget.initialTab.clamp(0, 1);
     _viewWeek = widget.state.currentWeekNumber.clamp(1, 24);
   }
 
@@ -112,7 +178,12 @@ class _SchedulePageState extends State<SchedulePage> {
 
   Widget _buildTimetable(AppState s) {
     final now = DateTime.now();
-    final weekCourses = s.courses.where((c) => _courseInWeek(c, _viewWeek)).toList();
+    final curWeek = s.currentWeekNumber;
+    final myId = s.currentMember?['id']?.toString();
+    // v1.7：只展示本人 owner_id 的课程，不混入家人的课程。
+    final weekCourses = s.courses
+        .where((c) => _courseInWeek(c, _viewWeek) && scheduleIsMyCourse(c, myId))
+        .toList();
     final byDay = <int, List<Map<String, dynamic>>>{};
     for (int d = 1; d <= 7; d++) {
       byDay[d] = weekCourses.where((c) => (c['weekday'] as num?)?.toInt() == d).toList()
@@ -120,12 +191,7 @@ class _SchedulePageState extends State<SchedulePage> {
             .compareTo((b['start_period'] as num?)?.toInt() ?? 0));
     }
 
-    final curWeek = s.currentWeekNumber;
-    final myId = s.currentMember?['id']?.toString();
-    // 与 app_state.myCourses 一致：当前成员有自有课程时只看自有课程，否则回退全部课程。
-    final hasOwnCourses = myId != null && s.courses.any((c) => c['owner_id']?.toString() == myId);
-    bool isMyCourseForToday(Map<String, dynamic> c) =>
-        myId == null || c['owner_id']?.toString() == myId || !hasOwnCourses;
+    final dueSoon = scheduleUpcomingHomework(s.homework, now: now);
 
     return ListView(
       padding: const EdgeInsets.fromLTRB(12, 6, 12, 88),
@@ -137,14 +203,22 @@ class _SchedulePageState extends State<SchedulePage> {
               icon: const Icon(Icons.chevron_left),
               onPressed: _viewWeek > 1 ? () => setState(() => _viewWeek--) : null,
             ),
-            ActionChip(
-              avatar: const Icon(Icons.today, size: 16),
-              label: Text(
-                _viewWeek == curWeek
-                    ? '本周（第 $curWeek 周 · ${_viewWeek.isOdd ? "单周" : "双周"}）'
-                    : '第 $_viewWeek 周（点此回本周）',
+            Expanded(
+              child: Center(
+                child: ActionChip(
+                  avatar: const Icon(Icons.today, size: 16),
+                  visualDensity: VisualDensity.compact,
+                  label: Text(
+                    _viewWeek == curWeek
+                        ? '本周（第 $curWeek 周 · ${_viewWeek.isOdd ? "单周" : "双周"}）'
+                        : '第 $_viewWeek 周（点此回本周）',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  onPressed: () =>
+                      setState(() => _viewWeek = curWeek.clamp(1, 24)),
+                ),
               ),
-              onPressed: () => setState(() => _viewWeek = curWeek.clamp(1, 24)),
             ),
             IconButton(
               icon: const Icon(Icons.chevron_right),
@@ -160,10 +234,37 @@ class _SchedulePageState extends State<SchedulePage> {
               title: Text('今日为法定节假日，课表已自动跳过提醒'),
             ),
           ),
+        if (s.homework.isNotEmpty) _buildHomeworkHint(context, dueSoon, now),
         if (weekCourses.isEmpty)
-          const Padding(
-            padding: EdgeInsets.only(top: 60),
-            child: Center(child: Text('本周暂无课程，点击右下角「加课程」录入')),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 48, 16, 16),
+            child: Column(
+              children: [
+                Icon(
+                  Icons.event_busy_outlined,
+                  size: 40,
+                  color: Theme.of(context).colorScheme.outline,
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  '本周暂无本人课程',
+                  style: Theme.of(context).textTheme.titleMedium,
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  (myId == null || myId.isEmpty)
+                      ? '尚未选择家庭成员，暂时无法确定本人课表；可在右下角「加课程」录入本人课程。'
+                      : '这里只显示你自己的课程；可切换周次查看，或点右下角「加课程」录入新课程。',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 13,
+                    height: 1.5,
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
           )
         else
           for (int d = 1; d <= 7; d++)
@@ -199,14 +300,23 @@ class _SchedulePageState extends State<SchedulePage> {
                 final timeRange = slot.hasTime
                     ? '${_fmtHm(slot.startMinute!)}–${_fmtHm(slot.endMinute!)}'
                     : null;
-                final isMine = myId == null || c['owner_id']?.toString() == myId;
-                final isOngoing = _isOngoing(s, c, now, eligible: isMyCourseForToday(c));
+                final isOngoing = _isOngoing(
+                  s,
+                  c,
+                  now,
+                  eligible: scheduleIsMyCourse(c, myId),
+                );
                 final parity = (c['parity'] ?? 'all').toString();
                 final parityLabel = parity == 'odd' ? ' · 单周' : (parity == 'even' ? ' · 双周' : '');
                 final accent = _parseColor(c['color']?.toString());
                 final cs = Theme.of(context).colorScheme;
+                final location = (c['location'] ?? '').toString().trim();
+                final teacher = (c['teacher'] ?? '').toString().trim();
+                final startWeek = c['start_week'];
+                final endWeek = c['end_week'];
 
                 return Card(
+                  key: ValueKey('schedule-course-${c['id']}'),
                   color: isOngoing ? cs.primaryContainer.withValues(alpha: 0.55) : null,
                   shape: isOngoing
                       ? RoundedRectangleBorder(
@@ -214,51 +324,97 @@ class _SchedulePageState extends State<SchedulePage> {
                           side: BorderSide(color: cs.primary, width: 1.5),
                         )
                       : null,
-                  child: ListTile(
-                    leading: Container(
-                      width: 6,
-                      height: 40,
-                      decoration: BoxDecoration(color: accent, borderRadius: BorderRadius.circular(4)),
-                    ),
-                    title: Row(
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(10, 10, 4, 12),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Flexible(
-                          child: Text(
-                            '${c['name']}${isMine ? '' : '（家人）'}',
-                            overflow: TextOverflow.ellipsis,
+                        Container(
+                          width: 4,
+                          height: 56,
+                          decoration: BoxDecoration(
+                            color: accent,
+                            borderRadius: BorderRadius.circular(3),
                           ),
                         ),
-                        if (isOngoing) ...[
-                          const SizedBox(width: 6),
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                            decoration: BoxDecoration(
-                              color: cs.primary,
-                              borderRadius: BorderRadius.circular(8),
-                            ),
-                            child: Text(
-                              '上课中',
-                              style: TextStyle(
-                                fontSize: 11,
-                                color: cs.onPrimary,
-                                fontWeight: FontWeight.w600,
-                              ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Padding(
+                            padding: const EdgeInsets.only(top: 2),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        '${c['name'] ?? ''}',
+                                        style: const TextStyle(
+                                          fontSize: 15,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    ),
+                                    if (isOngoing) ...[
+                                      const SizedBox(width: 6),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 6,
+                                          vertical: 2,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: cs.primary,
+                                          borderRadius: BorderRadius.circular(8),
+                                        ),
+                                        child: Text(
+                                          '上课中',
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            color: cs.onPrimary,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                                const SizedBox(height: 6),
+                                // 时间与地点：各占一行、图标同宽，左缘对齐，长文本自动换行。
+                                _courseInfoRow(
+                                  context,
+                                  Icons.schedule_outlined,
+                                  timeRange == null
+                                      ? '第 $sp-$ep 节（未设置节次时间）'
+                                      : '$timeRange · 第 $sp-$ep 节',
+                                ),
+                                const SizedBox(height: 4),
+                                _courseInfoRow(
+                                  context,
+                                  Icons.place_outlined,
+                                  location.isEmpty ? '未填教室' : location,
+                                ),
+                                if (startWeek != null || endWeek != null || teacher.isNotEmpty) ...[
+                                  const SizedBox(height: 4),
+                                  _courseInfoRow(
+                                    context,
+                                    Icons.info_outline,
+                                    '${startWeek ?? '-'}-${endWeek ?? '-'} 周$parityLabel${teacher.isNotEmpty ? ' · $teacher' : ''}',
+                                    muted: true,
+                                  ),
+                                ],
+                              ],
                             ),
                           ),
-                        ],
+                        ),
+                        IconButton(
+                          tooltip: '删除课程',
+                          icon: const Icon(Icons.delete_outline, size: 20),
+                          onPressed: () =>
+                              s.deleteItem('courses', c['id'].toString()),
+                        ),
                       ],
                     ),
-                    subtitle: Text(
-                      '第 $sp-$ep 节${timeRange == null ? '' : '（$timeRange）'} · ${c['location'] ?? '未填教室'}'
-                      '${(c['teacher'] ?? '').toString().isNotEmpty ? ' · ${c['teacher']}' : ''}'
-                      ' · ${c['start_week']}-${c['end_week']}周$parityLabel',
-                    ),
-                    trailing: isMine
-                        ? IconButton(
-                            icon: const Icon(Icons.delete_outline, size: 20),
-                            onPressed: () => s.deleteItem('courses', c['id'].toString()),
-                          )
-                        : const Icon(Icons.visibility_outlined, size: 18, color: Colors.grey),
                   ),
                 );
               }),
@@ -267,6 +423,150 @@ class _SchedulePageState extends State<SchedulePage> {
     );
   }
 
+  Widget _courseInfoRow(
+    BuildContext context,
+    IconData icon,
+    String text, {
+    bool muted = false,
+  }) {
+    final color = muted
+        ? Theme.of(context).colorScheme.onSurfaceVariant
+        : Theme.of(context).colorScheme.onSurface;
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(top: 1),
+          child: Icon(
+            icon,
+            size: 14,
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(width: 5),
+        Expanded(
+          child: Text(
+            text,
+            style: TextStyle(
+              fontSize: 12.5,
+              height: 1.3,
+              color: color,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 课表顶部「作业截止」提示卡：仅当 state.homework 非空时展示，按 due_date 近 7 天。
+  Widget _buildHomeworkHint(
+    BuildContext context,
+    List<HomeworkItem> dueSoon,
+    DateTime now,
+  ) {
+    final cs = Theme.of(context).colorScheme;
+    return Card(
+      key: const ValueKey('schedule-homework-hint'),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.assignment_outlined, size: 18, color: cs.primary),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    '作业截止提醒',
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                      color: cs.onSurface,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  '近 7 天 ${dueSoon.length} 项',
+                  style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            if (dueSoon.isEmpty)
+              Text(
+                '近 7 天暂无待提交的作业截止',
+                style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
+              )
+            else
+              for (final item in dueSoon) _homeworkRow(context, item, now),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _homeworkRow(BuildContext context, HomeworkItem item, DateTime now) {
+    final cs = Theme.of(context).colorScheme;
+    final countdown = scheduleHomeworkCountdown(item, now);
+    final urgent = countdown == '今天截止' || countdown == '已截止';
+    final color = urgent ? cs.error : cs.primary;
+    final title = item.title.isEmpty ? '未命名作业' : item.title;
+    return Padding(
+      key: ValueKey('schedule-homework-${item.id}'),
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(top: 3),
+            child: Container(
+              width: 6,
+              height: 6,
+              decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  '${item.courseName.isNotEmpty ? '${item.courseName} · ' : ''}${item.dueLabel} 截止',
+                  style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+            decoration: BoxDecoration(
+              color: color.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Text(
+              countdown,
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+                color: color,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
   Widget _buildExams(AppState s) {
     final exams = s.exams;
     if (exams.isEmpty) {
@@ -286,16 +586,50 @@ class _SchedulePageState extends State<SchedulePage> {
             ? Colors.grey
             : (days <= 7 ? Colors.red : (days <= 21 ? Colors.orange : Colors.teal));
         final badgeText = days < 0 ? '已结束' : (days == 0 ? '就是今天' : '剩 $days 天');
+        final nodeLabel = examNodeTypeLabel(e['node_type']);
+        final nodeType = kExamNodeTypeLabels.containsKey((e['node_type'] ?? '').toString().trim())
+            ? (e['node_type'] ?? '').toString().trim()
+            : 'exam';
 
         return Card(
+          key: ValueKey('schedule-exam-${e['id']}'),
           child: ListTile(
             leading: CircleAvatar(
               backgroundColor: badgeColor.withValues(alpha: 0.15),
-              child: Icon(Icons.school_outlined, color: badgeColor),
+              child: Icon(
+                nodeType == 'registration'
+                    ? Icons.app_registration_rounded
+                    : (nodeType == 'payment'
+                        ? Icons.payments_outlined
+                        : (nodeType == 'admission_ticket'
+                            ? Icons.confirmation_number_outlined
+                            : Icons.school_outlined)),
+                color: badgeColor,
+              ),
             ),
-            title: Text((e['name'] ?? '').toString()),
+            title: Row(
+              children: [
+                Expanded(child: Text((e['name'] ?? '').toString())),
+                Container(
+                  key: ValueKey('schedule-exam-node-${e['id']}'),
+                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: badgeColor.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    nodeLabel,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      color: badgeColor,
+                    ),
+                  ),
+                ),
+              ],
+            ),
             subtitle: Text(
-              '日期：${e['exam_date']}${(e['notes'] ?? '').toString().isNotEmpty ? '\n复习：${e['notes']}' : ''}',
+              '节点：$nodeLabel · 日期：${e['exam_date']}${(e['notes'] ?? '').toString().isNotEmpty ? '\n复习：${e['notes']}' : ''}',
             ),
             trailing: Row(
               mainAxisSize: MainAxisSize.min,
@@ -580,6 +914,7 @@ class _SchedulePageState extends State<SchedulePage> {
     );
     final notesCtrl = TextEditingController();
     final aiWarnings = <String>[];
+    String nodeType = 'exam';
 
     final ok = await showDialog<bool>(
       context: context,
@@ -613,6 +948,17 @@ class _SchedulePageState extends State<SchedulePage> {
                 const SizedBox(height: 8),
                 TextField(controller: nameCtrl, decoration: const InputDecoration(labelText: '考试名称（如：高数期末）')),
                 const SizedBox(height: 12),
+                DropdownButtonFormField<String>(
+                  key: const ValueKey('exam-form-node-type'),
+                  value: nodeType,
+                  decoration: const InputDecoration(labelText: '节点类型'),
+                  items: [
+                    for (final e in kExamNodeTypeLabels.entries)
+                      DropdownMenuItem<String>(value: e.key, child: Text(e.value)),
+                  ],
+                  onChanged: (v) => setS(() => nodeType = v ?? 'exam'),
+                ),
+                const SizedBox(height: 12),
                 TextField(controller: dateCtrl, decoration: const InputDecoration(labelText: '考试日期（YYYY-MM-DD）')),
                 const SizedBox(height: 12),
                 TextField(controller: notesCtrl, decoration: const InputDecoration(labelText: '复习重点/计划（选填）')),
@@ -627,11 +973,16 @@ class _SchedulePageState extends State<SchedulePage> {
       ),
     );
     if (ok == true && nameCtrl.text.trim().isNotEmpty && dateCtrl.text.trim().isNotEmpty) {
-      await widget.state.addExam(
-        name: nameCtrl.text.trim(),
-        examDate: dateCtrl.text.trim(),
-        notes: notesCtrl.text.trim(),
-      );
+      final me = (widget.state.currentMember?['id'] ?? '').toString().trim();
+      final row = <String, dynamic>{
+        'id': 'exam-${DateTime.now().microsecondsSinceEpoch}',
+        'name': nameCtrl.text.trim(),
+        'exam_date': dateCtrl.text.trim(),
+        'notes': notesCtrl.text.trim(),
+        'node_type': nodeType,
+        if (me.isNotEmpty) 'owner_id': me,
+      };
+      await widget.state.upsertLocalResource('exams', row);
     }
   }
 }

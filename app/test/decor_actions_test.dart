@@ -14,7 +14,7 @@ void main() {
   group('app_version', () {
     test('kAppVersion 为可解析的 x.y.z 版本号', () {
       expect(isParsableVersion(kAppVersion), isTrue);
-    expect(kAppVersion, '1.5.2');
+      expect(kAppVersion, '2.4.1');
     });
 
     test('parseVersion 取前三段并忽略前后缀', () {
@@ -41,11 +41,26 @@ void main() {
     });
 
     test('evaluateUpdate 给出四种结论', () {
-      expect(evaluateUpdate(local: '1.4.6', remote: '1.4.7'), AppUpdateStatus.updateAvailable);
-      expect(evaluateUpdate(local: '1.4.6', remote: '1.4.6'), AppUpdateStatus.upToDate);
-      expect(evaluateUpdate(local: '1.4.6', remote: '1.4.5'), AppUpdateStatus.aheadOfServer);
-      expect(evaluateUpdate(local: '1.4.6', remote: ''), AppUpdateStatus.unknown);
-      expect(evaluateUpdate(local: '1.4.6', remote: '未知'), AppUpdateStatus.unknown);
+      expect(
+        evaluateUpdate(local: '1.4.6', remote: '1.4.7'),
+        AppUpdateStatus.updateAvailable,
+      );
+      expect(
+        evaluateUpdate(local: '1.4.6', remote: '1.4.6'),
+        AppUpdateStatus.upToDate,
+      );
+      expect(
+        evaluateUpdate(local: '1.4.6', remote: '1.4.5'),
+        AppUpdateStatus.aheadOfServer,
+      );
+      expect(
+        evaluateUpdate(local: '1.4.6', remote: ''),
+        AppUpdateStatus.unknown,
+      );
+      expect(
+        evaluateUpdate(local: '1.4.6', remote: '未知'),
+        AppUpdateStatus.unknown,
+      );
     });
 
     test('updateSummary 文案与结论一致', () {
@@ -57,14 +72,8 @@ void main() {
         updateSummary(local: '1.4.6', remote: '1.4.6'),
         contains('已是最新版本'),
       );
-      expect(
-        updateSummary(local: '1.4.6', remote: '1.4.5'),
-        contains('高于服务端'),
-      );
-      expect(
-        updateSummary(local: '1.4.6', remote: ''),
-        contains('未返回版本号'),
-      );
+      expect(updateSummary(local: '1.4.6', remote: '1.4.5'), contains('高于服务端'));
+      expect(updateSummary(local: '1.4.6', remote: ''), contains('未返回版本号'));
     });
   });
 
@@ -213,9 +222,13 @@ void main() {
       expect(find.text('¥1300'), findsOneWidget);
       expect(find.text('¥1700'), findsOneWidget);
       expect(find.text('已超支 ¥100'), findsOneWidget);
-      // 没有作息记录时给出说明卡片，而不是整页空白把预算也藏掉。
+      // v1.7 三视图：默认首屏是收支（预算+报表）；没有作息记录时，作息 tab 给出说明卡片而不是空白。
+      await tester.tap(find.byKey(const Key('trends-tab-sleep')));
+      await tester.pumpAndSettle();
       expect(find.textContaining('暂无作息与屏幕记录'), findsOneWidget);
 
+      await tester.tap(find.byKey(const Key('trends-tab-finance')));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('设置预算'));
       await tester.pumpAndSettle();
       expect(find.text('设置月度预算'), findsOneWidget);
@@ -248,7 +261,10 @@ void main() {
       await tester.pumpWidget(MaterialApp(home: TrendsPage(state: state)));
       await tester.pumpAndSettle();
 
-      expect(find.textContaining('还没有设置 ${state.currentMonthKey} 的预算'), findsOneWidget);
+      expect(
+        find.textContaining('还没有设置 ${state.currentMonthKey} 的预算'),
+        findsOneWidget,
+      );
       expect(find.text('设置预算'), findsOneWidget);
     });
   });
@@ -261,7 +277,18 @@ void main() {
       await tester.pumpWidget(MaterialApp(home: ProfilePage(state: state)));
       await tester.pumpAndSettle();
 
-      await tester.scrollUntilVisible(find.text('恢复标准'), 200, scrollable: find.byType(Scrollable).first);
+      // v1.8：深浅模式 / 主题色 / 字号 / 场景模式移入「我的 › 外观与首页」二级页。
+      final appearanceRow = find.byKey(const ValueKey('profile_v18_appearance_row'));
+      await tester.ensureVisible(appearanceRow);
+      await tester.pumpAndSettle();
+      await tester.tap(appearanceRow);
+      await tester.pumpAndSettle();
+
+      await tester.scrollUntilVisible(
+        find.text('恢复标准'),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
       await tester.pumpAndSettle();
       // 四个字号档位都可点。
       for (final label in const ['小号', '标准', '大号', '特大']) {
@@ -276,17 +303,35 @@ void main() {
       final prefs = await SharedPreferences.getInstance();
       expect(prefs.getDouble('font_scale'), closeTo(1.15, 1e-9));
 
-      final elderChip = find.widgetWithText(ChoiceChip, '长辈大字模式');
-      await tester.ensureVisible(elderChip);
+      // v2.3：场景与字号独立——旧「长辈大字模式」迁移为「个人模式 + 长辈大字」单独开关。
+      final personalChip = find.byKey(const ValueKey('profile_v18_scene_personal'));
+      await tester.ensureVisible(personalChip);
       await tester.pumpAndSettle();
-      await tester.tap(elderChip);
+      await tester.tap(personalChip);
       await tester.pumpAndSettle();
-      expect(state.sceneMode, 'elder');
+      expect(state.sceneMode, 'personal');
+      expect(prefs.getString('scene_mode'), 'personal');
+      expect(state.fontScale, closeTo(1.15, 1e-9), reason: '切换场景不改独立字号配置');
+
+      final bigFontSwitch = find.byKey(const ValueKey('elder_big_font_switch'));
+      await tester.scrollUntilVisible(
+        bigFontSwitch,
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(bigFontSwitch);
+      await tester.pumpAndSettle();
       expect(state.fontScale, closeTo(1.22, 1e-9));
-      expect(prefs.getString('scene_mode'), 'elder');
+      expect(prefs.getDouble('font_scale'), closeTo(1.22, 1e-9));
+      expect(state.sceneMode, 'personal', reason: '长辈大字单独开关不改场景');
 
       final resetBtn = find.text('恢复标准');
-      await tester.ensureVisible(resetBtn);
+      await tester.scrollUntilVisible(
+        resetBtn,
+        -200,
+        scrollable: find.byType(Scrollable).first,
+      );
       await tester.pumpAndSettle();
       await tester.tap(resetBtn);
       await tester.pumpAndSettle();
@@ -304,7 +349,19 @@ void main() {
       await tester.pumpWidget(MaterialApp(home: ProfilePage(state: state)));
       await tester.pumpAndSettle();
 
-      await tester.scrollUntilVisible(find.text('切换账号'), 250, scrollable: find.byType(Scrollable).first);
+      // v1.8：服务器连接与「切换账号」移入名片卡 / 「服务器连接与切换」二级页。
+      final connectionRow = find.byKey(const ValueKey('profile_v18_connection_row'));
+      await tester.ensureVisible(connectionRow);
+      await tester.pumpAndSettle();
+      await tester.tap(connectionRow);
+      await tester.pumpAndSettle();
+      expect(find.text('账号与家庭成员管理'), findsOneWidget);
+
+      await tester.scrollUntilVisible(
+        find.text('切换账号'),
+        250,
+        scrollable: find.byType(Scrollable).first,
+      );
       await tester.pumpAndSettle();
       expect(find.widgetWithText(OutlinedButton, '切换账号'), findsOneWidget);
     });

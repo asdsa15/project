@@ -10,6 +10,8 @@
  *  5. 知识问句（怎么/如何）剥离 action；非法金额/日期/JSON 被拒并剥离；块外文本不进 action。
  */
 import assert from 'node:assert/strict';
+// v1.8.1 O8：必须放在所有会间接 import config/db 的模块之前，确保 DB_PATH 指向临时目录（绝不碰真实 data/lifeos.db）
+import { CHECK_AI_TMP_DIR } from './check-ai-env.mts';
 import {
   NO_EVIDENCE_INSTRUCTIONS,
   EVIDENCE_INSTRUCTIONS,
@@ -1194,13 +1196,10 @@ async function main() {
   });
 
   console.log('== 7. AI 提案落库 ai_actions：proposed → committed → undone 回执闭环 ==');
-  // 独立临时库：不触碰真实 data/lifeos.db；动态导入确保 DB_PATH 在 config 读取前生效
-  const os = await import('node:os');
-  const nodePath = await import('node:path');
+  // 独立临时库：不触碰真实 data/lifeos.db。DB_PATH 已由 check-ai-env.mts 在模块加载前指向临时目录。
   const fs = await import('node:fs');
   const { randomUUID } = await import('node:crypto');
-  const tmpDir = fs.mkdtempSync(nodePath.join(os.tmpdir(), 'lifeos-check-ai-'));
-  process.env.DB_PATH = nodePath.join(tmpDir, 'ai-check.sqlite');
+  const tmpDir = CHECK_AI_TMP_DIR;
   const { getDb, closeDb, nowIso } = await import('../src/db/index.js');
   const { commitActionCore, undoActionCore } = await import('../src/routes/actions.js');
   const { persistActionProposals, loadConversationMessages } = await import('../src/routes/ai.js');

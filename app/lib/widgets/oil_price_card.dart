@@ -73,6 +73,110 @@ bool oilSummaryIndicatesRise(String summary) {
   return false;
 }
 
+// ============================================================================
+// v1.6 多源 / 兜底 / 调价窗口：纯函数（便于单测；旧版 briefing 没有这些字段时全部返回空/未知）
+// ============================================================================
+
+const Map<String, String> kOilSourceLabels = {
+  'qiyoujiage': '奇游油价网',
+  'youjiacha': '油价查',
+  'xiaoxiongyouhao': '小熊油耗',
+  'static': '内置兜底参考价',
+};
+
+String _oilStr(Map oil, String key) {
+  final v = oil[key];
+  return v is String ? v.trim() : '';
+}
+
+/// 是否内置静态兜底（全部实时源失败）：看来源种类/来源名是否为 static，而不是看 stale。
+/// 注意：stale 也可能是“上次抓到的 live 结果已过时”，那种情况仍标注真实来源名。
+bool isOilStaticFallback(Map oil) {
+  return oil['oil_source_kind'] == 'static' ||
+      oil['oil_source'] == 'static' ||
+      oil['oil_fallback'] == true ||
+      oil['source'] == 'static';
+}
+
+/// 是否为旧数据/旧 mock（没有任何 v1.6 来源或时效字段）：此时不标注实时，沿用旧页脚。
+bool isOilV16MetaPresent(Map oil) {
+  return oil.containsKey('oil_source') ||
+      oil.containsKey('oil_source_kind') ||
+      oil.containsKey('oil_stale') ||
+      oil.containsKey('oil_updated_at');
+}
+
+/// 来源中文名：优先服务端给的 label，其次内置映射，再退源 key。
+String oilSourceName(Map oil) {
+  final label = _oilStr(oil, 'oil_source_label');
+  if (label.isNotEmpty) return label;
+  final name = _oilStr(oil, 'oil_source');
+  if (name.isEmpty) return '';
+  return kOilSourceLabels[name] ?? name;
+}
+
+/// 来源一句话：明确 live 源名 / static 静态兜底（非实时）；旧数据返回空串，由旧页脚兜底显示“来源待核实”。
+String oilSourceLine(Map oil) {
+  if (!isOilV16MetaPresent(oil)) return '';
+  final name = oilSourceName(oil);
+  if (isOilStaticFallback(oil)) {
+    return '来源：${name.isEmpty ? kOilSourceLabels['static'] : name} · 静态兜底（非实时，仅供参考）';
+  }
+  final live = name.isEmpty ? '实时源' : name;
+  final stale = oil['oil_stale'] == true;
+  final suffix = stale ? ' · 上次抓取结果，可能已过时' : ' · 实时抓取';
+  return '来源：$live$suffix';
+}
+
+/// 数据时间：静态兜底显示参考日期，live 显示来源更新时间；缺字段返回空串。
+String oilUpdatedText(Map oil) {
+  final updated = _oilStr(oil, 'oil_updated_at');
+  final fetched = _oilStr(oil, 'oil_fetched_at');
+  final raw = updated.isNotEmpty ? updated : fetched;
+  if (raw.isEmpty) return '';
+  final dt = DateTime.tryParse(raw);
+  String two(int v) => v.toString().padLeft(2, '0');
+  if (isOilStaticFallback(oil)) {
+    final date = raw.length >= 10 ? raw.substring(0, 10) : raw;
+    return '静态参考日期：$date';
+  }
+  if (dt != null) {
+    final local = dt.toLocal();
+    final now = DateTime.now();
+    final md = '${two(local.month)}-${two(local.day)} ${two(local.hour)}:${two(local.minute)}';
+    return local.year == now.year ? '来源更新：$md' : '来源更新：${local.year}-$md';
+  }
+  return '来源更新：$raw';
+}
+
+/// 调价窗口提示（估算/来源提示，非官方公告）：调价日、是否估算、已知窗口/来源提示/10 工作日规则估算。
+/// 没有调价日期时返回空串（不展示）。
+String oilAdjustHint(Map oil) {
+  final date = _oilStr(oil, 'adjust_date');
+  if (date.isEmpty) return '';
+  final source = _oilStr(oil, 'adjust_source');
+  final estimate = oil['adjust_estimate'] == true || source != 'known';
+  final parts = <String>[];
+  final kind = switch (source) {
+    'known' => '已知窗口',
+    'hint' => '来源页面提示',
+    'estimated' => '按 10 工作日规则估算',
+    _ => '估算',
+  };
+  parts.add('调价窗口：$date 起生效（$kind）');
+  final days = oil['adjust_days_until'];
+  if (days is num) {
+    final d = days.round();
+    parts.add(d == 0 ? '今天' : (d > 0 ? '还有 $d 天' : '已过 ${-d} 天'));
+  }
+  if (estimate) {
+    parts.add('估算提示，非官方公告，以发改委正式通知为准');
+  } else {
+    parts.add('以官方公告为准');
+  }
+  return parts.join(' · ');
+}
+
 /// 在 items 里为固定槽位找价格：[slot] 见 [oilSlotIndex]。只看标号、不看顺序；
 /// 同一槽位有多条时取第一条有效价格。
 double? findOilPriceForSlot(List<dynamic> rawItems, int slot) {
@@ -109,6 +213,83 @@ List<OilPriceItem> extraOilItems(List<dynamic> rawItems) {
   }
   return result;
 }
+
+/// 首页紧凑油价卡的展示顺序：92号 / 95号 / 98号 / 0号（缺失价格的槽位 price 为 null）。
+List<({String label, double? price})> oilCompactGrades(Map oil) {
+  final rawItems =
+      oil['items'] is List ? oil['items'] as List : const <dynamic>[];
+  double? price98;
+  for (final raw in rawItems) {
+    if (raw is! Map) continue;
+    final label = raw['label'];
+    if (label is! String) continue;
+    final s = normalizeOilLabel(label);
+    if (s.contains('柴油')) continue;
+    if (!_hasStandaloneNumber(s, '98')) continue;
+    final p = parseOilPriceValue(raw['price']);
+    if (p != null) {
+      price98 = p;
+      break;
+    }
+  }
+  return <({String label, double? price})>[
+    (label: '92号', price: findOilPriceForSlot(rawItems, 0)),
+    (label: '95号', price: findOilPriceForSlot(rawItems, 1)),
+    (label: '98号', price: price98),
+    (label: '0号', price: findOilPriceForSlot(rawItems, 2)),
+  ];
+}
+
+/// 紧凑行价格文案：`92号 7.20  95号 7.60  98号 8.10  0号 6.80`（只包含有有效价格的油品）。
+String oilCompactPriceLine(Map oil, {int maxGrades = 4}) {
+  final grades = oilCompactGrades(oil);
+  final parts = <String>[];
+  for (final g in grades) {
+    if (parts.length >= maxGrades) break;
+    if (g.price == null) continue;
+    parts.add('${g.label} ${formatOilPrice(g.price)}');
+  }
+  return parts.join('  ');
+}
+
+/// 是否预计上涨（服务端 is_rising 或 summary 明确写「上调/上涨/涨价」等）。
+bool oilIsRising(Map oil) {
+  if (oil['is_rising'] == true) return true;
+  final summary = oil['summary'];
+  return summary is String && oilSummaryIndicatesRise(cleanOilSummary(summary));
+}
+
+/// 是否预计下跌（summary 明确写「下调/下跌/降价/回落」）。
+bool oilIsFalling(Map oil) {
+  if (oilIsRising(oil)) return false;
+  final summary = oil['summary'];
+  if (summary is! String) return false;
+  final s = cleanOilSummary(summary);
+  for (final token in const ['下调', '下跌', '降价', '回落']) {
+    if (s.contains(token)) return true;
+  }
+  return false;
+}
+
+/// 紧凑卡的「下次调价」短文案：`下次调价：3 天后` / `下次调价：今天` / `下次调价：12-20`；
+/// 无调价信息时返回空串（不展示）。
+String oilNextAdjustText(Map oil) {
+  final days = oil['adjust_days_until'];
+  if (days is num) {
+    final d = days.round();
+    if (d == 0) return '下次调价：今天';
+    if (d > 0) return '下次调价：$d 天后';
+    return '调价日已过 ${-d} 天';
+  }
+  final date = oil['adjust_date'];
+  if (date is String && date.trim().isNotEmpty) {
+    return '下次调价：${date.trim()}';
+  }
+  return '';
+}
+
+/// 静态兜底（参考价）时紧凑行必须标注的中文标签；实时数据返回空串。
+String oilCompactRealtimeTag(Map oil) => isOilStaticFallback(oil) ? '非实时' : '';
 
 /// 服务端返回的 oil.region 是否与当前选择的地区明显不一致。
 /// - oil.region 为空、或包含“全国” → 不算不一致（不在本地价上冒充）；
@@ -201,9 +382,10 @@ class OilPriceCard extends StatelessWidget {
     required String regionLabel,
     required List<String> grades,
     required String unit,
+    String suffix = '',
   }) {
     final parts = <String>[
-      '$regionLabel参考价',
+      '$regionLabel参考价$suffix',
       ...grades,
       unit,
       '›',
@@ -337,10 +519,12 @@ class OilPriceCard extends StatelessWidget {
           if (prices[1] != null) '${labels[1]} ${formatOilPrice(prices[1])}',
         ];
         final first = <String>[all.first];
+        // 兜底数据在紧凑行也明确标「非实时」，不让静态参考价伪装成实时价。
+        final suffix = isOilStaticFallback(oil) ? '（静态兜底·非实时）' : '';
         final candidates = <String>[
-          _compactLine(regionLabel: regionLabel, grades: all, unit: unit),
-          _compactLine(regionLabel: regionLabel, grades: common.isEmpty ? first : common, unit: unit),
-          _compactLine(regionLabel: regionLabel, grades: first, unit: ''),
+          _compactLine(regionLabel: regionLabel, grades: all, unit: unit, suffix: suffix),
+          _compactLine(regionLabel: regionLabel, grades: common.isEmpty ? first : common, unit: unit, suffix: suffix),
+          _compactLine(regionLabel: regionLabel, grades: first, unit: '', suffix: suffix),
           first.first,
         ];
         body = LayoutBuilder(
@@ -352,7 +536,8 @@ class OilPriceCard extends StatelessWidget {
               height: 1.2,
               fontFeatures: const [FontFeature.tabularFigures()],
             );
-            final maxWidth = constraints.maxWidth - 28 - 8 - 20 - (anyPrice ? 0 : 0);
+            final staticFallback = isOilStaticFallback(oil);
+            final maxWidth = constraints.maxWidth - 28 - 8 - 20 - (staticFallback ? 40 : 0);
             var chosen = candidates.last;
             for (final c in candidates) {
               final tp = TextPainter(
@@ -370,6 +555,20 @@ class OilPriceCard extends StatelessWidget {
             return Row(
               children: [
                 leadingIcon(),
+                if (staticFallback) ...[
+                  const SizedBox(width: 4),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+                    decoration: BoxDecoration(
+                      color: cs.surfaceContainerHighest,
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                    child: Text(
+                      '兜底',
+                      style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: cs.onSurfaceVariant, height: 1.2),
+                    ),
+                  ),
+                ],
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
@@ -611,8 +810,57 @@ class OilPriceCard extends StatelessWidget {
           ),
         ],
         const SizedBox(height: 8),
-        _buildFooter(context, cs, effectiveAtRaw: effectiveRaw, source: source),
+        _buildFooter(
+          context,
+          cs,
+          effectiveAtRaw: effectiveRaw,
+          source: isOilStaticFallback(oil) ? '' : source,
+          showUnknownSource: !isOilV16MetaPresent(oil),
+        ),
+        if (isOilV16MetaPresent(oil)) _buildV16Meta(cs, oil),
       ],
+    );
+  }
+
+  /// v1.6 来源/时效/调价提示：live 源名与更新时间、static 兜底（非实时）必须明示；调价日为估算提示。
+  Widget _buildV16Meta(ColorScheme cs, Map<String, dynamic> oil) {
+    final sourceLine = oilSourceLine(oil);
+    final updated = oilUpdatedText(oil);
+    final adjust = oilAdjustHint(oil);
+    final staticFallback = isOilStaticFallback(oil);
+    final headParts = <String>[
+      if (sourceLine.isNotEmpty) sourceLine,
+      if (updated.isNotEmpty) updated,
+    ];
+    if (headParts.isEmpty && adjust.isEmpty) return const SizedBox.shrink();
+    final baseStyle = TextStyle(fontSize: 11.5, height: 1.45, color: cs.onSurfaceVariant);
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Container(
+        key: const Key('oil-source-meta'),
+        width: double.infinity,
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+        decoration: BoxDecoration(
+          color: cs.surfaceContainerHighest.withValues(alpha: 0.45),
+          borderRadius: BorderRadius.circular(8),
+          border: staticFallback ? Border.all(color: cs.outlineVariant.withValues(alpha: 0.7)) : null,
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (headParts.isNotEmpty)
+              Text(
+                headParts.join(' · '),
+                style: baseStyle.copyWith(color: staticFallback ? cs.error : cs.onSurfaceVariant, fontWeight: FontWeight.w600),
+              ),
+            if (adjust.isNotEmpty)
+              Padding(
+                padding: EdgeInsets.only(top: headParts.isEmpty ? 0 : 3),
+                child: Text('⏱ $adjust', style: baseStyle),
+              ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -743,7 +991,13 @@ class OilPriceCard extends StatelessWidget {
     );
   }
 
-  Widget _buildFooter(BuildContext context, ColorScheme cs, {required String effectiveAtRaw, required String source}) {
+  Widget _buildFooter(
+    BuildContext context,
+    ColorScheme cs, {
+    required String effectiveAtRaw,
+    required String source,
+    bool showUnknownSource = true,
+  }) {
     final effectiveText = effectiveAtRaw.isEmpty ? '生效时间待核实' : '生效时间：$effectiveAtRaw';
     final infoStyle = TextStyle(fontSize: 12, height: 1.4, color: cs.onSurfaceVariant);
     final isHttp = source.startsWith('http://') || source.startsWith('https://');
@@ -765,6 +1019,9 @@ class OilPriceCard extends StatelessWidget {
           ),
         ],
       );
+    }
+    if (!showUnknownSource && source.isEmpty) {
+      return Text(effectiveText, style: infoStyle);
     }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,

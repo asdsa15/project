@@ -1,0 +1,207 @@
+// LifeOS v2.0 记账页待核对交互 / 核对即学习弹窗 UI 测试。
+//
+// 运行（cwd = app）：flutter test --no-pub test/payment_v20_ui_test.dart
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:lifeos_app/pages/action_page.dart';
+import 'package:lifeos_app/pages/trends_page.dart';
+import 'package:lifeos_app/services/app_state.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+class _UiFakeState extends AppState {
+  final List<String> confirmCalls = <String>[];
+  final List<String> rejectCalls = <String>[];
+  final List<Map<String, dynamic>> learnCalls = <Map<String, dynamic>>[];
+  final List<Map<String, dynamic>> saveCalls = <Map<String, dynamic>>[];
+
+  @override
+  Future<void> confirmTransaction(Map<String, dynamic> tx) async {
+    confirmCalls.add(tx['id'].toString());
+    tx['confirm_status'] = 'confirmed';
+    notifyListeners();
+  }
+
+  @override
+  Future<void> rejectTransactionAsBill(Map<String, dynamic> tx) async {
+    rejectCalls.add(tx['id'].toString());
+    transactions.removeWhere((e) => e['id'] == tx['id']);
+    notifyListeners();
+  }
+
+  @override
+  Future<bool> learnTxnRule({
+    String? counterparty,
+    String? merchant,
+    String? note,
+    required String category,
+  }) async {
+    learnCalls.add({
+      'counterparty': counterparty,
+      'merchant': merchant,
+      'note': note,
+      'category': category,
+    });
+    return true;
+  }
+
+  @override
+  Future<void> saveTransaction(Map<String, dynamic> tx) async {
+    saveCalls.add(Map<String, dynamic>.from(tx));
+    final idx = transactions.indexWhere((e) => e['id']?.toString() == tx['id']?.toString());
+    if (idx >= 0) {
+      transactions[idx] = {...transactions[idx], ...tx};
+    }
+    notifyListeners();
+  }
+}
+
+Map<String, dynamic> _pendingTx({
+  required String id,
+  String category = '餐饮',
+  String counterparty = '瑞幸咖啡',
+  double amount = 25.5,
+}) =>
+    {
+      'id': id,
+      'owner_id': 'm1',
+      'amount': amount,
+      'type': 'expense',
+      'kind': 'payment',
+      'category': category,
+      'category_source': 'parser',
+      'category_confidence': 0.9,
+      'counterparty': counterparty,
+      'source': 'auto_notification',
+      'confirm_status': 'pending',
+      'note': '微信支付 自动识别（payment-rules-2026.12.21.2） · $counterparty',
+      'occurred_at': '2026-12-21T02:00:00.000Z',
+      'created_at': '2026-12-21T02:00:00.000Z',
+    };
+
+Future<void> _pumpAction(WidgetTester tester, AppState state) async {
+  tester.view.physicalSize = const Size(1080, 1800 * 3);
+  tester.view.devicePixelRatio = 3.0;
+  addTearDown(tester.view.reset);
+  await tester.pumpWidget(MaterialApp(
+    home: Scaffold(
+      body: ListenableBuilder(
+        listenable: state,
+        builder: (_, _) => ActionPage(state: state),
+      ),
+    ),
+  ));
+  await tester.pumpAndSettle();
+  await tester.tap(find.text('记账'));
+  await tester.pumpAndSettle();
+}
+
+void main() {
+  testWidgets('待核对卡片展示来源/规则/置信度/候选，全部确认批量调用 confirmTransaction', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final state = _UiFakeState();
+    state.apiKey = 'test-key';
+    state.currentMember = {'id': 'm1', 'name': '甲'};
+    final tx1 = _pendingTx(id: 'p1');
+    tx1['candidate_categories'] = ['餐饮', '购物'];
+    final tx2 = _pendingTx(id: 'p2', category: '', counterparty: '新商户');
+    state.transactions = [tx1, tx2];
+
+    await _pumpAction(tester, state);
+    expect(tester.takeException(), isNull);
+    expect(find.byKey(const ValueKey('ledger-pending-p1')), findsOneWidget);
+    final meta = tester.widget<Text>(find.byKey(const ValueKey('ledger-pending-meta-p1'))).data ?? '';
+    expect(meta, contains('来源 解析'));
+    expect(meta, contains('payment-rules-2026.12.21.2'));
+    expect(meta, contains('置信度 90%'));
+    expect(meta, contains('候选 餐饮/购物'));
+    expect(find.text('待分类 -¥25.50'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('ledger-confirm-all-pending')));
+    await tester.pumpAndSettle();
+    expect(state.confirmCalls, ['p1', 'p2']);
+    await tester.pump(const Duration(seconds: 5));
+  });
+
+  testWidgets('「这不是账单」调用 rejectTransactionAsBill 并移除该条', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final state = _UiFakeState();
+    state.apiKey = 'test-key';
+    state.currentMember = {'id': 'm1', 'name': '甲'};
+    state.transactions = [_pendingTx(id: 'p1')];
+
+    await _pumpAction(tester, state);
+    await tester.tap(find.byKey(const ValueKey('ledger-not-bill-p1')));
+    await tester.pumpAndSettle();
+    expect(state.rejectCalls, ['p1']);
+    expect(find.byKey(const ValueKey('ledger-pending-p1')), findsNothing);
+    await tester.pump(const Duration(seconds: 5));
+  });
+
+  testWidgets('趋势页预算卡标注「不含 N 笔待核对」（pending 交易 + 本机待核对通知）', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final state = _UiFakeState();
+    state.serverUrl = 'http://127.0.0.1:9';
+    state.apiKey = 'test-key';
+    state.currentMember = {'id': 'm1', 'name': '甲'};
+    state.transactions = [_pendingTx(id: 'p1'), _pendingTx(id: 'p2')];
+    state.paymentReviews = [
+      {'review_id': 'rv-1'},
+    ];
+
+    tester.view.physicalSize = const Size(1080, 2000 * 3);
+    tester.view.devicePixelRatio = 3.0;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(MaterialApp(home: TrendsPage(state: state)));
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    expect(find.byKey(const Key('trends-pending-note')), findsOneWidget);
+    expect(find.text('不含 3 笔待核对'), findsOneWidget);
+  });
+
+  testWidgets('编辑交易改分类显示「以后同类自动归为该分类」默认勾选，保存写 category_source=user 并调用 learnTxnRule', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final state = _UiFakeState();
+    state.apiKey = 'test-key';
+    state.currentMember = {'id': 'm1', 'name': '甲'};
+    state.transactions = [
+      {
+        'id': 'tx1',
+        'owner_id': 'm1',
+        'amount': 30.0,
+        'type': 'expense',
+        'category': '餐饮',
+        'category_source': 'rule',
+        'counterparty': '海底捞',
+        'note': '聚餐',
+        'confirm_status': 'confirmed',
+        'occurred_at': '2026-12-21T02:00:00.000Z',
+        'created_at': '2026-12-21T02:00:00.000Z',
+      },
+    ];
+    await _pumpAction(tester, state);
+
+    await tester.tap(find.byKey(const ValueKey('ledger-edit-tx1')));
+    await tester.pumpAndSettle();
+    expect(find.text('编辑账单'), findsOneWidget);
+    // 分类未改变时不显示学习勾选
+    expect(find.byKey(const ValueKey('ledger-learn-rule')), findsNothing);
+
+    await tester.tap(find.widgetWithText(ChoiceChip, '交通'));
+    await tester.pumpAndSettle();
+    final learnBox = find.byKey(const ValueKey('ledger-learn-rule'));
+    expect(learnBox, findsOneWidget);
+    expect(tester.widget<CheckboxListTile>(learnBox).value, isTrue);
+
+    await tester.tap(find.byKey(const ValueKey('ledger-save')));
+    await tester.pumpAndSettle();
+    expect(state.saveCalls, isNotEmpty);
+    expect(state.saveCalls.last['category'], '交通');
+    expect(state.saveCalls.last['category_source'], 'user');
+    expect(state.learnCalls, isNotEmpty);
+    expect(state.learnCalls.last['category'], '交通');
+    expect(state.learnCalls.last['counterparty'], '海底捞');
+    await tester.pump(const Duration(seconds: 5));
+  });
+}

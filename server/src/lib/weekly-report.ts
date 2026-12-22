@@ -27,6 +27,13 @@ import {
   shanghaiWeekYmdRange,
   shanghaiYmd,
 } from './period.js';
+import {
+  allowedNumberSet,
+  hasCurrentReportSnapshot,
+  recordLegacySnapshot,
+  sanitizeNarrativeNumbers,
+  type ReportSnapshotView,
+} from './reports.js';
 
 // ---------------------------------------------------------------------------
 // 纯计算辅助（可单测）
@@ -130,6 +137,7 @@ function queryFinance(db: Database.Database, ownerId: string, range: [string, st
       `SELECT type, category, SUM(amount) AS total, COUNT(*) AS cnt
          FROM transactions
         WHERE owner_id = ? AND deleted_at IS NULL AND confirm_status = 'confirmed'
+          AND COALESCE(kind, 'payment') NOT IN ('transfer', 'internal_move')
           AND occurred_at >= ? AND occurred_at < ?
         GROUP BY type, category
         ORDER BY type ASC, total DESC`,
@@ -234,6 +242,7 @@ export async function generateWeeklyReportForMember(
   llm_used: boolean;
   from_store?: boolean;
   window_utc?: [string, string];
+  snapshot?: ReportSnapshotView;
 }> {
   const db = getDb();
   const weekStart = opts.weekStart ? shanghaiWeekStartYmd(opts.weekStart) : shanghaiWeekStartYmd(opts.now ?? new Date());
@@ -246,6 +255,26 @@ export async function generateWeeklyReportForMember(
     .prepare(`SELECT id, summary_markdown FROM weekly_reports WHERE owner_id = ? AND week_start_date = ? AND deleted_at IS NULL`)
     .get(member.id, weekStart) as WeeklyStoredRow | undefined;
   if (existing && !opts.force) {
+    // v1.6：旧库已有的周报原文首次被读取时，补录一条降级结构化快照（best-effort，不修改 weekly_reports 原文）。
+    let snapshot: ReportSnapshotView | undefined;
+    try {
+      if (!hasCurrentReportSnapshot(member.id, 'weekly', weekStart)) {
+        const m = existing.summary_markdown.match(/###\s*模型解读\s*\n+([\s\S]*?)\s*$/);
+        const legacyInterp = m?.[1]?.trim() ?? '';
+        snapshot = await recordLegacySnapshot(member, {
+          type: 'weekly',
+          periodKey: weekStart,
+          summaryMarkdown: existing.summary_markdown,
+          interpretationText: legacyInterp,
+          llmUsed: legacyInterp.length > 0,
+          now: opts.now,
+          generatedBy: 'legacy_import',
+          source: 'legacy_import',
+        });
+      }
+    } catch {
+      snapshot = undefined;
+    }
     return {
       id: existing.id,
       week_start_date: weekStart,
@@ -253,6 +282,7 @@ export async function generateWeeklyReportForMember(
       llm_used: false,
       from_store: true,
       window_utc: shanghaiWeekRangeUtc(weekStart),
+      ...(snapshot ? { snapshot } : {}),
     };
   }
 
@@ -385,6 +415,7 @@ export async function generateWeeklyReportForMember(
   }
 
   let llmUsed = false;
+  let interpretationText = '';
   if (!opts.skipLlm && isLlmConfigured()) {
     try {
       const llmRes = await meteredCompletion(member.id, 'weekly',
@@ -407,9 +438,14 @@ export async function generateWeeklyReportForMember(
         ],
         { temperature: 0.4, maxTokens: 1000 },
       );
-      // 统计块始终保留，模型内容只作为解读追加，不能覆盖代码算出的数字
-      markdown += `\n### 模型解读\n\n${llmRes.content.trim()}\n`;
-      llmUsed = true;
+      // 统计块始终保留，模型内容只作为解读追加，不能覆盖代码算出的数字；
+      // v1.6：模型解读中与统计事实不一致的数字句会被剔除（定性句子保留）。
+      const cleaned = sanitizeNarrativeNumbers(llmRes.content.trim(), allowedNumberSet(stats));
+      if (cleaned.text) {
+        markdown += `\n### 模型解读\n\n${cleaned.text}\n`;
+        interpretationText = cleaned.text;
+        llmUsed = true;
+      }
     } catch {
       // 降级保留统计版周报
     }
@@ -425,7 +461,30 @@ export async function generateWeeklyReportForMember(
     ).run(id, member.id, weekStart, markdown, ts, ts);
   }
 
-  return { id, week_start_date: weekStart, summary_markdown: markdown, llm_used: llmUsed, window_utc: windowUtc };
+  // v1.6：同步写入结构化快照（新体系）。重复生成默认在上面直接返回历史；force 时新版本落库、旧版本保留。
+  let snapshot: ReportSnapshotView | undefined;
+  try {
+    snapshot = await recordLegacySnapshot(member, {
+      type: 'weekly',
+      periodKey: weekStart,
+      summaryMarkdown: markdown,
+      interpretationText,
+      llmUsed,
+      now: opts.now,
+      generatedBy: opts.force ? 'legacy_force' : 'legacy',
+    });
+  } catch {
+    // 快照落库失败不应破坏旧版周报返回（旧调用方仍可读取 weekly_reports 原文）
+    snapshot = undefined;
+  }
+  return {
+    id,
+    week_start_date: weekStart,
+    summary_markdown: markdown,
+    llm_used: llmUsed,
+    window_utc: windowUtc,
+    ...(snapshot ? { snapshot } : {}),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -437,7 +496,13 @@ const TOTAL_BUDGET_LABELS = new Set(['总预算', '总', '合计', '全部', 'to
 export async function generateMonthlyInsightForMember(
   member: Member,
   opts: { month?: string; skipLlm?: boolean; now?: Date } = {},
-): Promise<{ month: string; summary_markdown: string; llm_used: boolean; window_utc?: [string, string] }> {
+): Promise<{
+  month: string;
+  summary_markdown: string;
+  llm_used: boolean;
+  window_utc?: [string, string];
+  snapshot?: ReportSnapshotView;
+}> {
   const db = getDb();
   const now = opts.now ?? new Date();
   const todayYmd = shanghaiYmd(now);
@@ -570,6 +635,7 @@ export async function generateMonthlyInsightForMember(
     `完成率（本月完成 ÷ 本月新建）${doneRate === null ? '暂无（本月无新建待办）' : `**${doneRate.toFixed(1)}%**`}（${completedColNote}）\n`;
 
   let llmUsed = false;
+  let interpretationText = '';
   if (!opts.skipLlm && isLlmConfigured()) {
     try {
       const llmRes = await meteredCompletion(member.id, 'monthly',
@@ -586,13 +652,37 @@ export async function generateMonthlyInsightForMember(
         ],
         { temperature: 0.4, maxTokens: 1200 },
       );
-      // 统计块始终保留，模型内容只作为解读追加
-      markdown += `\n### 模型解读\n\n${llmRes.content.trim()}\n`;
-      llmUsed = true;
+      // 统计块始终保留，模型内容只作为解读追加；与统计事实不一致的数字句剔除
+      const cleaned = sanitizeNarrativeNumbers(llmRes.content.trim(), allowedNumberSet(stats));
+      if (cleaned.text) {
+        markdown += `\n### 模型解读\n\n${cleaned.text}\n`;
+        interpretationText = cleaned.text;
+        llmUsed = true;
+      }
     } catch {
       // 降级保留统计版
     }
   }
 
-  return { month, summary_markdown: markdown, llm_used: llmUsed, window_utc: windowUtc };
+  let snapshot: ReportSnapshotView | undefined;
+  try {
+    snapshot = await recordLegacySnapshot(member, {
+      type: 'monthly',
+      periodKey: month,
+      summaryMarkdown: markdown,
+      interpretationText,
+      llmUsed,
+      now,
+      generatedBy: 'legacy_monthly',
+    });
+  } catch {
+    snapshot = undefined;
+  }
+  return {
+    month,
+    summary_markdown: markdown,
+    llm_used: llmUsed,
+    window_utc: windowUtc,
+    ...(snapshot ? { snapshot } : {}),
+  };
 }

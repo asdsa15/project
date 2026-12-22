@@ -1,7 +1,36 @@
 import 'package:flutter/material.dart';
 import '../services/app_state.dart';
 import '../utils/recognize_fields.dart';
+import '../widgets/common/common.dart';
+import '../widgets/common/region_cascade_fields.dart';
 import '../widgets/recognize_fill_button.dart';
+
+/// 记账分类建议（与记账页支出分类一致；允许自定义输入）。
+const List<String> _kAssetCategories = ['餐饮', '交通', '购物', '日用', '娱乐', '医疗', '住房', '其他'];
+
+/// 证件 / 保单类别建议（允许自定义输入）。
+const List<String> _kCertTypes = ['证件', '保单', '车险', '护照', '驾照', '身份证', '房产证', '其他'];
+
+const List<AppDropdownOption<String>> _kSubscriptionCycleOptions = [
+  AppDropdownOption<String>(value: 'monthly', label: '按月'),
+  AppDropdownOption<String>(value: 'quarterly', label: '按季'),
+  AppDropdownOption<String>(value: 'yearly', label: '按年'),
+];
+
+/// 按需把当前值补进下拉选项，避免旧数据/自定义值显示为空。
+List<AppDropdownOption<String>> _optionsWithCurrent(
+  List<String> presets,
+  String current,
+) {
+  final cur = current.trim();
+  final out = <AppDropdownOption<String>>[
+    for (final p in presets) AppDropdownOption<String>(value: p, label: p),
+  ];
+  if (cur.isNotEmpty && !presets.contains(cur)) {
+    out.add(AppDropdownOption<String>(value: cur, label: cur));
+  }
+  return out;
+}
 
 /// 退款识别：本轮后端 transactions.type 只允许 expense/income，退款先映射为
 /// income + category '退款'；未来后端开放 type 'refund' 时同样识别，统一按退款展示。
@@ -28,7 +57,7 @@ class _AssetsPageState extends State<AssetsPage> {
   Future<void> _addCurrent() async {
     if (_tab == 0) {
       final amountCtrl = TextEditingController();
-      final catCtrl = TextEditingController(text: '餐饮');
+      String category = '餐饮';
       final noteCtrl = TextEditingController();
       String type = 'expense';
       final ok = await showDialog<bool>(
@@ -36,25 +65,42 @@ class _AssetsPageState extends State<AssetsPage> {
         builder: (ctx) => StatefulBuilder(
           builder: (ctx, setD) => AlertDialog(
             title: const Text('记一笔（个人私密账本）'),
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                SegmentedButton<String>(
-                  segments: const [
-                    ButtonSegment(value: 'expense', label: Text('支出')),
-                    ButtonSegment(value: 'income', label: Text('收入')),
-                  ],
-                  selected: {type},
-                  onSelectionChanged: (v) => setD(() => type = v.first),
-                ),
-                TextField(
-                  controller: amountCtrl,
-                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                  decoration: const InputDecoration(labelText: '金额（元）'),
-                ),
-                TextField(controller: catCtrl, decoration: const InputDecoration(labelText: '分类（餐饮/交通/日用…）')),
-                TextField(controller: noteCtrl, decoration: const InputDecoration(labelText: '备注（可选）')),
-              ],
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  SegmentedButton<String>(
+                    segments: const [
+                      ButtonSegment(value: 'expense', label: Text('支出')),
+                      ButtonSegment(value: 'income', label: Text('收入')),
+                    ],
+                    selected: {type},
+                    onSelectionChanged: (v) => setD(() => type = v.first),
+                  ),
+                  TextField(
+                    controller: amountCtrl,
+                    keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                    decoration: const InputDecoration(labelText: '金额（元）'),
+                  ),
+                  const SizedBox(height: 8),
+                  AppDropdownField<String>(
+                    key: const ValueKey('asset-tx-category'),
+                    label: '分类',
+                    value: category,
+                    hint: '选择或自定义分类',
+                    items: _optionsWithCurrent(_kAssetCategories, category),
+                    allowCustom: true,
+                    customLabel: '自定义分类…',
+                    customDialogTitle: '自定义记账分类',
+                    onChanged: (v) {
+                      final next = (v ?? '').trim();
+                      if (next.isNotEmpty) setD(() => category = next);
+                    },
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(controller: noteCtrl, decoration: const InputDecoration(labelText: '备注（可选）')),
+                ],
+              ),
             ),
             actions: [
               TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
@@ -68,15 +114,15 @@ class _AssetsPageState extends State<AssetsPage> {
         await widget.state.addTransaction(
           amount: amt,
           type: type,
-          category: catCtrl.text,
+          category: category,
           note: noteCtrl.text,
         );
       }
     } else if (_tab == 1) {
       final nameCtrl = TextEditingController();
       final amountCtrl = TextEditingController();
-      final dateCtrl = TextEditingController(
-        text: DateTime.now().add(const Duration(days: 30)).toIso8601String().substring(0, 10),
+      String nextBillingDate = appFormatYmd(
+        DateTime.now().add(const Duration(days: 30)),
       );
       String cycle = 'monthly';
       final ok = await showDialog<bool>(
@@ -84,27 +130,42 @@ class _AssetsPageState extends State<AssetsPage> {
         builder: (ctx) => StatefulBuilder(
           builder: (ctx, setD) => AlertDialog(
             title: const Text('新增周期订阅'),
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TextField(controller: nameCtrl, decoration: const InputDecoration(labelText: '服务名称')),
-                TextField(
-                  controller: amountCtrl,
-                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                  decoration: const InputDecoration(labelText: '金额（元）'),
-                ),
-                DropdownButtonFormField<String>(
-                  initialValue: cycle,
-                  decoration: const InputDecoration(labelText: '周期'),
-                  items: const [
-                    DropdownMenuItem(value: 'monthly', child: Text('按月')),
-                    DropdownMenuItem(value: 'quarterly', child: Text('按季')),
-                    DropdownMenuItem(value: 'yearly', child: Text('按年')),
-                  ],
-                  onChanged: (v) => setD(() => cycle = v ?? 'monthly'),
-                ),
-                TextField(controller: dateCtrl, decoration: const InputDecoration(labelText: '下次扣费日 (YYYY-MM-DD)')),
-              ],
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  TextField(controller: nameCtrl, decoration: const InputDecoration(labelText: '服务名称')),
+                  TextField(
+                    controller: amountCtrl,
+                    keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                    decoration: const InputDecoration(labelText: '金额（元）'),
+                  ),
+                  const SizedBox(height: 8),
+                  AppDropdownField<String>(
+                    key: const ValueKey('asset-sub-cycle'),
+                    label: '周期',
+                    value: cycle,
+                    hint: '选择扣费周期',
+                    searchable: false,
+                    items: _kSubscriptionCycleOptions,
+                    onChanged: (v) {
+                      final next = (v ?? '').trim();
+                      setD(() => cycle = next.isEmpty ? 'monthly' : next);
+                    },
+                  ),
+                  const SizedBox(height: 8),
+                  AppDatePickerField(
+                    key: const ValueKey('asset-sub-date'),
+                    label: '下次扣费日',
+                    value: nextBillingDate,
+                    clearable: false,
+                    onChanged: (v) {
+                      final d = appParseYmd(v);
+                      if (d != null) setD(() => nextBillingDate = appFormatYmd(d));
+                    },
+                  ),
+                ],
+              ),
             ),
             actions: [
               TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
@@ -119,15 +180,13 @@ class _AssetsPageState extends State<AssetsPage> {
           name: nameCtrl.text,
           amount: amt,
           billingCycle: cycle,
-          nextBillingDate: dateCtrl.text.trim(),
+          nextBillingDate: nextBillingDate,
         );
       }
     } else if (_tab == 2) {
       final nameCtrl = TextEditingController();
-      final typeCtrl = TextEditingController(text: '保单/证件');
-      final dateCtrl = TextEditingController(
-        text: DateTime.now().add(const Duration(days: 90)).toIso8601String().substring(0, 10),
-      );
+      String certType = '证件';
+      String expiryDate = appFormatYmd(DateTime.now().add(const Duration(days: 90)));
       final aiWarnings = <String>[];
       final ok = await showDialog<bool>(
         context: context,
@@ -147,17 +206,21 @@ class _AssetsPageState extends State<AssetsPage> {
                         if (!ctx.mounted) return;
                         final f = outcome.fields;
                         final expiry = pickField(f, 'expiry_date');
+                        final recognizedType = pickField(f, 'cert_type');
                         fillTextIfPresent(nameCtrl, pickField(f, 'name'));
-                        fillTextIfPresent(typeCtrl, pickField(f, 'cert_type'));
-                        // 没识别到到期日时保留默认日期，并明确提醒手动填写
-                        fillTextIfPresent(dateCtrl, expiry);
+                        // 没识别到到期日时保留默认日期，并明确提醒手动选择
                         setS(() {
+                          if (recognizedType.isNotEmpty) certType = recognizedType;
+                          if (expiry.isNotEmpty) {
+                            final parsed = appParseYmd(expiry);
+                            if (parsed != null) expiryDate = appFormatYmd(parsed);
+                          }
                           aiWarnings
                             ..clear()
                             ..addAll(outcome.warnings);
                           if (expiry.isEmpty &&
                               !aiWarnings.any((w) => w.contains('到期日'))) {
-                            aiWarnings.add('未识别到到期日，请手动填写');
+                            aiWarnings.add('未识别到到期日，请手动选择');
                           }
                         });
                       },
@@ -165,8 +228,32 @@ class _AssetsPageState extends State<AssetsPage> {
                   ),
                   const SizedBox(height: 8),
                   TextField(controller: nameCtrl, decoration: const InputDecoration(labelText: '名称（如 车险/护照/驾照）')),
-                  TextField(controller: typeCtrl, decoration: const InputDecoration(labelText: '类别')),
-                  TextField(controller: dateCtrl, decoration: const InputDecoration(labelText: '到期日 (YYYY-MM-DD)')),
+                  const SizedBox(height: 8),
+                  AppDropdownField<String>(
+                    key: const ValueKey('asset-cert-type'),
+                    label: '类别',
+                    value: certType,
+                    hint: '选择或自定义类别',
+                    items: _optionsWithCurrent(_kCertTypes, certType),
+                    allowCustom: true,
+                    customLabel: '自定义类别…',
+                    customDialogTitle: '自定义证件/保单类别',
+                    onChanged: (v) {
+                      final next = (v ?? '').trim();
+                      if (next.isNotEmpty) setS(() => certType = next);
+                    },
+                  ),
+                  const SizedBox(height: 8),
+                  AppDatePickerField(
+                    key: const ValueKey('asset-cert-date'),
+                    label: '到期日',
+                    value: expiryDate,
+                    clearable: false,
+                    onChanged: (v) {
+                      final d = appParseYmd(v);
+                      if (d != null) setS(() => expiryDate = appFormatYmd(d));
+                    },
+                  ),
                 ],
               ),
             ),
@@ -180,36 +267,61 @@ class _AssetsPageState extends State<AssetsPage> {
       if (ok == true && nameCtrl.text.trim().isNotEmpty) {
         await widget.state.addCertificate(
           name: nameCtrl.text,
-          certType: typeCtrl.text,
-          expiryDate: dateCtrl.text,
+          certType: certType,
+          expiryDate: expiryDate,
         );
       }
     } else {
-      final cityCtrl = TextEditingController();
-      final dateCtrl = TextEditingController(text: DateTime.now().toIso8601String().substring(0, 10));
+      String province = '';
+      String city = '';
+      String tripDate = appFormatYmd(DateTime.now());
       final noteCtrl = TextEditingController();
       final ok = await showDialog<bool>(
         context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Text('点亮旅游城市'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(controller: cityCtrl, decoration: const InputDecoration(labelText: '城市名')),
-              TextField(controller: dateCtrl, decoration: const InputDecoration(labelText: '出发日期 (YYYY-MM-DD)')),
-              TextField(controller: noteCtrl, decoration: const InputDecoration(labelText: '足迹备注')),
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setD) => AlertDialog(
+            title: const Text('点亮旅游城市'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  AppRegionCascadeField(
+                    provinceKey: const ValueKey('asset-trip-province'),
+                    cityKey: const ValueKey('asset-trip-city'),
+                    province: province,
+                    city: city,
+                    onChanged: (sel) => setD(() {
+                      province = sel?.province ?? '';
+                      city = sel?.city ?? '';
+                    }),
+                  ),
+                  const SizedBox(height: 8),
+                  AppDatePickerField(
+                    key: const ValueKey('asset-trip-date'),
+                    label: '出发日期',
+                    value: tripDate,
+                    clearable: false,
+                    onChanged: (v) {
+                      final d = appParseYmd(v);
+                      if (d != null) setD(() => tripDate = appFormatYmd(d));
+                    },
+                  ),
+                  TextField(controller: noteCtrl, decoration: const InputDecoration(labelText: '足迹备注')),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+              FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('保存')),
             ],
           ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
-            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('保存')),
-          ],
         ),
       );
-      if (ok == true && cityCtrl.text.trim().isNotEmpty) {
+      if (ok == true && city.trim().isNotEmpty) {
         await widget.state.addTrip(
-          cityName: cityCtrl.text,
-          startDate: dateCtrl.text.trim(),
+          cityName: city,
+          province: province,
+          startDate: tripDate,
           notes: noteCtrl.text,
         );
       }

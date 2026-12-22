@@ -1,13 +1,33 @@
 node_modules/
 dist/
 data/
+server/data/
 *.db
 *.db-wal
 *.db-shm
 .env
 .env.local
+.env.*.local
+!.env.example
+!server/.env.example
 *.log
+.tmp-*
+app/.tmp-shots/
+app/_v17_chat/
+docs/**/_logs/
 .DS_Store
 Thumbs.db
 devtools/
 lifeos-deploy.tar.gz
+
+# Android signing & build artifacts
+app/android/key.properties
+*.jks
+*.keystore
+*.apk
+*.aab
+*.tar.gz
+*.tgz
+
+# Release binaries & local deployment records (published via GitHub Releases)
+release/

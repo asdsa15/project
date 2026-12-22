@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:lifeos_app/services/account_scope.dart';
 import 'package:lifeos_app/services/api_client.dart';
 import 'package:lifeos_app/services/app_state.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -727,25 +728,32 @@ void main() {
     }
 
     final prefs = await SharedPreferences.getInstance();
+    String scopedKey(String base) => s.accountScopeId.isEmpty
+        ? base
+        : AccountScope.scopedKey(base, s.accountScopeId);
     expect(
-      jsonDecode(prefs.getString('cache_recurring_rules')!) as List<dynamic>,
+      jsonDecode(prefs.getString(scopedKey('cache_recurring_rules'))!)
+          as List<dynamic>,
       hasLength(1),
     );
     expect(
-      jsonDecode(prefs.getString('cache_family_photos')!) as List<dynamic>,
+      jsonDecode(prefs.getString(scopedKey('cache_family_photos'))!)
+          as List<dynamic>,
       hasLength(1),
     );
     expect(
-      jsonDecode(prefs.getString('cache_focus_sessions')!) as List<dynamic>,
+      jsonDecode(prefs.getString(scopedKey('cache_focus_sessions'))!)
+          as List<dynamic>,
       hasLength(1),
     );
 
-    // 重启后从缓存恢复三新列表。
+    // 重启后从缓存恢复三新列表（离线首启按已确认的 noinstance 分区读取）。
     final s2 = AppState()
-      ..serverUrl = ''
+      ..serverUrl = 'http://127.0.0.1:${server.port}'
       ..apiKey = '';
     addTearDown(s2.dispose);
     await s2.init();
+    expect(s2.accountScopeKey, isNotEmpty);
     expect(s2.recurringRules.single['name'], '房租');
     expect(s2.familyPhotos.single['caption'], '合照');
     expect(s2.focusSessions.single['duration_sec'], 1800);

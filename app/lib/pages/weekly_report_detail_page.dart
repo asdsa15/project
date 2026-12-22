@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
 import '../services/app_state.dart';
 import '../widgets/markdown_message_view.dart';
+import 'report_detail_page.dart';
 
 /// 独立的「AI 个人周报 & 月度深度洞察」详情页（双 Tab + Markdown 富文本渲染）
+/// v1.6：右上角「报告中心」进入固定章节的日/周/月快照中心（旧接口仍兼容，生成后会落库快照）。
 class WeeklyReportDetailPage extends StatefulWidget {
   final AppState state;
   const WeeklyReportDetailPage({super.key, required this.state});
@@ -24,6 +26,16 @@ class _WeeklyReportDetailPageState extends State<WeeklyReportDetailPage> {
         appBar: AppBar(
           title: Text(_tab == 0 ? 'AI 个人周报' : 'AI 月度深度洞察'),
           actions: [
+            IconButton(
+              key: const Key('weekly-report-open-center'),
+              tooltip: '报告中心',
+              icon: const Icon(Icons.description_outlined),
+              onPressed: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => ReportCenterPage(state: s, initialType: _tab == 0 ? 'weekly' : 'monthly'),
+                ),
+              ),
+            ),
             TextButton.icon(
               onPressed: !s.isConfigured || s.isGeneratingReport
                   ? null

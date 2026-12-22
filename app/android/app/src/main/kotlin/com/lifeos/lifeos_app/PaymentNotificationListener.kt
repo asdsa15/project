@@ -6,28 +6,49 @@ import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import org.json.JSONArray
 import org.json.JSONObject
-import java.security.MessageDigest
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * 支付通知监听服务（方案 2.2 隐私约束）：
- * 仅在本地解析微信/支付宝/银行短信中的结构化金额、收支类型与时间，
- * 绝不保存或上传通知原文；结果写入本地待确认队列，由记录人一键确认后入账。
+ * 支付通知监听服务（LifeOS v1.6 A.1 支付场景全覆盖）。
  *
- * 解析规则全部在纯 Kotlin 的 [PaymentParser] 中（可独立验证）；本服务只负责：
+ * 解析规则全部在纯 Kotlin 的 [PaymentParser] 中（可独立 JVM 验证）；本服务只负责：
  * 1. 读取通知各文本字段与通知标识（key/id/tag/postTime）；
- * 2. 对「已支付/到账/退款成功」且解析唯一的结果写入旧的待确认队列 `queue_json`（字段向后兼容，并追加结构化字段）；
- * 3. 对歧义/状态不明/方向冲突的结果写入 `review_queue_json` 人工核对队列（绝不入 `queue_json`，旧版 Dart 不会自动入账）；
- * 4. 「等待付款/待支付/交易关闭/已取消/失败/已全额退款/非支付」直接忽略。
+ * 2. 调用 [PaymentParser.parse]；非支付 / 失败 / 取消 / 待支付 直接忽略；
+ * 3. 按解析结果分流（**绝不重复记账**）：
+ *    - 可直接入账的事件（payment / transfer / auto_debit / refund，且金额确定 `writesTransaction=true`）：
+ *      写入旧的待确认队列 `queue_json`（字段向后兼容，另附 v1.6 结构化字段 kind / counterparty / transaction_no /
+ *      related_txn_no / needs_amount / exclude_from_ledger / rule_version，新版 Dart 可原样透传到 transactions）；
+ *      其中 kind=transfer 的确定转账**额外**写入 `payment_events_json`（`auto_imported=true`、`status=pending`、
+ *      脱敏 `raw_summary`）并尽力上传服务端，仅作事件留痕，不改事务去重键（Dart 事务去重仍为 `memberId|rawHash`）；
+ *    - 必须只写事件、不计收支的事件（红包待补金额 needs_amount=true、内部划转 internal_move）：
+ *      写入 v1.6 新队列 `payment_events_json`（**不进** `queue_json`，旧版 Dart 不会把它们误记成消费或丢弃），
+ *      并在后台线程尽力上传到服务端 `POST /api/payment-events`（服务端按 owner 去重；成功即出队，失败留待下次重试）；
+ *    - 需人工核对的通知（解析失败但含金额/转账特征、方向无法判定 needsReview、转账缺金额 needsAmount）：
+ *      写入 `review_queue_json`（按 `dedup_hash` 去重，上限 200），**不进** `queue_json` / `payment_events_json`，
+ *      由 Dart 经 MainActivity `drainPendingPaymentReviews` / `ackPaymentReview(review_id)` 展示与确认，
+ *      绝不自动记一笔猜测方向或缺失金额的分录；
+ * 4. 隐私：只在本地解析金额/方向/时间/商户；**不保存、不上传通知原文**（raw_text 不上传，仅发结构化字段）；
+ *    `raw_summary` 为脱敏摘要（长数字串 >= 8 位替换为 ****后4位，截断 <= 200 字符），标题脱敏截断 <= 60；
+ *    服务端地址与 API Key 读取 Flutter shared_preferences（`flutter.server_url` / `flutter.api_key`），未配置时仅本地暂存。
  *
- * 去重键：
- * - 真实交易号存在：dedup_basis = "${source}|txn|${direction}|${transactionNo}"（同一交易号的通知重发只留一条）；
- * - 无交易号：dedup_basis = "${source}|notif|${notificationKeyHash}|${textHash}"，
- *   仅「同一通知 key/id/tag + 同一文本版本」才判为重发；同一分钟两笔同额但通知标识不同 → 两条都保留。
- * - `candidate_key` 仅用于 Dart 侧无交易号时找候选（来源+方向+金额+商户+分钟），绝不用于直接去重。
+ * 去重键（与旧版语义一致并兼容 v1.6）：
+ * - dedup_hash = sha256(PaymentParser.dedupSource(...) + "|" + notificationKeyHash)；
+ *   有交易号时 dedupSource = serial|包名|kind|交易号（同一交易号重发只留一条）；
+ *   无交易号时含金额/方向/对方/分钟桶，再叠加通知身份（key/id/tag）与文本版本，避免同分钟同额两笔被误合并。
+ * - `payment_events_json` 与服务端 `dedup_key` 使用同一 dedup_hash，重传幂等。
+ *
+ * 队列键（与 MainActivity 的 drain/ack/capture-health 契约保持一致）：
+ * - `queue_json`：待确认队列（旧版 Dart `drainPendingPayments` + `ackPayment(dedup_hash)` 读取/删除）；
+ * - `review_queue_json`：人工核对队列（Dart 经 `drainPendingPaymentReviews` 读取、`ackPaymentReview(review_id)` 确认删除；
+ *   条目含 `review_id/dedup_hash/kind/reason/package_name/channel/title/raw_summary/amount_cents/direction/type/
+ *   occurred_at/post_time/rule_version`，见 [PaymentReviewQueue]）；
+ * - `payment_events_json`：v1.6 新增，只由本服务写；条目以 `dedup_hash` 去重，超上限淘汰最旧项。
  */
 class PaymentNotificationListener : NotificationListenerService() {
 
@@ -35,13 +56,19 @@ class PaymentNotificationListener : NotificationListenerService() {
         const val PREFS_NAME = "lifeos_pending_tx"
         const val KEY_QUEUE = "queue_json"
 
-        /** 人工核对队列（待核对、不自动入账）。与 queue_json 同文件、独立键，旧版 Dart/ack 不受影响。 */
+        /** 人工核对队列（MainActivity `drainPendingPaymentReviews` / `ackPaymentReviewItem(review_id)` 读取/删除）。 */
         const val KEY_REVIEW = "review_queue_json"
-        const val MAX_REVIEW_ITEMS = 200
+        const val MAX_REVIEW_ITEMS = PaymentReviewQueue.MAX_REVIEW_ITEMS
 
-        private const val TEXT_HASH_VERSION = "v1"
-        private const val DEDUP_STRATEGY_TXN = "transaction_no"
-        private const val DEDUP_STRATEGY_NOTIF = "notification_identity"
+        /** v1.6 支付事件队列（红包待补金额 / 内部划转）：独立于 queue_json，旧版 Dart 不会读取。 */
+        const val KEY_EVENTS = "payment_events_json"
+        const val MAX_EVENT_ITEMS = 200
+
+        const val CHANNEL_WECHAT = "wechat"
+        const val CHANNEL_ALIPAY = "alipay"
+        const val CHANNEL_BANK_APP = "bank_app"
+        const val CHANNEL_SMS = "sms"
+        const val SOURCE_NOTIFICATION = "notification"
 
         /** 微信 / 支付宝：全量解析规则（方向必须明确）。 */
         private val PAYMENT_PACKAGES = setOf(
@@ -50,9 +77,8 @@ class PaymentNotificationListener : NotificationListenerService() {
             "com.alipay.android.app",
         )
 
-        /** 短信与银行 App：沿用银行短信规则，且必须含银行特征词+明确收支方向+唯一金额才入账。 */
-        private val BANK_PACKAGES = setOf(
-            // 系统短信
+        /** 系统短信：沿用银行短信规则，且必须含银行特征词+明确收支方向+唯一金额才入账。 */
+        private val SMS_PACKAGES = setOf(
             "com.android.mms",
             "com.android.Messaging",
             "com.google.android.apps.messaging",
@@ -63,7 +89,12 @@ class PaymentNotificationListener : NotificationListenerService() {
             "com.vivo.mms",
             "com.oppo.mms",
             "com.sonyericsson.conversations",
-            // 银行 App
+            "com.hihonor.mms",
+            "com.hihonor.message",
+        )
+
+        /** 银行 App：与短信同一套额外闸门（银行特征词）。 */
+        private val BANK_PACKAGES = setOf(
             "com.icbc",
             "com.chinamworld.main",
             "com.chinamworld.bocmbci",
@@ -78,10 +109,43 @@ class PaymentNotificationListener : NotificationListenerService() {
             "com.cgbchina.xpt",
             "com.pingan.paces.ccms",
             "com.cmbc.cc.mbank",
+            "com.unionpay",
+            "com.hxb.mobile.client",
+            "com.bankofbeijing.mobilebank",
+            "cn.com.shbank.mper",
         )
 
+        /** 银行短信 / 银行 App 的额外闸门：必须出现银行/账户/交易特征词，避免普通短信里的数字被误记。 */
+        private val BANK_CONTEXT_RE = Regex(
+            "银行|储蓄卡|信用卡|借记卡|账户|尾号|余额|消费|支出|入账|到账|扣款|代扣|还款|交易|转出|转入|转账|汇款|汇出|汇入|动账|活期|卡号|网银|银联|支取|退款|收入"
+        )
+
+        /** 通知身份哈希（包名 + key + id + tag；不含时间）。 */
+        private const val TEXT_HASH_VERSION = "v2"
+
+        /** 支付事件队列（KEY_EVENTS）读-改-写互斥；与 MainActivity.PENDING_TX_LOCK 相互独立（键不同，不会踩踏）。 */
+        private val EVENT_QUEUE_LOCK = Any()
+
+        /** 上传线程单飞标记：避免多条通知并发重复上传同一批事件。 */
+        private val uploadInFlight = AtomicBoolean(false)
+
         internal fun isSupportedPackage(pkg: String): Boolean =
-            pkg in PAYMENT_PACKAGES || pkg in BANK_PACKAGES
+            pkg in PAYMENT_PACKAGES || pkg in SMS_PACKAGES || pkg in BANK_PACKAGES
+
+        internal fun channelOf(pkg: String): String = when {
+            pkg == "com.tencent.mm" -> CHANNEL_WECHAT
+            pkg == "com.eg.android.AlipayGphone" || pkg == "com.alipay.android.app" -> CHANNEL_ALIPAY
+            pkg in SMS_PACKAGES -> CHANNEL_SMS
+            else -> CHANNEL_BANK_APP
+        }
+
+        internal fun channelLabel(channel: String): String = when (channel) {
+            CHANNEL_WECHAT -> "微信支付"
+            CHANNEL_ALIPAY -> "支付宝"
+            CHANNEL_SMS -> "银行短信"
+            CHANNEL_BANK_APP -> "银行"
+            else -> "自动记账"
+        }
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
@@ -112,172 +176,317 @@ class PaymentNotificationListener : NotificationListenerService() {
         }
         if (title.isBlank() && text.isBlank() && bigText.isBlank() && lines.all { it.isBlank() }) return
 
+        val channel = channelOf(pkg)
+        val channelName = channelLabel(channel)
+
         val postTime = if (sbn.postTime > 0) sbn.postTime else System.currentTimeMillis()
-        val parsed = PaymentParser.parse(
-            PaymentParser.Input(
-                packageName = pkg,
-                title = title,
-                text = text,
-                subText = subText,
-                bigText = bigText,
-                textLines = lines,
-                summaryText = summaryText,
-                postTimeMillis = postTime,
-            )
-        )
-
-        // 解析器判定为非支付 / 待付款 / 交易关闭 / 已取消 / 失败 / 已全额退款：不生成任何已付记录，也不进核对队列。
-        if (!parsed.isPaymentLike) return
-
-        val channel = parsed.channel
-        val channelName = PaymentParser.channelLabel(channel)
+        val body = buildString {
+            for (part in listOf(title, text, subText, bigText, summaryText) + lines) {
+                if (part.isNotBlank()) {
+                    if (isNotEmpty()) append('\n')
+                    append(part.trim())
+                }
+            }
+        }
         val occurredAt = isoUtc(postTime)
-        val minuteBucket = postTime / 60000L
-        val linesJoined = lines.joinToString("\n")
 
         // 文本版本：任何展示字段变化都视为新版本（同一通知 key 先显示「支付中」再更新为「支付成功」会得到不同 hash）。
-        val textHash = sha256("$TEXT_HASH_VERSION\n$title\n$text\n$subText\n$bigText\n$linesJoined\n$summaryText")
+        val textHash = PaymentParser.sha256Hex(
+            "$TEXT_HASH_VERSION\n$title\n$text\n$subText\n$bigText\n${lines.joinToString("\n")}\n$summaryText"
+        )
         // 通知身份：包名 + notification key + id + tag（不含 postTime：重发时 postTime 可能变化）。
-        val notificationKeyHash = sha256("$pkg|${sbn.key.orEmpty()}|${sbn.id}|${sbn.tag.orEmpty()}")
-        val tagHash: String? = sbn.tag?.takeIf { it.isNotEmpty() }?.let { sha256(it) }
+        val notificationKeyHash = PaymentParser.sha256Hex("$pkg|${sbn.key.orEmpty()}|${sbn.id}|${sbn.tag.orEmpty()}")
 
-        if (parsed.needsReview) {
-            val reviewId = sha256("$pkg|review|$notificationKeyHash|$textHash|${parsed.ruleVersion}")
-            val review = JSONObject().apply {
-                put("review_id", reviewId)
-                put("review_kind", "payment_review")
-                put("needs_review", true)
-                put("reason", parsed.reason)
-                put("amount_cents", JSONObject.NULL) // 绝不把候选金额当已确认金额
-                put("candidate_amount_cents", parsed.candidateAmountCents ?: JSONObject.NULL)
-                put("direction", parsed.direction)
-                put("status", parsed.status)
-                put("channel", channel)
-                put("category", channelName)
-                put("source", parsed.source)
-                put("rule_version", parsed.ruleVersion)
-                put("matched_field", parsed.matchedField ?: JSONObject.NULL)
-                put("matched_token", parsed.matchedToken ?: JSONObject.NULL)
-                put("amount_source", parsed.amountSource ?: JSONObject.NULL)
-                put("amount_keyword", parsed.amountKeyword ?: JSONObject.NULL)
-                put("direction_keyword", parsed.directionKeyword ?: JSONObject.NULL)
-                put("status_keyword", parsed.statusKeyword ?: JSONObject.NULL)
-                put("transaction_no", parsed.transactionNo ?: JSONObject.NULL)
-                put("transaction_no_kind", parsed.transactionNoKind ?: JSONObject.NULL)
-                put("merchant", parsed.merchant ?: JSONObject.NULL)
-                put("candidate_key", parsed.candidateKey ?: JSONObject.NULL)
-                put("text_hash", textHash)
-                put("notification_key_hash", notificationKeyHash)
-                put("notification_id", sbn.id)
-                put("notification_tag_hash", tagHash ?: JSONObject.NULL)
-                put("post_time", postTime)
-                put("minute_bucket", minuteBucket)
-                put("occurred_at", occurredAt)
+        // 银行短信 / 银行 App：额外闸门（支付语境 + 银行特征词），避免普通短信被误当消费。
+        val bankOrSms = channel == CHANNEL_BANK_APP || channel == CHANNEL_SMS
+        var parsed: PaymentParser.Result? = null
+        if (!bankOrSms) {
+            parsed = PaymentParser.parse(body, channel = channel, sender = title)
+        } else {
+            val gate = (listOf(title, text, subText, bigText, summaryText) + lines).joinToString(" ")
+            val gateOk = PaymentParser.looksLikePayment(title, gate) && BANK_CONTEXT_RE.containsMatchIn(gate)
+            // v2.0：通道信息传入 parser：银行/短信必须强交易证据词 + 明确金额；106 服务号无证据直接丢弃
+            if (gateOk) parsed = PaymentParser.parse(body, channel = channel, sender = title)
+        }
+
+        if (parsed == null) {
+            // 解析器判定为非支付 / 待付款 / 交易关闭 / 已取消 / 失败 / 已全额退款：
+            // 不静默丢弃——若通知看起来像支付/转账（含金额特征或转账关键词），进入人工核对队列（脱敏摘要）。
+            // v2.0：营销广告/服务号无交易证据 → looksReviewable=false，不进待核对也不入账。
+            if (PaymentParser.looksReviewable(body, channel = channel, sender = title)) {
+                val item = PaymentReviewQueue.buildForUnparsed(
+                    packageName = pkg,
+                    channel = channel,
+                    rawTitle = title,
+                    rawBody = body,
+                    postTime = postTime,
+                    occurredAt = occurredAt,
+                    notificationIdentity = notificationKeyHash,
+                    textHash = textHash,
+                )
+                enqueueByDedup(applicationContext, KEY_REVIEW, JSONObject(item.toJson()), cap = MAX_REVIEW_ITEMS)
             }
-            enqueueReview(applicationContext, review)
             return
         }
 
-        val amountCents = parsed.amountCents ?: return // isPaymentLike 且非 needsReview 时必有 amountCents；防御性兜底
-
-        val dedupStrategy: String
-        val dedupBasis: String
-        if (!parsed.transactionNo.isNullOrBlank()) {
-            dedupStrategy = DEDUP_STRATEGY_TXN
-            dedupBasis = "${parsed.source}|txn|${parsed.direction}|${parsed.transactionNo}"
-        } else {
-            dedupStrategy = DEDUP_STRATEGY_NOTIF
-            dedupBasis = "${parsed.source}|notif|$notificationKeyHash|$textHash"
+        // 方向无法判定 / 转账缺金额：不进 queue_json（绝不自动记一笔猜测方向或缺失金额的分录），改入人工核对队列。
+        if (parsed.needsReview || (parsed.needsAmount && parsed.kind == PaymentParser.KIND_TRANSFER)) {
+            val item = PaymentReviewQueue.buildForResult(
+                result = parsed,
+                packageName = pkg,
+                channel = channel,
+                rawTitle = title,
+                rawBody = body,
+                postTime = postTime,
+                occurredAt = occurredAt,
+                notificationIdentity = notificationKeyHash,
+                textHash = textHash,
+            )
+            enqueueByDedup(applicationContext, KEY_REVIEW, JSONObject(item.toJson()), cap = MAX_REVIEW_ITEMS)
+            return
         }
-        // dedup_hash 保持为旧版 Dart 传给 ackPayment() 的键，也用于 queue_json 内去重与 ack 删除。
-        val dedupHash = sha256(dedupBasis)
-        val queueId = sha256("${parsed.source}|queue|$notificationKeyHash|$textHash")
 
-        val item = JSONObject().apply {
-            // ---------- 旧版兼容字段（app_state.dart:863-899 当前只读这些） ----------
-            put("amount", amountCents / 100.0) // 元，Double；精确分值见 amount_cents
-            put("type", parsed.direction) // expense / income / refund
-            put("category", channelName)
-            put("note", "$channelName 自动识别（${parsed.ruleVersion}）")
-            put("occurred_at", occurredAt)
-            put("dedup_hash", dedupHash)
-            // ---------- 新增结构化字段（旧版 Dart 会忽略，留在队列 JSON 中） ----------
-            put("queue_id", queueId)
-            put("amount_cents", amountCents)
+        val minuteBucket = postTime / 60000L
+        // 脱敏摘要（标题/正文合并、长数字串打码、<=200 字符），用于事件留痕与人工核对，不保存通知原文。
+        val rawSummary = PaymentReviewQueue.sanitizeSummary(body)
+
+        // 去重键：解析器去重源（交易号优先，否则 包名|kind|type|金额|对方|分钟桶）+ 通知身份。
+        // 同一交易号的多条通知（同一 key 更新文本/不同通知）→ dedupSource 相同但 notificationKeyHash 可能不同；
+        // 为保持「同一交易号只留一条」，有交易号时不再混入通知身份。
+        val dedupBasis = PaymentParser.dedupSource(parsed, pkg, minuteBucket)
+        val dedupHash = if (!parsed.serialNo.isNullOrBlank()) {
+            PaymentParser.sha256Hex(dedupBasis)
+        } else {
+            PaymentParser.sha256Hex("$dedupBasis|$notificationKeyHash")
+        }
+        val eventId = PaymentParser.sha256Hex("$pkg|event|$dedupHash")
+
+        val noteText = buildList {
+            if (parsed.kind == PaymentParser.KIND_INTERNAL_MOVE) {
+                add("内部划转不计收支（${PaymentParser.RULE_VERSION}）")
+            } else if (parsed.kind == PaymentParser.KIND_RED_PACKET && parsed.needsAmount) {
+                add("红包待补金额（${PaymentParser.RULE_VERSION}）")
+            } else {
+                add("$channelName 自动识别（${PaymentParser.RULE_VERSION}）")
+            }
+            parsed.counterparty?.takeIf { it.isNotBlank() }?.let { add(it) }
+        }.joinToString(" · ")
+
+        val event = JSONObject().apply {
+            // ---------- 标识与场景 ----------
+            put("event_id", eventId)
+            put("kind", parsed.kind)
             put("direction", parsed.direction)
-            put("status", parsed.status)
+            // 旧版 Dart 约定：退款记为 type=refund（它映射成 income + 分类「退款」）；其余为 expense/income。
+            put("type", if (parsed.isRefund) "refund" else parsed.type)
+            // ---------- 金额 ----------
+            if (parsed.needsAmount) {
+                put("amount_cents", JSONObject.NULL) // 红包待补金额：绝不猜金额
+                put("amount", JSONObject.NULL)
+            } else {
+                put("amount_cents", parsed.amountCents)
+                put("amount", parsed.amountCents / 100.0)
+            }
+            put("needs_amount", parsed.needsAmount)
+            put("exclude_from_ledger", parsed.excludeFromLedger)
+            // ---------- 展示 / 入账所需 ----------
+            put("status", if (parsed.kind == PaymentParser.KIND_INTERNAL_MOVE) "recorded" else "pending")
+            put("category", parsed.category)
+            // v2.0：分类置信度、来源与候选分类（低置信度 category 可能为空串，由服务端规则/历史补全）
+            put("category_confidence", parsed.categoryConfidence)
+            put("category_source", parsed.categorySource)
+            put("candidate_categories", JSONArray(parsed.candidateCategories))
+            put("note", noteText)
+            put("occurred_at", occurredAt)
+            // ---------- 兼容字段 ----------
+            put("dedup_hash", dedupHash)
+            put("needs_review", false)
+            // ---------- v1.6 结构化字段 ----------
+            put("merchant", parsed.merchant)
+            put("counterparty", parsed.counterparty ?: JSONObject.NULL)
+            put("transaction_no", parsed.serialNo ?: JSONObject.NULL)
+            put("related_txn_no", parsed.relatedTxnNo ?: JSONObject.NULL)
+            put("coupon_cents", parsed.couponCents)
+            put("red_packet_cents", parsed.redPacketCents)
             put("channel", channel)
-            put("source", parsed.source)
-            put("rule_version", parsed.ruleVersion)
-            put("matched_field", parsed.matchedField ?: JSONObject.NULL)
-            put("matched_token", parsed.matchedToken ?: JSONObject.NULL)
-            put("amount_source", parsed.amountSource ?: JSONObject.NULL)
-            put("amount_keyword", parsed.amountKeyword ?: JSONObject.NULL)
-            put("direction_keyword", parsed.directionKeyword ?: JSONObject.NULL)
-            put("status_keyword", parsed.statusKeyword ?: JSONObject.NULL)
-            put("transaction_no", parsed.transactionNo ?: JSONObject.NULL)
-            put("transaction_no_kind", parsed.transactionNoKind ?: JSONObject.NULL)
-            put("merchant", parsed.merchant ?: JSONObject.NULL)
-            put("candidate_key", parsed.candidateKey ?: JSONObject.NULL)
-            put("dedup_strategy", dedupStrategy)
-            put("dedup_basis", dedupBasis)
-            put("dedup_version", 2)
-            put("text_hash", textHash)
-            put("notification_key_hash", notificationKeyHash)
-            put("notification_id", sbn.id)
-            put("notification_tag_hash", tagHash ?: JSONObject.NULL)
-            put("notification_posted_time", sbn.postTime)
+            put("source", SOURCE_NOTIFICATION)
+            put("package_name", pkg)
+            put("rule_version", PaymentParser.RULE_VERSION)
             put("post_time", postTime)
             put("minute_bucket", minuteBucket)
-            put("needs_review", false)
+            put("text_hash", textHash)
+            put("notification_key_hash", notificationKeyHash)
+            // 脱敏摘要（<=200，长数字串已打码）；绝不包含通知原文
+            put("raw_summary", rawSummary)
         }
 
-        enqueue(applicationContext, item)
+        if (parsed.writesTransaction) {
+            if (parsed.kind == PaymentParser.KIND_TRANSFER) {
+                // 确定的转账额外写一条 payment_events 事件留痕（auto_imported=true 表示已由 Dart 自动入账，
+                // 服务端按 dedup_key 幂等；同一 dedup_hash 与事务侧 dedup 互不冲突），不改变 queue_json 旧行为。
+                val trace = JSONObject(event.toString()).apply {
+                    put("status", "pending")
+                    put("auto_imported", true)
+                }
+                enqueueByDedup(applicationContext, KEY_EVENTS, trace, cap = MAX_EVENT_ITEMS)
+                triggerUpload(applicationContext)
+            }
+            // 金额确定且可入账：走旧待确认队列（旧版 Dart 自动入账；v1.6 字段随条目携带，供新版 Dart 透传 kind/counterparty）。
+            enqueueByDedup(applicationContext, KEY_QUEUE, event, cap = 0)
+        } else {
+            // 红包待补金额 / 内部划转：只入 v1.6 事件队列，绝不写旧 transactions 队列（不计收支、不重复记）。
+            enqueueByDedup(applicationContext, KEY_EVENTS, event, cap = MAX_EVENT_ITEMS)
+            triggerUpload(applicationContext)
+        }
     }
 
-    /** 待确认队列：保持原有重写式入队；同 dedup_hash 只保留第一条。 */
-    private fun enqueue(context: Context, item: JSONObject) {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val arr = try {
-            JSONArray(prefs.getString(KEY_QUEUE, "[]"))
-        } catch (_: Exception) {
-            JSONArray()
+    /** 按 dedup_hash 去重入队；cap>0 时超上限淘汰最旧项（保持原有重写式入队语义）。 */
+    private fun enqueueByDedup(context: Context, key: String, item: JSONObject, cap: Int) {
+        synchronized(EVENT_QUEUE_LOCK) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val arr = readArray(prefs.getString(key, "[]"))
+            val hash = item.optString("dedup_hash")
+            for (i in 0 until arr.length()) {
+                if (arr.optJSONObject(i)?.optString("dedup_hash") == hash) return
+            }
+            if (cap > 0) while (arr.length() >= cap) arr.remove(0)
+            arr.put(item)
+            prefs.edit().putString(key, arr.toString()).apply()
         }
-
-        val hash = item.optString("dedup_hash")
-        for (i in 0 until arr.length()) {
-            if (arr.optJSONObject(i)?.optString("dedup_hash") == hash) return
-        }
-        arr.put(item)
-        prefs.edit().putString(KEY_QUEUE, arr.toString()).apply()
     }
 
-    /** 人工核对队列：与待确认队列物理隔离；超上限丢弃最旧项。 */
-    private fun enqueueReview(context: Context, item: JSONObject) {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val arr = try {
-            JSONArray(prefs.getString(KEY_REVIEW, "[]"))
-        } catch (_: Exception) {
-            JSONArray()
-        }
+    private fun readArray(raw: String?): JSONArray = try {
+        JSONArray(raw ?: "[]")
+    } catch (_: Exception) {
+        JSONArray()
+    }
 
-        val id = item.optString("review_id")
-        for (i in 0 until arr.length()) {
-            if (arr.optJSONObject(i)?.optString("review_id") == id) return
+    // ---------------------------------------------------------------------
+    // 尽力上传 payment_events_json → POST /api/payment-events（后台线程；不阻塞通知回调）
+    // ---------------------------------------------------------------------
+
+    private fun triggerUpload(context: Context) {
+        val app = context.applicationContext
+        if (!uploadInFlight.compareAndSet(false, true)) return
+        val worker = Thread {
+            try {
+                uploadPendingEvents(app)
+            } catch (_: Exception) {
+                // 网络/服务不可用：保留队列，下次通知再重试。
+            } finally {
+                uploadInFlight.set(false)
+            }
         }
-        while (arr.length() >= MAX_REVIEW_ITEMS) arr.remove(0)
-        arr.put(item)
-        prefs.edit().putString(KEY_REVIEW, arr.toString()).apply()
+        worker.isDaemon = true
+        worker.start()
+    }
+
+    /**
+     * 逐条上传，遇到网络/鉴权/限流/服务端错误即停（保留剩余条目）；服务端已成功（200/201）或判重（409）的条目出队。
+     * 业务校验 400/422 不出队也不阻断后续（跳过，留待规则修复后重传；服务端按 dedup_key 幂等）。
+     */
+    private fun uploadPendingEvents(context: Context) {
+        val snapshot: List<JSONObject> = synchronized(EVENT_QUEUE_LOCK) {
+            val arr = readArray(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(KEY_EVENTS, "[]"))
+            val list = ArrayList<JSONObject>()
+            for (i in 0 until arr.length()) {
+                arr.optJSONObject(i)?.let { list.add(it) }
+            }
+            list
+        }
+        if (snapshot.isEmpty()) return
+
+        val flutterPrefs = context.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+        val baseUrl = (flutterPrefs.getString("flutter.server_url", null) ?: return).trim().trimEnd('/')
+        val apiKey = flutterPrefs.getString("flutter.api_key", null)?.trim().orEmpty()
+        if (baseUrl.isEmpty() || apiKey.isEmpty()) return
+        val endpoint = if (baseUrl.endsWith("/api")) "$baseUrl/payment-events" else "$baseUrl/api/payment-events"
+
+        val uploaded = ArrayList<String>()
+        for (ev in snapshot) {
+            val hash = ev.optString("dedup_hash")
+            val code = postEvent(endpoint, apiKey, buildUploadPayload(ev))
+            when {
+                code == 200 || code == 201 || code == 409 -> uploaded.add(hash)
+                code == 400 || code == 422 -> continue // 结构校验失败：不阻断后续、不静默丢弃
+                else -> break // 网络(-1)/401/403/408/429/5xx：保留剩余条目下次重试
+            }
+        }
+        if (uploaded.isNotEmpty()) removeEvents(context, uploaded)
+    }
+
+    /**
+     * 上传载荷：只含结构化字段（不含 raw_text / 通知原文；raw_summary 为已脱敏摘要 <=200）；
+     * dedup_key 复用本地 dedup_hash（事务侧 dedup 为 `${memberId}|${rawHash}`，互不冲突）。
+     */
+    private fun buildUploadPayload(ev: JSONObject): JSONObject {
+        val p = JSONObject()
+        p.put("kind", ev.optString("kind", PaymentParser.KIND_PAYMENT))
+        p.put("direction", ev.optString("direction", PaymentParser.DIRECTION_UNKNOWN))
+        if (!ev.isNull("amount_cents")) p.put("amount_cents", ev.optLong("amount_cents"))
+        p.put("occurred_at", ev.optString("occurred_at"))
+        p.put("channel", ev.optString("channel", CHANNEL_WECHAT))
+        p.put("source", SOURCE_NOTIFICATION)
+        p.put("package_name", ev.optString("package_name"))
+        for (k in listOf("merchant", "counterparty", "transaction_no", "related_txn_no", "note", "rule_version", "raw_summary")) {
+            if (!ev.isNull(k)) {
+                val raw = ev.optString(k)
+                val v = if (k == "raw_summary") raw.take(PaymentReviewQueue.MAX_SUMMARY_CHARS) else raw
+                if (v.isNotEmpty()) p.put(k, v)
+            }
+        }
+        if (ev.has("auto_imported") && !ev.isNull("auto_imported")) {
+            p.put("auto_imported", ev.optBoolean("auto_imported", false))
+        }
+        p.put("dedup_key", ev.optString("dedup_hash"))
+        return p
+    }
+
+    /** 返回 HTTP 状态码；网络异常返回 -1。 */
+    private fun postEvent(endpoint: String, apiKey: String, payload: JSONObject): Int {
+        var conn: HttpURLConnection? = null
+        return try {
+            val c = URL(endpoint).openConnection() as HttpURLConnection
+            conn = c
+            c.requestMethod = "POST"
+            c.connectTimeout = 5000
+            c.readTimeout = 8000
+            c.doOutput = true
+            c.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            c.setRequestProperty("X-API-Key", apiKey)
+            c.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+            val code = c.responseCode
+            try {
+                (if (code >= 400) c.errorStream else c.inputStream)?.use { it.readBytes() }
+            } catch (_: Exception) {
+            }
+            code
+        } catch (_: Exception) {
+            -1
+        } finally {
+            try {
+                conn?.disconnect()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun removeEvents(context: Context, hashes: List<String>) {
+        synchronized(EVENT_QUEUE_LOCK) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val arr = readArray(prefs.getString(KEY_EVENTS, "[]"))
+            val out = JSONArray()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                if (o.optString("dedup_hash") !in hashes) out.put(o)
+            }
+            prefs.edit().putString(KEY_EVENTS, out.toString()).apply()
+        }
     }
 
     private fun isoUtc(epochMillis: Long): String {
         val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
         fmt.timeZone = TimeZone.getTimeZone("UTC")
         return fmt.format(Date(epochMillis))
-    }
-
-    private fun sha256(input: String): String {
-        val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
-        return bytes.joinToString("") { "%02x".format(it) }
     }
 }

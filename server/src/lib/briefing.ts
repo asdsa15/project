@@ -9,12 +9,16 @@ import { meteredCompletion } from '../lib/quota.js';
  *  5. daily_briefings 以 (owner_id, brief_date) 唯一，同一成员同一天可重复刷新，不同成员互不覆盖。
  */
 import { randomUUID } from 'node:crypto';
+import cron from 'node-cron';
+import type { ScheduledTask } from 'node-cron';
 import { getDb, nowIso } from '../db/index.js';
 import { extractJsonObject, isLlmConfigured, type LlmUsage } from './llm.js';
-import { fetchAllSources, type FetchedSources, type RawOilPrice } from './briefing-sources.js';
+import { fetchAllSources, type FetchedSources, type RawArticle, type RawOilPrice } from './briefing-sources.js';
+import { estimateNextOilAdjust, oilSourceMeta } from './oil-price.js';
 import { sendSharedWebhook } from './notify.js';
 import { dedupeNews, type DedupedNews } from './news-dedupe.js';
 import { webSearch } from './web-search.js';
+import { collectReconcileItems } from '../modules/v17/reconcile.js';
 
 type Logger = { info: (msg: string) => void; warn?: (msg: string) => void; error: (err: unknown, msg?: string) => void };
 
@@ -38,6 +42,8 @@ export type BriefingRow = {
   created_at: string;
   updated_at: string;
   deleted_at: string | null;
+  /** v1.8 个人行动摘要区块（存储在 briefing_personal_digests，读取时挂载；历史行可为 null） */
+  personal_digest?: PersonalDigest | null;
 };
 
 export type OilPriceLabel = '92号汽油' | '95号汽油' | '98号汽油' | '0号柴油';
@@ -71,6 +77,35 @@ export type OilPriceInfo = {
   next_adjust: string | null;
   /** 兼容字段：按标号索引的价格文本（未解析到为空字符串） */
   prices: Record<string, string>;
+  /** ===== v1.6 油价来源/时效元信息（可选；旧落库数据没有这些字段） ===== */
+  /** 实际提供数据的源：qiyoujiage / youjiacha / xiaoxiongyouhao / static */
+  oil_source: string | null;
+  /** 来源中文名（奇游油价网 / 油价查 / 小熊油耗 / 内置兜底参考价（非实时）） */
+  oil_source_label: string | null;
+  /** live = 实时源成功；static = 全部实时源失败后的内置兜底（非实时） */
+  oil_source_kind: 'live' | 'static' | null;
+  /** 数据在来源处的时间（ISO 8601；静态兜底为参考日期） */
+  oil_updated_at: string | null;
+  /** 本次抓取完成时间（ISO 8601） */
+  oil_fetched_at: string | null;
+  /** 仅静态兜底为 true：前端必须标注「非实时/兜底」 */
+  oil_stale: boolean;
+  /** 是否走了静态兜底 */
+  oil_fallback: boolean;
+  /** 下次调价生效日 YYYY-MM-DD（当日 0 时起执行，即前一日 24 时窗口开启）；估算/来源提示，非官方公告 */
+  adjust_date: string | null;
+  /** 调价窗口日 YYYY-MM-DD（该日 24 时开启） */
+  adjust_window_date: string | null;
+  /** 距生效日天数（东八区日历日） */
+  adjust_days_until: number | null;
+  /** known = 配置的已知窗口；hint = 来源页面提示；estimated = 10 工作日规则估算；none = 无法估算 */
+  adjust_source: 'known' | 'hint' | 'estimated' | 'none' | null;
+  /** true = 估算提示（非官方确认） */
+  adjust_estimate: boolean;
+  /** 估算说明/免责声明（前端原样展示为提示） */
+  adjust_note: string | null;
+  /** 估算规则说明 */
+  adjust_rule: string | null;
 };
 
 export type TopicFocusItem = {
@@ -105,10 +140,34 @@ export type TopicFocusGroup = {
 };
 export type TopicSearchFn = (query: string, limit?: number) => Promise<TopicFocusItem[]>;
 
+type AiClaimMeta = {
+  claim_status?: 'verified' | 'unverified' | 'expired' | 'unknown';
+  claimable?: boolean;
+  source_url?: string | null;
+  published_at?: string | null;
+  region?: string | null;
+  expires_at?: string | null;
+  verification_reason?: string;
+};
+
+/** §10.2 S2：仅透传服务端/独立源已写入的核验字段；旧标题筛选候选不会获得 claimable=true */
+function pickClaimMeta(src: AiClaimMeta | undefined): AiClaimMeta {
+  if (!src || !src.claim_status) return {};
+  return {
+    claim_status: src.claim_status,
+    claimable: src.claim_status === 'verified' && src.claimable === true,
+    source_url: src.source_url ?? null,
+    published_at: src.published_at ?? null,
+    region: src.region ?? null,
+    expires_at: src.expires_at ?? null,
+    ...(src.verification_reason ? { verification_reason: src.verification_reason } : {}),
+  };
+}
+
 type LlmBriefingJson = {
   weather_tip?: string;
   news_summary?: Array<{ title: string; summary: string; tag?: string; url?: string }>;
-  ai_deals?: Array<{ title: string; summary: string; url?: string }>;
+  ai_deals?: Array<{ title: string; summary: string; url?: string } & AiClaimMeta>;
 };
 
 export type GenerateBriefingResult = {
@@ -121,6 +180,8 @@ export type GenerateBriefingResult = {
   errors: Record<string, string>;
   /** 天气元数据（来源/生成时刻/有效时刻/时区/坐标/地点精度/是否降级） */
   weatherMeta?: Record<string, unknown> | null;
+  /** v1.8 个人行动摘要（LLM 失败时 source='template'） */
+  personalDigest?: PersonalDigest | null;
 };
 
 const BRIEFING_COLUMNS =
@@ -146,7 +207,7 @@ export function getBriefingByDate(briefDate: string, ownerId: string | null): Br
         WHERE brief_date = ? AND ${oc.sql} AND deleted_at IS NULL`,
     )
     .get(briefDate, ...oc.params) as BriefingRow | undefined;
-  return row ?? null;
+  return attachPersonalDigest(row ?? null);
 }
 
 /** 指定成员自己的最新一份简报；ownerId 传 null 读取最近一条历史共享行 */
@@ -161,7 +222,7 @@ export function getLatestBriefing(ownerId: string | null): BriefingRow | null {
         LIMIT 1`,
     )
     .get(...oc.params) as BriefingRow | undefined;
-  return row ?? null;
+  return attachPersonalDigest(row ?? null);
 }
 
 /**
@@ -350,6 +411,55 @@ function extractNextAdjust(rawText: string): { effectiveAt: string | null; nextA
 }
 
 /**
+ * v1.6：组装油价「来源/时效 + 调价窗口估算」字段。
+ * - 旧 mock / 旧落库数据没有 v16 元信息时给出确定的 null/false 形状，前端无需判 undefined；
+ * - 静态兜底（stale=true）不会伪装成 live；调价窗口优先用来源页面提示日，否则按 10 工作日规则估算，
+ *   并始终带 adjust_estimate / adjust_note 供前端标注「估算提示」。
+ */
+function buildOilV16Meta(
+  oil: RawOilPrice | null | undefined,
+  now: Date,
+): Pick<
+  OilPriceInfo,
+  | 'oil_source'
+  | 'oil_source_label'
+  | 'oil_source_kind'
+  | 'oil_updated_at'
+  | 'oil_fetched_at'
+  | 'oil_stale'
+  | 'oil_fallback'
+  | 'adjust_date'
+  | 'adjust_window_date'
+  | 'adjust_days_until'
+  | 'adjust_source'
+  | 'adjust_estimate'
+  | 'adjust_note'
+  | 'adjust_rule'
+> {
+  const meta = oilSourceMeta(oil);
+  const plan =
+    oil && !oil.error
+      ? estimateNextOilAdjust(now, meta.next_adjust_hint ? { hintEffectiveDate: meta.next_adjust_hint } : {})
+      : null;
+  return {
+    oil_source: meta.source_name,
+    oil_source_label: meta.source_label,
+    oil_source_kind: meta.source_kind,
+    oil_updated_at: meta.updated_at,
+    oil_fetched_at: meta.fetched_at,
+    oil_stale: meta.stale,
+    oil_fallback: meta.fallback,
+    adjust_date: plan?.next_adjust_date ?? null,
+    adjust_window_date: plan?.window_date ?? null,
+    adjust_days_until: plan?.days_until ?? null,
+    adjust_source: plan?.source ?? null,
+    adjust_estimate: plan ? plan.estimate : false,
+    adjust_note: plan?.note ?? null,
+    adjust_rule: plan?.rule ?? null,
+  };
+}
+
+/**
  * 把抓取到的油价原文解析为结构化 oil_price。
  *  - 抓到的是全国汇总页 / 非请求地区页：items 全部 null，summary 说明未获取到该地区油价；
  *  - 省份页：按原文逐个标号解析（元/升，两位小数），原文没有的标号为 null；
@@ -366,6 +476,8 @@ export function parseOilPrice(
     .filter((t): t is string => Boolean(t))
     .join(' ');
   const region = regionLabel?.trim() || requestedLabel || oil?.province?.trim() || '全国';
+  const v16 = buildOilV16Meta(oil, now);
+  const oilMeta = oilSourceMeta(oil);
 
   const base: OilPriceInfo = {
     summary: '',
@@ -382,6 +494,7 @@ export function parseOilPrice(
     items: emptyOilItems(),
     next_adjust: null,
     prices: emptyOilPrices(),
+    ...v16,
   };
 
   if (!oil) {
@@ -504,15 +617,26 @@ export function parseOilPrice(
   const detail = items
     .map((i) => (i.price !== null ? `${i.label} ${i.price.toFixed(2)}元/升` : `${i.label} 暂无`))
     .join('、');
-  let summary = `${region} ${priceType ?? '油价'}：${detail}`;
+  const isStaticFallback = v16.oil_stale;
+  let summary = isStaticFallback
+    ? `【非实时·内置兜底】${region} 参考价：${detail}（实时源暂不可用，数据截至 ${v16.oil_updated_at?.slice(0, 10) ?? '未知日期'}）`
+    : `${region} ${priceType ?? '油价'}：${detail}`;
   if (nextAdjust) summary += `；${nextAdjust}`;
-  if (status === 'forecast') summary += '；预测仅供参考';
+  if (isStaticFallback) summary += '；非实时仅供参考';
+  else if (status === 'forecast') summary += '；预测仅供参考';
   else if (status === 'announced') summary += '；已公告待生效';
   else if (status === 'effective') summary += '；已生效';
   summary = summary.replace(/#/g, '号').replace(/\s+/g, ' ').trim();
   if (summary.length > 150) summary = `${summary.slice(0, 149)}…`;
 
-  return { ...out, items, prices, summary };
+  return {
+    ...out,
+    items,
+    prices,
+    summary,
+    // 来源页面自带「下次调价：X月X日」提示时填入兼容字段 next_adjust（无则保持 null）
+    next_adjust: nextAdjust ?? oilMeta.next_adjust_cue ?? null,
+  };
 }
 
 /* ============================================================
@@ -628,6 +752,7 @@ function buildFallbackPayload(sources: FetchedSources): LlmBriefingJson {
       title: a.title,
       summary: `来源：${a.source}${a.repost_count > 0 ? `（${a.repost_count} 家转载）` : ''}`,
       url: a.url ?? a.link ?? '',
+      ...pickClaimMeta(a as unknown as AiClaimMeta),
     })),
   };
 }
@@ -715,12 +840,24 @@ export async function generateDailyBriefing(opts: {
   if (!opts.force) {
     const existing = getBriefingByDate(briefDate, ownerId);
     if (existing && existing.status === 'ok') {
+      // v1.8：历史 ok 行可能还没有融合摘要区块 —— 补算一次 personal_digest（失败退模板，不阻断）
+      let digest = existing.personal_digest ?? null;
+      if (!digest) {
+        digest = await computeAndStorePersonalDigest({
+          ownerId,
+          briefDate,
+          now,
+          skipLlm: opts.skipLlm,
+          log,
+        });
+      }
       return {
-        row: existing,
+        row: digest ? { ...existing, personal_digest: digest } : existing,
         skipped: true,
         llmUsed: false,
         autoOilTodoCreated: false,
         errors: {},
+        personalDigest: digest,
       };
     }
   }
@@ -875,14 +1012,25 @@ export async function generateDailyBriefing(opts: {
             url: item.url ?? '',
           })),
         ai_deals: dedupeNews(
-          (Array.isArray(rawParsed.ai_deals) ? rawParsed.ai_deals : []).map((item) => ({
-            title: item.title,
-            summary: item.summary,
-            url: typeof item.idx === 'number' ? (indexedAi[item.idx]?.url ?? indexedAi[item.idx]?.link ?? '') : (item.url ?? ''),
-          })),
+          (Array.isArray(rawParsed.ai_deals) ? rawParsed.ai_deals : []).map((item): { title: string; summary: string; url: string } & AiClaimMeta => {
+            const indexed = typeof item.idx === 'number' ? indexedAi[item.idx] : undefined;
+            const claim = pickClaimMeta((indexed ?? item) as unknown as AiClaimMeta);
+            const summaryText = typeof item.summary === 'string' ? item.summary : String(item.summary ?? '');
+            return {
+              title: String(item.title ?? ''),
+              summary: summaryText,
+              url: indexed ? (indexed.url ?? indexed.link ?? '') : (item.url ?? ''),
+              ...(claim.claim_status ? claim : {}),
+            };
+          }) as unknown as Array<{ title: string; summary: string; url?: string }>,
         )
           .slice(0, 8)
-          .map((item) => ({ title: item.title, summary: item.summary, url: item.url ?? '' })),
+          .map((item) => ({
+            title: item.title,
+            summary: item.summary,
+            url: item.url ?? '',
+            ...pickClaimMeta(item as unknown as AiClaimMeta),
+          })),
       };
       llmUsed = true;
       model = llmRes.model;
@@ -922,6 +1070,7 @@ export async function generateDailyBriefing(opts: {
       items: emptyOilItems(),
       next_adjust: null,
       prices: emptyOilPrices(),
+      ...buildOilV16Meta(null, now),
     };
   }
 
@@ -1021,8 +1170,18 @@ export async function generateDailyBriefing(opts: {
     void sendSharedWebhook('每日简报生成失败告警', `成员：${ownerId}\n日期：${briefDate}\n错误：${JSON.stringify(errors)}`);
   }
 
+  // v1.8 融合型晨间行动简报：个人行动摘要（当日安排 / 待核对 / 固定扣款 / 临期物品 / 一句可执行建议）
+  const personalDigest = await computeAndStorePersonalDigest({
+    ownerId,
+    briefDate,
+    now,
+    skipLlm: opts.skipLlm,
+    log,
+  });
+  const rowWithDigest = personalDigest ? { ...saved, personal_digest: personalDigest } : saved;
+
   return {
-    row: saved,
+    row: rowWithDigest,
     skipped: false,
     llmUsed,
     model,
@@ -1030,5 +1189,695 @@ export async function generateDailyBriefing(opts: {
     autoOilTodoCreated,
     errors,
     weatherMeta,
+    personalDigest,
   };
+}
+
+/* ============================================================
+ * v1.8 融合型晨间行动简报：personal_digest
+ *  - 存储：自管理表 briefing_personal_digests（避免改 schema.sql / db/index.ts），
+ *    读取 daily_briefings 时按 (owner_id, brief_date) 挂载到 row.personal_digest；
+ *  - 仅使用当前成员可见资源：自己的待办/支付事件/固定扣款/食材/药品 + 家庭共享日程与证件；
+ *  - 建议句由 cheap/摘要 profile（feature='summary'，可用 FEATURE_MODEL_MAP=summary:<cheap> 指定）生成，
+ *    失败/超时/超长均退回 ≤80 字模板，不阻断简报本体；
+ *  - 失败重试：LLM 建议失败不抛错，source 标 'template'。
+ * ============================================================ */
+
+export type PersonalDigestItem = {
+  kind: 'pantry' | 'medication' | 'certificate';
+  name: string;
+  expiry_date: string;
+  days_until: number;
+  detail: string;
+};
+
+export type PersonalDigestScheduleItem = {
+  title: string;
+  category: string | null;
+  source: 'event' | 'todo';
+  date: string;
+};
+
+export type PersonalDigestFixedCost = {
+  name: string;
+  amount: number;
+  category: string | null;
+  due_date: string;
+  days_until: number;
+};
+
+export type PersonalDigest = {
+  brief_date: string;
+  generated_at: string;
+  /** llm = 模型生成建议句；template = 规则模板兜底 */
+  source: 'llm' | 'template';
+  model?: string;
+  today_schedule: PersonalDigestScheduleItem[];
+  pending_reconcile_count: number;
+  upcoming_fixed_costs: PersonalDigestFixedCost[];
+  expiring: {
+    pantry: PersonalDigestItem[];
+    medications: PersonalDigestItem[];
+    certificates: PersonalDigestItem[];
+  };
+  expiring_items: PersonalDigestItem[];
+  /** 1 句可执行建议，≤80 字 */
+  suggestion: string;
+  /** 兜底模板原句（source='template' 时与 suggestion 相同；用于测试/排障） */
+  template_suggestion: string;
+};
+
+export type PersonalDigestContext = {
+  ownerId: string;
+  briefDate: string;
+  today_schedule: PersonalDigestScheduleItem[];
+  pending_reconcile_count: number;
+  upcoming_fixed_costs: PersonalDigestFixedCost[];
+  expiring: PersonalDigest['expiring'];
+  expiring_items: PersonalDigestItem[];
+};
+
+export const BRIEFING_DEFAULT_TIME = '07:15';
+export const BRIEFING_TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+export const DIGEST_SUGGESTION_MAX_CHARS = 80;
+const DIGEST_PANTRY_WINDOW_DAYS = 7;
+const DIGEST_FIXED_COST_DAYS = 3; // 含今日在内的 3 天窗口
+const DIGEST_SCHEDULE_LIMIT = 3;
+
+let digestTableReady = false;
+
+/** 极简 DB 形状（避免直接依赖 better-sqlite3 类型） */
+type MinimalDb = {
+  exec: (sql: string) => unknown;
+  prepare: (sql: string) => {
+    get: (...args: unknown[]) => unknown;
+    all: (...args: unknown[]) => unknown[];
+    run: (...args: unknown[]) => unknown;
+  };
+};
+
+function ensureDigestTable(db: MinimalDb): void {
+  if (digestTableReady) return;
+  db.exec(
+    `CREATE TABLE IF NOT EXISTS briefing_personal_digests (
+       owner_id TEXT NOT NULL,
+       brief_date TEXT NOT NULL,
+       digest_json TEXT NOT NULL,
+       generated_at TEXT NOT NULL,
+       updated_at TEXT NOT NULL,
+       PRIMARY KEY (owner_id, brief_date)
+     )`,
+  );
+  digestTableReady = true;
+}
+
+/** 读取已存储的个人摘要（表不存在 / 行不存在 / JSON 损坏均返回 null） */
+export function getStoredPersonalDigest(ownerId: string, briefDate: string): PersonalDigest | null {
+  try {
+    const db = getDb() as unknown as MinimalDb;
+    if (!digestTableReady) return null;
+    const row = db
+      .prepare(`SELECT digest_json FROM briefing_personal_digests WHERE owner_id = ? AND brief_date = ?`)
+      .get(ownerId, briefDate) as { digest_json?: string } | undefined;
+    if (!row?.digest_json) return null;
+    const parsed = JSON.parse(row.digest_json) as PersonalDigest;
+    if (!parsed || typeof parsed.suggestion !== 'string') return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function attachPersonalDigest(row: BriefingRow | null): BriefingRow | null {
+  if (!row) return null;
+  if (!row.owner_id) {
+    return { ...row, personal_digest: null };
+  }
+  const digest = getStoredPersonalDigest(row.owner_id, row.brief_date);
+  return { ...row, personal_digest: digest };
+}
+
+export function savePersonalDigest(ownerId: string, briefDate: string, digest: PersonalDigest): void {
+  const db = getDb() as unknown as MinimalDb;
+  ensureDigestTable(db);
+  const ts = nowIso();
+  db.prepare(
+    `INSERT INTO briefing_personal_digests (owner_id, brief_date, digest_json, generated_at, updated_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(owner_id, brief_date) DO UPDATE SET
+       digest_json = excluded.digest_json,
+       generated_at = excluded.generated_at,
+       updated_at = excluded.updated_at`,
+  ).run(ownerId, briefDate, JSON.stringify(digest), digest.generated_at, ts);
+}
+
+function isValidYmd(v: unknown): v is string {
+  return typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v);
+}
+
+function ymdAddDays(ymd: string, days: number): string {
+  const d = new Date(`${ymd}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
+function ymdDiff(fromYmd: string, toYmd: string): number {
+  return Math.round((Date.parse(`${toYmd}T00:00:00Z`) - Date.parse(`${fromYmd}T00:00:00Z`)) / 86400000);
+}
+
+/** 东八区某个 YYYY-MM-DD 对应的 UTC 起止 ISO（左闭右开），用于 occurred_at 比较 */
+function cnDayUtcRange(ymd: string): { startUtc: string; endUtc: string } {
+  const start = new Date(`${ymd}T00:00:00+08:00`);
+  const end = new Date(start.getTime() + 86400000);
+  return { startUtc: start.toISOString(), endUtc: end.toISOString() };
+}
+
+/** 纯文本按字符（code point）计数，避免 emoji/代理对误判 */
+function charLength(s: string): number {
+  return Array.from(s).length;
+}
+
+/** 建议句规范化：压平空白、去引号、强制 ≤80 字且非空；失败返回 null */
+export function normalizeSuggestion(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  let text = raw.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+  text = text.replace(/^["'“”‘’「」]+|["'“”‘’「」]+$/g, '').trim();
+  if (!text) return null;
+  const chars = Array.from(text);
+  if (chars.length > DIGEST_SUGGESTION_MAX_CHARS) {
+    const cut = chars.slice(0, DIGEST_SUGGESTION_MAX_CHARS).join('');
+    // 尽量在句末标点处收尾，避免半句话
+    const idx = Math.max(cut.lastIndexOf('。'), cut.lastIndexOf('！'), cut.lastIndexOf('；'));
+    text = idx >= 12 ? cut.slice(0, idx + 1) : cut;
+  }
+  if (!text.trim()) return null;
+  return text;
+}
+
+function buildTemplateSuggestion(ctx: PersonalDigestContext): string {
+  const parts: string[] = [];
+  if (ctx.expiring_items.length > 0) {
+    const first = ctx.expiring_items[0];
+    if (first) {
+      const verb = first.kind === 'medication' ? '补药' : first.kind === 'certificate' ? '续办' : '处理';
+      parts.push(`先${verb}临期${first.name}`);
+    }
+  }
+  if (ctx.pending_reconcile_count > 0) {
+    parts.push(`花 2 分钟核对今日 ${ctx.pending_reconcile_count} 笔待核对账单`);
+  }
+  if (ctx.today_schedule.length > 0) {
+    const s0 = ctx.today_schedule[0];
+    if (s0) parts.push(`优先完成「${s0.title}」`);
+  }
+  if (ctx.upcoming_fixed_costs.length > 0) {
+    const c = ctx.upcoming_fixed_costs[0];
+    if (c) parts.push(`确认 ${c.days_until <= 0 ? '今日' : c.due_date.slice(5)} 的${c.name}扣款余额`);
+  }
+  let text = parts.length > 0 ? `${parts.slice(0, 2).join('，')}。` : '今天没有紧急事项，按计划推进并记得多喝水。';
+  // 太长时逐级降级：只保留前 1 条 + 行动动词
+  if (charLength(text) > DIGEST_SUGGESTION_MAX_CHARS && parts.length > 0) {
+    text = `${parts[0]}。`;
+  }
+  const normalized = normalizeSuggestion(text) ?? '今天没有紧急事项，按计划推进并记得多喝水。';
+  return normalized;
+}
+
+/**
+ * 采集 personal_digest 上下文（只读、按当前成员可见资源隔离）。
+ * 任何单表缺失/列差异都会降级为空数组，不抛错。
+ */
+export function collectPersonalDigestContext(ownerId: string, briefDate: string): PersonalDigestContext {
+  const db = getDb() as unknown as MinimalDb;
+  const safeAll = <T>(sql: string, params: unknown[]): T[] => {
+    try {
+      return db.prepare(sql).all(...params) as T[];
+    } catch {
+      return [];
+    }
+  };
+  const safeGet = <T>(sql: string, params: unknown[]): T | undefined => {
+    try {
+      return db.prepare(sql).get(...params) as T | undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
+  // 1) 当日安排：家庭共享日程 + 当前成员未完成待办（置顶优先），合并取前 3
+  const events = safeAll<{ title: string; category: string | null; event_date: string }>(
+    `SELECT title, category, event_date FROM family_events
+      WHERE event_date = ? AND deleted_at IS NULL
+      ORDER BY created_at ASC LIMIT 6`,
+    [briefDate],
+  );
+  const todos = safeAll<{ title: string; due_date: string }>(
+    `SELECT title, due_date FROM todos
+      WHERE owner_id = ? AND deleted_at IS NULL AND is_completed = 0 AND due_date = ?
+      ORDER BY is_top_focus DESC, created_at ASC LIMIT 6`,
+    [ownerId, briefDate],
+  );
+  const schedule: PersonalDigestScheduleItem[] = [
+    ...todos.map((t) => ({
+      title: String(t.title ?? '').trim(),
+      category: null as string | null,
+      source: 'todo' as const,
+      date: briefDate,
+    })),
+    ...events.map((e) => ({
+      title: String(e.title ?? '').trim(),
+      category: e.category ?? null,
+      source: 'event' as const,
+      date: briefDate,
+    })),
+  ]
+    .filter((x) => x.title.length > 0)
+    .slice(0, DIGEST_SCHEDULE_LIMIT);
+
+  // 2) 待核对笔数：与服务端 /api/reconcile/today 的 needs_me 同一口径（复用 collectReconcileItems）——
+  //    待处理支付事件（不限当日，保留跨日积压、不要求 occurred_at 落在今天）+ 待确认账单 + 疑似重复，
+  //    已关联到待处理事件的交易只计一次；不含 system_retrying（系统重试中，无需用户操作）。
+  //    边界：客户端本机通知/发件箱里的待核对项不在服务端可见范围，这里不虚构，由客户端本地合并。
+  let pendingCount = 0;
+  try {
+    pendingCount = collectReconcileItems(getDb(), ownerId).filter((i) => i.status === 'needs_me').length;
+  } catch {
+    pendingCount = 0;
+  }
+
+  // 3) 未来 3 天（含今日）固定扣款：当前成员的启用支出周期规则，按 day_of_month 展开（月末自动钳到当月最后一天）
+  const rules = safeAll<{
+    name: string;
+    amount: number;
+    category: string | null;
+    day_of_month: number;
+    start_date: string;
+    end_date: string | null;
+  }>(
+    `SELECT name, amount, category, day_of_month, start_date, end_date FROM recurring_rules
+      WHERE owner_id = ? AND deleted_at IS NULL AND is_active = 1 AND type = 'expense'`,
+    [ownerId],
+  );
+  const fixedCosts: PersonalDigestFixedCost[] = [];
+  for (let offset = 0; offset < DIGEST_FIXED_COST_DAYS; offset++) {
+    const d = ymdAddDays(briefDate, offset);
+    const [yRaw, mRaw] = d.split('-').map((n) => Number(n));
+    const y = yRaw ?? 1970;
+    const m = mRaw ?? 1;
+    const daysInMonth = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    for (const r of rules) {
+      const day = Math.min(Math.max(1, Number(r.day_of_month) || 1), daysInMonth);
+      const due = `${d.slice(0, 8)}${String(day).padStart(2, '0')}`;
+      if (due !== d) continue;
+      if (isValidYmd(r.start_date) && d < r.start_date) continue;
+      if (r.end_date && isValidYmd(r.end_date) && d > r.end_date) continue;
+      fixedCosts.push({
+        name: String(r.name ?? '').trim() || '固定扣款',
+        amount: Number(r.amount) || 0,
+        category: r.category ?? null,
+        due_date: d,
+        days_until: offset,
+      });
+    }
+  }
+  fixedCosts.sort((a, b) => a.due_date.localeCompare(b.due_date) || a.name.localeCompare(b.name));
+  const seenCost = new Set<string>();
+  const dedupedCosts = fixedCosts.filter((c) => {
+    const key = `${c.due_date}|${c.name}|${c.amount}`;
+    if (seenCost.has(key)) return false;
+    seenCost.add(key);
+    return true;
+  });
+
+  // 4) 临期食材（当前成员自己的，7 天内）
+  const pantryCutoff = ymdAddDays(briefDate, DIGEST_PANTRY_WINDOW_DAYS);
+  const pantryRows = safeAll<{ name: string; expiry_date: string }>(
+    `SELECT name, expiry_date FROM pantry_items
+      WHERE owner_id = ? AND deleted_at IS NULL AND expiry_date IS NOT NULL AND expiry_date <= ?
+      ORDER BY expiry_date ASC LIMIT 10`,
+    [ownerId, pantryCutoff],
+  );
+  const pantry: PersonalDigestItem[] = pantryRows
+    .filter((r) => isValidYmd(r.expiry_date))
+    .map((r) => {
+      const days = ymdDiff(briefDate, r.expiry_date);
+      return {
+        kind: 'pantry' as const,
+        name: String(r.name ?? '').trim(),
+        expiry_date: r.expiry_date,
+        days_until: days,
+        detail: days < 0 ? `已过期 ${-days} 天` : days === 0 ? '今天到期' : `${days} 天后到期`,
+      };
+    })
+    .filter((x) => x.name.length > 0);
+
+  // 5) 临期药品：按剩余库存可服天数估算（当前成员自己的在用药品）
+  const medRows = safeAll<{
+    person_name: string;
+    med_name: string;
+    schedule_time: string;
+    stock_qty: number | null;
+    dose_per_take: number | null;
+    refill_remind_days: number | null;
+    refill_remind: number | null;
+  }>(
+    `SELECT person_name, med_name, schedule_time, stock_qty, dose_per_take, refill_remind_days, refill_remind
+       FROM medications WHERE owner_id = ? AND deleted_at IS NULL AND is_active = 1`,
+    [ownerId],
+  );
+  const medications: PersonalDigestItem[] = [];
+  for (const r of medRows) {
+    if (r.refill_remind === 0) continue;
+    if (r.stock_qty === null || r.stock_qty === undefined || !Number.isFinite(Number(r.stock_qty))) continue;
+    const slots = String(r.schedule_time ?? '')
+      .split(/[,，\s]+/)
+      .filter((s) => s.trim().length > 0).length;
+    const dose = Number(r.dose_per_take ?? 1);
+    const perDay = (Number.isFinite(dose) && dose > 0 ? dose : 1) * Math.max(1, slots);
+    const daysLeft = Math.floor(Math.max(0, Number(r.stock_qty)) / perDay);
+    const remindDays = Number.isFinite(Number(r.refill_remind_days)) ? Number(r.refill_remind_days) : 7;
+    if (daysLeft > remindDays) continue;
+    const medName = String(r.med_name ?? '').trim();
+    if (!medName) continue;
+    const person = String(r.person_name ?? '').trim();
+    medications.push({
+      kind: 'medication',
+      name: `${person ? `${person}的` : ''}${medName}`,
+      expiry_date: ymdAddDays(briefDate, daysLeft),
+      days_until: daysLeft,
+      detail: daysLeft === 0 ? '今天药量即将用完，需补药' : `余药约可服 ${daysLeft} 天`,
+    });
+  }
+  medications.sort((a, b) => a.days_until - b.days_until);
+  const medLimited = medications.slice(0, 10);
+
+  // 6) 临期证件（家庭共享，按各自 remind_days_before 判定）
+  const certRows = safeAll<{ name: string; cert_type: string | null; expiry_date: string; remind_days_before: number }>(
+    `SELECT name, cert_type, expiry_date, remind_days_before FROM certificates
+      WHERE deleted_at IS NULL AND expiry_date IS NOT NULL`,
+    [],
+  );
+  const certificates: PersonalDigestItem[] = certRows
+    .filter((r) => isValidYmd(r.expiry_date))
+    .map((r) => {
+      const days = ymdDiff(briefDate, r.expiry_date);
+      return {
+        kind: 'certificate' as const,
+        name: String(r.name ?? '').trim() || String(r.cert_type ?? '').trim() || '证件',
+        expiry_date: r.expiry_date,
+        days_until: days,
+        detail: days < 0 ? `已过期 ${-days} 天` : days === 0 ? '今天到期' : `${days} 天后到期`,
+        _remind: Number(r.remind_days_before ?? 30) || 30,
+      };
+    })
+    .filter((x) => x._remind < 0 || x.days_until <= x._remind)
+    .sort((a, b) => a.days_until - b.days_until)
+    .slice(0, 10)
+    .map((x) => ({
+      kind: x.kind,
+      name: x.name,
+      expiry_date: x.expiry_date,
+      days_until: x.days_until,
+      detail: x.detail,
+    }));
+
+  const expiringItems = [...pantry, ...medLimited, ...certificates].sort((a, b) => a.days_until - b.days_until);
+
+  return {
+    ownerId,
+    briefDate,
+    today_schedule: schedule,
+    pending_reconcile_count: pendingCount,
+    upcoming_fixed_costs: dedupedCosts,
+    expiring: { pantry, medications: medLimited, certificates },
+    expiring_items: expiringItems,
+  };
+}
+
+type DigestCompletion = (
+  messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
+  opts: { temperature: number; maxTokens: number; jsonMode: boolean; timeoutMs: number },
+) => Promise<{ content: string; model?: string }>;
+
+export type GeneratePersonalDigestOptions = {
+  ownerId: string;
+  briefDate: string;
+  now?: Date;
+  skipLlm?: boolean;
+  log?: Logger;
+  /** 测试注入；默认走 meteredCompletion(ownerId, 'summary', …) */
+  complete?: DigestCompletion;
+};
+
+/** 生成 personal_digest（不落库）。LLM 失败/超时/JSON 不合规时退回模板，永不抛错。 */
+export async function buildPersonalDigest(opts: GeneratePersonalDigestOptions): Promise<PersonalDigest> {
+  const now = opts.now ?? new Date();
+  const ctx = collectPersonalDigestContext(opts.ownerId, opts.briefDate);
+  const templateSuggestion = buildTemplateSuggestion(ctx);
+  let suggestion = templateSuggestion;
+  let source: 'llm' | 'template' = 'template';
+  let model: string | undefined;
+
+  const useLlm = !opts.skipLlm && (opts.complete !== undefined || isLlmConfigured('summary') || isLlmConfigured());
+  if (useLlm) {
+    try {
+      const complete: DigestCompletion =
+        opts.complete ??
+        (async (messages, callOpts) => {
+          const res = await meteredCompletion(opts.ownerId, 'summary', messages, {
+            temperature: callOpts.temperature,
+            maxTokens: callOpts.maxTokens,
+            jsonMode: callOpts.jsonMode,
+            timeoutMs: callOpts.timeoutMs,
+          });
+          return { content: res.content, model: res.model };
+        });
+      const contextForLlm = {
+        date: opts.briefDate,
+        today_schedule: ctx.today_schedule.map((s) => ({ title: s.title, source: s.source })),
+        pending_reconcile_count: ctx.pending_reconcile_count,
+        upcoming_fixed_costs: ctx.upcoming_fixed_costs.map((c) => ({
+          name: c.name,
+          amount: c.amount,
+          due_date: c.due_date,
+          days_until: c.days_until,
+        })),
+        expiring_items: ctx.expiring_items.map((x) => ({ kind: x.kind, name: x.name, days_until: x.days_until })),
+      };
+      const res = await complete(
+        [
+          {
+            role: 'system',
+            content:
+              '你是家庭生活看板 LifeOS 的晨间行动助理。根据给定的个人行动上下文，用一句中文给出今天最值得执行的一条具体建议。' +
+              '只输出合法 JSON：{"suggestion":"……"}。要求：不超过 80 个汉字；必须可执行（动词开头或含明确动作）；' +
+              '只能引用上下文中出现的事实与数字，不得编造金额/日期/数量；不要寒暄、不要 emoji、不要换行。',
+          },
+          { role: 'user', content: JSON.stringify(contextForLlm) },
+        ],
+        { temperature: 0.3, maxTokens: 400, jsonMode: true, timeoutMs: 20000 },
+      );
+      let rawSuggestion: unknown;
+      try {
+        const parsed = extractJsonObject<{ suggestion?: unknown }>(res.content);
+        rawSuggestion = parsed?.suggestion;
+      } catch {
+        rawSuggestion = undefined;
+      }
+      const normalized = normalizeSuggestion(rawSuggestion);
+      if (normalized) {
+        suggestion = normalized;
+        source = 'llm';
+        model = res.model;
+      } else {
+        opts.log?.warn?.(`[briefing] personal_digest LLM 建议为空/超长，退回模板 owner=${opts.ownerId}`);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      opts.log?.warn?.(`[briefing] personal_digest LLM 生成失败，退回模板 owner=${opts.ownerId}: ${msg}`);
+    }
+  }
+
+  return {
+    brief_date: opts.briefDate,
+    generated_at: now.toISOString(),
+    source,
+    ...(model ? { model } : {}),
+    today_schedule: ctx.today_schedule,
+    pending_reconcile_count: ctx.pending_reconcile_count,
+    upcoming_fixed_costs: ctx.upcoming_fixed_costs,
+    expiring: ctx.expiring,
+    expiring_items: ctx.expiring_items,
+    suggestion,
+    template_suggestion: templateSuggestion,
+  };
+}
+
+async function computeAndStorePersonalDigest(opts: GeneratePersonalDigestOptions): Promise<PersonalDigest | null> {
+  try {
+    const digest = await buildPersonalDigest(opts);
+    savePersonalDigest(opts.ownerId, opts.briefDate, digest);
+    return digest;
+  } catch (err) {
+    // 任何异常都不能阻断简报本体（建议区块缺省即可）
+    const msg = err instanceof Error ? err.message : String(err);
+    opts.log?.warn?.(`[briefing] personal_digest 生成/落库失败 owner=${opts.ownerId}: ${msg}`);
+    return null;
+  }
+}
+
+/** 读取成员设置的定时简报时间（HH:mm）：优先 member_settings.briefing_time（若已加列），否则 home_json.briefing_time，默认 07:15 */
+export function getMemberBriefingTime(ownerId: string, dbOverride?: MinimalDb): string {
+  const valid = (v: unknown): string | null => (typeof v === 'string' && BRIEFING_TIME_RE.test(v.trim()) ? v.trim() : null);
+  try {
+    const db = dbOverride ?? (getDb() as unknown as MinimalDb);
+    try {
+      const row = db.prepare(`SELECT briefing_time FROM member_settings WHERE owner_id = ?`).get(ownerId) as
+        | { briefing_time?: unknown }
+        | undefined;
+      const t = valid(row?.briefing_time);
+      if (t) return t;
+    } catch {
+      // member_settings 尚未增加 briefing_time 列（等 lead 统一迁移）时回落 home_json
+    }
+    try {
+      const row = db.prepare(`SELECT home_json FROM member_settings WHERE owner_id = ?`).get(ownerId) as
+        | { home_json?: string | null }
+        | undefined;
+      if (row?.home_json) {
+        const parsed = JSON.parse(row.home_json) as { briefing_time?: unknown };
+        const t = valid(parsed?.briefing_time);
+        if (t) return t;
+      }
+    } catch {
+      // ignore
+    }
+  } catch {
+    // ignore
+  }
+  return BRIEFING_DEFAULT_TIME;
+}
+
+/** 东八区当前 HH:mm */
+function currentCnHHmm(now: Date): string {
+  const cn = new Date(now.getTime() + 8 * 3600 * 1000);
+  return cn.toISOString().slice(11, 16);
+}
+
+export type PreGenerateSummary = {
+  at: string;
+  hhmm: string;
+  matched: number;
+  generated: number;
+  skipped: number;
+  failed: number;
+  members: Array<{ ownerId: string; action: 'generated' | 'skipped' | 'failed'; error?: string; digest_source?: string }>;
+};
+
+/**
+ * 按成员 briefing_time 静默预生成：与手动 POST /api/briefings/generate 走同一个 generateDailyBriefing。
+ *  - 只处理 is_active=1 且未删除的成员；
+ *  - briefing_time 与当前东八区 HH:mm 相同的成员才触发；
+ *  - 当日已有 status=ok 的简报且 personal_digest 已存在 → skipped（不联网）；
+ *  - briefing_time 默认 07:15；成员可把它设成 07:00（与现有全员 07:00 定时合并，不重复生成）。
+ * 失败逐成员 try/catch 记日志，不抛出（cron 回调不会崩）。
+ */
+export async function preGeneratePersonalBriefings(
+  log?: Logger,
+  now: Date = new Date(),
+  deps?: {
+    /** 测试注入：覆盖成员列表 */
+    members?: Array<{ id: string; briefing_time?: string }>;
+    /** 测试注入：覆盖 generateDailyBriefing（默认调用真实实现） */
+    generate?: (opts: Parameters<typeof generateDailyBriefing>[0]) => Promise<GenerateBriefingResult>;
+  },
+): Promise<PreGenerateSummary> {
+  const hhmm = currentCnHHmm(now);
+  const briefDate = todayCnDate(now);
+  const summary: PreGenerateSummary = { at: now.toISOString(), hhmm, matched: 0, generated: 0, skipped: 0, failed: 0, members: [] };
+  const db = getDb() as unknown as MinimalDb;
+
+  let members: Array<{ id: string; briefing_time?: string }>;
+  if (deps?.members) {
+    members = deps.members.map((m) => ({ id: m.id, briefing_time: m.briefing_time ?? getMemberBriefingTime(m.id, db) }));
+  } else {
+    try {
+      const rows = db
+        .prepare(`SELECT id FROM members WHERE is_active = 1 AND deleted_at IS NULL ORDER BY created_at ASC`)
+        .all() as Array<{ id: string }>;
+      members = rows.map((r) => ({ id: r.id, briefing_time: getMemberBriefingTime(r.id, db) }));
+    } catch (err) {
+      log?.error(err, '[briefing] 预生成读取成员失败');
+      return summary;
+    }
+  }
+
+  const generate = deps?.generate ?? generateDailyBriefing;
+  for (const m of members) {
+    if (m.briefing_time !== hhmm) continue;
+    summary.matched += 1;
+    try {
+      const existing = getBriefingByDate(briefDate, m.id);
+      if (existing && existing.status === 'ok' && existing.personal_digest) {
+        summary.skipped += 1;
+        summary.members.push({ ownerId: m.id, action: 'skipped', digest_source: existing.personal_digest.source });
+        continue;
+      }
+      const settings = (() => {
+        try {
+          return db
+            .prepare(`SELECT weather_city, weather_province, weather_district FROM member_settings WHERE owner_id = ?`)
+            .get(m.id) as { weather_city?: string | null; weather_province?: string | null; weather_district?: string | null } | undefined;
+        } catch {
+          return undefined;
+        }
+      })();
+      const res = await generate({
+        ownerId: m.id,
+        date: briefDate,
+        city: settings?.weather_city ?? undefined,
+        province: settings?.weather_province ?? undefined,
+        district: settings?.weather_district ?? undefined,
+        force: false,
+        skipLlm: false,
+        log,
+        now,
+      });
+      if (res.skipped) summary.skipped += 1;
+      else summary.generated += 1;
+      summary.members.push({
+        ownerId: m.id,
+        action: res.skipped ? 'skipped' : 'generated',
+        digest_source: res.personalDigest?.source,
+      });
+    } catch (err) {
+      summary.failed += 1;
+      const msg = err instanceof Error ? err.message : String(err);
+      summary.members.push({ ownerId: m.id, action: 'failed', error: msg });
+      log?.error(err, `[briefing] 定时预生成失败 owner=${m.id}（不影响其他成员与服务）`);
+    }
+  }
+  return summary;
+}
+
+let personalDigestTask: ScheduledTask | null = null;
+
+/** 启动每分钟检查的定时预生成任务（东八区）；重复调用不重复注册 */
+export function startPersonalBriefingSchedule(log?: Logger): void {
+  if (personalDigestTask) return;
+  personalDigestTask = cron.schedule(
+    '* * * * *',
+    () => {
+      void preGeneratePersonalBriefings(log).catch((err) => {
+        log?.error(err, '[briefing] personal_digest 定时任务异常');
+      });
+    },
+    { timezone: 'Asia/Shanghai' },
+  );
+  log?.info?.('[briefing] personal_digest 定时预生成已启动（按成员 briefing_time，默认 07:15）');
+}
+
+export function stopPersonalBriefingSchedule(): void {
+  personalDigestTask?.stop();
+  personalDigestTask = null;
 }

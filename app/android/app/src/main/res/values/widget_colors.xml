@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- LifeOS v2.0 桌面小组件配色（DS2.0 tokens 近似值，独立文件避免与主题 colors.xml 冲突）。 -->
+<resources>
+    <color name="widget_bg">#F7F6F2</color>
+    <color name="widget_card">#FFFFFF</color>
+    <color name="widget_primary">#B8623F</color>
+    <color name="widget_on_primary">#FFFFFF</color>
+    <color name="widget_primary_soft">#F3E5DD</color>
+    <color name="widget_primary_border">#E4C7B7</color>
+    <color name="widget_track">#EFECE5</color>
+    <color name="widget_text_primary">#2B2622</color>
+    <color name="widget_text_secondary">#7A716A</color>
+    <color name="widget_sage">#6B927A</color>
+    <color name="widget_danger">#C25B52</color>
+</resources>

@@ -1,4 +1,4 @@
-// AppCard：统一卡片（描边 + kRadiusCard 圆角 + 默认内边距 kGapCard）。
+// AppCard：统一卡片（DS2.0 漫射阴影 / 无硬边框 + kRadiusCard 圆角 + 默认内边距 kPadCard）。
 //
 // 方案 §3.2：替代各页面手写的 Container 卡片；`onTap` 可点、自带水波纹。
 
@@ -19,7 +19,7 @@ class AppCard extends StatelessWidget {
   /// 卡片内容。
   final Widget child;
 
-  /// 内边距，默认 `EdgeInsets.all(kGapCard)`。
+  /// 内边距，默认 `EdgeInsets.all(kPadCard)`（DS2.0：16dp，更宽松留白）。
   final EdgeInsetsGeometry? padding;
 
   /// 外边距，默认 `EdgeInsets.only(bottom: kGapCard)`（与 CardTheme 一致）。
@@ -35,23 +35,26 @@ class AppCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final radius = BorderRadius.circular(kRadiusCard);
-    final shape = RoundedRectangleBorder(
-      borderRadius: radius,
-      side: BorderSide(color: kCardBorder(cs)),
-    );
+    final surface = color ?? Theme.of(context).cardTheme.color ?? cs.surface;
+    final shape = RoundedRectangleBorder(borderRadius: radius, side: BorderSide(color: kCardBorder(cs)));
 
-    return Card(
+    return Container(
       margin: margin ?? const EdgeInsets.only(bottom: kGapCard),
-      elevation: 0,
-      color: color,
-      shape: shape,
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: radius,
-        child: Padding(
-          padding: padding ?? const EdgeInsets.all(kGapCard),
-          child: child,
+      decoration: BoxDecoration(borderRadius: radius, boxShadow: kCardShadowOf(cs)),
+      child: Card(
+        margin: EdgeInsets.zero,
+        elevation: 0,
+        color: surface,
+        surfaceTintColor: Colors.transparent,
+        shape: shape,
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: radius,
+          child: Padding(
+            padding: padding ?? const EdgeInsets.all(kPadCard),
+            child: child,
+          ),
         ),
       ),
     );

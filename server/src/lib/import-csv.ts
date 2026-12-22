@@ -12,10 +12,14 @@ import { createHash, randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { nowIso } from '../db/index.js';
 import { HttpError } from './sync.js';
+import { autoCategorizeTransactionRow } from './txn-rules.js';
 
 export const MAX_IMPORT_ROWS = 2000;
 
 export type ImportError = { row: number; message: string };
+
+/** v1.6 A：支付事件类型（与 Kotlin PaymentParser.Kind / payment_events.kind 对齐） */
+export type PaymentKind = 'payment' | 'transfer' | 'red_packet' | 'refund' | 'auto_debit' | 'internal_move';
 
 export type ParsedImportRow = {
   /** CSV 记录行号（表头为 1） */
@@ -26,6 +30,18 @@ export type ParsedImportRow = {
   category: string | null;
   note: string | null;
   serial: string | null;
+  /**
+   * v1.6 A：仅「非 payment 的支付事件行」（转账/红包/退款/自动扣款/内部划转）附加下列字段。
+   * 普通 payment 行不出现这些键 —— 保持 v1.5 返回形状，旧断言 assert.deepEqual(row, {7 字段}) 不受影响。
+   */
+  kind?: Exclude<PaymentKind, 'payment'>;
+  direction?: 'expense' | 'income' | 'refund' | 'unknown';
+  /** 金额（分）；红包缺金额时为 null（needsAmount=true） */
+  amountCents?: number | null;
+  needsAmount?: boolean;
+  excludeFromLedger?: boolean;
+  counterparty?: string | null;
+  relatedTxnNo?: string | null;
 };
 
 export type ParsedImportCsv = {
@@ -38,15 +54,17 @@ export type ParsedImportCsv = {
   fatal: string | null;
 };
 
-type CanonicalField = 'date' | 'amount' | 'type' | 'category' | 'note' | 'serial';
+type CanonicalField = 'date' | 'amount' | 'type' | 'category' | 'note' | 'serial' | 'kind' | 'related';
 
 const HEADER_ALIASES: Record<CanonicalField, string[]> = {
-  date: ['date', 'time', 'occurred_at', '交易时间', '交易日期', '日期', '时间'],
-  amount: ['amount', '金额'],
-  type: ['type', '收支', '收支类型', '方向'],
+  date: ['date', 'time', 'occurred_at', '交易时间', '交易日期', '日期', '时间', '付款时间', '交易创建时间'],
+  amount: ['amount', '金额', '金额(元)', '金额（元）'],
+  type: ['type', '收支', '收支类型', '方向', '收/支'],
   category: ['category', '分类', '交易分类'],
-  note: ['note', '备注', '商品说明', '交易对方'],
-  serial: ['serial', 'dedup', '交易单号', '交易流水号', '流水号', '订单号'],
+  note: ['note', '备注', '商品说明', '交易对方', '商品', '商品名称'],
+  serial: ['serial', 'dedup', '交易单号', '交易流水号', '流水号', '订单号', '交易号', '交易订单号', '商家订单号'],
+  kind: ['kind', '场景', '支付场景', '交易场景', '交易类型', '支付类型', '业务类型'],
+  related: ['related_txn_no', '相关单号', '原交易单号', '原订单号', '原商户订单号', '原支付单号', '原交易号', '原单号', '原流水号'],
 };
 
 const HEADER_INDEX: Record<string, CanonicalField> = (() => {
@@ -206,6 +224,40 @@ function parseType(raw: string): 'expense' | 'income' | null {
 }
 
 /**
+ * v1.6 A：交易场景列（kind / 交易类型 / 交易场景…）→ PaymentKind。
+ * 顺序很重要：退款 > 内部划转 > 红包 > 自动扣款 > 转账 > 普通支付。
+ * 无法识别（如微信「扫二维码付款」）回退 payment；空值也回退 payment（由调用方按普通账单处理）。
+ */
+export function parseImportKind(raw: string): PaymentKind {
+  const t = raw.trim().toLowerCase().replace(/\s+/g, '');
+  if (t === '') return 'payment';
+  const exact: Record<string, PaymentKind> = {
+    payment: 'payment',
+    transfer: 'transfer',
+    red_packet: 'red_packet',
+    redpacket: 'red_packet',
+    refund: 'refund',
+    auto_debit: 'auto_debit',
+    autodebit: 'auto_debit',
+    internal_move: 'internal_move',
+    internalmove: 'internal_move',
+  };
+  if (exact[t]) return exact[t]!;
+  // 退款（含「部分退款」「商户消费-退款」「微信红包-退款」）
+  if (/退款|退回|退还/.test(t)) return 'refund';
+  // 内部划转：只有明确属于自己账户间搬移的词才归此列（「话费充值」等真实消费不算）
+  if (/内部划转|内部转账|内部搬移|不计收支|还款|提现|零钱通|余额宝|理财|转入零钱|零钱充值|资金归集/.test(t)) {
+    return 'internal_move';
+  }
+  if (/红包|拼手气/.test(t)) return 'red_packet';
+  if (/自动扣款|免密支付|自动续费|代扣|自动缴费/.test(t)) return 'auto_debit';
+  if (/转账|aa收款|群收款|aa制/.test(t)) return 'transfer';
+  return 'payment';
+}
+
+const NEUTRAL_TYPE_TOKENS = new Set(['不计收支', '中性交易', '/', 'neutral', 'none']);
+
+/**
  * 解析并逐行校验 CSV（纯函数，不访问数据库）。
  * 列别名不区分大小写、忽略空白；空行跳过；单行错误进 errors[]，其它有效行照常返回。
  */
@@ -254,6 +306,8 @@ export function parseImportCsv(csv: string): ParsedImportCsv {
     const rawCategory = cell(rec, col.category);
     const rawNote = cell(rec, col.note);
     const rawSerial = cell(rec, col.serial);
+    const rawKind = cell(rec, col.kind);
+    const rawRelated = cell(rec, col.related);
 
     if (rawDate === '') {
       errors.push({ row, message: '缺少日期' });
@@ -264,23 +318,36 @@ export function parseImportCsv(csv: string): ParsedImportCsv {
       errors.push({ row, message: `日期格式不正确：${rawDate}` });
       continue;
     }
-    if (rawAmount === '') {
-      errors.push({ row, message: '缺少金额' });
-      continue;
-    }
-    const amount = parseAmount(rawAmount);
-    if (amount === null) {
-      errors.push({ row, message: `金额格式不正确：${rawAmount}` });
-      continue;
-    }
-    if (amount.abs === 0 || amount.sign === 0) {
-      errors.push({ row, message: '金额不能为零' });
-      continue;
+    // v1.6 A：先判场景。收/支列写「不计收支」→ 内部划转；红包允许缺金额（待补金额）。
+    let kind = parseImportKind(rawKind);
+    const rawTypeNorm = rawType.trim().toLowerCase().replace(/\s+/g, '');
+    const neutralType = NEUTRAL_TYPE_TOKENS.has(rawTypeNorm);
+    if (neutralType) kind = 'internal_move';
+    const missingAmount = rawAmount === '';
+    let amount: { abs: number; sign: number } | null = null;
+    if (missingAmount) {
+      // 只有红包允许缺金额：进入收件箱 needsAmount=true，补金额后才计入收入
+      if (kind !== 'red_packet') {
+        errors.push({ row, message: '缺少金额' });
+        continue;
+      }
+    } else {
+      amount = parseAmount(rawAmount);
+      if (amount === null) {
+        errors.push({ row, message: `金额格式不正确：${rawAmount}` });
+        continue;
+      }
+      if (amount.abs === 0 || amount.sign === 0) {
+        errors.push({ row, message: '金额不能为零' });
+        continue;
+      }
     }
     let type: 'expense' | 'income';
-    if (rawType === '') {
+    if (rawType === '' || neutralType) {
       // 缺省方向：金额为负 → 支出，正 → 收入
-      type = amount.sign < 0 ? 'expense' : 'income';
+      // 红包缺金额且未写方向：按「收红包」默认收入；发出红包请写「支出」或负数金额
+      if (amount === null) type = kind === 'red_packet' ? 'income' : 'expense';
+      else type = amount.sign < 0 ? 'expense' : 'income';
     } else {
       const parsed = parseType(rawType);
       if (parsed === null) {
@@ -290,14 +357,39 @@ export function parseImportCsv(csv: string): ParsedImportCsv {
       type = parsed;
     }
     const serial = rawSerial === '' ? null : rawSerial;
+    if (kind === 'payment') {
+      // 普通支付流水：保持 v1.5 的 7 字段形状（供既有导入/断言兼容）
+      rows.push({
+        row,
+        occurred_at: occurredAt,
+        amount: amount!.abs,
+        type,
+        category: rawCategory === '' ? null : rawCategory,
+        note: rawNote === '' ? null : rawNote,
+        serial,
+      });
+      continue;
+    }
+    // 非 payment 场景：写 payment_event（不进 transactions）；内部划转不计收支
+    const amountCents = amount === null ? null : Math.round(amount.abs * 100);
+    const direction: 'expense' | 'income' | 'refund' | 'unknown' =
+      kind === 'refund' ? 'refund' : neutralType ? 'unknown' : type;
+    const counterparty = rawNote === '' ? null : rawNote;
     rows.push({
       row,
       occurred_at: occurredAt,
-      amount: amount.abs,
+      amount: amount === null ? 0 : amount.abs,
       type,
       category: rawCategory === '' ? null : rawCategory,
       note: rawNote === '' ? null : rawNote,
       serial,
+      kind: kind as Exclude<PaymentKind, 'payment'>,
+      direction,
+      amountCents,
+      needsAmount: amountCents === null,
+      excludeFromLedger: kind === 'internal_move',
+      counterparty,
+      relatedTxnNo: rawRelated === '' ? null : rawRelated,
     });
   }
 
@@ -314,15 +406,47 @@ export function importDedupHash(ownerId: string, row: Pick<ParsedImportRow, 'ser
   return `import:${ownerId}:${key}`;
 }
 
+/** v1.6 A：CSV 支付事件去重键：pe:<owner_id>:<交易单号 || sha1(occurred_at|kind|direction|amountCents|counterparty|note)> */
+export function paymentEventImportDedupHash(
+  ownerId: string,
+  row: Pick<ParsedImportRow, 'serial' | 'occurred_at' | 'kind' | 'direction' | 'amountCents' | 'counterparty' | 'note'>,
+): string {
+  const key =
+    row.serial ??
+    createHash('sha1')
+      .update(
+        `${row.occurred_at}|${row.kind ?? ''}|${row.direction ?? ''}|${row.amountCents ?? ''}|${row.counterparty ?? ''}|${row.note ?? ''}`,
+        'utf8',
+      )
+      .digest('hex');
+  return `pe:${ownerId}:${key}`;
+}
+
+export type PaymentEventImportStats = { created: number; skipped: number };
+
+export type ImportTransactionsResult = {
+  imported: number;
+  skipped: number;
+  errors: ImportError[];
+  /** v1.6 A：仅当 CSV 含非 payment 支付事件行时出现（保持旧返回形状兼容） */
+  payment_events?: PaymentEventImportStats;
+};
+
+/** CSV 写入 payment_events 时记录的规则版本 */
+export const PAYMENT_EVENT_IMPORT_RULE_VERSION = 'csv-import-2026.12.21.1';
+
 /**
- * 导入 CSV 到 transactions（同步事务）。数据行 > 2000 抛 HttpError(400, 'too_many_rows')。
- * 返回 { imported, skipped, errors }；errors[].row 为 CSV 记录行号（表头 = 1）。
+ * 导入 CSV（同步事务）。数据行 > 2000 抛 HttpError(400, 'too_many_rows')。
+ * v1.5：普通支付行 → transactions；v1.6 A：非 payment 场景（转账/红包/退款/自动扣款/内部划转）
+ * → payment_events（去重后入收件箱，红包缺金额只入事件不计收入；内部划转 exclude_from_ledger=1 永不计收支）。
+ * 返回 { imported, skipped, errors }，errors[].row 为 CSV 记录行号（表头 = 1）；
+ * 含事件行时额外带 payment_events: { created, skipped }（imported/skipped 只统计 transactions）。
  */
 export function importTransactions(
   db: Database.Database,
   member: { id: string },
   csv: string,
-): { imported: number; skipped: number; errors: ImportError[] } {
+): ImportTransactionsResult {
   const parsed = parseImportCsv(csv);
   if (parsed.tooManyRows) {
     throw new HttpError(400, 'too_many_rows', `单次最多导入 ${MAX_IMPORT_ROWS} 行（当前 ${parsed.dataRows} 行），请拆分文件后重试`);
@@ -339,19 +463,65 @@ export function importTransactions(
        (id, owner_id, amount, type, category, note, source, dedup_hash, confirm_status, occurred_at, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, 'import', ?, 'confirmed', ?, ?, ?)`,
   );
+  const eventExists = db.prepare(
+    `SELECT 1 AS ok FROM payment_events WHERE owner_id = ? AND dedup_hash = ? AND deleted_at IS NULL LIMIT 1`,
+  );
+  const insertEvent = db.prepare(
+    `INSERT OR IGNORE INTO payment_events
+       (id, owner_id, kind, direction, status, amount_cents, needs_amount, exclude_from_ledger, channel, source,
+        merchant, counterparty, note, transaction_no, related_txn_no, dedup_hash, rule_version, raw_text,
+        occurred_at, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'csv', 'csv', NULL, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+  );
 
   let imported = 0;
   let skipped = 0;
+  let eventsCreated = 0;
+  let eventsSkipped = 0;
+  let hasEventRows = false;
   const run = db.transaction(() => {
     for (const row of parsed.rows) {
+      if (row.kind) {
+        hasEventRows = true;
+        const eventDedup = paymentEventImportDedupHash(ownerId, row);
+        if (eventExists.get(ownerId, eventDedup)) {
+          eventsSkipped += 1;
+          continue;
+        }
+        // 内部划转只记录不计收支 → recorded；其余（红包待补金额/转账/退款/自动扣款）进收件箱待处理 → pending
+        const status = row.kind === 'internal_move' ? 'recorded' : 'pending';
+        const info = insertEvent.run(
+          randomUUID(),
+          ownerId,
+          row.kind,
+          row.direction ?? 'unknown',
+          status,
+          row.amountCents ?? null,
+          row.needsAmount ? 1 : 0,
+          row.excludeFromLedger ? 1 : 0,
+          row.counterparty ?? null,
+          row.note ?? null,
+          row.serial ?? null,
+          row.relatedTxnNo ?? null,
+          eventDedup,
+          PAYMENT_EVENT_IMPORT_RULE_VERSION,
+          row.occurred_at,
+          ts,
+          ts,
+        );
+        if (info.changes > 0) eventsCreated += 1;
+        else eventsSkipped += 1;
+        continue;
+      }
       const dedup = importDedupHash(ownerId, row);
       // 唯一索引是 partial（WHERE dedup_hash IS NOT NULL AND deleted_at IS NULL）：已软删的旧行不阻止重新导入
       if (exists.get(dedup)) {
         skipped += 1;
         continue;
       }
+      const insertedId = randomUUID();
       const info = insert.run(
-        randomUUID(),
+        insertedId,
         ownerId,
         row.amount,
         row.type,
@@ -362,11 +532,16 @@ export function importTransactions(
         ts,
         ts,
       );
-      if (info.changes > 0) imported += 1;
-      else skipped += 1;
+      if (info.changes > 0) {
+        imported += 1;
+        // v16 0.8：导入入账后未分类的 payment 自动套用轻量规则
+        autoCategorizeTransactionRow(insertedId, db);
+      } else skipped += 1;
     }
   });
   run();
 
-  return { imported, skipped, errors: parsed.errors };
+  const result: ImportTransactionsResult = { imported, skipped, errors: parsed.errors };
+  if (hasEventRows) result.payment_events = { created: eventsCreated, skipped: eventsSkipped };
+  return result;
 }
