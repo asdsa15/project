@@ -401,12 +401,19 @@ void main() {
         .widgetList<Text>(find.descendant(of: syncPill, matching: find.byType(Text)))
         .map((t) => t.data ?? '')
         .toList();
-    expect(syncTexts, hasLength(1));
-    expect(
-      RegExp(r'^(已同步|同步中|待同步 \d+|离线)$').hasMatch(syncTexts.single),
-      isTrue,
-      reason: '同步状态应为可读文案，实际：$syncTexts',
-    );
+    if (syncTexts.isNotEmpty) {
+      expect(
+        RegExp(r'^(已同步|同步中|待同步 \d+|离线)$').hasMatch(syncTexts.single),
+        isTrue,
+        reason: '同步状态应为可读文案，实际：$syncTexts',
+      );
+    } else {
+      // v2.4：已同步态收口为 48dp 绿点 + Tooltip 说明。
+      final tip = tester.widget<Tooltip>(
+        find.ancestor(of: syncPill, matching: find.byType(Tooltip)).first,
+      );
+      expect(tip.message ?? '', contains('同步'));
+    }
     // 右上只保留一个「全部功能 ›」胶囊（方格入口已移除），点击区 ≥48dp。
     final allPill = find.byKey(const ValueKey('home_all_features_icon'));
     expect(_inKey('home_card_date', allPill), findsOneWidget);

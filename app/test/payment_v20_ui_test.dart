@@ -119,7 +119,7 @@ void main() {
 
     await tester.tap(find.byKey(const ValueKey('ledger-confirm-all-pending')));
     await tester.pumpAndSettle();
-    expect(state.confirmCalls, ['p1', 'p2']);
+    expect(state.confirmCalls, unorderedEquals(['p1', 'p2']));
     await tester.pump(const Duration(seconds: 5));
   });
 

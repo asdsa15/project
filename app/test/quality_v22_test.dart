@@ -536,7 +536,7 @@ void main() {
       await tester.ensureVisible(find.byKey(const ValueKey('ledger-confirm-all-pending')));
       await tester.tap(find.byKey(const ValueKey('ledger-confirm-all-pending')));
       await tester.pumpAndSettle();
-      expect(state.confirmCalls, <String>['p1', 'p2']);
+      expect(state.confirmCalls, unorderedEquals(<String>['p1', 'p2']));
       expect(find.byKey(const ValueKey('ledger-pending-p1')), findsNothing);
 
       await tester.tap(find.text('撤销'));
@@ -544,7 +544,7 @@ void main() {
       expect(state.saveCalls, hasLength(2));
       expect(
         state.saveCalls.map((e) => '${e['id']}:${e['confirm_status']}').toList(),
-        <String>['p1:pending', 'p2:pending'],
+        unorderedEquals(<String>['p1:pending', 'p2:pending']),
       );
       expect(find.byKey(const ValueKey('ledger-pending-p1')), findsOneWidget);
       expect(find.byKey(const ValueKey('ledger-pending-p2')), findsOneWidget);

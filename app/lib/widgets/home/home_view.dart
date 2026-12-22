@@ -53,6 +53,7 @@ import '../../pages/travel_page.dart';
 import '../../pages/trends_page.dart';
 import '../../pages/week_view_page.dart';
 import '../../pages/wishlist_page.dart';
+import '../../pages/life_planner/life_planner_page.dart';
 import '../../pages/life_planner/mistake_book_page.dart';
 import '../../pages/life_planner/course_materials_page.dart';
 import '../../pages/life_planner/work_reminders_page.dart';
@@ -74,6 +75,7 @@ import '../../utils/home_prefs.dart';
 import '../../utils/home_template_prefs.dart';
 import '../../utils/scene_inference.dart';
 import '../oil_price_card.dart';
+import 'home_bento_strip.dart';
 import 'home_sheets.dart';
 import 'home_template_headers.dart';
 import '../../services/leisure_store.dart';
@@ -2543,6 +2545,20 @@ class _HomeViewState extends State<HomeView> {
                           layout,
                           palette,
                         ),
+                        if (displayCards[i] == HomeCard.date) ...<Widget>[
+                          SizedBox(height: gap),
+                          _buildBentoStrip(
+                            data,
+                            palette,
+                            HomeTemplateStyle.of(
+                              HomeTemplateStore.instance.effectiveFor(
+                                (state.currentMember?['id'] ?? '').toString(),
+                              ),
+                              dark: palette.dark,
+                            ),
+                            now,
+                          ),
+                        ],
                       ],
                       if (personalTip != null) ...<Widget>[
                         SizedBox(height: gap),
@@ -2755,6 +2771,72 @@ class _HomeViewState extends State<HomeView> {
     }
   }
 
+  Widget _buildBentoStrip(
+    HomeDashboardData data,
+    _HomePalette p,
+    HomeTemplateStyle tplStyle,
+    DateTime now,
+  ) {
+    final w = _weather;
+    final weatherFallback = homeWeatherShort(state.briefing);
+    final weatherVal = w != null
+        ? '${w.tempText} ${zhWeatherLabel(w.condition)}'
+        : (weatherFallback.isNotEmpty ? weatherFallback : '点击查看');
+
+    final oil = _effectiveOil;
+    final grades = oil == null
+        ? const <({String label, double? price})>[]
+        : oilCompactGrades(oil)
+            .where((g) => g.price != null)
+            .toList(growable: false);
+    final oilVal = grades.isNotEmpty
+        ? '${grades.first.label} ${grades.first.price!.toStringAsFixed(2)}'
+        : '查看油价';
+
+    final traffic = computeHomeBentoTrafficStatus(now);
+    final pkgVal = data.packageCount > 0 ? '${data.packageCount} 件在途' : '无在途';
+
+    return HomeBentoStrip(
+      style: tplStyle,
+      inkColor: p.ink,
+      secondaryInkColor: p.inkSecondary,
+      cells: <HomeBentoCellData>[
+        HomeBentoCellData(
+          keyName: 'weather',
+          icon: w != null
+              ? _weatherIcon(w.category, isDay: w.isDay)
+              : Icons.wb_sunny_outlined,
+          label: '天气',
+          value: weatherVal,
+          onTap: () => showHomeWeatherSheet(context, state, current: _weather),
+        ),
+        HomeBentoCellData(
+          keyName: 'oil',
+          icon: Icons.local_gas_station_outlined,
+          label: '油价',
+          value: oilVal,
+          onTap: () => showOilPriceDetailSheet(context, state),
+        ),
+        HomeBentoCellData(
+          keyName: 'traffic',
+          icon: Icons.directions_car_outlined,
+          label: '今日限行',
+          value: traffic.value,
+          highlight: traffic.highlight,
+          onTap: () => _openPage(LifePlannerPage(state: state)),
+        ),
+        HomeBentoCellData(
+          keyName: 'packages',
+          icon: Icons.inventory_2_outlined,
+          label: '快递',
+          value: pkgVal,
+          highlight: data.packageCount > 0,
+          onTap: () => _openPage(PersonalExtrasPage(state: state, initialTab: 2)),
+        ),
+      ],
+    );
+  }
+
   Widget _buildFooter(_HomePalette p, {bool dense = false}) {
     return Center(
       child: TextButton.icon(
@@ -2863,21 +2945,15 @@ class _HomeViewState extends State<HomeView> {
                   customBorder: const CircleBorder(),
                   onTap: () => _showSyncStatusSheet(data, p),
                   child: SizedBox(
-                    width: 44,
-                    height: 44,
+                    width: 48,
+                    height: 48,
                     child: Center(
                       child: Container(
                         width: 9,
                         height: 9,
-                        decoration: BoxDecoration(
-                          color: const Color(0xFF16A34A),
+                        decoration: const BoxDecoration(
+                          color: Color(0xFF16A34A),
                           shape: BoxShape.circle,
-                          boxShadow: <BoxShadow>[
-                            BoxShadow(
-                              color: const Color(0xFF16A34A).withValues(alpha: 0.35),
-                              blurRadius: 4,
-                            ),
-                          ],
                         ),
                       ),
                     ),
@@ -2896,7 +2972,7 @@ class _HomeViewState extends State<HomeView> {
                     customBorder: const StadiumBorder(),
                     onTap: () => _showSyncStatusSheet(data, p),
                     child: ConstrainedBox(
-                      constraints: const BoxConstraints(minHeight: 44, minWidth: 44),
+                      constraints: const BoxConstraints(minHeight: 48, minWidth: 48),
                       child: Padding(
                         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                         child: Row(

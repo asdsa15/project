@@ -15,15 +15,15 @@
 set -eu
 LIFEOS_DIR=${LIFEOS_DIR:-/opt/lifeos}
 
-VERSION=2.4.1
-UPGRADE_DIR=upgrade-2.4.1
+VERSION=2.4.2
+UPGRADE_DIR=upgrade-2.4.2
 patch=$UPGRADE_DIR/compose.patch.yml
 override=docker-compose.override.yml
 previous=$UPGRADE_DIR/previous-override.yml
 
 usage() {
   cat <<'EOF'
-用法: sh upgrade-2.4.1/rollback.sh [选项]
+用法: sh upgrade-2.4.2/rollback.sh [选项]
   (默认)                    只回滚程序代码，数据库与 uploads 保持不变
   --restore-data <file>     程序回滚后额外恢复数据库（仅数据库，不含 uploads 附件）
                             文件需为容器内 /data/... 或宿主机 ./backups/... 下的快照

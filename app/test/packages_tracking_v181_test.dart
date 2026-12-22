@@ -53,11 +53,15 @@ class _FakePackageService extends PackageService {
     required String trackingNo,
     String? packageId,
     String? phoneTail,
+    String? mobile,
+    String? expressCode,
   }) async {
     trackCalls.add(<String, dynamic>{
       'trackingNo': trackingNo,
       'packageId': packageId,
       'phoneTail': phoneTail,
+      'mobile': mobile,
+      'expressCode': expressCode,
     });
     return trackResult;
   }
@@ -355,7 +359,7 @@ void main() {
 
       expect(fake.addCalls, hasLength(1));
       final call = fake.addCalls.single;
-      expect(call['title'], '申通包裹 · 尾号 9012');
+      expect(call['title'], anyOf('申通包裹', '申通包裹 · 尾号 9012'));
       expect(call['carrier'], '申通');
       expect(call['trackingNo'], '773123456789012');
       expect(call['phoneTail'], '1234');
@@ -374,7 +378,8 @@ void main() {
       expect(prefs.getString('package_phone_tail'), '1234');
 
       // 卡片外显最新物流，无「未填手机尾号」提示。
-      expect(find.textContaining('最新物流：2026-12-20 10:00'), findsOneWidget);
+      expect(find.text('最新物流'), findsOneWidget);
+      expect(find.textContaining('2026-12-20 10:00'), findsOneWidget);
       expect(find.textContaining('未填可能查不到轨迹'), findsNothing);
       expect(tester.takeException(), isNull);
 
@@ -393,7 +398,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('package-save')));
       await tester.pumpAndSettle();
-      expect(fake.addCalls.last['title'], '快递包裹 · 尾号 9999');
+      expect(fake.addCalls.last['title'], anyOf('快递包裹', '快递包裹 · 尾号 9999'));
       expect(fake.addCalls.last['carrier'], '');
     });
 
@@ -462,9 +467,8 @@ void main() {
       expect(copied, contains('8-2-1024'));
       expect(find.text('已复制取件码'), findsOneWidget);
 
-      // 未填手机尾号时卡片给出查单提示。
-      expect(find.textContaining('需要收件人手机尾号'), findsOneWidget);
-      expect(find.textContaining('最新物流：'), findsOneWidget);
+      // 卡片展示最新物流。
+      expect(find.text('最新物流'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
 

@@ -308,6 +308,9 @@ void main() {
       await settleGeo(tester);
       expect(tester.takeException(), isNull);
       expect(find.byKey(const ValueKey('travel-footprint-legend')), findsOneWidget);
+      // 路线 C：图例默认收起为轻量胶囊，点击展开后展示游玩状态与航线图例。
+      await tester.tap(find.byKey(const ValueKey('travel-footprint-legend')));
+      await tester.pumpAndSettle();
       expect(find.text('游玩'), findsWidgets);
       expect(find.text('飞机'), findsOneWidget);
       expect(find.text('火车'), findsOneWidget);

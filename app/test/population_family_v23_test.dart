@@ -147,7 +147,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('vehicle-card-v1')), findsOneWidget);
-      expect(find.textContaining('未配置授权查询源'), findsWidgets);
+      expect(find.byKey(const ValueKey('vehicle-12123-v1')), findsOneWidget);
       expect(find.byKey(const ValueKey('vehicle-violation-add-v1')), findsOneWidget);
       final vid = store
           .items(PopulationStore.collectionVehicleViolations)

@@ -2,15 +2,15 @@
 
 面向**本人与家人（≤6 人）**的自托管生活数字看板：**Flutter Android 客户端** + **Fastify / TypeScript / SQLite (WAL) 私有服务端**。
 
-- **当前版本**：**v2.4.1**（Android 客户端 `2.4.1+27` · 服务端 `2.4.1` · 发布日期 `2026-12-22`）
-- **发布产物**：前往 [GitHub Releases](https://github.com/asdsa15/project/releases) 下载对应版本的 Android ARM64 安装包（`LifeOS-2.4.1-arm64.apk`）、服务端离线升级包（`LifeOS-server-2.4.1-offline.tar.gz`）与 `SHA256SUMS`。
+- **当前版本**：**v2.4.2**（Android 客户端 `2.4.2+28` · 服务端 `2.4.2` · 发布日期 `2026-12-22`）
+- **发布产物**：前往 [GitHub Releases](https://github.com/asdsa15/project/releases) 下载对应版本的 Android ARM64 安装包（`LifeOS-2.4.2-arm64.apk`）、服务端离线升级包（`LifeOS-server-2.4.2-offline.tar.gz`）与 `SHA256SUMS`。
 
 ---
 
 ## 核心特性
 
 ### 1. 今日看板与全局外观（v2.4）
-- **紧凑可滚动首页**：顶栏单行化（侧栏、搜索、扫描、同步、全部功能），大字/窄屏自动折行；保留卡片排序、尺寸、按需显隐、编辑撤销与下拉刷新。
+- **紧凑可滚动首页与 Bento 状态带**：顶栏单行化（侧栏、搜索、扫描、同步、全部功能），大字/窄屏自动折行；Hero 下方新增轻量 4 格 Bento 状态带（天气 / 油价 / 今日限行 / 在途快递），常规屏一行四格、窄屏与大字自动折成 2×2；保留卡片排序、尺寸、按需显隐、编辑撤销与下拉刷新。
 - **全局外观模板**：三套浅色/深色主题方案直连 `MaterialApp`，支持模板预览、应用、恢复与强调色覆盖，以及四档字号与 5 种场景模式。
 - **全部功能目录**：四列紧凑排布与固定分组栏（个人 / 家庭 / 学习与工作 / 管理），支持关键词搜索、长按查看说明与固定常用项。
 
@@ -109,13 +109,13 @@ python deploy/package.py
 2. 在 Windows PowerShell 中上传并触发服务器原子升级（按实际服务器地址替换 `<user>@<host>` 与目录）：
 
 ```powershell
-scp "release\2.4.1\LifeOS-server-2.4.1-offline.tar.gz" <user>@<host>:/opt/lifeos/; if ($LASTEXITCODE -eq 0) { ssh <user>@<host> "cd /opt/lifeos && tar -xzf LifeOS-server-2.4.1-offline.tar.gz && sh upgrade-2.4.1/install.sh" }
+scp "release\2.4.2\LifeOS-server-2.4.2-offline.tar.gz" <user>@<host>:/opt/lifeos/; if ($LASTEXITCODE -eq 0) { ssh <user>@<host> "cd /opt/lifeos && tar -xzf LifeOS-server-2.4.2-offline.tar.gz && sh upgrade-2.4.2/install.sh" }
 ```
 
 `install.sh` 会在切换覆盖层前自动执行 SQLite 在线备份、迁移预检与空库冒烟检查；成功后自动清理上传归档，失败时自动回滚至上一覆盖层。如需手动回滚：
 
 ```bash
-cd /opt/lifeos && sh upgrade-2.4.1/rollback.sh
+cd /opt/lifeos && sh upgrade-2.4.2/rollback.sh
 ```
 
 ---

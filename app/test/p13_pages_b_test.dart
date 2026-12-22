@@ -1279,6 +1279,8 @@ void main() {
       expect(find.text('便利店'), findsNothing);
       expect(find.byKey(const Key('reconcile_empty')), findsOneWidget);
       expect(find.text('已确认入账'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 6));
+      await tester.pumpAndSettle();
     });
 
     _tallTestWidgets('补金额并入账：非法金额留在弹窗不调接口，合法金额传 amount_cents', (tester) async {

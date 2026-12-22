@@ -1453,7 +1453,7 @@ class _ReconcilePageState extends State<ReconcilePage> {
       _snack(success);
       await _fetch(silent: true, tolerant: true);
       final st = _state;
-      if (st != null && st.isConfigured) {
+      if (st != null && st.isConfigured && (widget.client == null || widget.state != null)) {
         unawaited(st.syncAll());
         unawaited(st.refreshReconcileLight());
       }

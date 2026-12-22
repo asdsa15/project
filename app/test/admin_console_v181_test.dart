@@ -634,7 +634,7 @@ void main() {
       final entry = find.byKey(const ValueKey('admin_console_entry'));
       expect(entry, findsOneWidget);
       expect(find.text('管理员控制台'), findsOneWidget);
-      expect(find.textContaining('成员与密钥'), findsOneWidget);
+      expect(find.textContaining('成员 · AI · 运维'), findsOneWidget);
 
       await tester.tap(entry);
       await tester.pumpAndSettle();

@@ -374,14 +374,20 @@ void main() {
     expect(find.byKey(const ValueKey('home_card_today')), findsOneWidget);
     expect(find.byKey(const ValueKey('home_card_weather')), findsOneWidget);
     expect(find.byKey(const ValueKey('home_card_oil')), findsOneWidget);
-    expect(find.byKey(const ValueKey('home_card_ai')), findsOneWidget);
     final todayTop = tester.getRect(find.byKey(const ValueKey('home_card_today'))).top;
     final metricsTop = tester.getRect(find.byKey(const ValueKey('home_card_metrics'))).top;
     final dateTop = tester.getRect(find.byKey(const ValueKey('home_card_date'))).top;
     expect(todayTop, lessThan(metricsTop), reason: '置顶的「接下来」应排到预算卡之前');
     expect(metricsTop, lessThan(dateTop), reason: 'order 生效：metrics 在 date 之前');
+    await tester.scrollUntilVisible(
+      find.byKey(const ValueKey('home_card_ai')),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(find.byKey(const ValueKey('home_card_ai')), findsOneWidget);
 
     // 坏 JSON：回退默认顺序（date → weather → metrics → … → briefing），不崩溃、不隐藏。
+    await tester.pumpWidget(const SizedBox.shrink());
     final bad = _fixture();
     bad.memberSettings = <String, dynamic>{'home_json': '{broken json'};
     await _pump(tester, _shell(bad));
@@ -393,6 +399,11 @@ void main() {
     expect(heroTop2, lessThan(timelineTop2));
     expect(find.byKey(const ValueKey('home_card_weather')), findsOneWidget);
     expect(find.byKey(const ValueKey('home_card_oil')), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.byKey(const ValueKey('home_card_ai')),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
     expect(find.byKey(const ValueKey('home_card_ai')), findsOneWidget);
     final pos = _homeScroll(tester);
     pos.jumpTo(pos.maxScrollExtent);

@@ -64,7 +64,7 @@ import { getTelemetry } from './lib/telemetry.js';
 import { scrubText, scrubUrl } from './lib/redact.js';
 
 /** 服务端与客户端对齐版本（不在此处改版本号；版本升级另行走版本流程） */
-const APP_VERSION = '2.4.1';
+const APP_VERSION = '2.4.2';
 
 /** 请求起始时间（performance.now）——用于 x-processing-ms */
 const REQUEST_START = Symbol('lifeosRequestStart');
@@ -307,7 +307,7 @@ export async function buildApp(
   app.get('/api/app/version', async () => ({
     version: APP_VERSION,
     build_date: '2026-12-22',
-    changelog: '2.4.1 主题、目录、随听随读与生活规划扩展：全局外观模板与浅深色方案接入 MaterialApp；全部功能目录四列紧凑重排并固定分组栏；首页常规屏顶栏单行化与真实滚动；新增本地与远端随听随读（音乐后台播放/书库与阅读器多编码解码）；扩展生活规划、车辆限行、足迹与信息源适配；服务端同步升级至 2.4.1（含随听随读与信息源接口）。含 2.4.0 全部能力',
+    changelog: '2.4.2 首页轻量 Bento 状态带与稳定性修复：首页 Hero 下方新增天气/油价/今日限行/在途快递 4 格 Bento 状态带（自适应窄屏 2×2 与模板配色）；修复顶栏同步状态点击区不足 48dp、核对页独立客户端后台同步泄漏等问题；全量自动化测试通过。含 2.4.1 全部能力',
     download_hint: '请联系管理员获取最新安装包，或在正式服启用自托管下载',
   }));
 
