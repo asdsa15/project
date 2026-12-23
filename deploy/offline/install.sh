@@ -6,9 +6,9 @@ set -eu
 cd /opt/lifeos
 
 # shellcheck disable=SC2034  # VERSION 由发布工具与 check-rollback-separation.mts 读取核对；路径用展开后的字面量，便于 versions.py 与离线包逐行校验
-VERSION=2.5.3
-ARCHIVE=LifeOS-server-2.5.3-offline.tar.gz
-UPGRADE_DIR=upgrade-2.5.3
+VERSION=2.5.4
+ARCHIVE=LifeOS-server-2.5.4-offline.tar.gz
+UPGRADE_DIR=upgrade-2.5.4
 patch=$UPGRADE_DIR/compose.patch.yml
 override=docker-compose.override.yml
 previous=$UPGRADE_DIR/previous-override.yml
@@ -63,7 +63,7 @@ docker run --rm --pull never --network none --memory 256m --entrypoint node \
     const h=await app.inject({url:"/healthz"});
     const v=await app.inject({url:"/api/app/version"});
     if(h.statusCode!==200 || h.json().status!=="ok") process.exit(1);
-    if(v.statusCode!==200 || v.json().version!=="2.5.3") process.exit(1);
+    if(v.statusCode!==200 || v.json().version!=="2.5.4") process.exit(1);
     await app.close();'
 
 # 处理旧的覆盖层：同版本且已运行时直接成功；旧版 LifeOS 覆盖层自动备份后替换；其它 override 不碰。
@@ -73,8 +73,8 @@ if [ -e "$override" ] || [ -L "$override" ]; then
   had_override=1
   if cmp -s "$patch" "$override"; then
     same_override=1
-    if docker exec lifeos-api node -e 'Promise.all([fetch("http://127.0.0.1:3000/healthz").then(r=>r.json()),fetch("http://127.0.0.1:3000/api/app/version").then(r=>r.json())]).then(([h,v])=>{if(h.status!=="ok"||v.version!=="2.5.3")process.exit(1)}).catch(()=>process.exit(1))' 2>/dev/null; then
-      echo "LifeOS 2.5.3 already running."
+    if docker exec lifeos-api node -e 'Promise.all([fetch("http://127.0.0.1:3000/healthz").then(r=>r.json()),fetch("http://127.0.0.1:3000/api/app/version").then(r=>r.json())]).then(([h,v])=>{if(h.status!=="ok"||v.version!=="2.5.4")process.exit(1)}).catch(()=>process.exit(1))' 2>/dev/null; then
+      echo "LifeOS 2.5.4 already running."
       rm -f "$ARCHIVE"
       cleanup_old
       exit 0
@@ -95,7 +95,7 @@ fi
 backup=$(docker exec lifeos-api node --input-type=module -e '
   import Database from "better-sqlite3";
   const db=new Database(process.env.DB_PATH,{fileMustExist:true});
-  const file="/data/pre-2.5.3-"+Date.now()+".db";
+  const file="/data/pre-2.5.4-"+Date.now()+".db";
   await db.backup(file);
   const snapshot=new Database(file,{readonly:true});
   if(snapshot.pragma("quick_check",{simple:true})!=="ok") process.exit(1);
@@ -121,7 +121,7 @@ preflight=$(docker compose -f docker-compose.yml -f "$patch" run --rm --no-deps 
     const h = await app.inject({ url: "/healthz" });
     const v = await app.inject({ url: "/api/app/version" });
     if (h.statusCode !== 200 || h.json().status !== "ok") process.exit(2);
-    if (v.statusCode !== 200 || v.json().version !== "2.5.3") process.exit(3);
+    if (v.statusCode !== 200 || v.json().version !== "2.5.4") process.exit(3);
     await app.close();
     console.log(JSON.stringify({ schema_before: before, schema_after: after }));') || {
   echo "Preflight failed: new dist cannot open/migrate a copy of the current database; aborting before switching version." >&2
@@ -144,12 +144,12 @@ chown 1000:1000 backups 2>/dev/null || true
 
 cp "$patch" "$override"
 if docker compose up -d --no-build --pull never --no-deps --wait --wait-timeout 100 api &&
-   docker exec lifeos-api node -e 'Promise.all([fetch("http://127.0.0.1:3000/healthz").then(r=>r.json()),fetch("http://127.0.0.1:3000/api/app/version").then(r=>r.json())]).then(([h,v])=>{if(h.status!=="ok"||v.version!=="2.5.3")process.exit(1);console.log("healthz ok, version "+v.version)}).catch(()=>process.exit(1))'
+   docker exec lifeos-api node -e 'Promise.all([fetch("http://127.0.0.1:3000/healthz").then(r=>r.json()),fetch("http://127.0.0.1:3000/api/app/version").then(r=>r.json())]).then(([h,v])=>{if(h.status!=="ok"||v.version!=="2.5.4")process.exit(1);console.log("healthz ok, version "+v.version)}).catch(()=>process.exit(1))'
 then
   # 成功后删除上传的归档，并清理旧版本目录与旧归档（当前 upgrade-2.4.0 与备份覆盖层引用的旧目录保留，供 rollback.sh 使用）。
   rm -f "$ARCHIVE"
   cleanup_old
-  echo "LifeOS 2.5.3 ready. Archive removed; backup: $backup"
+  echo "LifeOS 2.5.4 ready. Archive removed; backup: $backup"
 else
   echo "Upgrade failed. Returning to previous application code..." >&2
   if [ -f "$previous" ]; then

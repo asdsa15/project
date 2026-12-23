@@ -16,6 +16,15 @@ import '../../services/app_state.dart';
 import '../../services/leisure_store.dart';
 import '../../utils/txt_reader_engine.dart';
 
+enum _MusicSortMode {
+  recent('最近添加'),
+  name('按名称'),
+  favoriteFirst('喜欢优先');
+
+  const _MusicSortMode(this.label);
+  final String label;
+}
+
 class MusicLibraryPage extends StatefulWidget {
   const MusicLibraryPage({
     super.key,
@@ -47,8 +56,50 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> {
   bool _repeatOne = false;
   bool _shuffle = false;
   bool _onlyFavorites = false;
+  _MusicSortMode _sortMode = _MusicSortMode.recent;
+  List<LeisureMediaItem> _activeQueue = const <LeisureMediaItem>[];
 
   String get _scope => leisureScopeOfMember(widget.state.currentMember);
+
+  List<LeisureMediaItem> _applySort(List<LeisureMediaItem> items) {
+    final list = List<LeisureMediaItem>.of(items);
+    switch (_sortMode) {
+      case _MusicSortMode.recent:
+        list.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+      case _MusicSortMode.name:
+        list.sort((a, b) => compareNaturalStrings(a.displayName, b.displayName));
+      case _MusicSortMode.favoriteFirst:
+        list.sort((a, b) {
+          if (a.favorite != b.favorite) return a.favorite ? -1 : 1;
+          return b.updatedAt.compareTo(a.updatedAt);
+        });
+    }
+    return list;
+  }
+
+  ({String title, String subtitle}) _splitTrackDisplay(LeisureMediaItem track) {
+    final raw = track.displayName.trim();
+    final sourceTag = track.id.startsWith('remote-kugou-')
+        ? '酷狗'
+        : (track.id.startsWith('remote-')
+            ? '在线'
+            : (track.uri.startsWith('playlist://') ? '歌单清单' : '本地'));
+    final sepIdx = raw.indexOf(' · ');
+    if (sepIdx > 0 && sepIdx + 3 < raw.length) {
+      return (
+        title: raw.substring(0, sepIdx).trim(),
+        subtitle: '${raw.substring(sepIdx + 3).trim()} · $sourceTag',
+      );
+    }
+    final dashIdx = raw.indexOf(' - ');
+    if (dashIdx > 0 && dashIdx + 3 < raw.length) {
+      return (
+        title: raw.substring(0, dashIdx).trim(),
+        subtitle: '${raw.substring(dashIdx + 3).trim()} · $sourceTag',
+      );
+    }
+    return (title: raw.isEmpty ? '未命名曲目' : raw, subtitle: sourceTag);
+  }
 
   @override
   void initState() {
@@ -103,8 +154,7 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> {
   Future<void> _reload() async {
     final scope = _scope;
     final items = await _db.listItems(scope, mediaType: 'music');
-    final sorted = List<LeisureMediaItem>.of(items)
-      ..sort((a, b) => compareNaturalStrings(a.displayName, b.displayName));
+    final sorted = _applySort(items);
     if (!mounted || scope != _scope) return;
     setState(() {
       _tracks = sorted;
@@ -179,6 +229,7 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> {
     List<LeisureMediaItem> queue,
     LeisureMediaItem track,
   ) async {
+    _activeQueue = List<LeisureMediaItem>.of(queue);
     final remote = LeisureRemoteService(widget.state.client);
     final hash = _extractKugouHash(track);
     if (hash != null && hash.isNotEmpty && widget.state.isConfigured) {
@@ -1112,99 +1163,297 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> {
     await _reload();
   }
 
-  Widget? _controls(ColorScheme cs) {
+  Future<void> _showPlayQueueSheet(List<LeisureMediaItem> fallbackQueue) async {
+    final queue = _activeQueue.isNotEmpty ? _activeQueue : fallbackQueue;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      useSafeArea: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModalState) {
+          final cs = Theme.of(ctx).colorScheme;
+          final currentId = _audio.current?.id;
+          return SizedBox(
+            height: MediaQuery.sizeOf(ctx).height * 0.66,
+            child: Column(
+              children: <Widget>[
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 12, 8),
+                  child: Row(
+                    children: <Widget>[
+                      Expanded(
+                        child: Text(
+                          '当前播放列表（${queue.length} 首）',
+                          style: const TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                      TextButton.icon(
+                        onPressed: () {
+                          setState(() {
+                            if (_shuffle) {
+                              _shuffle = false;
+                              _repeatOne = true;
+                            } else if (_repeatOne) {
+                              _repeatOne = false;
+                            } else {
+                              _shuffle = true;
+                            }
+                          });
+                          _audio.player?.setShuffleModeEnabled(_shuffle);
+                          _audio.player?.setLoopMode(
+                            _repeatOne ? LoopMode.one : LoopMode.all,
+                          );
+                          setModalState(() {});
+                        },
+                        icon: Icon(
+                          _shuffle
+                              ? Icons.shuffle_rounded
+                              : _repeatOne
+                              ? Icons.repeat_one_rounded
+                              : Icons.repeat_rounded,
+                          size: 17,
+                        ),
+                        label: Text(
+                          _shuffle ? '随机播放' : (_repeatOne ? '单曲循环' : '列表循环'),
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const Divider(height: 1),
+                Expanded(
+                  child: queue.isEmpty
+                      ? Center(
+                          child: Text(
+                            '播放列表为空',
+                            style: TextStyle(color: cs.onSurfaceVariant),
+                          ),
+                        )
+                      : ListView.separated(
+                          itemCount: queue.length,
+                          separatorBuilder: (_, _) => Divider(
+                            height: 1,
+                            indent: 16,
+                            endIndent: 16,
+                            color: cs.outlineVariant.withValues(alpha: 0.35),
+                          ),
+                          itemBuilder: (_, i) {
+                            final item = queue[i];
+                            final playing = item.id == currentId;
+                            final parts = _splitTrackDisplay(item);
+                            return ListTile(
+                              dense: true,
+                              leading: playing
+                                  ? Icon(Icons.graphic_eq_rounded, color: cs.primary, size: 20)
+                                  : SizedBox(
+                                      width: 24,
+                                      child: Text(
+                                        '${i + 1}',
+                                        textAlign: TextAlign.center,
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          color: cs.onSurfaceVariant,
+                                        ),
+                                      ),
+                                    ),
+                              title: Text(
+                                parts.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontWeight: playing ? FontWeight.w700 : FontWeight.w500,
+                                  color: playing ? cs.primary : cs.onSurface,
+                                ),
+                              ),
+                              subtitle: Text(
+                                parts.subtitle,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: cs.onSurfaceVariant,
+                                ),
+                              ),
+                              onTap: () {
+                                Navigator.pop(ctx);
+                                if (playing) {
+                                  unawaited(_audio.toggle());
+                                } else {
+                                  unawaited(_playTrack(queue, item));
+                                }
+                              },
+                            );
+                          },
+                        ),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget? _controls(ColorScheme cs, List<LeisureMediaItem> visible) {
     final player = _audio.player;
     final track = _audio.current;
     if (player == null || track == null || track.memberScope != _scope) {
       return null;
     }
+    final parts = _splitTrackDisplay(track);
     String time(Duration d) =>
         '${d.inMinutes}:${(d.inSeconds % 60).toString().padLeft(2, "0")}';
-    return Material(
-      color: cs.primaryContainer,
+    return Container(
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerHigh,
+        border: Border(
+          top: BorderSide(color: cs.outlineVariant.withValues(alpha: 0.45)),
+        ),
+      ),
       child: SafeArea(
         top: false,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-              child:Row(children:[
-                Container(width:48,height:48,decoration:BoxDecoration(borderRadius:BorderRadius.circular(12),gradient:LinearGradient(colors:[cs.primary,cs.tertiary])),child:Icon(Icons.album_rounded,color:cs.onPrimary,size:32)),
-                const SizedBox(width:12),Expanded(child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
-                  Text(track.displayName,maxLines:1,overflow:TextOverflow.ellipsis,style:const TextStyle(fontWeight:FontWeight.bold)),
-                  Text('正在播放 · ${_shuffle?'随机':_repeatOne?'单曲':'列表'}循环',style:const TextStyle(fontSize:12)),
-                ])),
-              ]),
-            ),
-            StreamBuilder<Duration>(
-              stream: player.positionStream,
-              builder: (context, snapshot) {
-                final d = player.duration ?? Duration.zero;
-                final pos = snapshot.data ?? Duration.zero;
-                return Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  child: Row(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 8, 8, 6),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    width: 42,
+                    height: 42,
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(11),
+                      gradient: LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: [cs.primary, cs.tertiary],
+                      ),
+                    ),
+                    child: Icon(
+                      Icons.album_rounded,
+                      color: cs.onPrimary,
+                      size: 24,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          parts.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(height: 1),
+                        Text(
+                          parts.subtitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: '上一首',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: player.seekToPrevious,
+                    icon: const Icon(Icons.skip_previous_rounded),
+                  ),
+                  IconButton(
+                    tooltip: player.playing ? '暂停' : '播放',
+                    onPressed: _audio.toggle,
+                    icon: Icon(
+                      player.playing
+                          ? Icons.pause_circle_filled_rounded
+                          : Icons.play_circle_filled_rounded,
+                      size: 34,
+                      color: cs.primary,
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: '下一首',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: player.seekToNext,
+                    icon: const Icon(Icons.skip_next_rounded),
+                  ),
+                  IconButton(
+                    key: const ValueKey('music_queue_btn'),
+                    tooltip: '播放列表',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () => _showPlayQueueSheet(visible),
+                    icon: const Icon(Icons.queue_music_rounded),
+                  ),
+                  PopupMenuButton<int>(
+                    tooltip: '定时停止',
+                    icon: Icon(
+                      Icons.timer_outlined,
+                      size: 20,
+                      color: _audio.timerActive ? cs.primary : cs.onSurfaceVariant,
+                    ),
+                    onSelected: (n) => _audio.sleepAfter(n == 0 ? null : n),
+                    itemBuilder: (_) => [
+                      for (final n in [15, 30, 60, 0])
+                        PopupMenuItem(
+                          value: n,
+                          child: Text(n == 0 ? '取消定时' : '$n 分钟后停止'),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+              StreamBuilder<Duration>(
+                stream: player.positionStream,
+                builder: (context, snapshot) {
+                  final d = player.duration ?? Duration.zero;
+                  final pos = snapshot.data ?? Duration.zero;
+                  final maxMs = d.inMilliseconds > 0 ? d.inMilliseconds.toDouble() : 1.0;
+                  return Row(
                     children: [
-                      Text(time(pos)),
+                      Text(
+                        time(pos),
+                        style: TextStyle(fontSize: 10, color: cs.onSurfaceVariant),
+                      ),
                       Expanded(
-                        child: Slider(
-                          value: pos.inMilliseconds
-                              .clamp(0, d.inMilliseconds)
-                              .toDouble(),
-                          max: d.inMilliseconds.toDouble(),
-                          onChanged: (value) => player.seek(
-                            Duration(milliseconds: value.round()),
+                        child: SliderTheme(
+                          data: SliderTheme.of(context).copyWith(
+                            trackHeight: 2.5,
+                            thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 5),
+                            overlayShape: const RoundSliderOverlayShape(overlayRadius: 11),
+                          ),
+                          child: Slider(
+                            value: pos.inMilliseconds.clamp(0, maxMs.toInt()).toDouble(),
+                            max: maxMs,
+                            onChanged: d.inMilliseconds > 0
+                                ? (value) => player.seek(Duration(milliseconds: value.round()))
+                                : null,
                           ),
                         ),
                       ),
-                      Text(time(d)),
-                    ],
-                  ),
-                );
-              },
-            ),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-              children: [
-                IconButton(
-                  tooltip: '上一首',
-                  onPressed: player.seekToPrevious,
-                  icon: const Icon(Icons.skip_previous),
-                ),
-                IconButton(
-                  tooltip: player.playing ? '暂停' : '播放',
-                  onPressed: _audio.toggle,
-                  icon: Icon(
-                    player.playing
-                        ? Icons.pause_circle_filled
-                        : Icons.play_circle_fill,
-                    size: 34,
-                  ),
-                ),
-                IconButton(
-                  tooltip: '下一首',
-                  onPressed: player.seekToNext,
-                  icon: const Icon(Icons.skip_next),
-                ),
-                PopupMenuButton<int>(
-                  tooltip: '定时停止',
-                  icon: Icon(
-                    Icons.timer_outlined,
-                    color: _audio.timerActive ? cs.primary : null,
-                  ),
-                  onSelected: (n) => _audio.sleepAfter(n == 0 ? null : n),
-                  itemBuilder: (_) => [
-                    for (final n in [15, 30, 60, 0])
-                      PopupMenuItem(
-                        value: n,
-                        child: Text(n == 0 ? '取消定时' : '$n 分钟后停止'),
+                      Text(
+                        time(d),
+                        style: TextStyle(fontSize: 10, color: cs.onSurfaceVariant),
                       ),
-                  ],
-                ),
-              ],
-            ),
-          ],
+                    ],
+                  );
+                },
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -1253,9 +1502,11 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final visible = _onlyFavorites
+    final favCount = _tracks.where((t) => t.favorite).length;
+    final filtered = _onlyFavorites
         ? _tracks.where((t) => t.favorite).toList(growable: false)
         : _tracks;
+    final visible = _applySort(filtered);
     return Scaffold(
       appBar: AppBar(
         title: const Text('音乐'),
@@ -1274,13 +1525,70 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> {
           ),
         ],
       ),
-      bottomNavigationBar: _controls(cs),
+      bottomNavigationBar: _controls(cs, visible),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : Column(
               children: <Widget>[
+                // 柔和音乐总览卡（一键播放全部 + 统计）
+                Container(
+                  margin: const EdgeInsets.fromLTRB(14, 8, 14, 8),
+                  padding: const EdgeInsets.fromLTRB(16, 14, 14, 14),
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: [
+                        cs.primaryContainer.withValues(alpha: 0.65),
+                        cs.secondaryContainer.withValues(alpha: 0.45),
+                      ],
+                    ),
+                    borderRadius: BorderRadius.circular(18),
+                  ),
+                  child: Row(
+                    children: <Widget>[
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            Text(
+                              _onlyFavorites ? '我喜欢的音乐' : '我的专属曲库',
+                              style: TextStyle(
+                                fontSize: 17,
+                                fontWeight: FontWeight.w800,
+                                color: cs.onSurface,
+                              ),
+                            ),
+                            const SizedBox(height: 3),
+                            Text(
+                              '共 ${_tracks.length} 首 · 喜欢 $favCount 首 · 成员独立',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: cs.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      if (visible.isNotEmpty)
+                        FilledButton.icon(
+                          onPressed: () => _playTrack(visible, visible.first),
+                          icon: const Icon(Icons.play_arrow_rounded, size: 19),
+                          label: const Text('播放全部'),
+                          style: FilledButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 8,
+                            ),
+                            visualDensity: VisualDensity.compact,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                // 轻量快捷入口条（酷狗歌单 / 识图导入 / 本地音频）
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+                  padding: const EdgeInsets.fromLTRB(14, 0, 14, 6),
                   child: Row(
                     children: <Widget>[
                       Expanded(
@@ -1314,57 +1622,97 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> {
                     ],
                   ),
                 ),
-                SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
+                // 筛选 + 多样排序工具行
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 0, 10, 4),
                   child: Row(
                     children: <Widget>[
-                      ChoiceChip(
-                        label: Text('全部 (${_tracks.length})'),
-                        selected: !_onlyFavorites,
-                        onSelected: (_) => setState(() => _onlyFavorites = false),
-                        visualDensity: VisualDensity.compact,
-                      ),
-                      const SizedBox(width: 6),
-                      ChoiceChip(
-                        avatar: Icon(
-                          _onlyFavorites
-                              ? Icons.favorite_rounded
-                              : Icons.favorite_border_rounded,
-                          size: 15,
+                      Expanded(
+                        child: SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: Row(
+                            children: <Widget>[
+                              ChoiceChip(
+                                label: Text('全部 (${_tracks.length})'),
+                                selected: !_onlyFavorites,
+                                onSelected: (_) =>
+                                    setState(() => _onlyFavorites = false),
+                                visualDensity: VisualDensity.compact,
+                              ),
+                              const SizedBox(width: 6),
+                              ChoiceChip(
+                                avatar: Icon(
+                                  _onlyFavorites
+                                      ? Icons.favorite_rounded
+                                      : Icons.favorite_border_rounded,
+                                  size: 14,
+                                ),
+                                label: Text('喜欢 ($favCount)'),
+                                selected: _onlyFavorites,
+                                onSelected: (_) =>
+                                    setState(() => _onlyFavorites = true),
+                                visualDensity: VisualDensity.compact,
+                              ),
+                              const SizedBox(width: 6),
+                              FilterChip(
+                                avatar: const Icon(Icons.shuffle_rounded, size: 14),
+                                label: const Text('随机'),
+                                selected: _shuffle,
+                                visualDensity: VisualDensity.compact,
+                                onSelected: (v) {
+                                  setState(() => _shuffle = v);
+                                  _audio.player?.setShuffleModeEnabled(_shuffle);
+                                },
+                              ),
+                            ],
+                          ),
                         ),
-                        label: const Text('我喜欢'),
-                        selected: _onlyFavorites,
-                        onSelected: (_) => setState(() => _onlyFavorites = true),
-                        visualDensity: VisualDensity.compact,
                       ),
-                      const SizedBox(width: 6),
-                      ActionChip(
-                        avatar: Icon(
-                          _repeatOne
-                              ? Icons.repeat_one_rounded
-                              : Icons.repeat_rounded,
-                          size: 15,
+                      PopupMenuButton<_MusicSortMode>(
+                        key: const ValueKey('music_sort_btn'),
+                        tooltip: '切换排序方式',
+                        initialValue: _sortMode,
+                        onSelected: (mode) => setState(() => _sortMode = mode),
+                        itemBuilder: (_) => [
+                          for (final m in _MusicSortMode.values)
+                            PopupMenuItem(
+                              value: m,
+                              child: Row(
+                                children: [
+                                  Icon(
+                                    _sortMode == m
+                                        ? Icons.check_rounded
+                                        : Icons.sort_rounded,
+                                    size: 16,
+                                    color: _sortMode == m ? cs.primary : null,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Text(m.label),
+                                ],
+                              ),
+                            ),
+                        ],
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 6,
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              Icon(Icons.sort_rounded, size: 15, color: cs.primary),
+                              const SizedBox(width: 3),
+                              Text(
+                                _sortMode.label,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: cs.primary,
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
-                        label: Text(_repeatOne ? '单曲循环' : '列表循环'),
-                        visualDensity: VisualDensity.compact,
-                        onPressed: () {
-                          setState(() => _repeatOne = !_repeatOne);
-                          _audio.player?.setLoopMode(
-                            _repeatOne ? LoopMode.one : LoopMode.all,
-                          );
-                        },
-                      ),
-                      const SizedBox(width: 6),
-                      FilterChip(
-                        avatar: const Icon(Icons.shuffle_rounded, size: 15),
-                        label: const Text('随机'),
-                        selected: _shuffle,
-                        visualDensity: VisualDensity.compact,
-                        onSelected: (v) {
-                          setState(() => _shuffle = v);
-                          _audio.player?.setShuffleModeEnabled(_shuffle);
-                        },
                       ),
                     ],
                   ),
@@ -1372,7 +1720,7 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> {
                 if (_audio.error != null || _importing)
                   Container(
                     width: double.infinity,
-                    margin: const EdgeInsets.fromLTRB(12, 2, 12, 4),
+                    margin: const EdgeInsets.fromLTRB(14, 2, 14, 6),
                     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
                     decoration: BoxDecoration(
                       color: _audio.error != null
@@ -1419,14 +1767,14 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> {
                                     alignment: WrapAlignment.center,
                                     children: <Widget>[
                                       FilledButton.icon(
+                                        onPressed: _showKugouSheet,
+                                        icon: const Icon(Icons.qr_code_2_rounded),
+                                        label: const Text('导入酷狗歌单'),
+                                      ),
+                                      OutlinedButton.icon(
                                         onPressed: _addTrackDialog,
                                         icon: const Icon(Icons.audio_file_outlined),
                                         label: const Text('导入本地音频'),
-                                      ),
-                                      OutlinedButton.icon(
-                                        onPressed: _showOnlineMusicSheet,
-                                        icon: const Icon(Icons.cloud_outlined),
-                                        label: const Text('在线音源'),
                                       ),
                                     ],
                                   ),
@@ -1434,59 +1782,128 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> {
                             ),
                           ),
                         )
-                      : ListView.builder(
-                          padding: const EdgeInsets.all(12),
-                          itemCount: visible.length,
-                          itemBuilder: (context, i) {
-                            final track = visible[i];
-                            final selected = track.id == _audio.current?.id;
-                            return Card(
-                              child: ListTile(
-                                leading: Icon(
-                                  selected
-                                      ? Icons.graphic_eq_rounded
-                                      : Icons.music_note_rounded,
-                                  color: selected ? cs.primary : null,
-                                ),
-                                title: Text(
-                                  track.displayName,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                                subtitle: Text(
-                                  '自然排序 · ${track.favorite ? '已喜欢' : '队列中'}',
-                                ),
-                                trailing: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: <Widget>[
-                                    IconButton(
-                                      tooltip: '喜欢',
-                                      icon: Icon(
-                                        track.favorite
-                                            ? Icons.favorite_rounded
-                                            : Icons.favorite_border_rounded,
-                                        color: track.favorite
-                                            ? cs.primary
-                                            : null,
-                                      ),
-                                      onPressed: () => _toggleFav(track),
-                                    ),
-                                    IconButton(
-                                      tooltip: '移除',
-                                      icon: const Icon(
-                                        Icons.close_rounded,
-                                        size: 18,
-                                      ),
-                                      onPressed: () => _removeTrack(track),
-                                    ),
-                                  ],
-                                ),
+                      : Container(
+                          margin: const EdgeInsets.fromLTRB(14, 4, 14, 8),
+                          decoration: BoxDecoration(
+                            color: cs.surfaceContainerLow,
+                            borderRadius: BorderRadius.circular(18),
+                          ),
+                          clipBehavior: Clip.antiAlias,
+                          child: ListView.separated(
+                            padding: const EdgeInsets.symmetric(vertical: 4),
+                            itemCount: visible.length,
+                            separatorBuilder: (_, _) => Divider(
+                              height: 1,
+                              indent: 66,
+                              endIndent: 14,
+                              color: cs.outlineVariant.withValues(alpha: 0.35),
+                            ),
+                            itemBuilder: (context, i) {
+                              final track = visible[i];
+                              final selected = track.id == _audio.current?.id;
+                              final parts = _splitTrackDisplay(track);
+                              return InkWell(
                                 onTap: () => selected
                                     ? _audio.toggle()
                                     : _playTrack(visible, track),
-                              ),
-                            );
-                          },
+                                child: Padding(
+                                  padding: const EdgeInsets.fromLTRB(12, 9, 6, 9),
+                                  child: Row(
+                                    children: <Widget>[
+                                      Container(
+                                        width: 42,
+                                        height: 42,
+                                        decoration: BoxDecoration(
+                                          color: selected
+                                              ? cs.primary.withValues(alpha: 0.16)
+                                              : cs.surfaceContainerHighest.withValues(alpha: 0.7),
+                                          borderRadius: BorderRadius.circular(11),
+                                        ),
+                                        alignment: Alignment.center,
+                                        child: selected
+                                            ? Icon(
+                                                Icons.graphic_eq_rounded,
+                                                color: cs.primary,
+                                                size: 20,
+                                              )
+                                            : Text(
+                                                '${i + 1}',
+                                                style: TextStyle(
+                                                  fontSize: 12,
+                                                  fontWeight: FontWeight.w600,
+                                                  color: cs.onSurfaceVariant,
+                                                ),
+                                              ),
+                                      ),
+                                      const SizedBox(width: 12),
+                                      Expanded(
+                                        child: Column(
+                                          crossAxisAlignment: CrossAxisAlignment.start,
+                                          children: <Widget>[
+                                            Text(
+                                              parts.title,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(
+                                                fontSize: 14.5,
+                                                fontWeight: selected
+                                                    ? FontWeight.w700
+                                                    : FontWeight.w600,
+                                                color: selected
+                                                    ? cs.primary
+                                                    : cs.onSurface,
+                                              ),
+                                            ),
+                                            const SizedBox(height: 2),
+                                            Text(
+                                              parts.subtitle,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(
+                                                fontSize: 12,
+                                                color: cs.onSurfaceVariant,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                      IconButton(
+                                        tooltip: '喜欢',
+                                        visualDensity: VisualDensity.compact,
+                                        icon: Icon(
+                                          track.favorite
+                                              ? Icons.favorite_rounded
+                                              : Icons.favorite_border_rounded,
+                                          size: 20,
+                                          color: track.favorite
+                                              ? cs.error
+                                              : cs.onSurfaceVariant,
+                                        ),
+                                        onPressed: () => _toggleFav(track),
+                                      ),
+                                      PopupMenuButton<String>(
+                                        tooltip: '更多',
+                                        icon: Icon(
+                                          Icons.more_vert_rounded,
+                                          size: 18,
+                                          color: cs.onSurfaceVariant,
+                                        ),
+                                        onSelected: (v) {
+                                          if (v == 'remove') _removeTrack(track);
+                                        },
+                                        itemBuilder: (_) => const [
+                                          PopupMenuItem(
+                                            value: 'remove',
+                                            child: Text('从曲库移除'),
+                                          ),
+                                        ],
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
                         ),
                 ),
               ],

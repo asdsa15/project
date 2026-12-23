@@ -42,6 +42,7 @@ import '../pages/weekly_report_detail_page.dart';
 import '../services/app_state.dart';
 import '../services/kitchen_feature_flag.dart';
 import '../theme/tokens.dart';
+import 'member_avatar.dart';
 import '../utils/feature_catalog.dart';
 import '../utils/home_template_prefs.dart';
 import 'home/home_sheets.dart';
@@ -686,7 +687,7 @@ class _AppDrawerState extends State<AppDrawer> {
     final role = (state.currentMember?['role'] ?? 'member').toString().trim();
     final isAdmin = role == 'admin' || state.isAdmin;
     final displayName = name;
-    final initial = displayName.characters.first;
+    final avatarUrl = (state.currentMember?['avatar_url'] ?? '').toString().trim();
     final region = state.region.label;
     final lastSync = state.lastSyncTime;
 
@@ -700,23 +701,13 @@ class _AppDrawerState extends State<AppDrawer> {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          Container(
-            width: 46,
-            height: 46,
-            alignment: Alignment.center,
-            decoration: BoxDecoration(
-              color: cs.primary.withValues(alpha: isDark ? 0.32 : 0.16),
-              shape: BoxShape.circle,
-            ),
-            child: Text(
-              initial,
-              style: TextStyle(
-                color: cs.primary,
-                fontSize: 19,
-                fontWeight: FontWeight.w700,
-                fontFeatures: kTabularFigures,
-              ),
-            ),
+          MemberAvatar(
+            name: displayName,
+            avatarUrl: avatarUrl.isNotEmpty ? avatarUrl : null,
+            state: state,
+            radius: 23,
+            backgroundColor: cs.primary.withValues(alpha: isDark ? 0.32 : 0.16),
+            foregroundColor: cs.primary,
           ),
           const SizedBox(width: 12),
           Expanded(

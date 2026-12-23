@@ -111,6 +111,10 @@ class _ActionPageState extends State<ActionPage> {
   final ScrollController _ledgerScrollCtrl = ScrollController();
   // v2.0：待核对批量确认防重复。
   bool _confirmAllBusy = false;
+  // v2.5.4：近7日柱状图内联选中日期（替代底部黑框 SnackBar）与按日期折叠展开状态。
+  DailyExpensePoint? _selectedSevenDay;
+  final Set<String> _expandedLedgerDays = <String>{};
+  bool _todayCollapsed = false;
 
   @override
   void initState() {
@@ -2390,38 +2394,125 @@ class _ActionPageState extends State<ActionPage> {
         .where((g) => !_ignoredDuplicateGroups.contains(_duplicateGroupKey(g)))
         .toList();
 
+    // 金融风总览数据：今日支出 + 选中7日柱 + 本月预算汇总
+    final todayKey = appFormatYmd(todayStart);
+    final todayExpense = sevenDayTotals[6];
+    final activeSevenDay = _selectedSevenDay ?? sevenDayPoints.last;
+    final monthBudgets = s.budgets.where((b) => b['month'] == s.currentMonthKey).toList();
+    final expenseMap = s.currentMonthExpenseByCategory;
+    double budgetLimitTotal = 0;
+    double budgetSpentTotal = 0;
+    for (final b in monthBudgets) {
+      final cat = (b['category'] ?? '总预算').toString();
+      budgetLimitTotal += (b['amount'] as num?)?.toDouble() ?? 0;
+      budgetSpentTotal += expenseMap[cat] ?? 0;
+    }
+    if (monthBudgets.any((b) => (b['category'] ?? '') == '总预算' || (b['category'] ?? '') == '全部')) {
+      final totalB = monthBudgets.firstWhere(
+        (b) => (b['category'] ?? '') == '总预算' || (b['category'] ?? '') == '全部',
+      );
+      budgetLimitTotal = (totalB['amount'] as num?)?.toDouble() ?? budgetLimitTotal;
+      budgetSpentTotal = monthExpense;
+    }
+
+    // 按本地日期分组（不设条数上限）：默认仅展开今天，其他日期点击展开/收起
+    final dateGroups = <String, List<Map<String, dynamic>>>{};
+    final groupOrder = <String>[];
+    for (final tx in visible) {
+      final occurred = (tx['occurred_at'] ?? '').toString();
+      final parsedAt = parseLedgerTimestamp(occurred)?.toLocal();
+      final key = parsedAt != null
+          ? appFormatYmd(parsedAt)
+          : (occurred.length >= 10 ? occurred.substring(0, 10) : '未知日期');
+      if (!dateGroups.containsKey(key)) {
+        dateGroups[key] = <Map<String, dynamic>>[];
+        groupOrder.add(key);
+      }
+      dateGroups[key]!.add(tx);
+    }
+    const weekdayNames = ['一', '二', '三', '四', '五', '六', '日'];
+    String friendlyDateTitle(String ymd) {
+      if (ymd == todayKey) return '今天';
+      final yesterdayKey = appFormatYmd(todayStart.subtract(const Duration(days: 1)));
+      if (ymd == yesterdayKey) return '昨天';
+      final dt = DateTime.tryParse(ymd);
+      if (dt == null) return ymd;
+      final wd = weekdayNames[(dt.weekday - 1).clamp(0, 6)];
+      final prefix = dt.year == todayStart.year ? '' : '${dt.year}年';
+      return '$prefix${dt.month}月${dt.day}日 周$wd';
+    }
+
     return ListView(
       key: const Key('ledger-list'),
       controller: _ledgerScrollCtrl,
       padding: EdgeInsets.fromLTRB(12, 4, 12, _listBottomPadding()),
       children: [
-
-        // 渐变财务总览看板卡片
+        // 金融风财务总览主卡（本月/今日/累计金额 + 内联7日图 + 预算进度条）
         Container(
-          margin: const EdgeInsets.only(bottom: 5),
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          margin: const EdgeInsets.only(bottom: 8),
+          padding: const EdgeInsets.fromLTRB(16, 12, 14, 12),
           decoration: BoxDecoration(
             gradient: LinearGradient(
               colors: [
-                Color.alphaBlend(Colors.black.withValues(alpha: 0.26), cs.primary),
-                Color.alphaBlend(Colors.black.withValues(alpha: 0.48), cs.primary),
+                Color.alphaBlend(Colors.black.withValues(alpha: 0.28), cs.primary),
+                Color.alphaBlend(Colors.black.withValues(alpha: 0.56), cs.primary),
               ],
               begin: Alignment.topLeft,
               end: Alignment.bottomRight,
             ),
-            borderRadius: BorderRadius.circular(18),
+            borderRadius: BorderRadius.circular(20),
+            boxShadow: [
+              BoxShadow(
+                color: cs.primary.withValues(alpha: 0.18),
+                blurRadius: 14,
+                offset: const Offset(0, 6),
+              ),
+            ],
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Row(
                 children: [
-                  Expanded(child: Text('个人私人账本（仅本人可见）', style: TextStyle(color: Colors.white.withValues(alpha: 0.9), fontSize: 12))),
-                  IconButton(tooltip:_hideTotals?'显示汇总金额':'隐藏汇总金额',onPressed:()=>setState(()=>_hideTotals=!_hideTotals),
-                    icon:Icon(_hideTotals?Icons.visibility_off_outlined:Icons.visibility_outlined,size:18,color:Colors.white)),
+                  Expanded(
+                    child: Text(
+                      '$monthKey 个人私人账本',
+                      style: TextStyle(
+                        color: Colors.white.withValues(alpha: 0.85),
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                  InkWell(
+                    borderRadius: BorderRadius.circular(999),
+                    onTap: s.isConfigured ? _setBudgetDialog : null,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: Colors.white.withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        monthBudgets.isEmpty ? '设预算' : '改预算',
+                        style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  IconButton(
+                    tooltip: _hideTotals ? '显示汇总金额' : '隐藏汇总金额',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () => setState(() => _hideTotals = !_hideTotals),
+                    icon: Icon(
+                      _hideTotals ? Icons.visibility_off_outlined : Icons.visibility_outlined,
+                      size: 18,
+                      color: Colors.white.withValues(alpha: 0.9),
+                    ),
+                  ),
                 ],
               ),
-              const SizedBox(height: 10),
+              const SizedBox(height: 4),
               Row(
                 crossAxisAlignment: CrossAxisAlignment.end,
                 children: [
@@ -2431,61 +2522,113 @@ class _ActionPageState extends State<ActionPage> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          _hideTotals?'••••':'¥${formatMoney(totalExpense)}',
-                          key: const ValueKey('ledger-total-expense'),
+                          '本月支出',
+                          style: TextStyle(color: Colors.white.withValues(alpha: 0.72), fontSize: 11),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          _hideTotals ? '••••' : '¥${formatMoney(monthExpense)}',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(color: Colors.white, fontSize: 28, fontWeight: FontWeight.bold, letterSpacing: -0.5),
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 30,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: -0.6,
+                            fontFeatures: [FontFeature.tabularFigures()],
+                          ),
                         ),
-                        Text('累计支出', style: TextStyle(color: Colors.white.withValues(alpha: 0.8), fontSize: 12)),
+                        const SizedBox(height: 4),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: Colors.white.withValues(alpha: 0.13),
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: Text(
+                            _hideTotals ? '今日 ••••' : '今日支出 ¥${formatMoney(todayExpense)}',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              fontFeatures: [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                        ),
                       ],
                     ),
                   ),
                   const SizedBox(width: 10),
                   Expanded(
-                    flex: 4,
+                    flex: 5,
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.end,
                       children: [
-                        Text(
-                          '近7日支出',
-                          style: TextStyle(color: Colors.white.withValues(alpha: 0.72), fontSize: 10),
+                        // 内联显示选中的某一天金额（彻底移除底部黑框 SnackBar）
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                          decoration: BoxDecoration(
+                            color: Colors.white.withValues(alpha: 0.16),
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Text(
+                            _hideTotals
+                                ? '近7日 ••••'
+                                : '${activeSevenDay.isToday ? '今日' : '${activeSevenDay.date.month}/${activeSevenDay.date.day}'} · ¥${formatMoney(activeSevenDay.amount)}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              fontFeatures: [FontFeature.tabularFigures()],
+                            ),
+                          ),
                         ),
-                        const SizedBox(height: 2),
-                        if(_hideTotals)const Text('••••',style:TextStyle(color:Colors.white))else LedgerSevenDayMiniChart(
-                          points: sevenDayPoints,
-                          onTapDay: (p) {
-                            ScaffoldMessenger.of(context)
-                              ..hideCurrentSnackBar()
-                              ..showSnackBar(
-                                SnackBar(
-                                  content: Text(
-                                    '${p.date.month}月${p.date.day}日 支出 ¥${formatMoney(p.amount)}',
-                                  ),
-                                  duration: const Duration(seconds: 2),
-                                ),
-                              );
-                          },
-                        ),
+                        const SizedBox(height: 6),
+                        if (_hideTotals)
+                          const Text('••••', style: TextStyle(color: Colors.white))
+                        else
+                          LedgerSevenDayMiniChart(
+                            points: sevenDayPoints,
+                            onTapDay: (p) {
+                              final tappedKey = appFormatYmd(p.date);
+                              setState(() {
+                                _selectedSevenDay = p;
+                                if (tappedKey == todayKey) {
+                                  _todayCollapsed = false;
+                                } else {
+                                  _expandedLedgerDays.add(tappedKey);
+                                }
+                              });
+                            },
+                          ),
                       ],
                     ),
                   ),
                 ],
               ),
-              const SizedBox(height: 6),
+              const SizedBox(height: 12),
+              Divider(height: 1, color: Colors.white.withValues(alpha: 0.14)),
+              const SizedBox(height: 10),
               Row(
                 children: [
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text('累计收入', style: TextStyle(color: Colors.white.withValues(alpha: 0.78), fontSize: 11)),
+                        Text('累计支出', style: TextStyle(color: Colors.white.withValues(alpha: 0.72), fontSize: 10.5)),
                         Text(
-                          _hideTotals?'••••':'¥${formatMoney(totalIncome)}',
-                          key: const ValueKey('ledger-total-income'),
+                          _hideTotals ? '••••' : '¥${formatMoney(totalExpense)}',
+                          key: const ValueKey('ledger-total-expense'),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w600),
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
+                            fontFeatures: [FontFeature.tabularFigures()],
+                          ),
                         ),
                       ],
                     ),
@@ -2494,43 +2637,99 @@ class _ActionPageState extends State<ActionPage> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text('账面结余', style: TextStyle(color: Colors.white.withValues(alpha: 0.78), fontSize: 11)),
+                        Text('累计收入', style: TextStyle(color: Colors.white.withValues(alpha: 0.72), fontSize: 10.5)),
                         Text(
-                          _hideTotals?'••••':'${balance >= 0 ? '+' : '-'}¥${formatMoney(balance.abs())}',
-                          key: const ValueKey('ledger-total-balance'),
+                          _hideTotals ? '••••' : '¥${formatMoney(totalIncome)}',
+                          key: const ValueKey('ledger-total-income'),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w600),
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
+                            fontFeatures: [FontFeature.tabularFigures()],
+                          ),
                         ),
                       ],
                     ),
                   ),
-                  FilledButton.tonalIcon(
-                    style: FilledButton.styleFrom(
-                      backgroundColor: Colors.white.withValues(alpha: 0.2),
-                      foregroundColor: Colors.white,
-                      visualDensity: VisualDensity.compact,
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('账面结余', style: TextStyle(color: Colors.white.withValues(alpha: 0.72), fontSize: 10.5)),
+                        Text(
+                          _hideTotals ? '••••' : '${balance >= 0 ? '+' : '-'}¥${formatMoney(balance.abs())}',
+                          key: const ValueKey('ledger-total-balance'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
+                            fontFeatures: [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ],
                     ),
-                    onPressed: s.isConfigured ? () => _recognizeFromImage(ImageSource.gallery) : null,
-                    icon: const Icon(Icons.document_scanner_outlined, size: 16),
-                    label: const Text('识图记账', style: TextStyle(fontSize: 12)),
                   ),
                 ],
               ),
+              if (monthBudgets.isNotEmpty && budgetLimitTotal > 0 && !_hideTotals) ...[
+                const SizedBox(height: 10),
+                InkWell(
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: s.isConfigured ? _setBudgetDialog : null,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Text(
+                            '本月预算',
+                            style: TextStyle(color: Colors.white.withValues(alpha: 0.78), fontSize: 11),
+                          ),
+                          const Spacer(),
+                          Text(
+                            '¥${budgetSpentTotal.toStringAsFixed(0)} / ¥${budgetLimitTotal.toStringAsFixed(0)}${budgetSpentTotal > budgetLimitTotal ? '（已超支）' : ''}',
+                            style: TextStyle(
+                              color: budgetSpentTotal > budgetLimitTotal
+                                  ? const Color(0xFFFCA5A5)
+                                  : Colors.white.withValues(alpha: 0.92),
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              fontFeatures: const [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(99),
+                        child: LinearProgressIndicator(
+                          value: (budgetSpentTotal / budgetLimitTotal).clamp(0.0, 1.0),
+                          minHeight: 5,
+                          backgroundColor: Colors.white.withValues(alpha: 0.18),
+                          valueColor: AlwaysStoppedAnimation<Color>(
+                            budgetSpentTotal > budgetLimitTotal
+                                ? const Color(0xFFF87171)
+                                : const Color(0xFF6EE7B7),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
             ],
           ),
         ),
         _buildLedgerShortcuts(s),
-        _buildMonthOverview(monthKey, monthIncome, monthExpense, monthBalance),
-        if(!_hideTotals && s.budgets.any((b)=>b['month']==s.currentMonthKey)) _buildBudgetCard(s),
         // v1.9 O7 / P1：待核对横幅置顶，点击滚动到待确认分区。
         if (pendingTotal > 0) _buildPendingBanner(pendingTotal),
-        // 自动记账健康提醒：移到筛选栏下方、快捷入口上方（顶部轻量条），
-        // 避免停留在首屏底部时被右下角 FAB 遮挡。
+        // 自动记账异常提醒（正常状态自动隐藏，不占用首屏空间）
         AutoRecordHealthBanner(service: widget.healthBannerService),
         _buildLedgerFilterBar(confirmed),
-        // v2.3 引导：常驻操作下方的自动记账入口（横幅关闭后仍可进入四步引导）。
-        AutoRecordGuideEntry(service: widget.healthBannerService),
         // v1.9 O7：待确认分区上移并加锚点，横幅点击可定位；待核对条目首屏可见。
         if (pendingMine.isNotEmpty) ...[
           KeyedSubtree(
@@ -2624,7 +2823,6 @@ class _ActionPageState extends State<ActionPage> {
           }),
         ],
         if (dupGroups.isNotEmpty) _buildDuplicateBanner(dupGroups),
-        if(_hideTotals||!s.budgets.any((b)=>b['month']==s.currentMonthKey)) _buildBudgetCard(s),
         if (s.isAdmin && s.showAdminFamilyLedger && s.adminFamilyTx != null)
           Card(
             color: Theme.of(context).colorScheme.tertiaryContainer,
@@ -2663,128 +2861,274 @@ class _ActionPageState extends State<ActionPage> {
               ),
             ),
           )
-        else
-          ...visible.map((tx) {
-            final isRefund = _isRefundTx(tx);
-            final isPositive = _isPositiveTx(tx);
-            final amt = (tx['amount'] as num?)?.toDouble() ?? 0;
-            final cat = isRefund ? '退款' : (tx['category'] ?? '其他').toString();
-            final rawCatTrim = (tx['category'] ?? '').toString().trim();
-            final srcLabel = rawCatTrim.isNotEmpty && !isRefund ? categorySourceLabel(tx['category_source']) : '';
-            final note = (tx['note'] ?? '').toString();
-            final occurred = (tx['occurred_at'] ?? '').toString();
-            final parsedAt = parseLedgerTimestamp(occurred)?.toLocal();
-            final String dateLabel;
-            if (parsedAt != null) {
-              final ymd = appFormatYmd(parsedAt);
-              final hasTime = occurred.contains('T') || occurred.contains(':');
-              if (hasTime) {
-                final hh = parsedAt.hour.toString().padLeft(2, '0');
-                final mm = parsedAt.minute.toString().padLeft(2, '0');
-                dateLabel = '$ymd $hh:$mm';
-              } else {
-                dateLabel = ymd;
+        else ...[
+          for (final dayKey in groupOrder)
+            () {
+              final dayTxs = dateGroups[dayKey]!;
+              final isTodayGroup = dayKey == todayKey;
+              final forceOpen = _ledgerQuery.trim().isNotEmpty ||
+                  (widget.highlightId != null &&
+                      dayTxs.any((t) => t['id']?.toString() == widget.highlightId));
+              final expanded = forceOpen ||
+                  (isTodayGroup
+                      ? !_todayCollapsed
+                      : _expandedLedgerDays.contains(dayKey));
+              double dayExp = 0;
+              double dayInc = 0;
+              for (final t in dayTxs) {
+                final a = (t['amount'] as num?)?.toDouble() ?? 0;
+                if (_isPositiveTx(t)) {
+                  dayInc += a;
+                } else {
+                  dayExp += a;
+                }
               }
-            } else {
-              dateLabel = occurred.length >= 10 ? occurred.substring(0, 10) : occurred;
-            }
-            final txId = tx['id'].toString();
-            final style = isRefund
-                ? (Icons.assignment_return_outlined, const Color(0xFF10B981))
-                : _categoryStyle(cat, isPositive);
-            final compactBtnStyle = TextButton.styleFrom(
-              visualDensity: VisualDensity.compact,
-              padding: const EdgeInsets.symmetric(horizontal: 8),
-              minimumSize: const Size(0, 32),
-              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            );
-            return _withHighlight(
-              txId,
-              Card(
-              key: ValueKey('ledger-tx-$txId'),
-              child: InkWell(
-                borderRadius: BorderRadius.circular(12),
-                onTap: () => _addTransactionDialog(editing: tx),
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 10, 8, 4),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.only(top: 2),
-                        child: CircleAvatar(
-                          backgroundColor: style.$2.withValues(alpha: 0.14),
-                          child: Icon(style.$1, color: style.$2, size: 20),
+              return Container(
+                margin: const EdgeInsets.only(bottom: 8),
+                decoration: BoxDecoration(
+                  color: cs.surfaceContainerLow,
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(
+                    color: cs.outlineVariant.withValues(alpha: 0.35),
+                  ),
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: Column(
+                  children: [
+                    InkWell(
+                      key: ValueKey('ledger-day-$dayKey'),
+                      onTap: () => setState(() {
+                        if (isTodayGroup) {
+                          _todayCollapsed = !_todayCollapsed;
+                        } else if (_expandedLedgerDays.contains(dayKey)) {
+                          _expandedLedgerDays.remove(dayKey);
+                        } else {
+                          _expandedLedgerDays.add(dayKey);
+                        }
+                      }),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 11,
                         ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
+                        child: Row(
                           children: [
-                            Row(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Expanded(
-                                  child: Text(
-                                    note.isNotEmpty ? note : cat,
-                                    style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 15),
-                                    maxLines: 2,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                ),
-                                const SizedBox(width: 8),
-                                Flexible(
-                                  child: FittedBox(
-                                    fit: BoxFit.scaleDown,
-                                    alignment: Alignment.centerRight,
+                            Expanded(
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Flexible(
                                     child: Text(
-                                      '${isPositive ? '+' : '-'}¥${formatMoney(amt)}',
+                                      friendlyDateTitle(dayKey),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
                                       style: TextStyle(
-                                        fontWeight: FontWeight.bold,
-                                        fontSize: 16,
-                                        color: isPositive ? const Color(0xFF10B981) : const Color(0xFFE11D48),
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.w700,
+                                        color: isTodayGroup ? cs.primary : cs.onSurface,
                                       ),
                                     ),
                                   ),
-                                ),
-                              ],
+                                  const SizedBox(width: 6),
+                                  Text(
+                                    '${dayTxs.length} 笔',
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      color: cs.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ],
+                              ),
                             ),
-                            Text(
-                              '$cat · $dateLabel${srcLabel.isNotEmpty ? ' · $srcLabel' : ''}',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(fontSize: 12, color: Colors.grey),
-                            ),
-                            Row(
-                              children: [
-                                const Spacer(),
-                                TextButton.icon(
-                                  key: ValueKey('ledger-edit-$txId'),
-                                  style: compactBtnStyle,
-                                  onPressed: () => _addTransactionDialog(editing: tx),
-                                  icon: const Icon(Icons.edit_outlined, size: 16),
-                                  label: const Text('编辑', style: TextStyle(fontSize: 12)),
+                            const SizedBox(width: 8),
+                            if (!_hideTotals && (dayExp > 0 || dayInc > 0))
+                              Flexible(
+                                child: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  alignment: Alignment.centerRight,
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      if (dayExp > 0)
+                                        Text(
+                                          '-¥${formatMoney(dayExp)}',
+                                          style: const TextStyle(
+                                            fontSize: 13.5,
+                                            fontWeight: FontWeight.w700,
+                                            color: Color(0xFFE11D48),
+                                            fontFeatures: [FontFeature.tabularFigures()],
+                                          ),
+                                        ),
+                                      if (dayInc > 0) ...[
+                                        if (dayExp > 0) const SizedBox(width: 8),
+                                        Text(
+                                          '+¥${formatMoney(dayInc)}',
+                                          style: const TextStyle(
+                                            fontSize: 13,
+                                            fontWeight: FontWeight.w600,
+                                            color: Color(0xFF10B981),
+                                            fontFeatures: [FontFeature.tabularFigures()],
+                                          ),
+                                        ),
+                                      ],
+                                    ],
+                                  ),
                                 ),
-                                TextButton.icon(
-                                  key: ValueKey('ledger-delete-$txId'),
-                                  style: compactBtnStyle,
-                                  onPressed: () => _deleteTransaction(s, tx),
-                                  icon: const Icon(Icons.delete_outline, size: 16),
-                                  label: const Text('删除', style: TextStyle(fontSize: 12)),
-                                ),
-                              ],
+                              ),
+                            const SizedBox(width: 4),
+                            Icon(
+                              expanded
+                                  ? Icons.keyboard_arrow_up_rounded
+                                  : Icons.keyboard_arrow_down_rounded,
+                              size: 20,
+                              color: cs.onSurfaceVariant,
                             ),
                           ],
                         ),
                       ),
+                    ),
+                    if (expanded) ...[
+                      Divider(
+                        height: 1,
+                        color: cs.outlineVariant.withValues(alpha: 0.3),
+                      ),
+                      for (var idx = 0; idx < dayTxs.length; idx++)
+                        () {
+                          final tx = dayTxs[idx];
+                          final isRefund = _isRefundTx(tx);
+                          final isPositive = _isPositiveTx(tx);
+                          final amt = (tx['amount'] as num?)?.toDouble() ?? 0;
+                          final cat = isRefund
+                              ? '退款'
+                              : (tx['category'] ?? '其他').toString();
+                          final rawCatTrim = (tx['category'] ?? '').toString().trim();
+                          final srcLabel = rawCatTrim.isNotEmpty && !isRefund
+                              ? categorySourceLabel(tx['category_source'])
+                              : '';
+                          final note = (tx['note'] ?? '').toString();
+                          final occurred = (tx['occurred_at'] ?? '').toString();
+                          final parsedAt = parseLedgerTimestamp(occurred)?.toLocal();
+                          final timeLabel = parsedAt != null &&
+                                  (occurred.contains('T') || occurred.contains(':'))
+                              ? '${parsedAt.hour.toString().padLeft(2, '0')}:${parsedAt.minute.toString().padLeft(2, '0')}'
+                              : dayKey;
+                          final txId = tx['id'].toString();
+                          final style = isRefund
+                              ? (Icons.assignment_return_outlined, const Color(0xFF10B981))
+                              : _categoryStyle(cat, isPositive);
+                          final compactBtnStyle = TextButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                            minimumSize: const Size(0, 28),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          );
+                          return Column(
+                            children: [
+                              if (idx > 0)
+                                Divider(
+                                  height: 1,
+                                  indent: 58,
+                                  endIndent: 12,
+                                  color: cs.outlineVariant.withValues(alpha: 0.28),
+                                ),
+                              _withHighlight(
+                                txId,
+                                InkWell(
+                                  key: ValueKey('ledger-tx-$txId'),
+                                  onTap: () => _addTransactionDialog(editing: tx),
+                                  child: Padding(
+                                    padding: const EdgeInsets.fromLTRB(12, 9, 8, 4),
+                                    child: Row(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        Padding(
+                                          padding: const EdgeInsets.only(top: 2),
+                                          child: CircleAvatar(
+                                            radius: 18,
+                                            backgroundColor: style.$2.withValues(alpha: 0.14),
+                                            child: Icon(style.$1, color: style.$2, size: 18),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 10),
+                                        Expanded(
+                                          child: Column(
+                                            crossAxisAlignment: CrossAxisAlignment.start,
+                                            children: [
+                                              Row(
+                                                crossAxisAlignment: CrossAxisAlignment.start,
+                                                children: [
+                                                  Expanded(
+                                                    child: Text(
+                                                      note.isNotEmpty ? note : cat,
+                                                      style: const TextStyle(
+                                                        fontWeight: FontWeight.w600,
+                                                        fontSize: 14.5,
+                                                      ),
+                                                      maxLines: 2,
+                                                      overflow: TextOverflow.ellipsis,
+                                                    ),
+                                                  ),
+                                                  const SizedBox(width: 8),
+                                                  Text(
+                                                    '${isPositive ? '+' : '-'}¥${formatMoney(amt)}',
+                                                    style: TextStyle(
+                                                      fontWeight: FontWeight.w700,
+                                                      fontSize: 15.5,
+                                                      fontFeatures: const [FontFeature.tabularFigures()],
+                                                      color: isPositive
+                                                          ? const Color(0xFF10B981)
+                                                          : const Color(0xFFE11D48),
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                              Row(
+                                                children: [
+                                                  Expanded(
+                                                    child: Text(
+                                                      '$cat · $timeLabel${srcLabel.isNotEmpty ? ' · $srcLabel' : ''}',
+                                                      maxLines: 1,
+                                                      overflow: TextOverflow.ellipsis,
+                                                      style: TextStyle(
+                                                        fontSize: 11.5,
+                                                        color: cs.onSurfaceVariant,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                  TextButton(
+                                                    key: ValueKey('ledger-edit-$txId'),
+                                                    style: compactBtnStyle,
+                                                    onPressed: () => _addTransactionDialog(editing: tx),
+                                                    child: const Text('编辑', style: TextStyle(fontSize: 11.5)),
+                                                  ),
+                                                  TextButton(
+                                                    key: ValueKey('ledger-delete-$txId'),
+                                                    style: compactBtnStyle,
+                                                    onPressed: () => _deleteTransaction(s, tx),
+                                                    child: const Text('删除', style: TextStyle(fontSize: 11.5)),
+                                                  ),
+                                                ],
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          );
+                        }(),
                     ],
-                  ),
+                  ],
                 ),
-              ),
-            ),
-            );
-          }),
+              );
+            }(),
+        ],
+        // 自动记账健康与保活入口收至页尾，正常时不占用首屏视觉焦点
+        const SizedBox(height: 6),
+        AutoRecordGuideEntry(service: widget.healthBannerService),
       ],
     );
   }

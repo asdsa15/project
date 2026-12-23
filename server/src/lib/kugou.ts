@@ -390,7 +390,7 @@ export async function kugouListUserPlaylists(ownerId: string): Promise<KugouPlay
   return out;
 }
 
-/** 6. 读取本人指定酷狗歌单下的全部歌曲（严格仅本人会话） */
+/** 6. 读取本人指定酷狗歌单下的全部歌曲（自动分页拉全，取消 100 首上限；严格仅本人会话） */
 export async function kugouListPlaylistTracks(
   ownerId: string,
   playlistId: string,
@@ -402,41 +402,54 @@ export async function kugouListPlaylistTracks(
   if (own.auth_status === 'expired') {
     throw new HttpError(401, 'kugou_auth_expired', '酷狗登录已过期，请重新扫码登录');
   }
-  const res = await kugouFetch(
-    `/playlist/track/all?id=${encodeURIComponent(playlistId)}&pagesize=100`,
-    own,
-  );
-  const data = (res['data'] as Record<string, unknown> | undefined) ?? res;
-  const list = (data['songs'] ?? data['info'] ?? data['list'] ?? []) as Array<Record<string, unknown>>;
-  if (!Array.isArray(list)) return [];
+  const pageSize = 100;
+  const maxPages = 20; // 上限 2000 首，防止异常死循环
+  const seenHashes = new Set<string>();
   const tracks: RemoteMusicTrack[] = [];
-  for (const item of list) {
-    const hash = String(item['hash'] ?? item['FileHash'] ?? '').trim();
-    if (!hash) continue;
-    const rawName = String(item['name'] ?? item['filename'] ?? '').trim();
-    let title = String(item['songname'] ?? item['SongName'] ?? '').trim();
-    let artist = String(item['singername'] ?? item['SingerName'] ?? '').trim();
-    if (!title && rawName) {
-      const parts = rawName.split(' - ');
-      if (parts.length >= 2) {
-        artist = artist || parts[0]!.trim();
-        title = parts.slice(1).join(' - ').trim();
-      } else {
-        title = rawName;
+
+  for (let page = 1; page <= maxPages; page++) {
+    const res = await kugouFetch(
+      `/playlist/track/all?id=${encodeURIComponent(playlistId)}&page=${page}&pagesize=${pageSize}`,
+      own,
+      { timeoutMs: 15000 },
+    );
+    const data = (res['data'] as Record<string, unknown> | undefined) ?? res;
+    const list = (data['songs'] ?? data['info'] ?? data['list'] ?? []) as Array<Record<string, unknown>>;
+    if (!Array.isArray(list) || list.length === 0) break;
+
+    let addedThisPage = 0;
+    for (const item of list) {
+      const hash = String(item['hash'] ?? item['FileHash'] ?? '').trim();
+      if (!hash || seenHashes.has(hash)) continue;
+      seenHashes.add(hash);
+      addedThisPage++;
+      const rawName = String(item['name'] ?? item['filename'] ?? '').trim();
+      let title = String(item['songname'] ?? item['SongName'] ?? '').trim();
+      let artist = String(item['singername'] ?? item['SingerName'] ?? '').trim();
+      if (!title && rawName) {
+        const parts = rawName.split(' - ');
+        if (parts.length >= 2) {
+          artist = artist || parts[0]!.trim();
+          title = parts.slice(1).join(' - ').trim();
+        } else {
+          title = rawName;
+        }
       }
+      if (!title) title = '未命名曲目';
+      const album = String(item['album_name'] ?? item['AlbumName'] ?? '').trim();
+      const rawDur = Number(item['timelen'] ?? item['duration'] ?? 0) || 0;
+      const durationSec = Math.round(rawDur / (rawDur > 10000 ? 1000 : 1));
+      tracks.push({
+        id: `kugou:${hash}`,
+        title,
+        artist,
+        album,
+        duration_sec: durationSec,
+        stream_url: `/api/leisure/music/stream/${encodeURIComponent(`kugou:${hash}`)}`,
+        provider: 'kugou',
+      });
     }
-    if (!title) title = '未命名曲目';
-    const album = String(item['album_name'] ?? item['AlbumName'] ?? '').trim();
-    const durationSec = Math.round((Number(item['timelen'] ?? item['duration'] ?? 0) || 0) / (Number(item['timelen'] ?? 0) > 10000 ? 1000 : 1));
-    tracks.push({
-      id: `kugou:${hash}`,
-      title,
-      artist,
-      album,
-      duration_sec: durationSec,
-      stream_url: `/api/leisure/music/stream/${encodeURIComponent(`kugou:${hash}`)}`,
-      provider: 'kugou',
-    });
+    if (list.length < pageSize || addedThisPage === 0) break;
   }
   return tracks;
 }
