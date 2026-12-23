@@ -1,15 +1,12 @@
-# LifeOS v2.5.3 酷狗音乐旁挂服务（仅内网访问，不对外暴露端口）
-# 用法（在服务器 /opt/lifeos 目录）：
-#   1. 在 .env 追加一行：KUGOU_API_URL=http://kugou-api:3000
-#   2. 随主 compose 一并启动：
-#      docker compose -f docker-compose.yml -f upgrade-2.5.3/compose.patch.yml -f docker-compose.kugou.yml up -d
+# LifeOS v2.5.3 酷狗音乐旁挂服务（从 MakcRe/KuGouMusicApi 官方 Dockerfile 本地构建，仅内网访问）
 services:
   kugou-api:
-    image: ghcr.io/makcree/kugoumusicapi:latest
+    build: ./kugou-src
+    image: lifeos-kugou-api:local
     container_name: lifeos-kugou-api
     restart: unless-stopped
     environment:
       PORT: 3000
-      # 普通版酷狗年费会员请留空或设为 normal；概念版设为 lite（两者 Token 不互通）
+      # 普通版酷狗年费会员请留空；概念版设为 lite（两者 Token 不互通）
       platform: ${KUGOU_PLATFORM:-}
     # 不映射宿主机公网端口，仅通过 Docker 内网供 lifeos-api 调用
