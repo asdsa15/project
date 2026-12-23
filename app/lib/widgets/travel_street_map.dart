@@ -282,30 +282,52 @@ class TravelStreetMapState extends State<TravelStreetMap> {
     final labelColor = dark ? '#FFFFFF' : '#0F172A';
     final haloColor = dark ? '#0B1220' : '#FFFFFF';
     try {
-      // 年度航线：年份色虚线。
+      // 年度航线：底层柔光 + 上层年份色虚线（MapLibre 发光质感增强）。
       await c.addGeoJsonSource('travel-routes-source', _routesGeoJson(widget.marks.routes));
+      await c.addLineLayer(
+        'travel-routes-source',
+        'travel-routes-glow',
+        LineLayerProperties(
+          lineColor: ['get', 'color'],
+          lineWidth: dark ? 6.5 : 5.0,
+          lineOpacity: dark ? 0.28 : 0.16,
+          lineBlur: 3.0,
+          lineCap: 'round',
+          lineJoin: 'round',
+        ),
+      );
       await c.addLineLayer(
         'travel-routes-source',
         'travel-routes-line',
         LineLayerProperties(
           lineColor: ['get', 'color'],
-          lineWidth: 2.4,
-          lineOpacity: 0.86,
+          lineWidth: 2.5,
+          lineOpacity: 0.92,
           lineDasharray: const [3, 2],
           lineCap: 'round',
           lineJoin: 'round',
         ),
       );
-      // 城市光点：外发光 + 年份色圆点。
+      // 城市光点：双层外发光 Halo + 精致白边核心点。
       await c.addGeoJsonSource('travel-cities-source', _citiesGeoJson(widget.marks.pins));
+      await c.addCircleLayer(
+        'travel-cities-source',
+        'travel-cities-outer-glow',
+        CircleLayerProperties(
+          circleRadius: dark ? 22 : 17,
+          circleColor: ['get', 'color'],
+          circleOpacity: dark ? 0.22 : 0.14,
+          circleBlur: 0.9,
+        ),
+      );
       await c.addCircleLayer(
         'travel-cities-source',
         'travel-cities-glow',
         CircleLayerProperties(
-          circleRadius: 14,
+          circleRadius: dark ? 12 : 10,
           circleColor: ['get', 'color'],
-          circleOpacity: 0.24,
-          circleBlur: 0.7,
+          circleOpacity: dark ? 0.42 : 0.28,
+          circleBlur: 0.55,
         ),
       );
       await c.addCircleLayer(
@@ -315,7 +337,7 @@ class TravelStreetMapState extends State<TravelStreetMap> {
           circleRadius: 5.5,
           circleColor: ['get', 'color'],
           circleStrokeColor: '#FFFFFF',
-          circleStrokeWidth: 2,
+          circleStrokeWidth: 2.2,
         ),
       );
       // 城市中文名（OpenFreeMap 的 Noto Sans 字体族包含 CJK 字形，已用 200 校验）。

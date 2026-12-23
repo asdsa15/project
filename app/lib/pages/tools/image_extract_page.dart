@@ -11,6 +11,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -78,29 +79,49 @@ class _ImageExtractPageState extends State<ImageExtractPage> {
     String fullText = '';
     final foundCodes = <String>[];
 
-    // 1) 识图取字（v2.5.6 已移除 MLKit 大体积本地模型；若已连服务器则走云端多模态识图提取文字）
+    // 1) 双兜底文字识别：优先本机离线 ML Kit 中文 OCR；若本机引擎不可用或无文字，自动降级云端日日新 6.9 Flash 识图
+    TextRecognizer? recognizer;
     try {
-      final state = AppState.activeInstance;
-      if (state != null && state.isConfigured) {
-        final bytes = await File(path).readAsBytes();
-        final res = await state.client.recognizeFormImage(
-          'note',
-          base64Encode(bytes),
-          mime: 'image/jpeg',
-        );
-        final raw = (res['text'] ?? res['summary'] ?? res['note'] ?? res['content'] ?? '')
-            .toString()
-            .trim();
-        if (raw.isNotEmpty) {
-          fullText = raw;
-          for (final line in raw.split(RegExp(r'\r?\n'))) {
-            final t = line.trim();
-            if (t.isNotEmpty) blocks.add(t);
-          }
-        }
+      recognizer = TextRecognizer(script: TextRecognitionScript.chinese);
+      final input = InputImage.fromFilePath(path);
+      final recognized = await recognizer.processImage(input);
+      fullText = recognized.text.trim();
+      for (final b in recognized.blocks) {
+        final t = b.text.trim();
+        if (t.isNotEmpty) blocks.add(t);
       }
     } catch (_) {
-      // 未联网或云端识图失败时不阻断本机扫码结果。
+      // 本机 OCR 不可用时静默走下方云端兜底
+    } finally {
+      try {
+        await recognizer?.close();
+      } catch (_) {}
+    }
+
+    if (fullText.isEmpty) {
+      try {
+        final state = AppState.activeInstance;
+        if (state != null && state.isConfigured) {
+          final bytes = await File(path).readAsBytes();
+          final res = await state.client.recognizeFormImage(
+            'note',
+            base64Encode(bytes),
+            mime: 'image/jpeg',
+          );
+          final raw = (res['text'] ?? res['summary'] ?? res['note'] ?? res['content'] ?? '')
+              .toString()
+              .trim();
+          if (raw.isNotEmpty) {
+            fullText = raw;
+            for (final line in raw.split(RegExp(r'\r?\n'))) {
+              final t = line.trim();
+              if (t.isNotEmpty) blocks.add(t);
+            }
+          }
+        }
+      } catch (_) {
+        // 未联网或云端识图失败时不阻断本机扫码结果。
+      }
     }
 
     // 2) 本机扫码识别（支持多码）

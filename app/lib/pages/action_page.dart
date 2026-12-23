@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../services/app_state.dart';
 import '../services/capture_health.dart';
@@ -43,6 +44,7 @@ enum _LedgerPeriodMode {
   day('按日'),
   week('按周'),
   month('按月'),
+  custom('自定义'),
   all('全部');
 
   const _LedgerPeriodMode(this.label);
@@ -125,9 +127,120 @@ class _ActionPageState extends State<ActionPage> {
   DailyExpensePoint? _selectedSevenDay;
   final Set<String> _expandedLedgerDays = <String>{};
   bool _todayCollapsed = false;
-  // v2.5.5：记账周期切换（按日 / 按周 / 按月 / 全部）与锚点日期翻页。
+  // v2.5.5：记账周期切换（按日 / 按周 / 按月 / 自定义 / 全部）与锚点日期翻页。
   _LedgerPeriodMode _ledgerPeriod = _LedgerPeriodMode.month;
   DateTime _ledgerAnchor = DateTime.now();
+  // v2.5.7：自定义日期范围（默认最近 7 天，可快捷选近 7/15/30/90 天或任意起止日历范围）。
+  DateTimeRange _customRange = DateTimeRange(
+    start: DateTime(DateTime.now().year, DateTime.now().month, DateTime.now().day)
+        .subtract(const Duration(days: 6)),
+    end: DateTime(DateTime.now().year, DateTime.now().month, DateTime.now().day),
+  );
+
+  String get _ignoredDupPrefKey =>
+      'lifeos_ledger_ignored_dup_groups_v1_${widget.state.accountScopeKey}';
+
+  Future<void> _loadIgnoredDuplicateGroups() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final list = prefs.getStringList(_ignoredDupPrefKey);
+      if (list != null && mounted) {
+        setState(() {
+          _ignoredDuplicateGroups
+            ..clear()
+            ..addAll(list);
+        });
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _persistIgnoredDuplicateGroups() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList(_ignoredDupPrefKey, _ignoredDuplicateGroups.toList());
+    } catch (_) {}
+  }
+
+  Future<void> _showCustomRangeSheet() async {
+    final now = DateTime.now();
+    final todayStart = DateTime(now.year, now.month, now.day);
+    final cs = Theme.of(context).colorScheme;
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                '选择自定义统计天数 / 日期范围',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final days in const [3, 7, 15, 30, 60, 90])
+                    ActionChip(
+                      label: Text('近 $days 天'),
+                      onPressed: () {
+                        setState(() {
+                          _customRange = DateTimeRange(
+                            start: todayStart.subtract(Duration(days: days - 1)),
+                            end: todayStart,
+                          );
+                          _ledgerPeriod = _LedgerPeriodMode.custom;
+                          _selectedSevenDay = null;
+                        });
+                        Navigator.pop(ctx);
+                      },
+                    ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton.icon(
+                  icon: const Icon(Icons.date_range_rounded, size: 18),
+                  label: const Text('自选起止日期（日历选择）'),
+                  onPressed: () async {
+                    Navigator.pop(ctx);
+                    final picked = await showDateRangePicker(
+                      context: context,
+                      firstDate: DateTime(2018, 1, 1),
+                      lastDate: DateTime(now.year + 2, 12, 31),
+                      initialDateRange: _customRange,
+                      helpText: '选择记账统计起止日期',
+                      saveText: '确定',
+                    );
+                    if (picked != null && mounted) {
+                      setState(() {
+                        _customRange = DateTimeRange(
+                          start: DateTime(picked.start.year, picked.start.month, picked.start.day),
+                          end: DateTime(picked.end.year, picked.end.month, picked.end.day),
+                        );
+                        _ledgerPeriod = _LedgerPeriodMode.custom;
+                        _selectedSevenDay = null;
+                      });
+                    }
+                  },
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                '当前范围：${appFormatYmd(_customRange.start)} 至 ${appFormatYmd(_customRange.end)}（共 ${_customRange.end.difference(_customRange.start).inDays + 1} 天）',
+                style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 
   void _shiftLedgerAnchor(int delta) {
     setState(() {
@@ -140,6 +253,12 @@ class _ActionPageState extends State<ActionPage> {
           _ledgerAnchor = DateTime(a.year, a.month, a.day + delta * 7);
         case _LedgerPeriodMode.month:
           _ledgerAnchor = DateTime(a.year, a.month + delta, 1);
+        case _LedgerPeriodMode.custom:
+          final span = _customRange.end.difference(_customRange.start).inDays + 1;
+          _customRange = DateTimeRange(
+            start: _customRange.start.add(Duration(days: delta * span)),
+            end: _customRange.end.add(Duration(days: delta * span)),
+          );
         case _LedgerPeriodMode.all:
           break;
       }
@@ -183,6 +302,17 @@ class _ActionPageState extends State<ActionPage> {
           metricLabel: isThisMonth ? '本月支出' : '${anchorDay.month}月支出',
           isCurrent: isThisMonth,
         );
+      case _LedgerPeriodMode.custom:
+        final s = DateTime(_customRange.start.year, _customRange.start.month, _customRange.start.day);
+        final e = DateTime(_customRange.end.year, _customRange.end.month, _customRange.end.day);
+        final days = e.difference(s).inDays + 1;
+        return (
+          start: s,
+          end: e.add(const Duration(days: 1)),
+          title: '${s.month}/${s.day} - ${e.month}/${e.day}（共$days天）',
+          metricLabel: '区间支出（$days天）',
+          isCurrent: e == todayStart,
+        );
       case _LedgerPeriodMode.all:
         return (
           start: null,
@@ -200,6 +330,7 @@ class _ActionPageState extends State<ActionPage> {
     _tab = widget.initialTab.clamp(0, 3);
     if (widget.addTransactionSignal > 0) _scheduleAddTransactionDialog();
     widget.state.addListener(_onStateChanged);
+    unawaited(_loadIgnoredDuplicateGroups());
   }
 
   @override
@@ -1100,6 +1231,7 @@ class _ActionPageState extends State<ActionPage> {
                   style: OutlinedButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 4), visualDensity: VisualDensity.compact),
                   onPressed: () {
                     _ignoredDuplicateGroups.add(key);
+                    unawaited(_persistIgnoredDuplicateGroups());
                     setState(() {});
                     setSheet(() => remaining.remove(group));
                   },
@@ -1137,6 +1269,7 @@ class _ActionPageState extends State<ActionPage> {
         await widget.state.deleteItem('transactions', id);
       }
       _ignoredDuplicateGroups.add(key);
+      unawaited(_persistIgnoredDuplicateGroups());
       remaining.remove(group);
       setSheet(() {});
       if (mounted) {
@@ -2589,10 +2722,16 @@ class _ActionPageState extends State<ActionPage> {
                             Expanded(
                               child: GestureDetector(
                                 key: ValueKey('ledger-period-${m.name}'),
-                                onTap: () => setState(() {
-                                  _ledgerPeriod = m;
-                                  _selectedSevenDay = null;
-                                }),
+                                onTap: () {
+                                  if (m == _LedgerPeriodMode.custom) {
+                                    unawaited(_showCustomRangeSheet());
+                                    return;
+                                  }
+                                  setState(() {
+                                    _ledgerPeriod = m;
+                                    _selectedSevenDay = null;
+                                  });
+                                },
                                 child: Container(
                                   padding: const EdgeInsets.symmetric(vertical: 4),
                                   decoration: BoxDecoration(
@@ -2669,14 +2808,25 @@ class _ActionPageState extends State<ActionPage> {
                       ),
                     ),
                   Flexible(
-                    child: Text(
-                      window.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: Colors.white.withValues(alpha: 0.94),
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w700,
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(6),
+                      onTap: _ledgerPeriod == _LedgerPeriodMode.custom
+                          ? _showCustomRangeSheet
+                          : null,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 1),
+                        child: Text(
+                          _ledgerPeriod == _LedgerPeriodMode.custom
+                              ? '${window.title} ▾'
+                              : window.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: Colors.white.withValues(alpha: 0.94),
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
                       ),
                     ),
                   ),

@@ -47,6 +47,9 @@ class ReminderReceiver : BroadcastReceiver() {
         private const val CHANNEL = "lifeos_daily"
         private const val PREFS_NAME = "lifeos_reminders"
         private const val KEY_PLAN = "plan"
+        /** v2.5.7：记录已发送提醒指纹（key@at -> sentMs），防止 App 覆盖更新或重排时重复弹出同一提醒。 */
+        private const val KEY_SENT = "sent_fingerprints_json"
+        private const val SENT_TTL_MS = 48L * 3600L * 1000L
         /** 提醒审计事件存放位置（MainActivity.drainReminderEvents 读取同一常量）。 */
         const val EVENTS_PREFS_NAME = "lifeos_reminder_events"
         const val KEY_EVENTS = "events"
@@ -90,6 +93,23 @@ class ReminderReceiver : BroadcastReceiver() {
             }
 
             val now = System.currentTimeMillis()
+            val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val sentMap = try {
+                JSONObject(prefs.getString(KEY_SENT, "{}") ?: "{}")
+            } catch (_: Exception) {
+                JSONObject()
+            }
+            // 清理超过 48 小时的旧去重记录
+            val cleanedSent = JSONObject()
+            val keysIter = sentMap.keys()
+            while (keysIter.hasNext()) {
+                val k = keysIter.next()
+                val ts = sentMap.optLong(k, 0L)
+                if (now - ts in 0..SENT_TTL_MS) {
+                    cleanedSent.put(k, ts)
+                }
+            }
+
             val future = JSONArray()
             val dueFresh = ArrayList<JSONObject>()
             val missed = ArrayList<JSONObject>()
@@ -101,18 +121,25 @@ class ReminderReceiver : BroadcastReceiver() {
                 }
                 val at = entry.optLong("at", 0L)
                 if (at <= 0L) continue
+                val fp = "${entry.optString("key", "")}@$at"
+                if (cleanedSent.has(fp)) continue
                 if (at > now) {
                     future.put(entry)
                 } else if (now - at > GRACE_MS) {
                     missed.add(entry)
+                    cleanedSent.put(fp, now)
                 } else {
                     dueFresh.add(entry)
+                    cleanedSent.put(fp, now)
                 }
             }
 
-            // 先同步持久化剩余计划并预约下一次闹钟，再发布通知：
-            // 即使进程在发通知期间被杀，未来提醒也不会丢失或重复。
-            app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putString(KEY_PLAN, future.toString()).commit()
+            // 先同步持久化剩余计划与已发送去重集合，再发布通知：
+            // 即使进程在发通知期间被杀或 App 覆盖更新重排，同一提醒绝不重复弹出。
+            prefs.edit()
+                .putString(KEY_PLAN, future.toString())
+                .putString(KEY_SENT, cleanedSent.toString())
+                .commit()
             if (future.length() > 0) {
                 var earliest = Long.MAX_VALUE
                 for (i in 0 until future.length()) {

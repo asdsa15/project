@@ -21,8 +21,8 @@ import 'travel_street_map.dart';
 
 export 'travel_city_marks.dart';
 
-/// 底图样式：默认自绘足迹视图 / OpenFreeMap 街道图 / 高德矢量（浅 / 暗）/ 卫星图 / 离线。
-enum TravelMapStyle { footprint, street, light, dark, satellite, offline }
+/// 底图样式：自绘足迹视图 / 暗夜发光（MapLibre Dark）/ OpenFreeMap 街道图 / 高德矢量（浅 / 暗）/ 卫星图 / 离线。
+enum TravelMapStyle { footprint, nightGlow, street, light, dark, satellite, offline }
 
 /// 高德矢量底图模板（供 MapLibre Raster Source 使用）。
 const String kAmapVectorUrlTemplate =
@@ -82,6 +82,7 @@ String buildAmapMapLibreStyleJson(TravelMapStyle style) {
 extension TravelMapStyleX on TravelMapStyle {
   String get label => switch (this) {
         TravelMapStyle.footprint => '足迹视图',
+        TravelMapStyle.nightGlow => '暗夜发光',
         TravelMapStyle.street => '街道图',
         TravelMapStyle.light || TravelMapStyle.dark => '高德矢量',
         TravelMapStyle.satellite => '卫星图',
@@ -90,16 +91,18 @@ extension TravelMapStyleX on TravelMapStyle {
 
   bool get isOffline => this == TravelMapStyle.offline;
   bool get isFootprint => this == TravelMapStyle.footprint;
+  bool get isNightGlow => this == TravelMapStyle.nightGlow;
   bool get isStreet => this == TravelMapStyle.street;
   bool get isAmapVector => this == TravelMapStyle.light || this == TravelMapStyle.dark;
   bool get isAmap =>
       this == TravelMapStyle.light ||
       this == TravelMapStyle.dark ||
       this == TravelMapStyle.satellite;
-  bool get isDark => this == TravelMapStyle.dark;
+  bool get isDark => this == TravelMapStyle.dark || this == TravelMapStyle.nightGlow;
 
   Color get backgroundColor => switch (this) {
         TravelMapStyle.footprint => const Color(0xFFF7F2E8),
+        TravelMapStyle.nightGlow => const Color(0xFF090F1C),
         TravelMapStyle.street => const Color(0xFFF1F5F9),
         TravelMapStyle.dark => const Color(0xFF0B1220),
         TravelMapStyle.satellite => const Color(0xFF0F172A),
@@ -109,7 +112,7 @@ extension TravelMapStyleX on TravelMapStyle {
 
   String get attribution => switch (this) {
         TravelMapStyle.footprint || TravelMapStyle.offline => '',
-        TravelMapStyle.street => '© OpenFreeMap · OpenStreetMap',
+        TravelMapStyle.street || TravelMapStyle.nightGlow => '© OpenFreeMap · OpenStreetMap',
         _ => '© 高德地图',
       };
 }
@@ -248,8 +251,16 @@ class _TravelInteractiveMapState extends State<TravelInteractiveMap> {
         keyName: 'travel-layer-footprint',
         icon: Icons.auto_awesome_mosaic_outlined,
         title: '足迹视图',
-        subtitle: '默认 · 省级填色 + 城市光点，完全离线',
+        subtitle: '省级填色 + 城市光点，完全离线',
         selected: _style.isFootprint,
+      ),
+      _LayerOption(
+        style: TravelMapStyle.nightGlow,
+        keyName: 'travel-layer-night-glow',
+        icon: Icons.nights_stay_outlined,
+        title: '暗夜发光',
+        subtitle: 'MapLibre 深邃暗夜矢量 + 双层城市柔光与发光航线',
+        selected: _style.isNightGlow,
       ),
       _LayerOption(
         style: TravelMapStyle.street,
@@ -373,10 +384,13 @@ class _TravelInteractiveMapState extends State<TravelInteractiveMap> {
       );
     } else {
       final isAmap = _style.isAmap;
+      final useDark = _style.isNightGlow
+          ? true
+          : (_style.isStreet ? darkTheme : (_style.isDark || _style == TravelMapStyle.satellite));
       content = TravelStreetMap(
         key: _streetKey,
         marks: marks,
-        dark: _style.isStreet ? darkTheme : (_style.isDark || _style == TravelMapStyle.satellite),
+        dark: useDark,
         onCityTap: widget.onCityTap,
         selectedCityKey: widget.selectedCityKey,
         enableNativeMap: widget.enableStreetNativeMap && widget.enableTileLayer,
