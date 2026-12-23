@@ -15,6 +15,7 @@ import { getDb, nowIso } from '../db/index.js';
 import { chatCompletion, extractJsonObject, isLlmConfigured } from '../lib/llm.js';
 import {
   clearKugouSession,
+  fetchMusicLyrics,
   getKugouStatusForMember,
   isKugouConfigured,
   kugouListPlaylistTracks,
@@ -282,6 +283,30 @@ export async function registerLeisureRoutes(app: FastifyInstance): Promise<void>
       source: imageB64 ? 'vision' : 'text',
       music_status: status,
     };
+  });
+
+  // v2.5.5：歌词自动匹配（酷狗优先 + LRCLIB 同步歌词库兜底，本地音频同样可匹配歌词）
+  app.get('/api/leisure/music/lyrics', async (req) => {
+    const q = req.query as {
+      hash?: string;
+      title?: string;
+      artist?: string;
+      duration_ms?: string;
+    };
+    const hash = (q.hash ?? '').trim();
+    const title = (q.title ?? '').trim();
+    const artist = (q.artist ?? '').trim();
+    const durationMs = Number(q.duration_ms ?? 0) || 0;
+    if (!hash && !title) {
+      return { source: 'none', lrc: '', plain: '', cover_url: '' };
+    }
+    return fetchMusicLyrics({
+      hash,
+      title,
+      artist,
+      durationMs,
+      memberId: req.member.id,
+    });
   });
 
   app.get('/api/leisure/music/stream/:id', async (req, reply) => {

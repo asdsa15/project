@@ -39,6 +39,16 @@ import 'recycle_bin_page.dart' show recycleResourceLabel;
 
 const List<String> kExpenseCategories = ['餐饮', '交通', '购物', '日用', '娱乐', '医疗', '住房', '工资', '其他'];
 
+enum _LedgerPeriodMode {
+  day('按日'),
+  week('按周'),
+  month('按月'),
+  all('全部');
+
+  const _LedgerPeriodMode(this.label);
+  final String label;
+}
+
 /// Tab 2：行动与私人记账（合并待办 / 个人私密记账 / 目标 / 收集箱 + 下拉快捷菜单 + AI 拍图识账）
 class ActionPage extends StatefulWidget {
   final AppState state;
@@ -115,6 +125,74 @@ class _ActionPageState extends State<ActionPage> {
   DailyExpensePoint? _selectedSevenDay;
   final Set<String> _expandedLedgerDays = <String>{};
   bool _todayCollapsed = false;
+  // v2.5.5：记账周期切换（按日 / 按周 / 按月 / 全部）与锚点日期翻页。
+  _LedgerPeriodMode _ledgerPeriod = _LedgerPeriodMode.month;
+  DateTime _ledgerAnchor = DateTime.now();
+
+  void _shiftLedgerAnchor(int delta) {
+    setState(() {
+      _selectedSevenDay = null;
+      final a = _ledgerAnchor;
+      switch (_ledgerPeriod) {
+        case _LedgerPeriodMode.day:
+          _ledgerAnchor = DateTime(a.year, a.month, a.day + delta);
+        case _LedgerPeriodMode.week:
+          _ledgerAnchor = DateTime(a.year, a.month, a.day + delta * 7);
+        case _LedgerPeriodMode.month:
+          _ledgerAnchor = DateTime(a.year, a.month + delta, 1);
+        case _LedgerPeriodMode.all:
+          break;
+      }
+    });
+  }
+
+  ({DateTime? start, DateTime? end, String title, String metricLabel, bool isCurrent})
+      _ledgerPeriodWindow(DateTime todayStart) {
+    final anchorDay = DateTime(_ledgerAnchor.year, _ledgerAnchor.month, _ledgerAnchor.day);
+    switch (_ledgerPeriod) {
+      case _LedgerPeriodMode.day:
+        final isToday = anchorDay == todayStart;
+        final prefix = anchorDay.year == todayStart.year ? '' : '${anchorDay.year}年';
+        return (
+          start: anchorDay,
+          end: anchorDay.add(const Duration(days: 1)),
+          title: '$prefix${anchorDay.month}月${anchorDay.day}日${isToday ? ' · 今天' : ''}',
+          metricLabel: isToday ? '今日支出' : '${anchorDay.month}/${anchorDay.day} 支出',
+          isCurrent: isToday,
+        );
+      case _LedgerPeriodMode.week:
+        final monday = anchorDay.subtract(Duration(days: anchorDay.weekday - 1));
+        final sunday = monday.add(const Duration(days: 6));
+        final thisMonday = todayStart.subtract(Duration(days: todayStart.weekday - 1));
+        final isThisWeek = monday == thisMonday;
+        return (
+          start: monday,
+          end: monday.add(const Duration(days: 7)),
+          title: '${monday.month}/${monday.day} - ${sunday.month}/${sunday.day}${isThisWeek ? ' · 本周' : ''}',
+          metricLabel: isThisWeek ? '本周支出' : '该周支出',
+          isCurrent: isThisWeek,
+        );
+      case _LedgerPeriodMode.month:
+        final start = DateTime(anchorDay.year, anchorDay.month, 1);
+        final end = DateTime(anchorDay.year, anchorDay.month + 1, 1);
+        final isThisMonth = anchorDay.year == todayStart.year && anchorDay.month == todayStart.month;
+        return (
+          start: start,
+          end: end,
+          title: '${anchorDay.year}年${anchorDay.month}月${isThisMonth ? ' · 本月' : ''}',
+          metricLabel: isThisMonth ? '本月支出' : '${anchorDay.month}月支出',
+          isCurrent: isThisMonth,
+        );
+      case _LedgerPeriodMode.all:
+        return (
+          start: null,
+          end: null,
+          title: '全部历史账本',
+          metricLabel: '累计支出',
+          isCurrent: true,
+        );
+    }
+  }
 
   @override
   void initState() {
@@ -2318,9 +2396,20 @@ class _ActionPageState extends State<ActionPage> {
         .where((tx) => tx['confirm_status'] != 'pending')
         .toList()
       ..sort(_compareTxDesc);
-    // v1.7：筛选后的列表与顶部汇总 / 本月总览使用同一份数据，避免“汇总显示全部、列表只显示一部分”。
-    // v2.2 P1：搜索与筛选同源作用，汇总 / 本月总览与列表保持一致。
-    final filtered = confirmed.where((tx) {
+    final today = DateTime.now();
+    final todayStart = DateTime(today.year, today.month, today.day);
+    final window = _ledgerPeriodWindow(todayStart);
+
+    // v2.5.5：按所选周期（按日 / 按周 / 按月 / 全部）过滤，保证汇总、图表与明细列表同源联动。
+    final periodScoped = window.start == null || window.end == null
+        ? confirmed
+        : confirmed.where((tx) {
+            final at = parseLedgerTimestamp(tx['occurred_at'])?.toLocal();
+            if (at == null) return false;
+            return !at.isBefore(window.start!) && at.isBefore(window.end!);
+          }).toList();
+
+    final filtered = periodScoped.where((tx) {
       switch (_ledgerFilter) {
         case 'expense':
           return !_isPositiveTx(tx);
@@ -2338,8 +2427,6 @@ class _ActionPageState extends State<ActionPage> {
     double totalIncome = 0;
     for (final tx in visible) {
       final amt = (tx['amount'] as num?)?.toDouble() ?? 0;
-      // 正向入账（收入或退款）计入收入侧；退款本轮映射为 income + 分类「退款」自动命中，
-      // 未来后端直接返回 type 'refund' 时也按正数计入收入，不再被误算作支出。
       if (_isPositiveTx(tx)) {
         totalIncome += amt;
       } else {
@@ -2348,45 +2435,48 @@ class _ActionPageState extends State<ActionPage> {
     }
     final balance = totalIncome - totalExpense;
 
-    // 本月总览：按 occurred_at 的本地月份归属，收入/支出看 type（沿用 _isPositiveTx，refund 计收入侧）。
-    final monthKey = monthKeyLocal(DateTime.now());
-    double monthIncome = 0;
+    // 选中月份预算（按月模式匹配所选月份，其余模式匹配当前自然月）
+    final activeMonthKey = _ledgerPeriod == _LedgerPeriodMode.month
+        ? '${_ledgerAnchor.year.toString().padLeft(4, '0')}-${_ledgerAnchor.month.toString().padLeft(2, '0')}'
+        : monthKeyLocal(today);
     double monthExpense = 0;
-    for (final tx in visible) {
+    for (final tx in confirmed) {
+      if (_isPositiveTx(tx)) continue;
       final at = parseLedgerTimestamp(tx['occurred_at'])?.toLocal();
-      if (at == null || monthKeyLocal(at) != monthKey) continue;
-      final amt = (tx['amount'] as num?)?.toDouble() ?? 0;
-      if (_isPositiveTx(tx)) {
-        monthIncome += amt;
-      } else {
-        monthExpense += amt;
-      }
+      if (at == null || monthKeyLocal(at) != activeMonthKey) continue;
+      monthExpense += (tx['amount'] as num?)?.toDouble() ?? 0;
     }
-    final monthBalance = monthIncome - monthExpense;
-    // v2.4：近 7 日真实已确认支出柱形图（不造假数据，点柱查看日期与金额）。
-    final today = DateTime.now();
-    final todayStart = DateTime(today.year, today.month, today.day);
+
+    // 7日柱状图：按周模式显示该周周一~周日；其余模式显示截至锚点日（不超过今天）的近7日
+    final DateTime chartStartDay = _ledgerPeriod == _LedgerPeriodMode.week && window.start != null
+        ? window.start!
+        : (() {
+            final endRef = _ledgerPeriod == _LedgerPeriodMode.day
+                ? DateTime(_ledgerAnchor.year, _ledgerAnchor.month, _ledgerAnchor.day)
+                : todayStart;
+            return endRef.subtract(const Duration(days: 6));
+          })();
     final sevenDayTotals = List<double>.filled(7, 0);
-    for (final tx in visible) {
+    for (final tx in confirmed) {
       if (_isPositiveTx(tx)) continue;
       final at = parseLedgerTimestamp(tx['occurred_at'])?.toLocal();
       if (at == null) continue;
       final day = DateTime(at.year, at.month, at.day);
-      final diff = todayStart.difference(day).inDays;
+      final diff = day.difference(chartStartDay).inDays;
       if (diff >= 0 && diff < 7) {
         final amt = (tx['amount'] as num?)?.toDouble() ?? 0;
-        sevenDayTotals[6 - diff] += amt;
+        sevenDayTotals[diff] += amt;
       }
     }
     final sevenDayPoints = <DailyExpensePoint>[
       for (var i = 0; i < 7; i++)
         () {
-          final d = todayStart.subtract(Duration(days: 6 - i));
+          final d = chartStartDay.add(Duration(days: i));
           return DailyExpensePoint(
             date: d,
             label: '${d.day}',
             amount: sevenDayTotals[i],
-            isToday: i == 6,
+            isToday: d == todayStart,
           );
         }(),
     ];
@@ -2394,24 +2484,35 @@ class _ActionPageState extends State<ActionPage> {
         .where((g) => !_ignoredDuplicateGroups.contains(_duplicateGroupKey(g)))
         .toList();
 
-    // 金融风总览数据：今日支出 + 选中7日柱 + 本月预算汇总
+    // 金融风总览数据：今日支出 + 选中7日柱 + 预算汇总
     final todayKey = appFormatYmd(todayStart);
-    final todayExpense = sevenDayTotals[6];
-    final activeSevenDay = _selectedSevenDay ?? sevenDayPoints.last;
-    final monthBudgets = s.budgets.where((b) => b['month'] == s.currentMonthKey).toList();
+    double todayExpense = 0;
+    for (final tx in confirmed) {
+      if (_isPositiveTx(tx)) continue;
+      final at = parseLedgerTimestamp(tx['occurred_at'])?.toLocal();
+      if (at != null && appFormatYmd(at) == todayKey) {
+        todayExpense += (tx['amount'] as num?)?.toDouble() ?? 0;
+      }
+    }
+    final activeSevenDay = _selectedSevenDay ??
+        sevenDayPoints.firstWhere((p) => p.isToday, orElse: () => sevenDayPoints.last);
+    final monthBudgets = s.budgets.where((b) => b['month'] == activeMonthKey).toList();
     final expenseMap = s.currentMonthExpenseByCategory;
     double budgetLimitTotal = 0;
     double budgetSpentTotal = 0;
     for (final b in monthBudgets) {
       final cat = (b['category'] ?? '总预算').toString();
       budgetLimitTotal += (b['amount'] as num?)?.toDouble() ?? 0;
-      budgetSpentTotal += expenseMap[cat] ?? 0;
+      budgetSpentTotal += activeMonthKey == s.currentMonthKey ? (expenseMap[cat] ?? 0) : 0;
     }
-    if (monthBudgets.any((b) => (b['category'] ?? '') == '总预算' || (b['category'] ?? '') == '全部')) {
-      final totalB = monthBudgets.firstWhere(
+    if (monthBudgets.any((b) => (b['category'] ?? '') == '总预算' || (b['category'] ?? '') == '全部') ||
+        activeMonthKey != s.currentMonthKey) {
+      final totalB = monthBudgets.where(
         (b) => (b['category'] ?? '') == '总预算' || (b['category'] ?? '') == '全部',
       );
-      budgetLimitTotal = (totalB['amount'] as num?)?.toDouble() ?? budgetLimitTotal;
+      if (totalB.isNotEmpty) {
+        budgetLimitTotal = (totalB.first['amount'] as num?)?.toDouble() ?? budgetLimitTotal;
+      }
       budgetSpentTotal = monthExpense;
     }
 
@@ -2472,23 +2573,61 @@ class _ActionPageState extends State<ActionPage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              // 顶部周期切换条（按日 / 按周 / 按月 / 全部）+ 设预算 / 隐藏金额
               Row(
                 children: [
                   Expanded(
-                    child: Text(
-                      '$monthKey 个人私人账本',
-                      style: TextStyle(
-                        color: Colors.white.withValues(alpha: 0.85),
-                        fontSize: 12,
-                        fontWeight: FontWeight.w500,
+                    child: Container(
+                      padding: const EdgeInsets.all(2),
+                      decoration: BoxDecoration(
+                        color: Colors.white.withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Row(
+                        children: [
+                          for (final m in _LedgerPeriodMode.values)
+                            Expanded(
+                              child: GestureDetector(
+                                key: ValueKey('ledger-period-${m.name}'),
+                                onTap: () => setState(() {
+                                  _ledgerPeriod = m;
+                                  _selectedSevenDay = null;
+                                }),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(vertical: 4),
+                                  decoration: BoxDecoration(
+                                    color: _ledgerPeriod == m
+                                        ? Colors.white.withValues(alpha: 0.92)
+                                        : Colors.transparent,
+                                    borderRadius: BorderRadius.circular(999),
+                                  ),
+                                  alignment: Alignment.center,
+                                  child: Text(
+                                    m.label,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w700,
+                                      color: _ledgerPeriod == m
+                                          ? Color.alphaBlend(
+                                              Colors.black.withValues(alpha: 0.35),
+                                              cs.primary,
+                                            )
+                                          : Colors.white.withValues(alpha: 0.85),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
                       ),
                     ),
                   ),
+                  const SizedBox(width: 6),
                   InkWell(
                     borderRadius: BorderRadius.circular(999),
                     onTap: s.isConfigured ? _setBudgetDialog : null,
                     child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
                       decoration: BoxDecoration(
                         color: Colors.white.withValues(alpha: 0.14),
                         borderRadius: BorderRadius.circular(999),
@@ -2499,7 +2638,6 @@ class _ActionPageState extends State<ActionPage> {
                       ),
                     ),
                   ),
-                  const SizedBox(width: 4),
                   IconButton(
                     tooltip: _hideTotals ? '显示汇总金额' : '隐藏汇总金额',
                     visualDensity: VisualDensity.compact,
@@ -2512,7 +2650,74 @@ class _ActionPageState extends State<ActionPage> {
                   ),
                 ],
               ),
-              const SizedBox(height: 4),
+              const SizedBox(height: 6),
+              // 周期翻页条（< 2026年12月 · 本月 > + 回今天）
+              Row(
+                children: [
+                  if (_ledgerPeriod != _LedgerPeriodMode.all)
+                    InkWell(
+                      key: const ValueKey('ledger-period-prev'),
+                      borderRadius: BorderRadius.circular(8),
+                      onTap: () => _shiftLedgerAnchor(-1),
+                      child: Padding(
+                        padding: const EdgeInsets.all(2),
+                        child: Icon(
+                          Icons.chevron_left_rounded,
+                          size: 20,
+                          color: Colors.white.withValues(alpha: 0.9),
+                        ),
+                      ),
+                    ),
+                  Flexible(
+                    child: Text(
+                      window.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: Colors.white.withValues(alpha: 0.94),
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                  if (_ledgerPeriod != _LedgerPeriodMode.all)
+                    InkWell(
+                      key: const ValueKey('ledger-period-next'),
+                      borderRadius: BorderRadius.circular(8),
+                      onTap: () => _shiftLedgerAnchor(1),
+                      child: Padding(
+                        padding: const EdgeInsets.all(2),
+                        child: Icon(
+                          Icons.chevron_right_rounded,
+                          size: 20,
+                          color: Colors.white.withValues(alpha: 0.9),
+                        ),
+                      ),
+                    ),
+                  if (!window.isCurrent) ...[
+                    const SizedBox(width: 6),
+                    InkWell(
+                      borderRadius: BorderRadius.circular(999),
+                      onTap: () => setState(() {
+                        _ledgerAnchor = DateTime.now();
+                        _selectedSevenDay = null;
+                      }),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: Colors.white.withValues(alpha: 0.18),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: const Text(
+                          '回今天',
+                          style: TextStyle(color: Colors.white, fontSize: 10.5, fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+              const SizedBox(height: 6),
               Row(
                 crossAxisAlignment: CrossAxisAlignment.end,
                 children: [
@@ -2522,12 +2727,12 @@ class _ActionPageState extends State<ActionPage> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          '本月支出',
+                          window.metricLabel,
                           style: TextStyle(color: Colors.white.withValues(alpha: 0.72), fontSize: 11),
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          _hideTotals ? '••••' : '¥${formatMoney(monthExpense)}',
+                          _hideTotals ? '••••' : '¥${formatMoney(totalExpense)}',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
@@ -2546,7 +2751,11 @@ class _ActionPageState extends State<ActionPage> {
                             borderRadius: BorderRadius.circular(6),
                           ),
                           child: Text(
-                            _hideTotals ? '今日 ••••' : '今日支出 ¥${formatMoney(todayExpense)}',
+                            _hideTotals
+                                ? '今日 ••••'
+                                : '今日支出 ¥${formatMoney(todayExpense)} · ${visible.length} 笔',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
                               color: Colors.white,
                               fontSize: 11,
@@ -2617,7 +2826,7 @@ class _ActionPageState extends State<ActionPage> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text('累计支出', style: TextStyle(color: Colors.white.withValues(alpha: 0.72), fontSize: 10.5)),
+                        Text('周期支出', style: TextStyle(color: Colors.white.withValues(alpha: 0.72), fontSize: 10.5)),
                         Text(
                           _hideTotals ? '••••' : '¥${formatMoney(totalExpense)}',
                           key: const ValueKey('ledger-total-expense'),
@@ -2637,7 +2846,7 @@ class _ActionPageState extends State<ActionPage> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text('累计收入', style: TextStyle(color: Colors.white.withValues(alpha: 0.72), fontSize: 10.5)),
+                        Text('周期收入', style: TextStyle(color: Colors.white.withValues(alpha: 0.72), fontSize: 10.5)),
                         Text(
                           _hideTotals ? '••••' : '¥${formatMoney(totalIncome)}',
                           key: const ValueKey('ledger-total-income'),
@@ -2657,7 +2866,7 @@ class _ActionPageState extends State<ActionPage> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text('账面结余', style: TextStyle(color: Colors.white.withValues(alpha: 0.72), fontSize: 10.5)),
+                        Text('周期结余', style: TextStyle(color: Colors.white.withValues(alpha: 0.72), fontSize: 10.5)),
                         Text(
                           _hideTotals ? '••••' : '${balance >= 0 ? '+' : '-'}¥${formatMoney(balance.abs())}',
                           key: const ValueKey('ledger-total-balance'),
@@ -2866,7 +3075,8 @@ class _ActionPageState extends State<ActionPage> {
             () {
               final dayTxs = dateGroups[dayKey]!;
               final isTodayGroup = dayKey == todayKey;
-              final forceOpen = _ledgerQuery.trim().isNotEmpty ||
+              final forceOpen = _ledgerPeriod == _LedgerPeriodMode.day ||
+                  _ledgerQuery.trim().isNotEmpty ||
                   (widget.highlightId != null &&
                       dayTxs.any((t) => t['id']?.toString() == widget.highlightId));
               final expanded = forceOpen ||

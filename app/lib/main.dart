@@ -2,7 +2,7 @@ import 'dart:async';
 import 'package:just_audio_background/just_audio_background.dart';
 import 'services/local_playback.dart';
 import 'services/leisure_store.dart';
-import 'pages/leisure/music_library_page.dart';
+import 'pages/leisure/music_player_page.dart';
 import 'dart:ui' show PlatformDispatcher;
 
 import 'package:flutter/material.dart';
@@ -502,7 +502,7 @@ class _LifeOsAppState extends State<LifeOsApp> with WidgetsBindingObserver {
         HomeTemplateStore.instance.effectiveFor(_templateMember),
         dark: brightness == Brightness.dark,
       ),
-      followTemplateAccent: true,
+      followTemplateAccent: _state.themeKey == 'blue',
     );
   }
 
@@ -573,7 +573,7 @@ class _LifeOsAppState extends State<LifeOsApp> with WidgetsBindingObserver {
                       if(track==null||track.memberScope!=leisureScopeOfMember(_state.currentMember)||player==null||MediaQuery.viewInsetsOf(ctx).bottom>0)return const SizedBox.shrink();
                       return Material(color:Theme.of(ctx).colorScheme.primaryContainer,child:Row(children:[
                         const SizedBox(width:14),const Icon(Icons.album_outlined),const SizedBox(width:10),
-                        Expanded(child:InkWell(onTap:()=>Navigator.push(ctx,MaterialPageRoute<void>(builder:(_)=>MusicLibraryPage(state:_state))),
+                        Expanded(child:InkWell(onTap:()=>Navigator.push(ctx,MaterialPageRoute<void>(builder:(_)=>MusicPlayerPage(state:_state))),
                           child:Padding(padding:const EdgeInsets.symmetric(vertical:11),child:Text(track.displayName,maxLines:1,overflow:TextOverflow.ellipsis)))),
                         IconButton(tooltip:player.playing?'暂停':'播放',onPressed:audio.toggle,icon:Icon(player.playing?Icons.pause:Icons.play_arrow)),
                         IconButton(tooltip:'下一首',onPressed:player.hasNext?player.seekToNext:null,icon:const Icon(Icons.skip_next)),

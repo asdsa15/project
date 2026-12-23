@@ -453,3 +453,123 @@ export async function kugouListPlaylistTracks(
   }
   return tracks;
 }
+
+export interface MusicLyricsResult {
+  source: 'kugou' | 'lrclib' | 'none';
+  lrc: string;
+  plain: string;
+  cover_url: string;
+}
+
+function tryDecodeBase64Utf8(raw: string): string {
+  const s = raw.trim();
+  if (!s) return '';
+  if (s.includes('[00:') || s.includes('[01:') || s.includes('\n')) return s;
+  if (/^[A-Za-z0-9+/=\r\n]+$/.test(s) && s.length >= 16) {
+    try {
+      const decoded = Buffer.from(s, 'base64').toString('utf8');
+      if (decoded.trim().length > 0) return decoded;
+    } catch {
+      // fall through
+    }
+  }
+  return s;
+}
+
+/** 7. 拉取歌词与封面：优先酷狗 /search/lyric + /lyric（fmt=lrc），缺失或本地曲目自动降级 LRCLIB 同步歌词库 */
+export async function fetchMusicLyrics(params: {
+  hash?: string;
+  title?: string;
+  artist?: string;
+  durationMs?: number;
+  memberId: string;
+}): Promise<MusicLyricsResult> {
+  const cleanHash = (params.hash ?? '').replace(/^kugou:/i, '').trim();
+  const title = (params.title ?? '').trim();
+  const artist = (params.artist ?? '').trim();
+  const durationMs = Math.max(0, Math.round(params.durationMs ?? 0));
+  let coverUrl = '';
+
+  // 1) 优先酷狗歌词 + 封面
+  if (isKugouConfigured() && (cleanHash || title)) {
+    try {
+      const { session } = resolveStreamSessionForMember(params.memberId);
+      const qParts: string[] = ['man=yes'];
+      if (cleanHash) qParts.push(`hash=${encodeURIComponent(cleanHash)}`);
+      const kw = [artist, title].filter(Boolean).join(' - ') || title;
+      if (kw) qParts.push(`keywords=${encodeURIComponent(kw)}`);
+      if (durationMs > 0) qParts.push(`timelength=${durationMs}`);
+
+      const searchRes = await kugouFetch(`/search/lyric?${qParts.join('&')}`, session, { timeoutMs: 10000 });
+      const candidates = (searchRes['candidates'] ??
+        (searchRes['data'] as Record<string, unknown> | undefined)?.['candidates'] ??
+        []) as Array<Record<string, unknown>>;
+      if (Array.isArray(candidates) && candidates.length > 0) {
+        const best = candidates[0]!;
+        const id = String(best['id'] ?? '').trim();
+        const accesskey = String(best['accesskey'] ?? '').trim();
+        if (id && accesskey) {
+          const lrcRes = await kugouFetch(
+            `/lyric?id=${encodeURIComponent(id)}&accesskey=${encodeURIComponent(accesskey)}&fmt=lrc&decode=true`,
+            session,
+            { timeoutMs: 10000 },
+          );
+          const rawLrc = String(
+            lrcRes['decodeContent'] ??
+              lrcRes['content'] ??
+              (lrcRes['data'] as Record<string, unknown> | undefined)?.['decodeContent'] ??
+              (lrcRes['data'] as Record<string, unknown> | undefined)?.['content'] ??
+              '',
+          );
+          const decoded = tryDecodeBase64Utf8(rawLrc).trim();
+          if (decoded) {
+            return {
+              source: 'kugou',
+              lrc: decoded,
+              plain: decoded.replace(/\[[^\]]*\]/g, '').trim(),
+              cover_url: coverUrl,
+            };
+          }
+        }
+      }
+    } catch {
+      // 酷狗歌词拉取失败时静默降级到 LRCLIB
+    }
+  }
+
+  // 2) 降级：开源免费同步歌词库 LRCLIB（支持酷狗缺词曲目 & 本地音频自动匹配）
+  if (title) {
+    try {
+      const qs = new URLSearchParams({ track_name: title });
+      if (artist) qs.set('artist_name', artist);
+      const res = await fetch(`https://lrclib.net/api/search?${qs.toString()}`, {
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'LifeOS/2.5.5 (https://github.com/asdsa15/project)',
+        },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (res.ok) {
+        const list = (await res.json()) as Array<Record<string, unknown>>;
+        if (Array.isArray(list) && list.length > 0) {
+          const withSynced = list.find((x) => typeof x['syncedLyrics'] === 'string' && String(x['syncedLyrics']).trim().length > 0);
+          const picked = withSynced ?? list[0]!;
+          const synced = String(picked['syncedLyrics'] ?? '').trim();
+          const plain = String(picked['plainLyrics'] ?? '').trim();
+          if (synced || plain) {
+            return {
+              source: 'lrclib',
+              lrc: synced,
+              plain: plain || synced.replace(/\[[^\]]*\]/g, '').trim(),
+              cover_url: coverUrl,
+            };
+          }
+        }
+      }
+    } catch {
+      // LRCLIB 不可达时返回空
+    }
+  }
+
+  return { source: 'none', lrc: '', plain: '', cover_url: coverUrl };
+}

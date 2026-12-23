@@ -374,6 +374,38 @@ class LeisureRemoteService {
     );
   }
 
+  /// v2.5.5：拉取歌词（服务端自动按 酷狗 -> LRCLIB 同步歌词库 匹配）。
+  Future<({String source, String lrc, String plain, String coverUrl})> fetchMusicLyrics({
+    String? hash,
+    String? title,
+    String? artist,
+    int? durationMs,
+  }) async {
+    final params = <String>[];
+    if (hash != null && hash.trim().isNotEmpty) {
+      params.add('hash=${Uri.encodeQueryComponent(hash.trim())}');
+    }
+    if (title != null && title.trim().isNotEmpty) {
+      params.add('title=${Uri.encodeQueryComponent(title.trim())}');
+    }
+    if (artist != null && artist.trim().isNotEmpty) {
+      params.add('artist=${Uri.encodeQueryComponent(artist.trim())}');
+    }
+    if (durationMs != null && durationMs > 0) {
+      params.add('duration_ms=$durationMs');
+    }
+    if (params.isEmpty) {
+      return (source: 'none', lrc: '', plain: '', coverUrl: '');
+    }
+    final data = await _getJson('/api/leisure/music/lyrics?${params.join('&')}');
+    return (
+      source: (data['source'] ?? 'none').toString(),
+      lrc: (data['lrc'] ?? '').toString(),
+      plain: (data['plain'] ?? '').toString(),
+      coverUrl: (data['cover_url'] ?? '').toString(),
+    );
+  }
+
   Future<LeisureSearchResult<LeisureRemoteBook>> searchBooks(String query) async {
     final q = Uri.encodeQueryComponent(query.trim());
     final data = await _getJson('/api/leisure/books/search?q=$q&limit=20');

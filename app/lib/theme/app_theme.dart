@@ -44,14 +44,26 @@ ThemeData buildLifeOsTheme({
   final base = ColorScheme.fromSeed(seedColor: accent, brightness: brightness);
   final pageBg = template?.pageBg ?? (isDark ? kBgDark : kBgWarm);
   final cardBg = template?.cardBg ?? (isDark ? kCardDark : kCardLight);
-  final mutedBg = template?.accentSoft ?? (isDark ? kSurfaceMutedDark : kSurfaceMuted);
-  final primary = template == null ? seed : followTemplateAccent ? accent : base.primary;
+  final customAccentSoft = Color.alphaBlend(
+    accent.withValues(alpha: isDark ? 0.24 : 0.14),
+    cardBg,
+  );
+  final mutedBg = template != null && followTemplateAccent
+      ? template.accentSoft
+      : (template != null ? customAccentSoft : (isDark ? kSurfaceMutedDark : kSurfaceMuted));
+  final primary = template == null
+      ? seed
+      : followTemplateAccent
+          ? accent
+          : (isDark ? base.primary : seed);
   final onPrimary = primary.computeLuminance() > 0.179 ? Colors.black : Colors.white;
   final cs = base.copyWith(
     primary: primary,
     onPrimary: template == null ? Colors.white : onPrimary,
     primaryContainer: template == null ? base.primaryContainer : mutedBg,
-    onPrimaryContainer: template?.accent ?? base.onPrimaryContainer,
+    onPrimaryContainer: template != null && followTemplateAccent
+        ? template.accent
+        : (isDark ? base.onPrimaryContainer : primary),
     secondary: template != null ? base.secondary : isDark ? const Color(0xFFA9B8CC) : kMist,
     onSecondary: template != null ? base.onSecondary : isDark ? const Color(0xFF1A2430) : Colors.white,
     error: template == null ? kDanger : base.error,
@@ -257,7 +269,9 @@ ThemeData buildLifeOsTheme({
       surfaceTintColor: Colors.transparent,
       elevation: 0,
       height: template == null ? 66 : 62,
-      indicatorColor: template?.accentSoft ?? cs.primary.withValues(alpha: 0.14),
+      indicatorColor: template != null && followTemplateAccent
+          ? template.accentSoft
+          : cs.primary.withValues(alpha: isDark ? 0.24 : 0.16),
       indicatorShape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(kRadiusControl),
       ),

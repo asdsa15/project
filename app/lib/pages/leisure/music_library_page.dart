@@ -15,6 +15,8 @@ import 'package:flutter/material.dart';
 import '../../services/app_state.dart';
 import '../../services/leisure_store.dart';
 import '../../utils/txt_reader_engine.dart';
+import 'music_player_page.dart';
+import 'music_search_page.dart';
 
 enum _MusicSortMode {
   recent('最近添加'),
@@ -58,6 +60,7 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> {
   bool _onlyFavorites = false;
   _MusicSortMode _sortMode = _MusicSortMode.recent;
   List<LeisureMediaItem> _activeQueue = const <LeisureMediaItem>[];
+  double? _miniDragMs;
 
   String get _scope => leisureScopeOfMember(widget.state.currentMember);
 
@@ -289,6 +292,63 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> {
       shuffle: _shuffle,
       serverHeaders: remote.authHeaders,
       serverOrigin: remote.serverOrigin,
+    );
+  }
+
+  Future<void> _openSearchPage() async {
+    if (!widget.state.isConfigured) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('请先连接服务器再在线搜歌')),
+      );
+      return;
+    }
+    await Navigator.push<void>(
+      context,
+      MaterialPageRoute<void>(
+        builder: (_) => MusicSearchPage(
+          state: widget.state,
+          savedIds: _tracks.map((e) => e.id).toSet(),
+          onPlayRemoteTrack: (results, track) async {
+            final remote = LeisureRemoteService(widget.state.client);
+            final now = DateTime.now().millisecondsSinceEpoch;
+            final queue = results
+                .map(
+                  (t) => LeisureMediaItem(
+                    id: 'remote-${t.provider}-${t.id}',
+                    memberScope: _scope,
+                    mediaType: 'music',
+                    uri: remote.resolveStreamUrl(t.streamUrl),
+                    displayName:
+                        t.artist.isEmpty ? t.title : '${t.title} · ${t.artist}',
+                    fingerprint: t.streamUrl,
+                    durationMs: t.durationSec * 1000,
+                    updatedAt: now,
+                  ),
+                )
+                .toList(growable: false);
+            final target = queue.firstWhere(
+              (e) => e.id == 'remote-${track.provider}-${track.id}',
+              orElse: () => queue.first,
+            );
+            await _playTrack(queue, target);
+          },
+          onSaveRemoteTrack: _saveRemoteTrack,
+        ),
+      ),
+    );
+  }
+
+  void _openPlayerPage() {
+    if (_audio.current == null) return;
+    Navigator.push<void>(
+      context,
+      MaterialPageRoute<void>(
+        builder: (_) => MusicPlayerPage(
+          state: widget.state,
+          onToggleFavorite: _toggleFav,
+          onSelectQueueTrack: (q, t) => _playTrack(q, t),
+        ),
+      ),
     );
   }
 
@@ -1343,29 +1403,36 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> {
                   ),
                   const SizedBox(width: 10),
                   Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          parts.title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w700,
-                          ),
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(8),
+                      onTap: _openPlayerPage,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 2),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              parts.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            const SizedBox(height: 1),
+                            Text(
+                              '${parts.subtitle} · 点此看歌词',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: cs.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
                         ),
-                        const SizedBox(height: 1),
-                        Text(
-                          parts.subtitle,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 11,
-                            color: cs.onSurfaceVariant,
-                          ),
-                        ),
-                      ],
+                      ),
                     ),
                   ),
                   IconButton(
@@ -1416,39 +1483,55 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> {
                   ),
                 ],
               ),
-              StreamBuilder<Duration>(
-                stream: player.positionStream,
-                builder: (context, snapshot) {
-                  final d = player.duration ?? Duration.zero;
-                  final pos = snapshot.data ?? Duration.zero;
+              StreamBuilder<Duration?>(
+                stream: player.durationStream,
+                builder: (context, durSnap) {
+                  final d = durSnap.data ??
+                      player.duration ??
+                      Duration(milliseconds: track.durationMs > 0 ? track.durationMs : 0);
                   final maxMs = d.inMilliseconds > 0 ? d.inMilliseconds.toDouble() : 1.0;
-                  return Row(
-                    children: [
-                      Text(
-                        time(pos),
-                        style: TextStyle(fontSize: 10, color: cs.onSurfaceVariant),
-                      ),
-                      Expanded(
-                        child: SliderTheme(
-                          data: SliderTheme.of(context).copyWith(
-                            trackHeight: 2.5,
-                            thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 5),
-                            overlayShape: const RoundSliderOverlayShape(overlayRadius: 11),
+                  return StreamBuilder<Duration>(
+                    stream: player.positionStream,
+                    builder: (context, snapshot) {
+                      final rawPos = snapshot.data ?? player.position;
+                      final currentMs = (_miniDragMs ?? rawPos.inMilliseconds.toDouble())
+                          .clamp(0.0, maxMs);
+                      return Row(
+                        children: [
+                          Text(
+                            time(Duration(milliseconds: currentMs.round())),
+                            style: TextStyle(fontSize: 10, color: cs.onSurfaceVariant),
                           ),
-                          child: Slider(
-                            value: pos.inMilliseconds.clamp(0, maxMs.toInt()).toDouble(),
-                            max: maxMs,
-                            onChanged: d.inMilliseconds > 0
-                                ? (value) => player.seek(Duration(milliseconds: value.round()))
-                                : null,
+                          Expanded(
+                            child: SliderTheme(
+                              data: SliderTheme.of(context).copyWith(
+                                trackHeight: 3,
+                                thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
+                                overlayShape: const RoundSliderOverlayShape(overlayRadius: 13),
+                              ),
+                              child: Slider(
+                                value: currentMs,
+                                min: 0,
+                                max: maxMs,
+                                onChanged: d.inMilliseconds > 0
+                                    ? (v) => setState(() => _miniDragMs = v)
+                                    : null,
+                                onChangeEnd: d.inMilliseconds > 0
+                                    ? (v) async {
+                                        setState(() => _miniDragMs = null);
+                                        await _audio.seek(Duration(milliseconds: v.round()));
+                                      }
+                                    : null,
+                              ),
+                            ),
                           ),
-                        ),
-                      ),
-                      Text(
-                        time(d),
-                        style: TextStyle(fontSize: 10, color: cs.onSurfaceVariant),
-                      ),
-                    ],
+                          Text(
+                            time(d),
+                            style: TextStyle(fontSize: 10, color: cs.onSurfaceVariant),
+                          ),
+                        ],
+                      );
+                    },
                   );
                 },
               ),
@@ -1514,7 +1597,7 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> {
           IconButton(
             key: const ValueKey('music_online_btn'),
             tooltip: '在线搜歌',
-            onPressed: _showOnlineMusicSheet,
+            onPressed: _openSearchPage,
             icon: const Icon(Icons.search_rounded),
           ),
           IconButton(

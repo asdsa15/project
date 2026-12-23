@@ -22,9 +22,18 @@ class LocalPlayback extends ChangeNotifier {
   int _generation = 0;
   bool get timerActive => _sleep?.isActive ?? false;
   AudioPlayer? get player => _player;
+  List<LeisureMediaItem> get queue => List.unmodifiable(_queue);
   LeisureMediaItem? get current {
     final index = _player?.currentIndex;
     return index == null || index >= _queue.length ? null : _queue[index];
+  }
+
+  Future<void> seek(Duration position) async {
+    final p = _player;
+    if (p == null) return;
+    try {
+      await p.seek(position);
+    } catch (_) {}
   }
 
   String? error;

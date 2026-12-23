@@ -263,7 +263,7 @@ export const RESOURCES: readonly ResourceDef[] = [
     ],
     pk: ['owner_id'],
     orderBy: 'updated_at DESC',
-    enums: { scene_mode: ['standard', 'student', 'elder'] },
+    enums: { scene_mode: ['standard', 'student', 'elder', 'work', 'shift', 'family', 'personal'] },
   },
   {
     path: 'wishlist',

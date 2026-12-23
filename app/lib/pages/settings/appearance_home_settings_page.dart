@@ -431,7 +431,7 @@ class _AppearanceHomeSettingsPageState
                 ),
                 const Divider(height: 20),
                 Text(
-                  '场景模式（决定首页重点关注内容；字号单独调整，切换场景不改字号）',
+                  '场景模式（决定首页卡片组合、快捷入口与提醒侧重；字号独立保留）',
                   style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
                 ),
                 const SizedBox(height: 6),
@@ -453,6 +453,18 @@ class _AppearanceHomeSettingsPageState
                         onSelected: (_) => _applySceneMode(mode.$1, mode.$2),
                       ),
                   ],
+                ),
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Builder(
+                    builder: (_) {
+                      final active = homeScenePreviewFor(normalizeLifeSceneKey(s.sceneMode));
+                      return Text(
+                        '当前「${active.label}模式」：重点展示 ${active.modules.map((m) => m.card.title).join(' / ')}；提醒侧重：${active.reminderFocus}。',
+                        style: TextStyle(fontSize: 11.5, height: 1.4, color: cs.onSurfaceVariant),
+                      );
+                    },
+                  ),
                 ),
                 const SizedBox(height: 4),
                 Align(
