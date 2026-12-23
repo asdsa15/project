@@ -31,7 +31,8 @@ class _TripDraft {
 }
 
 class TripImportPage extends StatefulWidget {
-  const TripImportPage({super.key, required this.state});
+  const TripImportPage({super.key, required this.state,this.initialText});
+  final String? initialText;
 
   final AppState state;
 
@@ -40,7 +41,7 @@ class TripImportPage extends StatefulWidget {
 }
 
 class _TripImportPageState extends State<TripImportPage> {
-  final TextEditingController _inputCtrl = TextEditingController();
+  late final TextEditingController _inputCtrl = TextEditingController(text:widget.initialText);
   final List<_TripDraft> _drafts = <_TripDraft>[];
   List<String> _topWarnings = const <String>[];
   bool _importing = false;

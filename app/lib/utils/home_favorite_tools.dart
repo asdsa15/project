@@ -41,6 +41,8 @@ const List<String> kHomeFavoriteSupportedKeys = <String>[
   'travel_map',
   'family_kitchen',
   'reconcile',
+  'week_view',
+  'trip_import',
   'work_reminders',
   'mistake_book',
   'course_materials',
@@ -124,7 +126,17 @@ List<String> resolveHomeFavorites(
 /// 常用项展示名：voiceFirst 时问 AI 显示为「说一句」。
 String homeFavoriteLabel(String key, {bool voiceFirst = false}) {
   if (key == 'ask_ai' && voiceFirst) return '说一句';
-  return const {'music_library':'音乐','reader_library':'阅读','family_kitchen':'厨房','travel_map':'足迹','wish_package':'快递'}[key] ?? FeatureCatalog.byKey(key)?.label ?? key;
+  return const {
+        'week_view': '本周日程',
+        'trip_import': '导入行程',
+        'music_library': '音乐',
+        'reader_library': '阅读',
+        'family_kitchen': '厨房',
+        'travel_map': '足迹',
+        'wish_package': '快递',
+      }[key] ??
+      FeatureCatalog.byKey(key)?.label ??
+      key;
 }
 
 Future<List<String>> loadHomeFavorites(String scopeId) async {

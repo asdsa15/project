@@ -722,7 +722,16 @@ class OilPriceCard extends StatelessWidget {
 
     final oilRegion = oil['region'] is String ? (oil['region'] as String).trim() : '';
     final current = state.region;
-    final headerRegion = oilRegion.isNotEmpty ? oilRegion : current.label;
+    final query = current.cityQuery.trim();
+    final headerRegion = oilRegion.isEmpty
+        ? current.label
+        : query.isNotEmpty && oilRegion.toLowerCase().endsWith(' ${query.toLowerCase()}')
+        ? oilRegion.replaceRange(
+            oilRegion.length - query.length,
+            oilRegion.length,
+            current.label.split('（').first,
+          )
+        : oilRegion;
     final mismatch = isOilRegionMismatch(oilRegion, current);
     String? dataRegionNote;
     if (oilRegion.isNotEmpty) {
@@ -856,7 +865,7 @@ class OilPriceCard extends StatelessWidget {
             if (adjust.isNotEmpty)
               Padding(
                 padding: EdgeInsets.only(top: headParts.isEmpty ? 0 : 3),
-                child: Text('⏱ $adjust', style: baseStyle),
+                child: Text(adjust, style: baseStyle),
               ),
           ],
         ),

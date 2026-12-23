@@ -26,6 +26,9 @@ import 'payment_inbox_page.dart';
 import 'personal_extras_page.dart';
 import 'cash_calendar_page.dart';
 import '../widgets/attention_strip.dart';
+import '../widgets/action_links.dart';
+import 'life_planner/trip_import_page.dart';
+import 'health_page.dart';
 import 'reconcile_page.dart';
 import 'reimbursements_page.dart';
 import 'wishlist_page.dart';
@@ -241,7 +244,7 @@ class _ActionPageState extends State<ActionPage> {
     }
   }
 
-  Future<void> _addTodoDialog({String? initial}) async {
+  Future<void> _addTodoDialog({String? initial,String? goalId}) async {
     final ctrl = TextEditingController(text:initial);
     final ok = await showDialog<bool>(
       context: context,
@@ -255,7 +258,7 @@ class _ActionPageState extends State<ActionPage> {
       ),
     );
     if (ok == true && ctrl.text.trim().isNotEmpty) {
-      await widget.state.addTodo(ctrl.text);
+      await widget.state.addTodo(ctrl.text,goalId:goalId,dueDate:_tab==0?_todoDate?.toIso8601String().split('T').first:null);
     }
   }
 
@@ -882,11 +885,13 @@ class _ActionPageState extends State<ActionPage> {
               ),
               onPressed: () => Navigator.push(context, MaterialPageRoute<void>(builder: (_) => ReconcilePage(state: s))),
               icon: const Icon(Icons.fact_check_outlined, size: 17),
-              label: Text(
-                pendingTotal > 0 ? '待核对 $pendingTotal' : '今日待核对',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 12),
+              label: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  pendingTotal > 0 ? '待核对 $pendingTotal' : '待核对',
+                  maxLines: 1,
+                  style: const TextStyle(fontSize: 12),
+                ),
               ),
             ),
           ),
@@ -1096,11 +1101,18 @@ class _ActionPageState extends State<ActionPage> {
     }
   }
 
-  Future<void> _addGoalDialog() async {
-    final titleCtrl = TextEditingController();
-    final targetCtrl = TextEditingController(text: '10');
-    final unitCtrl = TextEditingController(text: '次');
-    String type = 'milestone';
+  Future<void> _addGoalDialog({String? preset}) async {
+    final draft=switch(preset){
+      'milestone'=>('完成 10 件事','10','件'),
+      'finance'=>('个人结余','1000','元'),
+      'sleep'=>('睡够 7 小时','20','天'),
+      'screen'=>('每日屏幕不超 4 小时','15','天'),
+      _=>('','10','次'),
+    };
+    final titleCtrl = TextEditingController(text:draft.$1);
+    final targetCtrl = TextEditingController(text:draft.$2);
+    final unitCtrl = TextEditingController(text:draft.$3);
+    String type = preset??'milestone';
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
@@ -1129,7 +1141,10 @@ class _ActionPageState extends State<ActionPage> {
                           label: Text(pair.$2),
                           selected: type == pair.$1,
                           visualDensity: VisualDensity.compact,
-                          onSelected: (_) => setD(() => type = pair.$1),
+                          onSelected: (_) => setD(() {
+                            type=pair.$1;
+                            unitCtrl.text=switch(type){'finance'=>'元','milestone'=>'件',_=>'天'};
+                          }),
                         ),
                       )
                       .toList(),
@@ -1748,7 +1763,9 @@ class _ActionPageState extends State<ActionPage> {
         _week(now,s.todos),
         if(_todoDate!=null)TextButton(onPressed:()=>setState(()=>_todoDate=null),child:Text('显示全部日期 · 当天 ${list.length} 项')),
         _todoFilterBar(s, openCount, doneCount),
-        if(pickup)AttentionStrip(s,review:false),
+        if(_todoFilter=='all' && widget.highlightId==null)
+          DayLinks(s,_todoDate??now,todoDone:doneCount,todoOpen:openCount,openInbox:()=>setState(()=>_tab=3)),
+        if(pickup)...[const SizedBox(height:6),AttentionStrip(s,review:false)],
         if (showReviewTask) _pendingReviewTodoCard(s),
         if (s.todos.isEmpty && !showReviewTask && !pickup && _todoDate==null)
           // v1.9 O1：唯一空态（图标 + 文案 + 主按钮）；此时 FAB 已隐藏，只有一个主入口。
@@ -2773,14 +2790,14 @@ class _ActionPageState extends State<ActionPage> {
   }
 
   Widget _buildGoals(AppState s) {
-    if (s.goals.isEmpty) {
-      return const Center(child: Text('还没有目标，点右下角 + 新建'));
-    }
     return ListView.builder(
-      padding: const EdgeInsets.all(12),
-      itemCount: s.goals.length,
+      padding: EdgeInsets.fromLTRB(12,6,12,_listBottomPadding()),
+      itemCount: s.goals.length+1,
       itemBuilder: (_, i) {
-        final g = s.goals[i];
+        if(i==0)return GoalLinks(s,(key)=>_addGoalDialog(preset:key));
+        final g = s.goals[i-1];
+        final kind=g['goal_type']?.toString();
+        final kindName=switch(kind){'finance'=>'个人结余','milestone'=>'里程碑','sleep'=>'睡眠达标','screen'=>'屏幕控制',_=>'目标'};
         final cur = (g['current_value'] as num?)?.toDouble() ?? 0;
         final target = (g['target_value'] as num?)?.toDouble() ?? 1;
         final progress = target > 0 ? (cur / target).clamp(0.0, 1.0) : 0.0;
@@ -2793,9 +2810,18 @@ class _ActionPageState extends State<ActionPage> {
               children: [
                 const SizedBox(height: 6),
                 LinearProgressIndicator(value: progress),
-                if(progress<1&&s.isConfigured)TextButton.icon(icon:const Icon(Icons.add_task,size:16),label:const Text('安排下一步'),onPressed:()=>_addTodoDialog(initial:'${g['title']} · ')),
+                if(progress<1&&s.isConfigured)TextButton.icon(
+                  icon:const Icon(Icons.add_task,size:16),
+                  label:Text(switch(kind){'finance'=>'查看记账','sleep'||'screen'=>'查看健康记录',_=>'安排下一步'}),
+                  onPressed:(){
+                    if(kind=='finance'){setState(()=>_tab=1);return;}
+                    if(kind=='sleep'||kind=='screen'){
+                      Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>HealthPage(state:s)));return;
+                    }
+                    _addTodoDialog(initial:'${g['title']} · ',goalId:g['id']?.toString());
+                  }),
                 const SizedBox(height: 4),
-                Text('${cur.toStringAsFixed(0)} / ${target.toStringAsFixed(0)} ${g['unit'] ?? ''} (${g['goal_type']})'),
+                Text('${cur.toStringAsFixed(0)} / ${target.toStringAsFixed(0)} ${g['unit'] ?? ''} · $kindName'),
               ],
             ),
             trailing: IconButton(
@@ -2930,9 +2956,10 @@ class _ActionPageState extends State<ActionPage> {
       return ListView(
         key: const Key('inbox-list'),
         physics: const AlwaysScrollableScrollPhysics(),
-        padding: EdgeInsets.fromLTRB(0, 24, 0, _listBottomPadding()),
+        padding: EdgeInsets.fromLTRB(0, 4, 0, _listBottomPadding()),
         children: [
-          AttentionStrip(s),
+          InboxLinks(s,_addInboxDialog),
+          Padding(padding:const EdgeInsets.symmetric(horizontal:12),child:AttentionStrip(s)),
           AppEmptyState(
             key: const ValueKey('inbox-empty'),
             icon: Icons.inbox_outlined,
@@ -2942,19 +2969,29 @@ class _ActionPageState extends State<ActionPage> {
             actionKey: const ValueKey('inbox-empty-add'),
             onAction: _addInboxDialog,
           ),
+          Padding(padding:const EdgeInsets.symmetric(horizontal:12),child:Material(
+            borderRadius:BorderRadius.circular(18),color:Theme.of(context).colorScheme.surfaceContainerLow,
+            child:Column(children:[
+              ListTile(leading:const Icon(Icons.task_alt_outlined),title:const Text('查看待办清单'),subtitle:Text('未完成 ${s.todos.where((t)=>t['is_completed']!=1&&t['is_completed']!=true).length} 项'),trailing:const Icon(Icons.chevron_right),onTap:()=>setState((){_tab=0;_todoDate=null;_todoFilter='open';})),
+              ListTile(leading:const Icon(Icons.flag_outlined),title:const Text('管理个人目标'),subtitle:Text(s.goals.isEmpty?'从目标模板开始':'共 ${s.goals.length} 个目标'),trailing:const Icon(Icons.chevron_right),onTap:()=>setState(()=>_tab=2)),
+              ListTile(leading:const Icon(Icons.fact_check_outlined),title:const Text('核对支付通知'),subtitle:Text('待核对 ${s.pendingReviewCount} 笔'),trailing:const Icon(Icons.chevron_right),onTap:()=>Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>ReconcilePage(state:s)))),
+            ]),
+          )),
+
         ],
       );
     }
     final cs = Theme.of(context).colorScheme;
-    return ListView.builder(
+    return Column(children:[
+      InboxLinks(s,_addInboxDialog),
+      Expanded(child:ListView.builder(
       key: const Key('inbox-list'),
       physics: const AlwaysScrollableScrollPhysics(),
-      // 末尾留白 = SafeArea 底部 + FAB 高度 + 间距 + 额外留白，最后一行不被 FAB 遮挡。
       padding: EdgeInsets.fromLTRB(0, 4, 0, _listBottomPadding()),
       itemCount: s.inbox.length+(s.pendingReviewCount+pickupCount(s)>0?1:0),
       itemBuilder: (_, index) {
         final hasStrip=s.pendingReviewCount+pickupCount(s)>0;
-        if(index==0&&hasStrip)return AttentionStrip(s);
+        if(index==0&&hasStrip)return Padding(padding:const EdgeInsets.symmetric(horizontal:12),child:AttentionStrip(s));
         final i=index-(hasStrip?1:0);
         final item = s.inbox[i];
         final id = item['id'].toString();
@@ -3007,6 +3044,22 @@ class _ActionPageState extends State<ActionPage> {
                         ),
                       ),
                     ),
+                    if(!processed && content.trim().isNotEmpty)
+                      PopupMenuButton<String>(
+                        tooltip:'带入记账或解析行程',enabled:!busy,
+                        icon:const Icon(Icons.ios_share_outlined,size:19),
+                        itemBuilder:(_)=>const [
+                          PopupMenuItem(value:'ledger',child:Text('带入记账')),
+                          PopupMenuItem(value:'trip',child:Text('解析行程')),
+                        ],
+                        onSelected:(key){
+                          if(key=='ledger'){
+                            _addTransactionDialog(initialNote:content,initialCategory:'其他');
+                          }else{
+                            Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>TripImportPage(state:s,initialText:content)));
+                          }
+                        },
+                      ),
                     IconButton(
                       tooltip: '删除',
                       icon: const Icon(Icons.delete_outline, size: 20),
@@ -3091,7 +3144,7 @@ class _ActionPageState extends State<ActionPage> {
         ),
         );
       },
-    );
+    ))]);
   }
 }
 

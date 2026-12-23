@@ -8,7 +8,6 @@ import '../theme/tokens.dart';
 import '../utils/footprint.dart';
 import '../utils/time_format.dart';
 import '../utils/trip_scope.dart';
-import '../widgets/common/common.dart';
 import 'assets_depreciation_page.dart';
 import 'family_chat_page.dart';
 import 'family_hub_page.dart';
@@ -784,10 +783,11 @@ class _FamilyPageState extends State<FamilyPage> {
                   onTap: _openChat,
                   child: CustomPaint(
                     painter: _FamilyHeroArtPainter(
+                      tint:Theme.of(context).colorScheme.primary,
                       dark: Theme.of(context).brightness == Brightness.dark,
                     ),
                     child: Padding(
-                      padding: const EdgeInsets.fromLTRB(18, 16, 18, 28),
+                      padding: EdgeInsets.fromLTRB(18, 16, MediaQuery.sizeOf(context).width * .43, 28),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: <Widget>[
@@ -806,8 +806,7 @@ class _FamilyPageState extends State<FamilyPage> {
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
-                              fontFamily: 'serif',
-                              fontSize: 22,
+                              fontSize: 17,
                               height: 1.3,
                               fontWeight: FontWeight.w600,
                               color: Theme.of(context).brightness == Brightness.dark
@@ -829,7 +828,7 @@ class _FamilyPageState extends State<FamilyPage> {
                               borderRadius: BorderRadius.circular(12),
                             ),
                             child: Text(
-                              '家庭聊天 · 查看留言 ›',
+                              '家庭聊天 ›',
                               style: TextStyle(
                                 fontSize: 12,
                                 fontWeight: FontWeight.w600,
@@ -1037,9 +1036,16 @@ class _FamilyPageState extends State<FamilyPage> {
     if (ids.isEmpty) return const SizedBox.shrink();
     return LayoutBuilder(builder:(ctx,c){
       final two=c.maxWidth>=300&&MediaQuery.textScalerOf(ctx).scale(12)<16;
-      return Wrap(spacing:6,runSpacing:6,children:[
-        for(final id in ids)SizedBox(width:two&&!(ids.length.isOdd&&id==ids.last)?(c.maxWidth-6)/2:c.maxWidth,
-          child:Card(clipBehavior:Clip.antiAlias,margin:EdgeInsets.zero,child:_buildFamilyEntryCard(id,s,panel))),
+      Widget tile(String id)=>Card(clipBehavior:Clip.antiAlias,margin:EdgeInsets.zero,child:_buildFamilyEntryCard(id,s,panel,compact:two&&!(ids.length.isOdd&&id==ids.last)));
+      return Column(crossAxisAlignment:CrossAxisAlignment.stretch,children:[
+        for(int i=0;i<ids.length;i+=two?2:1)...[
+          if(i>0)const SizedBox(height:8),
+          if(two&&i+1<ids.length)
+            IntrinsicHeight(child:Row(crossAxisAlignment:CrossAxisAlignment.stretch,children:[
+              Expanded(child:tile(ids[i])),const SizedBox(width:8),Expanded(child:tile(ids[i+1])),
+            ]))
+          else tile(ids[i]),
+        ]
       ]);
     });
   }
@@ -1049,7 +1055,7 @@ class _FamilyPageState extends State<FamilyPage> {
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9), child: child,
       ));
 
-  Widget _buildFamilyEntryCard(String id, AppState s, String panel) {
+  Widget _buildFamilyEntryCard(String id, AppState s, String panel,{required bool compact}) {
     switch (id) {
       case FamilyEntryCatalog.hub:
         return _entry(
@@ -1059,7 +1065,7 @@ class _FamilyPageState extends State<FamilyPage> {
             MaterialPageRoute(builder: (_) => FamilyHubPage(state: s)),
           ),
           child: _buildEntryRow(
-            context,
+            context, compact:compact,
             icon: Icons.diversity_3_outlined,
             title: '家庭协作',
             subtitle: '购物 · 家务 · 纪念日 · 用药',
@@ -1073,7 +1079,7 @@ class _FamilyPageState extends State<FamilyPage> {
             MaterialPageRoute(builder: (_) => TravelPage(state: s)),
           ),
           child: _buildEntryRow(
-            context,
+            context, compact:compact,
             icon: Icons.flight_takeoff_outlined,
             title: '足迹',
             subtitle: _tripStatLine(s),
@@ -1085,7 +1091,7 @@ class _FamilyPageState extends State<FamilyPage> {
           key: const ValueKey('family-entry-certs'),
           onTap: () => setState(() => _panel = open ? '' : 'certs'),
           child: _buildEntryRow(
-            context,
+            context, compact:compact,
             icon: Icons.badge_outlined,
             title: '证件保单',
             subtitle: '${s.certificates.length} 项 · ${open ? '已展开，点按收起' : '点按展开到期提醒'}',
@@ -1097,7 +1103,7 @@ class _FamilyPageState extends State<FamilyPage> {
           key: const ValueKey('family-entry-subs'),
           onTap: () => setState(() => _panel = open ? '' : 'subs'),
           child: _buildEntryRow(
-            context,
+            context, compact:compact,
             icon: Icons.subscriptions_outlined,
             title: '家庭周期订阅',
             subtitle: '${s.subscriptions.length} 项 · ${open ? '已展开，点按收起' : '下次扣费前提醒'}',
@@ -1113,7 +1119,7 @@ class _FamilyPageState extends State<FamilyPage> {
             ),
           ),
           child: _buildEntryRow(
-            context,
+            context, compact:compact,
             icon: Icons.devices_other_outlined,
             title: '大件资产折旧',
             subtitle: '家具家电等按月折旧',
@@ -1127,13 +1133,13 @@ class _FamilyPageState extends State<FamilyPage> {
   /// 页头入口卡的一行：图标 + 标题/副标题 + 右箭头。
   Widget _buildEntryRow(
     BuildContext context, {
+    required bool compact,
     required IconData icon,
     required String title,
     required String subtitle,
   }) {
     final cs = Theme.of(context).colorScheme;
-    return LayoutBuilder(builder:(ctx,c){
-      if(c.maxWidth<220)return Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
+      if(compact)return Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
         Row(children:[Icon(icon,color:cs.primary,size:19),const SizedBox(width:5),Expanded(child:Text(title,style:const TextStyle(fontWeight:FontWeight.bold,fontSize:13)))]),
         const SizedBox(height:4),Text(subtitle,style:TextStyle(color:cs.onSurfaceVariant,fontSize:11.5)),
       ]);
@@ -1172,7 +1178,7 @@ class _FamilyPageState extends State<FamilyPage> {
         const SizedBox(width: 8),
         Icon(Icons.chevron_right, color: cs.onSurfaceVariant),
       ],
-    );});
+    );
   }
 
   /// 足迹入口卡副标题：已点亮省份数 / 城市数（复用足迹页「全家」同一套口径）。
@@ -1181,10 +1187,15 @@ class _FamilyPageState extends State<FamilyPage> {
         currentMemberId: s.currentMember?['id']?.toString(),
       );
 
+  Widget _emptyPanel({required String title,required String message,required String actionLabel,required VoidCallback onAction})=>
+    Padding(padding:const EdgeInsets.fromLTRB(16,0,86,4),child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
+      Text(title,style:Theme.of(context).textTheme.titleSmall),
+      Text(message,style:Theme.of(context).textTheme.bodySmall),
+      TextButton.icon(onPressed:onAction,icon:const Icon(Icons.add,size:16),label:Text(actionLabel))
+    ]));
   Widget _buildSubs(AppState s) {
     if (s.subscriptions.isEmpty) {
-      return AppEmptyState(
-        icon: Icons.subscriptions_outlined,
+      return _emptyPanel(
         title: '暂无家庭周期订阅',
         message: '记录会员、房租等周期支出，下次扣费前提醒',
         actionLabel: '新增订阅',
@@ -1323,8 +1334,7 @@ class _FamilyPageState extends State<FamilyPage> {
 
   Widget _buildCerts(AppState s) {
     if (s.certificates.isEmpty) {
-      return AppEmptyState(
-        icon: Icons.badge_outlined,
+      return _emptyPanel(
         title: '暂无证件/保单到期提醒',
         message: '把护照、驾照、保单放进来，到期前分级提醒',
         actionLabel: '添加证件',
@@ -1415,7 +1425,8 @@ class _FamilyPageState extends State<FamilyPage> {
 
 /// 完整版「日常与远方」家庭页温馨小屋插画背景（浅青天 + 暖日 + 绿坡 + 三座红顶小屋）。
 class _FamilyHeroArtPainter extends CustomPainter {
-  const _FamilyHeroArtPainter({required this.dark});
+  const _FamilyHeroArtPainter({required this.dark,required this.tint});
+  final Color tint;
 
   final bool dark;
 
@@ -1427,7 +1438,7 @@ class _FamilyHeroArtPainter extends CustomPainter {
 
     canvas.drawRect(
       Rect.fromLTWH(0, 0, w, h),
-      Paint()..color = dark ? const Color(0xFF233936) : const Color(0xFFDCEBE5),
+      Paint()..color = Color.lerp(dark?const Color(0xff141518):const Color(0xffFFFFFA),tint,dark ? .16 : .12)!,
     );
     // 暖橙太阳
     canvas.drawCircle(
@@ -1444,7 +1455,7 @@ class _FamilyHeroArtPainter extends CustomPainter {
       ..close();
     canvas.drawPath(
       hill,
-      Paint()..color = dark ? const Color(0xFF39594E) : const Color(0xFF96BCA2),
+      Paint()..color = Color.lerp(dark?const Color(0xff141518):const Color(0xffFFFFFA),tint,dark ? .32 : .40)!,
     );
     // 三座红顶小屋
     final houseX = <double>[w * 0.59, w * 0.72, w * 0.85];
@@ -1472,11 +1483,11 @@ class _FamilyHeroArtPainter extends CustomPainter {
       // 门
       canvas.drawRect(
         Rect.fromLTWH(x + hw * 0.35, y + hh * 0.34, hw * 0.28, hh * 0.66),
-        Paint()..color = dark ? const Color(0xFF284540) : const Color(0xFF48746C),
+        Paint()..color = tint,
       );
     }
   }
 
   @override
-  bool shouldRepaint(covariant _FamilyHeroArtPainter old) => old.dark != dark;
+  bool shouldRepaint(covariant _FamilyHeroArtPainter old) => old.dark != dark || old.tint!=tint;
 }

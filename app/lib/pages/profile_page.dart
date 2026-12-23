@@ -384,7 +384,11 @@ class _IdentityCard extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     final s = state;
     final member = s.currentMember;
-    final rawName = (member?['name'] ?? '').toString().trim();
+    final localId = s.displayMemberId;
+    final identity =
+        member ??
+        (localId == null ? null : s.familyMembers.where((m) => m['id'] == localId).firstOrNull);
+    final rawName = (identity?['name'] ?? '').toString().trim();
     final configured = s.isConfigured;
     final displayName = rawName.isNotEmpty
         ? rawName
@@ -392,7 +396,7 @@ class _IdentityCard extends StatelessWidget {
 
     final String roleText;
     if (member == null) {
-      roleText = '未连接';
+      roleText = configured ? '本地缓存' : '未连接';
     } else if (s.isAdmin) {
       roleText = '管理员';
     } else {
@@ -414,6 +418,11 @@ class _IdentityCard extends StatelessWidget {
     } else if (s.pendingOutboxCount > 0) {
       statusText = '${s.pendingOutboxCount} 项待同步';
       statusColor = kWarning;
+    } else if (member == null) {
+      statusText = s.lastSyncTime == null
+          ? '等待验证身份'
+          : '上次同步 ${_ProfilePageState._shortSyncTime(s.lastSyncTime!)} · 待验证';
+      statusColor = cs.onSurfaceVariant;
     } else if (s.lastSyncTime != null) {
       statusText = '在线 · 已同步 ${_ProfilePageState._shortSyncTime(s.lastSyncTime!)}';
       statusColor = kSuccess;

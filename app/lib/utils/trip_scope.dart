@@ -685,3 +685,13 @@ List<Map<String, dynamic>> visibleTripMemories(
   });
   return out;
 }
+
+/// 首页与行动周视图包含抵达当日和跨日行程的最后一天。
+bool homeTripOnDay(Map<String,dynamic> row,DateTime day){
+  if(row['deleted_at']!=null||row['is_deleted']==true)return false;
+  final start=parseIsoDate((row['start_date']??'').toString());
+  if(start==null)return false;
+  final end=parseIsoDate((row['end_date']??'').toString())??start;
+  final date=DateTime(day.year,day.month,day.day);
+  return !date.isBefore(start)&&!date.isAfter(end);
+}

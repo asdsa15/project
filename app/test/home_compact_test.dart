@@ -308,7 +308,8 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(find.byType(HomeView), findsOneWidget);
     expect(find.byKey(const ValueKey('home_card_date')), findsOneWidget);
-    expect(find.byKey(const ValueKey('home_hero_card')), findsOneWidget);
+    expect(find.byKey(const ValueKey('home_bento_oil')), findsOneWidget);
+    expect(find.byKey(const ValueKey('home_hero_card')), findsNothing);
     // v2.3：「我的常用」可滚动到达（排默认第 7 位）。
     await tester.scrollUntilVisible(
       find.byKey(const ValueKey('home_card_quick')),

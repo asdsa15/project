@@ -25,7 +25,7 @@ services:
       EXPRESS_API_URL: ${EXPRESS_API_URL:-https://jmexpresv2.market.alicloudapi.com/express/query-v2}
       EXPRESS_API_TIMEOUT_MS: ${EXPRESS_API_TIMEOUT_MS:-8000}
     volumes:
-      - ./upgrade-2.4.2/dist:/app/dist:ro
+      - ./upgrade-2.5.1/dist:/app/dist:ro
       # 宿主机备份目录：.db 快照、uploads 归档与 manifest 批次同时落到宿主机 ./backups
       # （install.sh 会预先建目录并授权给容器内 node:node）
       - ./backups:/data/backups

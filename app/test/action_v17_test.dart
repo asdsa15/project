@@ -161,7 +161,44 @@ Future<AppState> _freshState() async {
   return state;
 }
 
+class _GoalCapture extends AppState{
+  String? ownerGoal;
+  @override
+  Future<void> addTodo(String title,{bool isTopFocus=false,String? dueDate,String? courseId,String? goalId})async{
+    ownerGoal=goalId;
+  }
+}
+
 void main() {
+  testWidgets('里程碑下一步保留真实目标 ID',(tester)async{
+    SharedPreferences.setMockInitialValues({});
+    final state=_GoalCapture()..apiKey='test-key'..goals=[{'title':'计划','id':'goal-37','goal_type':'milestone','target_value':4}];
+    await _pumpAction(tester,state);
+    await tester.tap(find.text('目标'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('安排下一步'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField),'读完一章');
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    expect(state.ownerGoal,'goal-37');
+  });
+
+  testWidgets('收集箱行程带入原文，只预填不删除',(tester)async{
+    final state=await _freshState();
+    const source='G1234 北京南站 上海虹桥站 2026-12-25 08:00';
+    state.inbox=[_inboxItem('i1',source,'2026-12-21')];
+    await _pumpAction(tester,state);
+    await tester.tap(find.text('收集箱'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('带入记账或解析行程'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('解析行程'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(find.byType(TextField).first).controller!.text,source);
+    expect(state.inbox.single['processed_at'],isNull);
+  });
+
   group('纯函数：收集箱时间 / 金额千分位 / 底部留白', () {
     test('formatLocalMinute 始终输出 yyyy-MM-dd HH:mm 并补零', () {
       expect(formatLocalMinute(DateTime(2026, 1, 2, 3, 4)), '2026-01-02 03:04');

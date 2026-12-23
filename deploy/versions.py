@@ -299,23 +299,24 @@ def set_version(root: Path, new_version: str, new_build: int | None, dry_run: bo
         return 2, lines
     lines.append(f'--set：{old_version}+{old_build}  →  {new_version}+{build}（build {"沿用 --build" if new_build is not None else "自动 = 旧 build + 1"}）')
 
-    planned: list[tuple[Target, str]] = []
+    planned: dict[str, tuple[Target, str]] = {}
     for target in build_targets():
         try:
-            text = target.read(root)
+            # 版本号与构建号可能共用文件，后一次替换必须基于前一次结果。
+            text = planned[target.rel][1] if target.rel in planned else target.read(root)
             new_text = target.rewrite(text, old_version, new_version, build)
         except VersionError as exc:
             lines.append(f'FAIL  {exc}')
             return 1, lines
         if new_text != text:
-            planned.append((target, new_text))
+            planned[target.rel] = (target, new_text)
             lines.append(f'  {"will update" if dry_run else "update     "}  {target.rel}')
         else:
             lines.append(f'  unchanged   {target.rel}')
     if dry_run:
         lines.append('（--dry-run：未写入任何文件）')
         return 0, lines
-    for target, new_text in planned:
+    for target, new_text in planned.values():
         target.write(root, new_text)
     lines.append('')
     lines.append('自检：')

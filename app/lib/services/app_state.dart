@@ -4818,6 +4818,7 @@ class AppState extends ChangeNotifier {
     bool isTopFocus = false,
     String? dueDate,
     String? courseId,
+    String? goalId,
   }) async {
     final row = {
       'id': _uuid.v4(),
@@ -4826,6 +4827,7 @@ class AppState extends ChangeNotifier {
       'is_top_focus': isTopFocus ? 1 : 0,
       'due_date': ?dueDate,
       'course_id': ?courseId,
+      'goal_id': ?goalId,
       'is_completed': 0,
     };
     await _optimisticUpsert('todos', row);
@@ -5891,6 +5893,15 @@ class AppState extends ChangeNotifier {
   }
 
   String get chatInstanceId => FamilyChatQueue.normalizeInstance(serverUrl);
+
+  /// 仅用于本地展示和分区筛选，不能据此授予任何权限。
+  String? get displayMemberId {
+    final id = currentMember?['id']?.toString().trim() ?? '';
+    if (id.isNotEmpty) return id;
+    return isConfigured && accountScopeKey.isNotEmpty && _accountMemberId.isNotEmpty
+        ? _accountMemberId
+        : null;
+  }
 
   String get chatMemberId => _chatMemberId();
 

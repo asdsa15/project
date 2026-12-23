@@ -2625,16 +2625,18 @@ class HomeDashboardData {
     dynamic state, {
     DateTime? now,
     Set<String> holidays = const <String>{},
+    String? localMemberId,
   }) {
     final n = now ?? DateTime.now();
     final today = _dayOf(n);
-    final myId = state.currentMember?['id']?.toString().trim();
+    final myId = state.currentMember?['id']?.toString().trim() ?? localMemberId;
     final hasMember = myId != null && myId.isNotEmpty;
 
     // ---- 交易 / 指标 ----
     final pendingList = <Map<String, dynamic>>[];
     var todaySpend = 0.0;
     for (final t in (state.transactions as List).cast<Map<String, dynamic>>()) {
+      if (t['deleted_at'] != null || t['is_deleted'] == true) continue;
       final owner = (t['owner_id'] ?? '').toString().trim();
       final mine = hasMember ? owner == myId : owner.isEmpty;
       if (!mine) continue;
@@ -2670,6 +2672,7 @@ class HomeDashboardData {
     final hasBudget = monthBudget > 0;
     var monthSpent = 0.0;
     for (final t in (state.transactions as List).cast<Map<String, dynamic>>()) {
+      if (t['deleted_at'] != null || t['is_deleted'] == true) continue;
       final owner = (t['owner_id'] ?? '').toString().trim();
       final mine = hasMember ? owner == myId : owner.isEmpty;
       if (!mine) continue;

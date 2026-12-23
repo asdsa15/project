@@ -8,6 +8,8 @@ import 'family_hub_page.dart';
 import 'action_page.dart';
 import 'shift_page.dart';
 import 'schedule_page.dart';
+import 'travel_page.dart';
+import '../utils/trip_scope.dart';
 
 import '../services/app_state.dart';
 import '../utils/home_prefs.dart';
@@ -161,6 +163,28 @@ class _WeekViewPageState extends State<WeekViewPage> {
     final tt = Theme.of(context).textTheme;
     final week = _buildData();
     final today = _now();
+    final s = _state;
+    final tripsByDay = <String, List<String>>{};
+    if (s != null && s.displayMemberId != null) {
+      final own = deriveTripScope(
+        TripScopeFilter(
+          trips: s.trips,
+          participants: s.tripParticipants,
+          members: s.familyMembers,
+          currentMemberId: s.displayMemberId,
+          view: kTripScopeMine,
+          today: today,
+        ),
+      );
+      for (final t in own.trips) {
+        for(final day in week.days){
+          if(!homeTripOnDay(t,day.date))continue;
+          (tripsByDay[day.dateKey] ??= []).add((t['city_name'] ?? '出行').toString());
+        }
+      }
+    }
+    final busy = week.days.where((day) => !day.isEmpty || tripsByDay.containsKey(day.dateKey)).length;
+    final count = week.itemCount + tripsByDay.values.fold<int>(0, (sum, rows) => sum + rows.length);
     final todayKey = localDateKey(today);
     final currentWeekStart = weekStartFor(today, week.weekStartsOn);
     final isThisWeek = localDateKey(week.weekStart) == localDateKey(currentWeekStart);
@@ -211,7 +235,7 @@ class _WeekViewPageState extends State<WeekViewPage> {
                               const SizedBox(height: 2),
                               Text(
                                 '${week.weekStartsOn == 7 ? '周日起始' : '周一起始'} · '
-                                '${week.busyDayCount} 天有安排 · 共 ${week.itemCount} 项',
+                                '$busy 天有安排 · 共 $count 项',
                                 key: const ValueKey('week_view_stats'),
                                 textAlign: TextAlign.center,
                                 maxLines: 2,
@@ -286,6 +310,7 @@ class _WeekViewPageState extends State<WeekViewPage> {
                 return _buildDayCard(
                   context,
                   day,
+                  trips: tripsByDay[day.dateKey] ?? const [],
                   isToday: isToday,
                   typeColor: _typeColor,
                   typeIcon: _typeIcon,
@@ -301,6 +326,7 @@ class _WeekViewPageState extends State<WeekViewPage> {
   Widget _buildDayCard(
     BuildContext context,
     WeekDay day, {
+    required List<String> trips,
     required bool isToday,
     required Color Function(WeekItemType, ColorScheme) typeColor,
     required IconData Function(WeekItemType) typeIcon,
@@ -342,7 +368,7 @@ class _WeekViewPageState extends State<WeekViewPage> {
           ),
         ],
         const Spacer(),
-        if (day.isEmpty)
+        if (day.isEmpty && trips.isEmpty)
           Text(
             '无安排',
             key: ValueKey('week_day_empty_$key'),
@@ -350,7 +376,7 @@ class _WeekViewPageState extends State<WeekViewPage> {
           )
         else
           Text(
-            '${day.items.length} 项',
+            '${day.items.length + trips.length} 项',
             style: tt.labelSmall?.copyWith(color: cs.outline),
           ),
       ],
@@ -371,6 +397,18 @@ class _WeekViewPageState extends State<WeekViewPage> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             header,
+            for (final city in trips)
+              ListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                leading: Icon(Icons.route_outlined, color: cs.primary),
+                title: Text('行程 · $city'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => Navigator.push(
+                  context,
+                  MaterialPageRoute<void>(builder: (_) => TravelPage(state: _state!)),
+                ),
+              ),
             if (day.items.isNotEmpty) ...[
               const SizedBox(height: 6),
               for (final item in day.items)

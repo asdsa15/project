@@ -55,6 +55,7 @@ import '../../pages/reconcile_page.dart';
 import '../../pages/schedule_page.dart';
 import '../../pages/shift_page.dart';
 import '../../pages/travel_page.dart';
+import '../../pages/life_planner/trip_import_page.dart';
 import '../../pages/trends_page.dart';
 import '../../pages/week_view_page.dart';
 import '../../pages/wishlist_page.dart';
@@ -82,6 +83,8 @@ import '../../utils/scene_inference.dart';
 import '../oil_price_card.dart';
 import 'home_bento_strip.dart';
 import 'home_daily_view.dart';
+import 'favorites_editor.dart';
+import '../attention_strip.dart';
 import 'home_sheets.dart';
 import 'home_template_headers.dart';
 import '../../services/leisure_store.dart';
@@ -105,7 +108,9 @@ class HomeView extends StatefulWidget {
   /// v1.8 问 AI 入口（可选）。未注入时沿用旧行为：push [AiChatPage]。
   final VoidCallback? onOpenAi;
 
+  final bool startCompact;
   const HomeView({
+    this.startCompact=false,
     super.key,
     required this.state,
     required this.onPickRegion,
@@ -266,6 +271,7 @@ class _HomeViewState extends State<HomeView> {
 
   // ---- v2.0 首页内编辑态（长按任意卡片 / 顶栏编辑入口进入） ----
   bool _editing = false;
+  late bool _overview=widget.startCompact;
   HomeDashboardPrefs? _editBasePrefs;
   List<HomeCard> _editOrder = <HomeCard>[];
   Set<HomeCard> _editHidden = <HomeCard>{};
@@ -308,6 +314,30 @@ class _HomeViewState extends State<HomeView> {
   String? _favScope;
   bool _oneRow = false;
 
+  String? get _favoritePartition {
+    final verified=featureScopeIdOf(state);
+    if(verified!=null)return verified;
+    if(state.currentMember==null && state.displayMemberId!=null && state.accountScopeKey.isNotEmpty)return state.accountScopeKey;
+    return null;
+  }
+
+  Future<void> _editFavorites() async {
+    final scope=_favoritePartition;
+    final result=await showModalBottomSheet<FavoriteLayout>(context:context,isScrollControlled:true,useSafeArea:true,showDragHandle:true,
+      builder:(_)=>FavoritesEditor(initial:(keys:_favKeys,oneRow:_oneRow),options:kHomeFavoriteSupportedKeys.where(_favAllowed).toList(),defaults:_resolveFavorites([])));
+    if(!mounted||result==null||scope!=_favoritePartition)return;
+    if(scope==null){
+      setState((){_favKeys=result.keys;_oneRow=result.oneRow;});
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('身份尚未确认，本次调整仅在当前页面有效')));
+      return;
+    }
+    final id=homeFavoriteScopeId(scope);
+    final prefs=await SharedPreferences.getInstance();
+    await saveHomeFavorites(id,result.keys);
+    await prefs.setBool('fav_one_$id',result.oneRow);
+    if(mounted)await _syncFavorites(reload:true);
+  }
+
   Future<void> _arrange(String key) async {
     final scope = _favScope;
     if (scope == null) return;
@@ -327,7 +357,7 @@ class _HomeViewState extends State<HomeView> {
             if(_favAllowed(k)&&!items.contains(k)) ActionChip(label:Text(homeFavoriteLabel(k)),onPressed:()=>Navigator.pop(ctx,k)),
         ])),
       ]))));
-    if(!mounted||result==null||scope!=featureScopeIdOf(state))return;
+    if(!mounted||result==null||scope!=_favoritePartition)return;
     final id=homeFavoriteScopeId(scope);
     if(result=='rows'){
       final prefs=await SharedPreferences.getInstance();
@@ -375,7 +405,7 @@ class _HomeViewState extends State<HomeView> {
 
   /// 读取当前归属的常用与提示记录；角色 / 语音优先 / 厨房开关变化时也会重新校验。
   Future<void> _syncFavorites({bool reload = false}) async {
-    final scope = featureScopeIdOf(state);
+    final scope = _favoritePartition;
     final epoch = ++_favEpoch;
     if (scope == null) {
       _favScope = null;
@@ -417,7 +447,7 @@ class _HomeViewState extends State<HomeView> {
 
   /// 固定 / 取消固定某入口到「我的常用」；返回结果供面板给出明确反馈。
   Future<HomeFavoritePinResult> _setFavorite(String key, bool want) async {
-    final scope = featureScopeIdOf(state);
+    final scope = _favoritePartition;
     if (scope == null) return HomeFavoritePinResult.unsupported;
     final fscope = homeFavoriteScopeId(scope);
     final voiceFirst = HomeA11yPrefs.instance.voiceFirst;
@@ -488,6 +518,8 @@ class _HomeViewState extends State<HomeView> {
   /// 打开常用区里的任一入口（首页四格、首次提示、目录里的「打开」共用）。
   void _openFavoriteKey(String key) {
     switch (key) {
+      case 'week_view': _openPage(WeekViewPage(state:state));return;
+      case 'trip_import': _openPage(TripImportPage(state:state));return;
       case 'music_library': _openPage(MusicLibraryPage(state:state)); return;
 case 'reader_library': _openPage(ReaderLibraryPage(state:state)); return;
 case 'family_kitchen': _openPage(KitchenPage(state:state)); return;
@@ -646,7 +678,7 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
     if (_regionKey != _weatherKey) _loadWeather();
     if (_oilKeyForRegion != _oilKey) _loadOil();
     // 归属（服务器 / 家庭 / 成员）或角色变化时，重新校验常用与提示。
-    final scope = featureScopeIdOf(state);
+    final scope = _favoritePartition;
     if (scope != _favScope || !_favLoaded) {
       unawaited(_syncFavorites());
     }
@@ -1377,6 +1409,7 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
       setState(() => _editSaving = false);
       return;
     }
+    _overview=false;
     final synced = s.isConfigured;
     _clearEditFeedback(hideSnack: true);
     setState(() {
@@ -1833,7 +1866,7 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
                 ),
                 if(MediaQuery.sizeOf(context).height>620)Wrap(alignment:WrapAlignment.center,children:[
                   TextButton.icon(onPressed:_editSaving?null:()=>setState(()=>_editOrder=_dailyOrder(_editOrder)),icon:const Icon(Icons.vertical_align_top,size:16),label:const Text('常用和今日提前')),
-                  if(_favScope!=null&&_favKeys.isNotEmpty)TextButton(onPressed:()=>_arrange(_favKeys.first),child:const Text('常用设置')),
+                  TextButton(onPressed:_editFavorites,child:const Text('常用设置')),
                 ]),
                 if (_editSaving ||
                     state.homePrefsSavePhase != HomePrefsSavePhase.idle)
@@ -2532,6 +2565,7 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
               : 360.0;
           final data = HomeDashboardData.fromState(
             state,
+            localMemberId:state.displayMemberId,
             now: now,
             // v2.0：动态农历/节气节假日 ∪ 2026-2027 静态连休兜底。
             holidays: AppState.cnHolidaySetFor(now.year),
@@ -2539,127 +2573,144 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
           if (_editing) {
             return _buildEditPage(data, palette, pad, ts);
           }
-          final memberId = (state.currentMember?['id'] ?? '').toString();
-          final memberName = (state.currentMember?['name'] ?? '').toString().trim();
-          final greetingText =
-              '${_greeting(now.hour)}${memberName.isEmpty ? '' : '，$memberName'}';
-          final w = _weather;
-          final weatherFallback = homeWeatherShort(state.briefing);
-          final weatherSummary = w != null
-              ? '${w.tempText} ${zhWeatherLabel(w.condition)}'
-              : weatherFallback;
-          final oil = _effectiveOil;
-          final oilGrades = oil == null
-              ? const <({String label, double? price})>[]
-              : oilCompactGrades(oil)
-                  .where((g) => g.price != null)
-                  .toList(growable: false);
-          final oilSummary = oilGrades.isNotEmpty
-              ? '${oilGrades.first.label.replaceAll('号', '#')} ${oilGrades.first.price!.toStringAsFixed(2)}'
-              : '查看';
-          final region = state.region;
-          final city = kTrafficCityPresets
-              .where(
-                (p) =>
-                    ['chengdu', 'hangzhou', 'xian'].contains(p.id) &&
-                    region.label.contains(p.label),
-              )
-              .firstOrNull;
-          final trafficInfo = city == null
-              ? (value: '查看规则', highlight: false)
-              : computeHomeBentoTrafficStatus(now, cityId: city.id);
-          final lunarLine = homeLunarLine(now);
-          final syncInfo = _syncStatus(data, palette);
-          final syncLabel =
-              syncInfo.label == '已同步' ? '已同步' : syncInfo.label;
-          final syncAbnormal =
-              !syncInfo.syncing && syncInfo.label != '已同步';
-          final waitingPickupCount =
-              state.packages.where((e) => e['status'] == 'pickup').length;
-
-          Widget buildDaily(LeisureMediaItem? recent) => HomeDailyView(
-                state: state,
-                data: data,
-                template: activeTpl,
-                style: tplStyle,
-                now: now,
-                scrollController: _scrollController,
-                onRefresh: _handleRefresh,
-                onOpenDrawer: widget.onOpenDrawer,
-                onCycleTemplate: () {
-                  final values = HomeTemplate.values;
-                  final next =
-                      values[(activeTpl.index + 1) % values.length];
-                  HomeTemplateStore.instance.apply(memberId, next);
-                },
-                onOpenSearch: _openFeatureSearch,
-                onOpenScan: _handleUniversalScan,
-                onOpenAllFeatures: _openAllFeatures,
-                onPickRegion: widget.onPickRegion,
-                onOpenWeather: () =>
-                    showHomeWeatherSheet(context, state, current: _weather),
-                onOpenSchedule: () => _handleTap(HomeTap.schedulePage),
-                onTapScheduleItem: (item) => _handleTap(item.tap),
-                onOpenReconcile: () => _openPage(ReconcilePage(state: state)),
-                onOpenPackages: () => _openPage(
-                  PersonalExtrasPage(state: state, initialTab: 2),
-                ),
-                onOpenFamilyChat: () => _openPage(FamilyChatPage(state: state)),
-                onOpenReader: () => _openPage(
-                  ReaderLibraryPage(
-                    state: state,
-                    resumeId: recent?.mediaType == 'music' ? null : recent?.id,
+          // 待核对账单也算「需要留意」：即使模型提醒为空，有待核对时也让该区浮现。
+          final present = _presentCardsFor(data);
+          final layout = HomeDashboardLayout.compute(
+            width: width,
+            textScale: ts,
+            prefs: _initialLayout(data.prefs),
+            presentCards: present,
+          );
+          final visible = layout.visibleCards;
+          final compact = width < 350;
+          final densish = !layout.adaptive;
+          final hPad = compact ? 14.0 : 18.0;
+          // v2.0 排版规范：卡片间距统一 10–12；自适应（大字体/舒适/窄屏）保留更大呼吸间距。
+          final gap = densish ? 7.0 : (layout.gap < 9 ? 9.0 : layout.gap);
+          final topPad = pad.top + (layout.adaptive ? 4 : 2);
+          // 未设预算的轻量行可关闭（本地状态）；L 档保留旧版完整 Hero，不在此隐藏。
+          final hideBudgetEmpty = !data.hasBudget &&
+              _budgetEmptyDismissed &&
+              layout.sizeOf(HomeCard.metrics) != HomeCardSizes.l;
+          final allCards = visible
+              .where((c) =>
+                  !(hideBudgetEmpty && c == HomeCard.metrics))
+              .toList(growable: false);
+          // H4：首次只推荐一项个人工具（内联卡片，可关闭；不是弹窗，不打断操作）。
+          final displayCards=_overview?allCards.where((c)=>
+            c==HomeCard.date||c==HomeCard.quick||c==HomeCard.today||
+            data.prefs.pinned.contains(c)||data.prefs.isAlwaysDisplayed(c)).toList():allCards;
+          final personalTip = _overview?null:_currentPersonalTip();
+          // R1 修复：不再依据估算高度锁死滚动。短页仍可下拉刷新，超屏内容由真实
+          // maxScrollExtent 自然决定滚动范围。
+          const physics = AlwaysScrollableScrollPhysics();
+          return Stack(
+            children: <Widget>[
+              Positioned.fill(
+                child: RefreshIndicator(
+                  key: const ValueKey('home_refresh'),
+                  onRefresh: _handleRefresh,
+                  color: palette.terracotta,
+                  backgroundColor: palette.card,
+                  child: ListView(
+                    key: const ValueKey('home_scroll'),
+                    controller: _scrollController,
+                    physics: physics,
+                    padding: EdgeInsets.fromLTRB(
+                      hPad,
+                      topPad,
+                      hPad,
+                      pad.bottom + (densish ? 8 : 18),
+                    ),
+                    children: <Widget>[
+                      // v2.0：场景自动切换轻提示（仅 notice 非空时出现；一行、可撤销）。
+                      if (state.sceneSwitchNotice != null) ...<Widget>[
+                        _buildSceneSwitchBanner(
+                          state.sceneSwitchNotice!,
+                          palette,
+                        ),
+                        SizedBox(height: gap),
+                      ],
+                      if(!displayCards.contains(HomeCard.date))...[
+                        _buildBentoStrip(data,palette,tplStyle,now),
+                        SizedBox(height:gap),
+                        HomeJourneys(state:state,now:now),
+                      ],
+                      for (var i = 0; i < displayCards.length; i++) ...<Widget>[
+                        if (i > 0) SizedBox(height: gap),
+                        _wrapHomeCard(
+                          displayCards[i],
+                          _buildCard(
+                            displayCards[i],
+                            data: data,
+                            palette: palette,
+                            now: now,
+                            compact: compact,
+                            layout: layout,
+                          ),
+                          data.prefs,
+                          layout,
+                          palette,
+                        ),
+                        if (displayCards[i] == HomeCard.date) ...<Widget>[
+                          SizedBox(height: gap),
+                          _buildBentoStrip(data,palette,tplStyle,now),
+                          SizedBox(height: gap),
+                          HomeJourneys(state:state,now:now),
+                        ],
+                      ],
+                      if(_overview&&state.pendingReviewCount>0)...[
+                        SizedBox(height:gap), AttentionStrip(state),
+                      ],
+                      if(widget.startCompact)
+                        Row(children:[
+                          if(displayCards.contains(HomeCard.quick))Expanded(child:Align(alignment:Alignment.centerLeft,child:TextButton.icon(
+                            key:const ValueKey('home_edit_entry'),onPressed:()=>_enterEditMode(data.prefs),
+                            icon:const Icon(Icons.tune,size:17),label:const Text('首页布局')))),
+                          TextButton.icon(key:const ValueKey('home_more_cards'),onPressed:(){
+                            setState(()=>_overview=!_overview);
+                            if(_overview&&_scrollController.hasClients)_scrollController.jumpTo(0);
+                          },icon:Icon(_overview?Icons.expand_more:Icons.expand_less),label:Text(_overview?'更多卡片':'收起卡片')),
+                        ]),
+                      if (personalTip != null) ...<Widget>[
+                        SizedBox(height: gap),
+                        _buildPersonalToolTip(palette, personalTip),
+                      ],
+                      SizedBox(height: densish ? 2 : 6),
+                      if(MediaQuery.textScalerOf(context).scale(12)>=17)_buildFooter(palette, dense: densish),
+                    ],
                   ),
                 ),
-                onOpenMusic: () => _openPage(
-                  MusicLibraryPage(
-                    state: state,
-                    resumeId: recent?.mediaType == 'music' ? recent?.id : null,
-                  ),
-                ),
-                onOpenBriefing: () =>
-                    _openPage(BriefingDetailPage(state: state)),
-                onOpenOil: () => showOilPriceDetailSheet(context, state),
-                onOpenTraffic: () => _openPage(VehiclesPage(state: state)),
-                onOpenSyncStatus: () => _showSyncStatusSheet(data, palette),
-                onEditHome: () => _enterEditMode(data.prefs),
-                onOpenLedger: () => _openPage(
-                  ActionPage(state: state, initialTab: 1),
-                ),
-                onOpenTodo: () => _openPage(
-                  ActionPage(state: state, initialTab: 0),
-                ),
-                onOpenTravel: () => _openPage(TravelPage(state: state)),
-                onOpenKitchen: () => _openPage(KitchenPage(state: state)),
-                onQuickExpense: widget.onQuickExpense,
-                onQuickTodo: widget.onQuickTodo,
-                onOpenAi: widget.onOpenAi ??
-                    () => _openPage(AiChatPage(state: state)),
-                weatherSummary: weatherSummary,
-                oilSummary: oilSummary,
-                trafficSummary: trafficInfo.value,
-                lunarLine: lunarLine,
-                syncLabel: syncLabel,
-                syncAbnormal: syncAbnormal,
-                greetingText: greetingText,
-                regionLabel: state.region.label,
-                waitingPickupCount: waitingPickupCount,
-                recentLeisure: recent,
-              );
-
-          if (activeTpl != HomeTemplate.leisure) {
-            return buildDaily(null);
-          }
-
-          return ValueListenableBuilder<int>(
-            valueListenable: LeisureDatabase.instance.revision,
-            builder: (_, _, _) => FutureBuilder<LeisureMediaItem?>(
-              key: ValueKey<String>('home_leisure_$memberId'),
-              future: LeisureDatabase.instance.latestItem(
-                leisureScopeOfMember(state.currentMember),
               ),
-              builder: (_, snapshot) => buildDaily(snapshot.data),
-            ),
+              // 滚动时顶部暖底渐隐遮罩：不拦截点击（IgnorePointer）。
+              Positioned(
+                left: 0,
+                right: 0,
+                top: 0,
+                child: IgnorePointer(
+                  key: const ValueKey('home_top_fade'),
+                  child: AnimatedOpacity(
+                    opacity: _scrolled ? 1 : 0,
+                    duration: const Duration(milliseconds: 160),
+                    child: Container(
+                      height: pad.top + 44,
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: <Color>[
+                            palette.bg,
+                            palette.bg.withValues(alpha: 0.94),
+                            palette.bg.withValues(alpha: 0.0),
+                          ],
+                          stops: const <double>[0.0, 0.58, 1.0],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
           );
         },
       ),
@@ -2720,16 +2771,13 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
       case HomeCard.date:
         final header = _buildHeader(data, palette, now);
         if (tpl == HomeTemplate.mountains) {
-          return MistyMountainBackdrop(
-            seedColor: tplStyle.accent,
-            backgroundColor: tplStyle.pageBg,
-            heroTopColor: tplStyle.heroTop,
-            dark: palette.dark,
+          return ClipRRect(borderRadius:BorderRadius.circular(20),child:CustomPaint(
+            painter:DailyMountainPainter(bg:tplStyle.pageBg,sky:tplStyle.heroTop,rock:tplStyle.hill,sun:tplStyle.sun,dark:palette.dark),
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(6, 2, 6, 4),
+              padding: const EdgeInsets.fromLTRB(10, 2, 6, 6),
               child: header,
             ),
-          );
+          ));
         }
         if (tpl == HomeTemplate.leisure) {
           return Column(
@@ -2781,20 +2829,20 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
         final schedCount = data.schedule.length;
         final summary = schedCount > 0
             ? '今天有 $schedCount 件安排'
-            : '今天日程清空，轻松安排';
+            : '本周日程 · 点此查看';
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
             header,
             const SizedBox(height: 6),
-            PaperTimelineHero(
+            InkWell(onTap:()=>_handleTap(HomeTap.weekViewPage),child:PaperTimelineHero(
               dayNumber: now.day,
               weekdayLabel: '星期${_weekdays[now.weekday - 1]}',
               summaryLabel: summary,
               style: tplStyle,
               inkColor: palette.ink,
               secondaryInkColor: palette.inkSecondary,
-            ),
+            )),
           ],
         );
       case HomeCard.weather:
@@ -2851,8 +2899,8 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
             .where((g) => g.price != null)
             .toList(growable: false);
     final oilVal = grades.isNotEmpty
-        ? '${grades.first.label.replaceAll('号','')}# ${grades.first.price!.toStringAsFixed(2)}'
-        : '查看油价';
+        ? '${grades.first.label} ${grades.first.price!.toStringAsFixed(2)}'
+        : _oilLoading?'获取中':'点此重试';
 
     final region=state.region;
     final city=kTrafficCityPresets.where((p)=>['chengdu','hangzhou','xian'].contains(p.id) && region.label.contains(p.label)).firstOrNull;
@@ -2877,9 +2925,9 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
         HomeBentoCellData(
           keyName: 'oil',
           icon: Icons.local_gas_station_outlined,
-          label: '油价',
+          label: oil!=null&&isOilStaticFallback(oil)?'参考油价':'油价',
           value: oilVal,
-          onTap: () => showOilPriceDetailSheet(context, state),
+          onTap: () {if(grades.isEmpty)_loadOil(force:true);showOilPriceDetailSheet(context, state);},
         ),
         HomeBentoCellData(
           keyName: 'traffic',
@@ -2906,7 +2954,7 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
       child: TextButton.icon(
         key: const ValueKey('home_all_features_btn'),
         style: TextButton.styleFrom(
-          foregroundColor: p.inkTertiary,
+          foregroundColor: p.inkSecondary,
           padding: EdgeInsets.symmetric(horizontal: 12, vertical: dense ? 4 : 8),
           minimumSize: Size(0, dense ? 30 : 36),
           tapTargetSize: MaterialTapTargetSize.shrinkWrap,
@@ -4752,7 +4800,7 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
       child: InkWell(
         key: const ValueKey('home_today_empty'),
         borderRadius: BorderRadius.circular(12),
-        onTap: () => _handleTap(next?.tap ?? HomeTap.schedulePage),
+        onTap: next==null?widget.onQuickTodo:()=>_handleTap(next.tap),
         child: Padding(
           padding: EdgeInsets.symmetric(vertical: dense ? 4 : 10),
           child: Row(
@@ -5124,8 +5172,9 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
                   ),
                 ),
               ),
+              TextButton(key:const ValueKey('home_fav_edit'),onPressed:_editFavorites,style:TextButton.styleFrom(minimumSize:const Size(44,44),padding:EdgeInsets.zero),child:const Text('编辑')),
               if(MediaQuery.textScalerOf(context).scale(12)<17)_buildFooter(p,dense:true),
-              TextButton.icon(
+              if(!widget.startCompact)TextButton.icon(
                 key: const ValueKey('home_edit_entry'),
                 style: TextButton.styleFrom(
                   foregroundColor: p.inkSecondary,
@@ -5139,7 +5188,7 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
                 ),
                 onPressed: data == null ? null : () => _enterEditMode(data.prefs),
                 icon: const Icon(Icons.tune_rounded, size: 16),
-                label: const Text('编辑'),
+                label: const Text('首页'),
               ),
             ],
           ),

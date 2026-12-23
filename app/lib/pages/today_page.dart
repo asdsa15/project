@@ -427,6 +427,7 @@ class TodayPage extends StatelessWidget {
                         onOpenAi: onOpenAi,
                       )
                     : HomeView(
+                        startCompact: true,
                         state: state,
                         onPickRegion: () => _pickRegion(context),
                         onQuickExpense: () => _showQuickExpenseSheet(context),

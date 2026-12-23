@@ -7,6 +7,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lifeos_app/services/app_state.dart';
+import 'package:lifeos_app/services/account_scope.dart';
+import 'package:lifeos_app/utils/home_favorite_tools.dart';
+import 'package:lifeos_app/widgets/home/home_daily_view.dart';
 import 'package:lifeos_app/services/weather_service.dart';
 import 'package:lifeos_app/utils/home_dashboard_model.dart';
 import 'package:lifeos_app/widgets/home/home_view.dart';
@@ -224,6 +227,7 @@ AppState _fixture({
 class _Harness extends StatefulWidget {
   const _Harness({
     required this.state,
+    this.compact = false,
     this.textScale = 1.0,
     this.onQuickExpense,
     this.onQuickTodo,
@@ -234,6 +238,7 @@ class _Harness extends StatefulWidget {
 
   final AppState state;
   final double textScale;
+  final bool compact;
   final VoidCallback? onQuickExpense;
   final VoidCallback? onQuickTodo;
   final VoidCallback? onOpenDrawer;
@@ -253,6 +258,7 @@ class _HarnessState extends State<_Harness> {
         data: MediaQuery.of(context)
             .copyWith(textScaler: TextScaler.linear(widget.textScale)),
         child: HomeView(
+          startCompact: widget.compact,
           state: widget.state,
           onPickRegion: () {},
           onQuickExpense: widget.onQuickExpense ?? () {},
@@ -684,6 +690,70 @@ void main() {
     expect(find.byKey(const ValueKey('home_schedule_item_0')), findsNothing);
   });
 
+  testWidgets('今日概览只保留核心卡片，详情可展开和收起', (tester) async {
+    await _pump(tester, MaterialApp(home: _Harness(state: _fixture(), compact: true)));
+    final more = find.byKey(const ValueKey('home_more_cards'));
+    final oil = find.byKey(const ValueKey('home_card_oil'));
+    expect(find.byKey(const ValueKey('home_bento_oil')), findsOneWidget);
+    expect(oil, findsNothing);
+    expect(find.text('导入行程'), findsOneWidget);
+    await _reveal(tester, more);
+    await tester.tap(more);
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(oil, 100, scrollable: find.byType(Scrollable).first);
+    expect(oil, findsOneWidget);
+    await tester.scrollUntilVisible(more, 100, scrollable: find.byType(Scrollable).first);
+    await tester.tap(more);
+    await tester.pumpAndSettle();
+    expect(oil, findsNothing);
+  });
+  test('行程排除过去、已删除记录，跨日进行中优先', () {
+    final trips = <Map<String, dynamic>>[
+      {'start_date': '2026-12-01'},
+      {'start_date': '2026-12-22', 'deleted_at': '2026-12-22'},
+      {'start_date': '2026-12-25'},
+      {'start_date': '2026-12-23'},
+      {'start_date': '2026-12-21', 'end_date': '2026-12-22'},
+    ];
+    expect(nextHomeTrip(trips, DateTime(2026, 12, 22, 23)), same(trips.last));
+    expect(nextHomeTrip(trips, DateTime(2026, 12, 23)), same(trips[3]));
+    expect(nextHomeTrip(trips, DateTime(2026, 12, 26)), isNull);
+  });
+
+  testWidgets('常用编辑：取消不落盘，移除和拖动保存后重进仍有效', (tester) async {
+    final state = _fixture();
+    const identity = ConfirmedIdentity(
+      baseUrl: 'https://example.invalid',
+      memberId: 'm1',
+      instanceId: 'test',
+    );
+    state.confirmedIdentity = identity;
+    await _pump(tester, _shell(state));
+    final edit = find.byKey(const ValueKey('home_fav_edit'));
+    Future<void> tap(Finder f) async {
+      await tester.ensureVisible(f);
+      await tester.tap(f);
+      await tester.pumpAndSettle();
+    }
+
+    await tap(edit);
+    await tap(find.byIcon(Icons.remove_circle_outline).first);
+    await tap(find.text('取消'));
+    expect(await loadHomeFavorites(identity.scopeKey), isEmpty);
+    await tap(edit);
+    await tap(find.byIcon(Icons.remove_circle_outline).first);
+    await tester.drag(find.byIcon(Icons.drag_handle).first, const Offset(0, 83));
+    await tester.pumpAndSettle();
+    await tap(find.text('保存'));
+    final saved = await loadHomeFavorites(identity.scopeKey);
+    expect(saved, isNot(contains('quick_expense')));
+    expect(saved.first, 'ask_ai');
+    await tester.pumpWidget(const SizedBox.shrink());
+    await _pump(tester, _shell(state));
+    expect(find.byKey(const ValueKey('home_quick_expense')), findsNothing);
+    expect(find.byKey(const ValueKey('home_fav_ai')), findsOneWidget);
+  });
+
   testWidgets('「我的常用」：标题 + 编辑入口，默认 4 个等宽格子（记一笔 / 添待办 / 问 AI / 家庭聊天）；AI 独立卡仍在', (tester) async {
     _useViewport(tester);
     final state = _fixture();
@@ -696,7 +766,8 @@ void main() {
     // 编辑入口在我的常用标题行（不在右上角），点击区 ≥48dp。
     final editEntry = find.byKey(const ValueKey('home_edit_entry'));
     expect(_inKey('home_favorites_card', editEntry), findsOneWidget);
-    expect(_inKey('home_edit_entry', find.text('编辑')), findsOneWidget);
+    expect(_inKey('home_edit_entry', find.text('首页')), findsOneWidget);
+    expect(_inKey('home_fav_edit', find.text('编辑')), findsOneWidget);
     expect(tester.getSize(editEntry).height, greaterThanOrEqualTo(48));
 
     const keys = ['home_quick_expense', 'home_quick_todo', 'home_fav_ai', 'home_quick_family_chat'];

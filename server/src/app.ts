@@ -64,7 +64,7 @@ import { getTelemetry } from './lib/telemetry.js';
 import { scrubText, scrubUrl } from './lib/redact.js';
 
 /** 服务端与客户端对齐版本（不在此处改版本号；版本升级另行走版本流程） */
-const APP_VERSION = '2.4.2';
+const APP_VERSION = '2.5.1';
 
 /** 请求起始时间（performance.now）——用于 x-processing-ms */
 const REQUEST_START = Symbol('lifeosRequestStart');
@@ -306,8 +306,8 @@ export async function buildApp(
   // 客户端自托管版本检查（免鉴权，方便家人检查更新）
   app.get('/api/app/version', async () => ({
     version: APP_VERSION,
-    build_date: '2026-12-22',
-    changelog: '2.4.2 首页轻量 Bento 状态带与稳定性修复：首页 Hero 下方新增天气/油价/今日限行/在途快递 4 格 Bento 状态带（自适应窄屏 2×2 与模板配色）；修复顶栏同步状态点击区不足 48dp、核对页独立客户端后台同步泄漏等问题；全量自动化测试通过。含 2.4.1 全部能力',
+    build_date: '2026-12-23',
+    changelog: '2.5.1 首页恢复自定义卡片和常用排序，直达本周日程、行程编辑及车票导入。支持精简首页、目标模板、里程碑关联待办、收集箱转记账草稿或行程预览，优化油价和离线显示。',
     download_hint: '请联系管理员获取最新安装包，或在正式服启用自托管下载',
   }));
 
