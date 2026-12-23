@@ -26,6 +26,7 @@ import '../widgets/family_chat/chat_reply_bar.dart';
 import '../widgets/family_chat/chat_search_sheet.dart';
 import '../widgets/family_chat/chat_unread_badge.dart';
 import '../widgets/family_chat/chat_unread_summary_sheet.dart';
+import '../widgets/member_avatar.dart';
 
 /// v1.7 C1：独立全屏家庭聊天页（单一 Scaffold，无主导航/底栏）。
 ///
@@ -1829,25 +1830,12 @@ class _FamilyChatPageState extends State<FamilyChatPage>
 
   GlobalKey _keyFor(String id) => _msgKeys.putIfAbsent(id, () => GlobalKey());
 
-  Widget _avatar(String name) {
-    const palette = <Color>[
-      Color(0xFF4F8EF7),
-      Color(0xFFF59E0B),
-      Color(0xFF10B981),
-      Color(0xFFEC4899),
-      Color(0xFF8B5CF6),
-      Color(0xFF06B6D4),
-    ];
-    final color = palette[name.hashCode.abs() % palette.length];
-    final ch = name.isNotEmpty ? String.fromCharCode(name.runes.first) : '家';
-    return CircleAvatar(
+  Widget _avatar(String name, {String? avatarUrl}) {
+    return MemberAvatar(
+      name: name,
+      avatarUrl: avatarUrl,
+      state: _state,
       radius: 16,
-      backgroundColor: color.withValues(alpha: 0.2),
-      foregroundColor: color,
-      child: Text(
-        ch,
-        style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
-      ),
     );
   }
 
@@ -2226,7 +2214,13 @@ class _FamilyChatPageState extends State<FamilyChatPage>
         prevCreated != null &&
         created != null &&
         created.difference(prevCreated).inMinutes.abs() < 5;
-    final authorName = _authorName(m);
+    final resolvedAuthor = resolveMemberDisplay(
+      _state,
+      memberId: ownerId,
+      fallbackName: _authorName(m),
+    );
+    final authorName = resolvedAuthor.name;
+    final authorAvatarUrl = resolvedAuthor.avatarUrl;
     final content = m['content']?.toString() ?? '';
     final imageUrl = m['image_url']?.toString() ?? '';
     final localMediaPath = m['_local_media_path']?.toString() ?? '';
@@ -2307,7 +2301,10 @@ class _FamilyChatPageState extends State<FamilyChatPage>
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               if (!isMine) ...[
-                if (!sameGroup) _avatar(authorName) else const SizedBox(width: 32),
+                if (!sameGroup)
+                  _avatar(authorName, avatarUrl: authorAvatarUrl)
+                else
+                  const SizedBox(width: 32),
                 const SizedBox(width: 8),
               ],
               Flexible(
@@ -2487,7 +2484,13 @@ class _FamilyChatPageState extends State<FamilyChatPage>
                   ],
                 ),
               ),
-              if (isMine) const SizedBox(width: 2),
+              if (isMine) ...[
+                const SizedBox(width: 8),
+                if (!sameGroup)
+                  _avatar(authorName, avatarUrl: authorAvatarUrl)
+                else
+                  const SizedBox(width: 32),
+              ],
             ],
           ),
         ],

@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 
 import 'account_scope.dart';
+import 'capture_health.dart';
 import 'api_client.dart';
 import 'backup_checksum.dart';
 import 'backup_models.dart';
@@ -2027,6 +2028,37 @@ class AppState extends ChangeNotifier {
     }
     final version = res.version ?? '未知';
     return '连接成功（服务 v$version，耗时 ${res.elapsedMs} ms；仅检测地址，未验证密钥）';
+  }
+
+  /// v2.5.2：修改当前成员自定义名称与头像，立即更新本地成员列表并触发同步。
+  Future<Map<String, dynamic>> updateMyProfile({
+    String? name,
+    String? avatarBase64,
+    String? avatarMime,
+    bool clearAvatar = false,
+  }) async {
+    final res = await client.updateMyProfile(
+      name: name,
+      avatarBase64: avatarBase64,
+      avatarMime: avatarMime,
+      clearAvatar: clearAvatar,
+    );
+    final updated = res['member'];
+    if (updated is Map) {
+      final m = Map<String, dynamic>.from(updated);
+      currentMember = m;
+      final myId = m['id']?.toString();
+      if (myId != null && myId.isNotEmpty) {
+        familyMembers = familyMembers.map((e) {
+          if (e['id']?.toString() == myId) {
+            return <String, dynamic>{...e, ...m};
+          }
+          return e;
+        }).toList();
+      }
+      notifyListeners();
+    }
+    return res;
   }
 
   // ===== 刷新状态（P0-B §4.2 / P0-C §5.2） =====
@@ -5689,6 +5721,8 @@ class AppState extends ChangeNotifier {
       try {
         await client.upsertResource('transactions', payload);
         imported += 1;
+        final occ = DateTime.tryParse(item['occurred_at']?.toString() ?? '') ?? DateTime.now();
+        unawaited(CaptureHealthService().recordCaptureEvent(occ));
       } catch (e) {
         if (e is! ApiException ||
             e.statusCode != 409 ||

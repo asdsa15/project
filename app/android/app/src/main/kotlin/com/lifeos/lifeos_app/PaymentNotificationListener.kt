@@ -1,7 +1,13 @@
 package com.lifeos.lifeos_app
 
+import android.app.AlarmManager
 import android.app.Notification
+import android.app.PendingIntent
+import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import org.json.JSONArray
@@ -129,6 +135,91 @@ class PaymentNotificationListener : NotificationListenerService() {
         /** 上传线程单飞标记：避免多条通知并发重复上传同一批事件。 */
         private val uploadInFlight = AtomicBoolean(false)
 
+        /** 自动记账健康水位与心跳存储（与 MainActivity 共享同一 prefs，确保捕获即更新）。 */
+        const val HEALTH_PREFS_NAME = "lifeos_capture_health"
+        const val HEALTH_KEY_LAST_EVENT_AT = "last_event_at_ms"
+        const val HEALTH_KEY_LISTENER_CONNECTED = "listener_connected"
+        const val HEALTH_KEY_LAST_HEARTBEAT_AT = "last_heartbeat_at_ms"
+        private const val WATCHDOG_INTERVAL_MS = 30 * 60 * 1000L
+        private const val WATCHDOG_STALE_MS = 45 * 60 * 1000L
+        private const val WATCHDOG_REQ_CODE = 417
+
+        fun recordCaptureEvent(context: Context, eventMs: Long) {
+            val now = System.currentTimeMillis()
+            val effective = if (eventMs > 0L) eventMs else now
+            try {
+                val prefs = context.applicationContext.getSharedPreferences(HEALTH_PREFS_NAME, Context.MODE_PRIVATE)
+                val prev = prefs.getLong(HEALTH_KEY_LAST_EVENT_AT, 0L)
+                val edit = prefs.edit()
+                if (effective > prev) edit.putLong(HEALTH_KEY_LAST_EVENT_AT, effective)
+                edit.putLong(HEALTH_KEY_LAST_HEARTBEAT_AT, now)
+                edit.apply()
+            } catch (_: Exception) {
+            }
+        }
+
+        fun updateHeartbeat(context: Context, connected: Boolean) {
+            val now = System.currentTimeMillis()
+            try {
+                val prefs = context.applicationContext.getSharedPreferences(HEALTH_PREFS_NAME, Context.MODE_PRIVATE)
+                prefs.edit()
+                    .putBoolean(HEALTH_KEY_LISTENER_CONNECTED, connected)
+                    .putLong(HEALTH_KEY_LAST_HEARTBEAT_AT, now)
+                    .apply()
+            } catch (_: Exception) {
+            }
+        }
+
+        fun hasNotificationAccess(context: Context): Boolean {
+            return try {
+                val flat = Settings.Secure.getString(context.contentResolver, "enabled_notification_listeners") ?: ""
+                flat.split(':').any { it.startsWith("${context.packageName}/") }
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        /** 看门狗：已授权但未连接或心跳超时时主动触发 requestRebind 拉起监听服务。 */
+        fun ensureBound(context: Context, force: Boolean = false): Boolean {
+            val app = context.applicationContext
+            if (!hasNotificationAccess(app)) return false
+            val prefs = app.getSharedPreferences(HEALTH_PREFS_NAME, Context.MODE_PRIVATE)
+            val connected = prefs.getBoolean(HEALTH_KEY_LISTENER_CONNECTED, false)
+            val lastBeat = prefs.getLong(HEALTH_KEY_LAST_HEARTBEAT_AT, 0L)
+            val stale = !connected || (lastBeat > 0L && System.currentTimeMillis() - lastBeat > WATCHDOG_STALE_MS)
+            if (!force && !stale) return true
+            return try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    requestRebind(ComponentName(app, PaymentNotificationListener::class.java))
+                    true
+                } else {
+                    false
+                }
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        /** 定时巡检闹钟（每 30 分钟）：检查监听服务是否假死并自动 requestRebind。 */
+        fun scheduleWatchdog(context: Context) {
+            val app = context.applicationContext
+            try {
+                val alarms = app.getSystemService(AlarmManager::class.java) ?: return
+                val intent = Intent(app, ReminderReceiver::class.java).apply {
+                    action = ReminderReceiver.ACTION_CAPTURE_WATCHDOG
+                }
+                val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                val pending = PendingIntent.getBroadcast(app, WATCHDOG_REQ_CODE, intent, flags)
+                alarms.setInexactRepeating(
+                    AlarmManager.RTC_WAKEUP,
+                    System.currentTimeMillis() + WATCHDOG_INTERVAL_MS,
+                    WATCHDOG_INTERVAL_MS,
+                    pending,
+                )
+            } catch (_: Exception) {
+            }
+        }
+
         internal fun isSupportedPackage(pkg: String): Boolean =
             pkg in PAYMENT_PACKAGES || pkg in SMS_PACKAGES || pkg in BANK_PACKAGES
 
@@ -148,7 +239,20 @@ class PaymentNotificationListener : NotificationListenerService() {
         }
     }
 
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        updateHeartbeat(applicationContext, connected = true)
+        scheduleWatchdog(applicationContext)
+    }
+
+    override fun onListenerDisconnected() {
+        updateHeartbeat(applicationContext, connected = false)
+        super.onListenerDisconnected()
+        ensureBound(applicationContext, force = true)
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        updateHeartbeat(applicationContext, connected = true)
         if (sbn == null) return
         try {
             handle(sbn)
@@ -352,6 +456,8 @@ class PaymentNotificationListener : NotificationListenerService() {
             if (cap > 0) while (arr.length() >= cap) arr.remove(0)
             arr.put(item)
             prefs.edit().putString(key, arr.toString()).apply()
+            val eventMs = item.optLong("post_time", 0L)
+            recordCaptureEvent(context, if (eventMs > 0L) eventMs else System.currentTimeMillis())
         }
     }
 

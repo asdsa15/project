@@ -8,6 +8,7 @@ import '../theme/tokens.dart';
 import '../utils/footprint.dart';
 import '../utils/time_format.dart';
 import '../utils/trip_scope.dart';
+import '../widgets/member_avatar.dart';
 import 'assets_depreciation_page.dart';
 import 'family_chat_page.dart';
 import 'family_hub_page.dart';
@@ -616,12 +617,11 @@ class _FamilyPageState extends State<FamilyPage> {
                           leading: Stack(
                             clipBehavior: Clip.none,
                             children: [
-                              CircleAvatar(
-                                child: Text(
-                                  name.isNotEmpty
-                                      ? String.fromCharCode(name.runes.first)
-                                      : '家',
-                                ),
+                              MemberAvatar(
+                                name: name,
+                                avatarUrl: (m['avatar_url'] ?? '').toString().trim(),
+                                state: s,
+                                radius: 20,
                               ),
                               Positioned(
                                 right: -2,
@@ -871,25 +871,16 @@ class _FamilyPageState extends State<FamilyPage> {
                                         isLabelVisible: m['is_online'] == true,
                                         backgroundColor:
                                             Theme.of(ctx).colorScheme.primary,
-                                        child: CircleAvatar(
+                                        child: MemberAvatar(
+                                          name: (m['name'] ?? '家').toString(),
+                                          avatarUrl: (m['avatar_url'] ?? '').toString().trim(),
+                                          state: s,
                                           radius: 17,
                                           backgroundColor: Theme.of(ctx)
                                               .colorScheme
                                               .primaryContainer,
                                           foregroundColor:
                                               Theme.of(ctx).colorScheme.primary,
-                                          child: Text(
-                                            (m['name'] ?? '')
-                                                    .toString()
-                                                    .characters
-                                                    .firstOrNull ??
-                                                '家',
-                                            style: const TextStyle(
-                                              fontFamily: 'serif',
-                                              fontSize: 14,
-                                              fontWeight: FontWeight.w600,
-                                            ),
-                                          ),
                                         ),
                                       ),
                                     ),

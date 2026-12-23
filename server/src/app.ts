@@ -1,7 +1,7 @@
 import Fastify, { type FastifyInstance } from 'fastify';
 import cors from '@fastify/cors';
 import sensible from '@fastify/sensible';
-import { readdirSync, statfsSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statfsSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { env } from './config.js';
 import { authenticate, bootstrapAdmin, generateApiKey, hashKey, requireAdmin } from './auth/index.js';
@@ -47,7 +47,7 @@ import { HttpError } from './lib/sync.js';
 import { setMemberQuota } from './lib/quota.js';
 import { getBackupStatus, listBackups, readBackupRuntimeState, runBackup, verifyBackup } from './lib/backup.js';
 import { extractPickupCode, extractPickupStation, parsePickupSms } from './lib/package-parse.js';
-import { trackExpress } from './lib/express-track.js';
+import { mergeExpressStatus, trackExpress } from './lib/express-track.js';
 import { syncPackagePickupTodo } from './lib/package-todo.js';
 import { registerSearchRoutes } from './routes/search.js';
 import { registerSourceRoutes } from './routes/sources.js';
@@ -64,7 +64,7 @@ import { getTelemetry } from './lib/telemetry.js';
 import { scrubText, scrubUrl } from './lib/redact.js';
 
 /** 服务端与客户端对齐版本（不在此处改版本号；版本升级另行走版本流程） */
-const APP_VERSION = '2.5.1';
+const APP_VERSION = '2.5.2';
 
 /** 请求起始时间（performance.now）——用于 x-processing-ms */
 const REQUEST_START = Symbol('lifeosRequestStart');
@@ -415,6 +415,101 @@ export async function buildApp(
     capabilities: { sync_pull: 1 },
     perm_versions: getMemberPermVersions(getDb(), req.member.id),
   }));
+
+  // v2.5.2：成员自助修改自定义名称与头像（所有已认证成员可改本人资料，家人聊天与家庭名录同步生效）
+  app.patch('/api/me/profile', async (req) => {
+    const body = z
+      .object({
+        name: z.string().trim().min(1, '昵称不能为空').max(30, '昵称不超过 30 字').optional(),
+        avatar_base64: z.string().max(3_000_000).optional(),
+        avatar_mime: z.string().max(40).optional(),
+        clear_avatar: z.boolean().optional(),
+      })
+      .safeParse(req.body ?? {});
+    if (!body.success) throw new HttpError(400, 'invalid_body', body.error.issues[0]?.message ?? body.error.message);
+    const { name, avatar_base64: avatarB64, avatar_mime: avatarMime, clear_avatar: clearAvatar } = body.data;
+
+    const avatarsDir = join(getUploadsDir(), 'avatars');
+    const safeId = req.member.id.replace(/[^a-zA-Z0-9_-]/g, '');
+    let nextAvatarUrl: string | null | undefined;
+
+    if (clearAvatar) {
+      nextAvatarUrl = null;
+      for (const ext of ['jpg', 'png', 'webp']) {
+        const p = join(avatarsDir, `${safeId}.${ext}`);
+        try {
+          if (existsSync(p)) unlinkSync(p);
+        } catch {
+          // ignore
+        }
+      }
+    } else if (avatarB64 && avatarB64.trim()) {
+      const cleaned = avatarB64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '').trim();
+      const buf = Buffer.from(cleaned, 'base64');
+      if (buf.length === 0 || buf.length > 2 * 1024 * 1024) {
+        throw new HttpError(400, 'invalid_avatar', '头像图片大小须在 1B ~ 2MB 之间');
+      }
+      const mime = (avatarMime ?? '').toLowerCase();
+      const ext = mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpg';
+      mkdirSync(avatarsDir, { recursive: true });
+      for (const oldExt of ['jpg', 'png', 'webp']) {
+        if (oldExt !== ext) {
+          const oldPath = join(avatarsDir, `${safeId}.${oldExt}`);
+          try {
+            if (existsSync(oldPath)) unlinkSync(oldPath);
+          } catch {
+            // ignore
+          }
+        }
+      }
+      writeFileSync(join(avatarsDir, `${safeId}.${ext}`), buf);
+      nextAvatarUrl = `/api/avatars/${safeId}?v=${Date.now()}`;
+    }
+
+    const sets: string[] = [];
+    const vals: unknown[] = [];
+    if (name !== undefined) {
+      sets.push('name = ?');
+      vals.push(name);
+    }
+    if (nextAvatarUrl !== undefined) {
+      sets.push('avatar_url = ?');
+      vals.push(nextAvatarUrl);
+    }
+    if (sets.length > 0) {
+      sets.push('updated_at = ?');
+      vals.push(nowIso(), req.member.id);
+      getDb().prepare(`UPDATE members SET ${sets.join(', ')} WHERE id = ? AND deleted_at IS NULL`).run(...vals);
+    }
+    const updated = getDb()
+      .prepare(`SELECT id, name, role, avatar_url FROM members WHERE id = ? AND deleted_at IS NULL`)
+      .get(req.member.id) as { id: string; name: string; role: string; avatar_url?: string | null } | undefined;
+    return {
+      ok: true,
+      member: updated ?? req.member,
+    };
+  });
+
+  // v2.5.2：读取成员自定义头像图片（受 X-API-Key 鉴权保护）
+  app.get('/api/avatars/:id', async (req, reply) => {
+    const rawId = ((req.params as { id?: string }).id ?? '').trim();
+    const safeId = rawId.replace(/[^a-zA-Z0-9_-]/g, '');
+    if (!safeId) throw new HttpError(400, 'invalid_id', '无效成员 ID');
+    const avatarsDir = join(getUploadsDir(), 'avatars');
+    for (const [ext, mime] of [
+      ['jpg', 'image/jpeg'],
+      ['png', 'image/png'],
+      ['webp', 'image/webp'],
+    ] as const) {
+      const fp = join(avatarsDir, `${safeId}.${ext}`);
+      if (existsSync(fp)) {
+        reply.header('Content-Type', mime);
+        reply.header('Cache-Control', 'private, max-age=3600');
+        return reply.send(readFileSync(fp));
+      }
+    }
+    throw new HttpError(404, 'not_found', '暂无自定义头像');
+  });
 
   // v1.6 §13.4 V7：鉴权诊断健康详情（仅管理员）。公开 /healthz 只保留最小状态；
   // 实例代次、成员数、版本、库/附件/磁盘占用、备份有效配置与下次计划都留在这里。
@@ -1088,7 +1183,6 @@ export async function buildApp(
 
     const comCode = tracked.com_code;
     const carrierName = tracked.carrier;
-    const status = tracked.status;
     const traces = tracked.traces;
     const latestInfo = tracked.latest_info;
 
@@ -1096,6 +1190,30 @@ export async function buildApp(
     const scanText = [latestInfo, ...traces.map((t) => t.context)].join('\n');
     const pickupCode = (body.data.pickup_code ?? '').trim() || extractPickupCode(scanText) || '';
     const pickupStation = (body.data.pickup_station ?? '').trim() || extractPickupStation(scanText) || '';
+
+    // v2.5.2：状态只进不退（本地已到站/已有取件码优先于 API 滞后的运输中状态）
+    let existingStatus: string | null = null;
+    let existingHasPickup = false;
+    if (body.data.package_id) {
+      try {
+        const cur = getDb()
+          .prepare(`SELECT status, pickup_code, pickup_station FROM packages WHERE id = ? AND owner_id = ? AND deleted_at IS NULL`)
+          .get(body.data.package_id, req.member.id) as
+          | { status?: string | null; pickup_code?: string | null; pickup_station?: string | null }
+          | undefined;
+        if (cur) {
+          existingStatus = cur.status ?? null;
+          existingHasPickup = Boolean((cur.pickup_code ?? '').trim() || (cur.pickup_station ?? '').trim());
+        }
+      } catch {
+        // ignore
+      }
+    }
+    const status = mergeExpressStatus(
+      existingStatus,
+      tracked.status,
+      Boolean(pickupCode || pickupStation || existingHasPickup),
+    );
 
     if (body.data.package_id) {
       const ts = nowIso();

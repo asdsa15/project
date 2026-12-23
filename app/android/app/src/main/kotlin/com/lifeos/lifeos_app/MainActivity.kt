@@ -171,6 +171,12 @@ class MainActivity : AudioServiceActivity() {
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
         super.onCreate(savedInstanceState)
         handleShareIntent(intent)
+        PaymentNotificationListener.scheduleWatchdog(this)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        PaymentNotificationListener.ensureBound(this)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -227,6 +233,16 @@ class MainActivity : AudioServiceActivity() {
                     "openBatteryOptimizationSettings" -> result.success(openBatteryOptimizationSettings())
                     "openAutoStartSettings" -> result.success(openAutoStartSettings())
                     "getCaptureHealth" -> result.success(getCaptureHealth())
+                    "recordCaptureEvent" -> {
+                        val ms = (call.arguments as? Number)?.toLong() ?: System.currentTimeMillis()
+                        PaymentNotificationListener.recordCaptureEvent(this, ms)
+                        result.success(true)
+                    }
+                    "rebindCaptureService" -> {
+                        val ok = PaymentNotificationListener.ensureBound(this, force = true)
+                        PaymentNotificationListener.scheduleWatchdog(this)
+                        result.success(ok)
+                    }
                     "ackPayment" -> {
                         ackPaymentItem(call.arguments as? String)
                         result.success(null)
@@ -766,6 +782,8 @@ class MainActivity : AudioServiceActivity() {
             // 队列损坏/不可读只影响计数与最近时间，不影响权限状态返回。
         }
         var lastEventAtMs = latestEventMs
+        var listenerConnected = false
+        var lastHeartbeatAtMs = 0L
         try {
             val healthPrefs = getSharedPreferences(CAPTURE_HEALTH_PREFS_NAME, Context.MODE_PRIVATE)
             val watermark = healthPrefs.getLong(CAPTURE_HEALTH_KEY_LAST_EVENT_AT, 0L)
@@ -773,6 +791,8 @@ class MainActivity : AudioServiceActivity() {
             if (latestEventMs > watermark) {
                 healthPrefs.edit().putLong(CAPTURE_HEALTH_KEY_LAST_EVENT_AT, latestEventMs).apply()
             }
+            listenerConnected = healthPrefs.getBoolean(PaymentNotificationListener.HEALTH_KEY_LISTENER_CONNECTED, false)
+            lastHeartbeatAtMs = healthPrefs.getLong(PaymentNotificationListener.HEALTH_KEY_LAST_HEARTBEAT_AT, 0L)
         } catch (_: Exception) {
         }
         val notificationAccess = try {
@@ -780,9 +800,14 @@ class MainActivity : AudioServiceActivity() {
         } catch (_: Exception) {
             false
         }
+        if (notificationAccess && !listenerConnected) {
+            PaymentNotificationListener.ensureBound(this)
+        }
         return try {
             JSONObject().apply {
                 put("notification_access", notificationAccess)
+                put("listener_connected", listenerConnected)
+                if (lastHeartbeatAtMs > 0L) put("last_heartbeat_at", lastHeartbeatAtMs) else put("last_heartbeat_at", JSONObject.NULL)
                 put("battery_optimization_ignored", isIgnoringBatteryOptimizations())
                 put("battery_optimization_supported", Build.VERSION.SDK_INT >= Build.VERSION_CODES.M)
                 put("autostart_settings_available", "unknown")

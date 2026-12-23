@@ -522,6 +522,24 @@ class LifeOsApiClient {
 
   Future<Map<String, dynamic>> me() => _request('GET', '/api/me');
 
+  /// v2.5.2：更新当前成员自定义昵称与头像（所有已认证成员可用）。
+  Future<Map<String, dynamic>> updateMyProfile({
+    String? name,
+    String? avatarBase64,
+    String? avatarMime,
+    bool clearAvatar = false,
+  }) => _request(
+    'PATCH',
+    '/api/me/profile',
+    body: <String, dynamic>{
+      if (name != null) 'name': name,
+      if (avatarBase64 != null) 'avatar_base64': avatarBase64,
+      if (avatarMime != null) 'avatar_mime': avatarMime,
+      if (clearAvatar) 'clear_avatar': true,
+    },
+    timeout: const Duration(seconds: 30),
+  );
+
   /// v2.2 P0：读取单个资源行（`GET /api/:resource/:id`，服务端返回 `{row}`）。
   /// 404 视为行不存在（已删除）返回 null；403/409 等其他非 2xx 仍抛 [ApiException]。
   Future<Map<String, dynamic>?> getResourceRow(String resource, String id) async {

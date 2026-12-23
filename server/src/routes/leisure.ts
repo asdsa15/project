@@ -8,7 +8,9 @@
  */
 import type { FastifyInstance } from 'fastify';
 import { Readable } from 'node:stream';
+import { z } from 'zod';
 import { env } from '../config.js';
+import { chatCompletion, extractJsonObject, isLlmConfigured } from '../lib/llm.js';
 import {
   buildSubsonicStreamUrl,
   fetchBookText,
@@ -40,6 +42,114 @@ export async function registerLeisureRoutes(app: FastifyInstance): Promise<void>
       const msg = e instanceof Error ? e.message : String(e);
       throw new HttpError(502, 'music_source_error', `音乐外部源暂不可用：${msg}`);
     }
+  });
+
+  // v2.5.2：歌单导入（粘贴歌单文本/链接）或 AI 识图批量识别歌单截图，并自动尝试匹配在线音源
+  app.post('/api/leisure/music/import-playlist', async (req) => {
+    const body = z
+      .object({
+        text: z.string().max(40_000).optional(),
+        image_base64: z.string().max(4_000_000).optional(),
+        image_mime: z.string().max(40).optional(),
+      })
+      .safeParse(req.body ?? {});
+    if (!body.success) {
+      throw new HttpError(400, 'invalid_body', body.error.issues[0]?.message ?? body.error.message);
+    }
+    const { text, image_base64: imageB64, image_mime: imageMime } = body.data;
+    if (!text?.trim() && !imageB64?.trim()) {
+      throw new HttpError(400, 'missing_input', '请提供歌单文本/链接或歌单截图');
+    }
+
+    type ExtractedTrack = { title: string; artist: string };
+    const extracted: ExtractedTrack[] = [];
+
+    if (imageB64 && imageB64.trim()) {
+      if (!isLlmConfigured()) {
+        throw new HttpError(503, 'llm_not_configured', '服务端尚未配置 AI 视觉模型，无法识图提取歌单');
+      }
+      const cleaned = imageB64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '').trim();
+      const mime = (imageMime ?? 'image/jpeg').trim() || 'image/jpeg';
+      const dataUrl = `data:${mime};base64,${cleaned}`;
+      const llmRes = await chatCompletion(
+        [
+          {
+            role: 'system',
+            content:
+              '你是音乐歌单识别助手。请从用户上传的音乐 App 歌单/我喜欢截图中提取所有歌曲名称和歌手名。' +
+              '严格只输出 JSON：{"tracks":[{"title":"歌名","artist":"歌手"}]}，忽略电量/时间/按钮/音质标签(SQ/VIP/Hi-Res)等无关文字。',
+          },
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: '请识别这张截图中的所有歌曲名和歌手，返回 JSON。' },
+              { type: 'image_url', image_url: { url: dataUrl } },
+            ] as unknown as string,
+          },
+        ],
+        { feature: 'vision', temperature: 0.1, maxTokens: 2048 },
+      );
+      const parsed = extractJsonObject(llmRes.content) as { tracks?: Array<{ title?: unknown; artist?: unknown }> } | null;
+      const list = Array.isArray(parsed?.tracks) ? parsed!.tracks : [];
+      for (const item of list) {
+        const title = String(item?.title ?? '').trim();
+        const artist = String(item?.artist ?? '').trim();
+        if (title) extracted.push({ title, artist });
+      }
+    } else if (text && text.trim()) {
+      // 解析粘贴的歌单文本（支持「1. 晴天 - 周杰伦」「晴天 — 周杰伦」「《晴天》周杰伦」等格式）
+      const lines = text
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0 && !/^https?:\/\//i.test(l));
+      for (const raw of lines) {
+        const cleaned = raw.replace(/^\d+[\.\)、\s]+/, '').trim();
+        if (!cleaned) continue;
+        const m = cleaned.match(/^(.+?)\s*[-—–·\/]\s*(.+)$/);
+        if (m) {
+          const title = m[1]!.replace(/^[《「"']+|[》」"']+$/g, '').trim();
+          const artist = m[2]!.trim();
+          if (title) extracted.push({ title, artist });
+        } else {
+          extracted.push({ title: cleaned.replace(/^[《「"']+|[》」"']+$/g, '').trim(), artist: '' });
+        }
+      }
+    }
+
+    // 去重并限制单次最多 40 首
+    const seen = new Set<string>();
+    const unique: ExtractedTrack[] = [];
+    for (const t of extracted) {
+      const k = `${t.title.toLowerCase()}|${t.artist.toLowerCase()}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      unique.push(t);
+      if (unique.length >= 40) break;
+    }
+
+    // 若服务端已配置在线音源，尝试为前 20 首匹配可播流
+    const status = getMusicSourceStatus();
+    const canMatch = status.provider === 'subsonic' || status.provider === 'custom_api';
+    const results = await Promise.all(
+      unique.map(async (t, idx) => {
+        if (!canMatch || idx >= 20) {
+          return { ...t, matched: null };
+        }
+        try {
+          const q = t.artist ? `${t.title} ${t.artist}` : t.title;
+          const found = await searchMusic(q, { limit: 1 });
+          return { ...t, matched: found.items[0] ?? null };
+        } catch {
+          return { ...t, matched: null };
+        }
+      }),
+    );
+
+    return {
+      tracks: results,
+      source: imageB64 ? 'vision' : 'text',
+      music_status: status,
+    };
   });
 
   app.get('/api/leisure/music/stream/:id', async (req, reply) => {

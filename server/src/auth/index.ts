@@ -8,6 +8,7 @@ export type Member = {
   id: string;
   name: string;
   role: 'admin' | 'member';
+  avatar_url?: string | null;
 };
 
 export type MemberRow = Member & {
@@ -35,7 +36,7 @@ export function findMemberByKey(apiKey: string): Member | null {
   const hash = hashKey(apiKey);
   const row = getDb()
     .prepare(
-      `SELECT id, name, role, api_key_hash, is_active, deleted_at
+      `SELECT id, name, role, avatar_url, api_key_hash, is_active, deleted_at
          FROM members WHERE api_key_hash = ?`,
     )
     .get(hash) as MemberRow | undefined;
@@ -48,7 +49,7 @@ export function findMemberByKey(apiKey: string): Member | null {
   const b = Buffer.from(row.api_key_hash, 'utf8');
   if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
 
-  return { id: row.id, name: row.name, role: row.role };
+  return { id: row.id, name: row.name, role: row.role, avatar_url: row.avatar_url ?? null };
 }
 
 /**

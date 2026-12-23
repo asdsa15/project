@@ -1131,6 +1131,15 @@ export function migrateExtraColumns(db: Database.Database): void {
   } catch {
     // 最小测试库缺 wishlist_items：留给 schema.sql 新建时直接带列
   }
+  // v2.5.2 成员自定义头像（旧库幂等补列）
+  try {
+    const memCols = db.prepare(`PRAGMA table_info(members)`).all() as Array<{ name?: string }>;
+    if (memCols.length > 0 && !memCols.some((c) => c.name === 'avatar_url')) {
+      db.exec(`ALTER TABLE members ADD COLUMN avatar_url TEXT`);
+    }
+  } catch {
+    // 最小测试库缺 members：跳过
+  }
   // v1.8.1 快递单号驱动：手机尾号 + 取件码 + 驿站位置（旧库幂等补列；缺表的最小测试库跳过）
   try {
     const pkgCols = db.prepare(`PRAGMA table_info(packages)`).all() as Array<{ name?: string }>;

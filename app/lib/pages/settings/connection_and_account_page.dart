@@ -186,13 +186,19 @@ class _ConnectionAndAccountPageState extends State<ConnectionAndAccountPage> {
       );
     }
     if (!mounted) return;
-    if (!probe.ok) {
-      // 地址不可用：直接显示原因并停止，不修改任何配置/数据。
+    if (!probe.ok && probe.failureKind != 'timeout') {
+      // 地址格式/HTTP错误/重定向：直接显示原因并停止，不修改任何配置/数据。
       setState(() {
         _probeRunning = false;
         _statusMsg = _probeResultText(probe);
       });
       return;
+    }
+    if (!probe.ok && probe.failureKind == 'timeout') {
+      // 弱网下快速探测(6s)超时不阻断正式保存/同步，改由长超时+自动重试完成同步。
+      setState(() {
+        _statusMsg = '快速连接测试超时，正在以长超时模式保存配置并重试同步…';
+      });
     }
     if (effectiveKey.isNotEmpty && _keyCtrl.text.trim().isEmpty) {
       _keyCtrl.text = effectiveKey;

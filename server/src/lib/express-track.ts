@@ -143,6 +143,29 @@ export function formatTraceTime(raw: number | string | undefined): string {
   );
 }
 
+/** 物流状态单调等级：in_transit(0) < pickup(1) < delivered(2) */
+const EXPRESS_STATUS_RANK: Record<ExpressStatus, number> = {
+  in_transit: 0,
+  pickup: 1,
+  delivered: 2,
+};
+
+/** 合并本地与远端物流状态：只进不退；若已有取件码/驿站信号至少为 pickup。 */
+export function mergeExpressStatus(
+  current: string | null | undefined,
+  incoming: ExpressStatus,
+  hasPickupSignal = false,
+): ExpressStatus {
+  const norm = (current ?? '').trim() as ExpressStatus;
+  const base: ExpressStatus = norm in EXPRESS_STATUS_RANK ? norm : 'in_transit';
+  let next: ExpressStatus =
+    EXPRESS_STATUS_RANK[incoming] >= EXPRESS_STATUS_RANK[base] ? incoming : base;
+  if (hasPickupSignal && EXPRESS_STATUS_RANK[next] < EXPRESS_STATUS_RANK.pickup) {
+    next = 'pickup';
+  }
+  return next;
+}
+
 /** 根据物流状态码和最新描述文本映射为项目统一的三态：in_transit / pickup / delivered */
 export function mapLogisticsStatus(
   logisticsStatus: string | undefined,
@@ -156,7 +179,12 @@ export function mapLogisticsStatus(
   }
   if (
     code === 'WAIT_PICKUP' ||
-    /已入柜|已放入|请取件|待取件|已到达.*驿站|已存入|快递柜|代收点|自提/.test(combined)
+    code === 'ARRIVED' ||
+    code === 'TO_PICKUP' ||
+    code === 'IN_STATION' ||
+    code === 'PUT_IN_CABINET' ||
+    code === 'PICKUP' ||
+    /已入柜|已放入|请取件|待取件|已到达.*驿站|到达.*驿站|已到站|到站|包裹已到|已存入|快递柜|代收点|自提|菜鸟驿站|妈妈驿站|兔喜|丰巢|近邻宝|凭取件码/.test(combined)
   ) {
     return 'pickup';
   }

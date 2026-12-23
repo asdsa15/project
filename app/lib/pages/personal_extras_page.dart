@@ -1930,6 +1930,27 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
               setS(() => inlineError = '尚未连接服务器，无法识图面单，请手动填写或扫码');
               return;
             }
+            final source = await showModalBottomSheet<ImageSource>(
+              context: ctx,
+              builder: (sheetCtx) => SafeArea(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    ListTile(
+                      leading: const Icon(Icons.photo_library_outlined),
+                      title: const Text('从相册选择（推荐截图）'),
+                      onTap: () => Navigator.pop(sheetCtx, ImageSource.gallery),
+                    ),
+                    ListTile(
+                      leading: const Icon(Icons.photo_camera_outlined),
+                      title: const Text('拍照识别面单'),
+                      onTap: () => Navigator.pop(sheetCtx, ImageSource.camera),
+                    ),
+                  ],
+                ),
+              ),
+            );
+            if (source == null || !ctx.mounted) return;
             setS(() {
               ocrBusy = true;
               inlineError = null;
@@ -1939,7 +1960,7 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
               final XFile? file;
               try {
                 file = await picker.pickImage(
-                  source: ImageSource.camera,
+                  source: source,
                   maxWidth: 1600,
                   maxHeight: 1600,
                   imageQuality: 80,
@@ -1948,7 +1969,9 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
                 if (ctx.mounted) {
                   setS(() {
                     ocrBusy = false;
-                    inlineError = '无法打开相机，请检查权限后手动填写';
+                    inlineError = source == ImageSource.camera
+                        ? '无法打开相机，请检查权限后手动填写'
+                        : '无法打开相册，请检查权限后重试';
                   });
                 }
                 return;

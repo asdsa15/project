@@ -156,6 +156,55 @@ class LeisureRemoteService {
     );
   }
 
+  /// v2.5.2：通过歌单文本/链接或 AI 识图批量识别歌曲，返回候选曲目列表（可含在线音源匹配结果）。
+  Future<List<({String title, String artist, LeisureRemoteTrack? matched})>> importPlaylist({
+    String? text,
+    String? imageBase64,
+    String? imageMime,
+  }) async {
+    final origin = serverOrigin;
+    if (origin.isEmpty) {
+      throw Exception('尚未配置服务器地址');
+    }
+    final uri = Uri.parse('$origin/api/leisure/music/import-playlist');
+    final res = await _http
+        .post(
+          uri,
+          headers: {
+            ...authHeaders,
+            'Content-Type': 'application/json',
+          },
+          body: jsonEncode({
+            if (text != null && text.trim().isNotEmpty) 'text': text.trim(),
+            if (imageBase64 != null && imageBase64.trim().isNotEmpty) 'image_base64': imageBase64.trim(),
+            if (imageMime != null && imageMime.trim().isNotEmpty) 'image_mime': imageMime.trim(),
+          }),
+        )
+        .timeout(const Duration(seconds: 60));
+    final decoded = jsonDecode(utf8.decode(res.bodyBytes));
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      final msg = decoded is Map
+          ? (decoded['message'] ?? decoded['error'] ?? '导入失败').toString()
+          : 'HTTP ${res.statusCode}';
+      throw Exception(msg);
+    }
+    final tracks = (decoded is Map && decoded['tracks'] is List)
+        ? decoded['tracks'] as List
+        : const [];
+    return tracks.whereType<Map>().map((raw) {
+      final m = Map<String, dynamic>.from(raw);
+      final matchedRaw = m['matched'];
+      final matched = matchedRaw is Map
+          ? LeisureRemoteTrack.fromJson(Map<String, dynamic>.from(matchedRaw))
+          : null;
+      return (
+        title: (m['title'] ?? '').toString().trim(),
+        artist: (m['artist'] ?? '').toString().trim(),
+        matched: matched,
+      );
+    }).where((e) => e.title.isNotEmpty).toList();
+  }
+
   Future<LeisureSearchResult<LeisureRemoteBook>> searchBooks(String query) async {
     final q = Uri.encodeQueryComponent(query.trim());
     final data = await _getJson('/api/leisure/books/search?q=$q&limit=20');

@@ -193,6 +193,16 @@ class _WeekViewPageState extends State<WeekViewPage> {
       appBar: AppBar(
         title: const Text('本周视图'),
         actions: [
+          if (_state != null)
+            TextButton.icon(
+              key: const ValueKey('week_view_open_courses'),
+              onPressed: () => Navigator.push(
+                context,
+                MaterialPageRoute<void>(builder: (_) => SchedulePage(state: _state!)),
+              ),
+              icon: const Icon(Icons.calendar_month_outlined, size: 18),
+              label: const Text('课表'),
+            ),
           IconButton(
             key: const ValueKey('week_view_prefs'),
             tooltip: '首页与共享偏好',

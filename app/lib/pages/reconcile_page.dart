@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'auto_record_guide_page.dart';
 
 import '../services/api_client.dart';
@@ -44,11 +45,48 @@ class _ReconcilePageState extends State<ReconcilePage> {
   /// 正在处理中的条目（防重复点击）。
   final Set<String> _busy = <String>{};
 
-  /// 「稍后处理 / 保留两笔」：仅本机、本次会话内不再提示（服务端无对应接口）。
+  /// 「稍后处理」：本机本次会话内不再提示；疑似重复忽略则持久化到本机指纹表。
   final Set<String> _snoozed = <String>{};
+
+  /// 已持久化的忽略重复账单指纹集合（重启/同步/下一周期永不再提示）。
+  final Set<String> _ignoredDupFingerprints = <String>{};
 
   /// 已通过服务端接口处理成功、正在等待列表刷新的条目（立即从列表隐藏）。
   final Set<String> _handled = <String>{};
+
+  String get _ignoredDupPrefsKey {
+    final scope = _state?.accountScopeId ?? 'default';
+    return 'lifeos_ignored_dup_fp_v1_$scope';
+  }
+
+  String _dupFingerprint(ReconcileItem item) {
+    final sid = item.sourceId?.trim() ?? '';
+    final amt = item.amount?.toStringAsFixed(2) ?? '';
+    return '${item.reason}|${item.id}|$sid|${item.title.trim()}|$amt';
+  }
+
+  Future<void> _loadIgnoredDupFingerprints() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final saved = prefs.getStringList(_ignoredDupPrefsKey) ?? const <String>[];
+      if (!mounted || saved.isEmpty) return;
+      setState(() => _ignoredDupFingerprints.addAll(saved));
+    } catch (_) {
+      // 测试环境或存储不可用时降级为会话内缓存。
+    }
+  }
+
+  Future<void> _persistIgnoredDupFingerprint(String fp) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final list = _ignoredDupFingerprints.toList(growable: false);
+      // 上限 500 条防止无限增长。
+      final trimmed = list.length > 500 ? list.sublist(list.length - 500) : list;
+      await prefs.setStringList(_ignoredDupPrefsKey, trimmed);
+    } catch (_) {
+      // 忽略存储异常。
+    }
+  }
 
   @override
   void initState() {
@@ -63,6 +101,7 @@ class _ReconcilePageState extends State<ReconcilePage> {
       // 同时监听 AppState（服务端数据）与本机发件箱（入队/重试/失败）。
       _listenable = Listenable.merge(<Listenable>[s, s.outbox]);
     }
+    unawaited(_loadIgnoredDupFingerprints());
     _fetch(initial: true);
   }
 
@@ -169,7 +208,11 @@ class _ReconcilePageState extends State<ReconcilePage> {
     );
   }
 
-  bool _hidden(String id) => _snoozed.contains(id) || _handled.contains(id);
+  bool _hiddenItem(ReconcileItem item) =>
+      _snoozed.contains(item.id) ||
+      _handled.contains(item.id) ||
+      _ignoredDupFingerprints.contains(item.id) ||
+      _ignoredDupFingerprints.contains(_dupFingerprint(item));
 
   Widget _buildScaffold(BuildContext context, ReconcileMergeResult result) {
     final cs = Theme.of(context).colorScheme;
@@ -182,9 +225,9 @@ class _ReconcilePageState extends State<ReconcilePage> {
     })();
 
     final needsMe =
-        result.needsMe.where((e) => !_hidden(e.id)).toList(growable: false);
+        result.needsMe.where((e) => !_hiddenItem(e)).toList(growable: false);
     final retrying =
-        result.retrying.where((e) => !_hidden(e.id)).toList(growable: false);
+        result.retrying.where((e) => !_hiddenItem(e)).toList(growable: false);
     // v2.3 B1：本机通知卡永远先显示（不依赖服务端接口成败）；服务端返回后
     // 再把未被旧列表覆盖的事件/流水卡接在后面，避免同一流水重复成两张卡。
     final board = _board(_state, result);
@@ -1402,11 +1445,17 @@ if(_state!=null)IconButton(tooltip:'自动记账健康',icon:const Icon(Icons.he
     );
   }
 
-  /// 服务端暂无「忽略疑似重复 / 保留两笔」接口：只在本机本次会话内暂存，不伪造成功。
+  /// 持久化忽略疑似重复账单指纹：重启、同步、下一周期均不再重复提示。
   void _onKeepBoth(BuildContext context, ReconcileItem item) {
     if (_busy.contains(item.id)) return;
-    setState(() => _snoozed.add(item.id));
-    _snack('已在本机标记保留两笔，本次会话内不再提示（服务端暂无忽略疑似重复的接口，下次进入仍会提示）');
+    final fp = _dupFingerprint(item);
+    setState(() {
+      _snoozed.add(item.id);
+      _ignoredDupFingerprints.add(item.id);
+      _ignoredDupFingerprints.add(fp);
+    });
+    unawaited(_persistIgnoredDupFingerprint(fp));
+    _snack('已标记保留两笔并永久忽略此重复提醒');
   }
 
   Future<void> _onRetryOutbox(

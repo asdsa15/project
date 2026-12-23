@@ -78,6 +78,8 @@ class CaptureHealth {
     required this.notificationAccess,
     required this.batteryOptimizationIgnored,
     required this.batteryOptimizationSupported,
+    this.listenerConnected,
+    this.lastHeartbeatAt,
     this.autostartSettingsAvailable = 'unknown',
     this.manufacturer = '',
     this.lastEventAt,
@@ -90,6 +92,12 @@ class CaptureHealth {
 
   /// 是否已开启「通知使用权」（NotificationListenerService 已连接）。
   final bool notificationAccess;
+
+  /// 监听服务当前是否在线（心跳确认）；null 表示旧版原生未上报。
+  final bool? listenerConnected;
+
+  /// 监听服务最近一次心跳时间；null 表示尚未收到。
+  final DateTime? lastHeartbeatAt;
 
   /// 是否已加入电池优化白名单（忽略电池优化）。
   final bool batteryOptimizationIgnored;
@@ -133,6 +141,10 @@ class CaptureHealth {
       return CaptureHealth(
         available: true,
         notificationAccess: _asBool(data['notification_access']),
+        listenerConnected: data.containsKey('listener_connected')
+            ? _asBool(data['listener_connected'])
+            : null,
+        lastHeartbeatAt: _asDateTime(data['last_heartbeat_at']),
         batteryOptimizationIgnored: _asBool(
           data['battery_optimization_ignored'],
         ),
@@ -358,6 +370,28 @@ class CaptureHealthService {
 
   /// 打开厂商自启动/后台管理页（失败回退应用详情页）；成功派发返回 true。
   Future<bool> openAutoStartSettings() => _invokeOpen('openAutoStartSettings');
+
+  /// 任一捕获路径成功时同步刷新原生 `last_event_at` 水位（通知/短信/自动入账/待核对/待导入）。
+  Future<void> recordCaptureEvent(DateTime at) async {
+    try {
+      await _channel.invokeMethod<dynamic>(
+        'recordCaptureEvent',
+        at.millisecondsSinceEpoch,
+      );
+    } catch (_) {
+      // 非 Android 或测试环境忽略。
+    }
+  }
+
+  /// 主动触发 NotificationListenerService.requestRebind 拉起假死服务。
+  Future<bool> rebindCaptureService() async {
+    try {
+      final raw = await _channel.invokeMethod<dynamic>('rebindCaptureService');
+      return _asBool(raw);
+    } catch (_) {
+      return false;
+    }
+  }
 
   Future<bool> _invokeOpen(String method) async {
     try {

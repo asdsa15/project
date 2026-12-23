@@ -18,6 +18,21 @@ export type EnvRecord = Record<string, string | undefined>;
 export const DEFAULT_MAX_CONTEXT = 128_000;
 export const RESERVED_PROFILE_IDS = ['member-byok', 'custom-credentials'] as const;
 
+/** 按已知模型名推断默认上下文上限与最大输出（未显式配置 MAX_CONTEXT 时生效）。 */
+export function inferModelMaxContext(model: string): number {
+  const m = model.trim().toLowerCase();
+  if (!m) return DEFAULT_MAX_CONTEXT;
+  // 商汤日日新 6.9 Flash / 6.9 系列：1M 上下文（最大输出 384K），非 128K
+  if (/sensenova[-_ ]?6\.9|sensechat[-_ ]?6\.9/.test(m)) return 1_000_000;
+  // 商汤日日新 6.8 系列：1M 上下文（最大输出 128K）
+  if (/sensenova[-_ ]?6\.8/.test(m)) return 1_000_000;
+  // Gemini 1.5 / 2.x / 3.x 1M 上下文模型
+  if (/gemini[-_ ]?(1\.5|2\.|3\.)/.test(m)) return 1_000_000;
+  // Claude 3.x / 4.x 200K 上下文
+  if (/claude[-_ ]?(3|4)/.test(m)) return 200_000;
+  return DEFAULT_MAX_CONTEXT;
+}
+
 const PROFILE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$/;
 const FEATURE_KEY_RE = /^[a-z0-9][a-z0-9_.-]{0,63}$/;
 
@@ -300,14 +315,15 @@ export function buildProfilesFromEnv(source: EnvRecord, legacy?: LegacyMainVars)
         (explicit.apiKey === undefined && legacyMain.apiKey !== '') ||
         (explicit.model === undefined && legacyMain.model !== ''));
 
+    const inferredMaxContext = inferModelMaxContext(model);
     const capabilities: LlmCapabilities = {
       tools: explicit.tools ?? true,
       vision: explicit.vision ?? true,
       jsonMode: explicit.jsonMode ?? true,
       stream: explicit.stream ?? true,
-      maxContext: explicit.maxContext ?? DEFAULT_MAX_CONTEXT,
+      maxContext: explicit.maxContext ?? inferredMaxContext,
     };
-    const declaredCaps: LlmDeclaredCapabilities = { maxContext: explicit.maxContext ?? DEFAULT_MAX_CONTEXT };
+    const declaredCaps: LlmDeclaredCapabilities = { maxContext: explicit.maxContext ?? inferredMaxContext };
     if (explicit.tools !== undefined) declaredCaps.tools = explicit.tools;
     if (explicit.vision !== undefined) declaredCaps.vision = explicit.vision;
     if (explicit.jsonMode !== undefined) declaredCaps.jsonMode = explicit.jsonMode;

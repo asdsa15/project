@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:just_audio/just_audio.dart';
 
 import '../../services/local_playback.dart';
@@ -185,6 +187,292 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> {
         SnackBar(content: Text('已加入曲库：${t.title}')),
       );
     }
+  }
+
+  Future<void> _showPlaylistImportSheet() async {
+    final remote = LeisureRemoteService(widget.state.client);
+    final textCtrl = TextEditingController();
+    List<({String title, String artist, LeisureRemoteTrack? matched})> parsed =
+        const [];
+    final selected = <int>{};
+    bool busy = false;
+    String? err;
+
+    List<({String title, String artist, LeisureRemoteTrack? matched})>
+    parseLocalLines(String raw) {
+      final out = <({String title, String artist, LeisureRemoteTrack? matched})>[];
+      for (final line in raw.split(RegExp(r'\r?\n'))) {
+        final cleaned = line.trim().replaceFirst(RegExp(r'^\d+[\.\)、\s]+'), '').trim();
+        if (cleaned.isEmpty || cleaned.startsWith('http')) continue;
+        final m = RegExp(r'^(.+?)\s*[-—–·\/]\s*(.+)$').firstMatch(cleaned);
+        if (m != null) {
+          out.add((title: m.group(1)!.trim(), artist: m.group(2)!.trim(), matched: null));
+        } else {
+          out.add((title: cleaned, artist: '', matched: null));
+        }
+      }
+      return out;
+    }
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      useSafeArea: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModalState) {
+          final cs = Theme.of(ctx).colorScheme;
+
+          Future<void> runVision(ImageSource src) async {
+            if (busy) return;
+            if (!widget.state.isConfigured) {
+              setModalState(() => err = '请先连接服务器再使用 AI 识图提取歌单');
+              return;
+            }
+            try {
+              final picker = ImagePicker();
+              final file = await picker.pickImage(
+                source: src,
+                maxWidth: 1600,
+                maxHeight: 1600,
+                imageQuality: 80,
+              );
+              if (file == null) return;
+              final bytes = await file.readAsBytes();
+              if (bytes.isEmpty) return;
+              final lower = file.name.toLowerCase();
+              final mime = lower.endsWith('.png')
+                  ? 'image/png'
+                  : (lower.endsWith('.webp') ? 'image/webp' : 'image/jpeg');
+              setModalState(() {
+                busy = true;
+                err = null;
+              });
+              final list = await remote.importPlaylist(
+                imageBase64: base64Encode(bytes),
+                imageMime: mime,
+              );
+              if (!ctx.mounted) return;
+              setModalState(() {
+                parsed = list;
+                selected
+                  ..clear()
+                  ..addAll(List.generate(list.length, (i) => i));
+                busy = false;
+                if (list.isEmpty) err = '未在截图中识别到歌曲，请换一张清晰的歌单截图';
+              });
+            } catch (e) {
+              if (!ctx.mounted) return;
+              setModalState(() {
+                busy = false;
+                err = e.toString().replaceFirst('Exception: ', '');
+              });
+            }
+          }
+
+          Future<void> runTextParse() async {
+            final raw = textCtrl.text.trim();
+            if (raw.isEmpty || busy) return;
+            setModalState(() {
+              busy = true;
+              err = null;
+            });
+            try {
+              final list = widget.state.isConfigured
+                  ? await remote.importPlaylist(text: raw)
+                  : parseLocalLines(raw);
+              if (!ctx.mounted) return;
+              setModalState(() {
+                parsed = list;
+                selected
+                  ..clear()
+                  ..addAll(List.generate(list.length, (i) => i));
+                busy = false;
+                if (list.isEmpty) err = '未解析到有效歌名，请按每行「歌名 - 歌手」粘贴';
+              });
+            } catch (e) {
+              // 网络异常回退本地解析
+              final fallback = parseLocalLines(raw);
+              if (!ctx.mounted) return;
+              setModalState(() {
+                parsed = fallback;
+                selected
+                  ..clear()
+                  ..addAll(List.generate(fallback.length, (i) => i));
+                busy = false;
+                if (fallback.isEmpty) {
+                  err = e.toString().replaceFirst('Exception: ', '');
+                }
+              });
+            }
+          }
+
+          Future<void> commitSelected() async {
+            if (selected.isEmpty) return;
+            final nowMs = DateTime.now().millisecondsSinceEpoch;
+            var added = 0;
+            for (final idx in selected) {
+              if (idx < 0 || idx >= parsed.length) continue;
+              final entry = parsed[idx];
+              final m = entry.matched;
+              final display = entry.artist.isEmpty
+                  ? entry.title
+                  : '${entry.title} · ${entry.artist}';
+              final uri = m != null && m.streamUrl.isNotEmpty
+                  ? remote.resolveStreamUrl(m.streamUrl)
+                  : 'playlist://${Uri.encodeComponent(display)}';
+              final itemId = m != null && m.id.isNotEmpty
+                  ? 'remote-${m.provider}-${m.id}'
+                  : 'fav-${display.hashCode.abs()}';
+              final item = LeisureMediaItem(
+                id: itemId,
+                memberScope: _scope,
+                mediaType: 'music',
+                uri: uri,
+                displayName: display,
+                fingerprint: uri,
+                durationMs: (m?.durationSec ?? 0) * 1000,
+                favorite: true,
+                updatedAt: nowMs + added,
+              );
+              await _db.upsertItem(item);
+              added++;
+            }
+            await _reload();
+            if (mounted) {
+              await _db.replaceQueue(_scope, _tracks.map((e) => e.id).toList());
+            }
+            if (ctx.mounted) Navigator.pop(ctx);
+            if (mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text('已批量添加 $added 首歌曲到「我喜欢」')),
+              );
+            }
+          }
+
+          return SizedBox(
+            height: MediaQuery.sizeOf(ctx).height * 0.78,
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(
+                16,
+                0,
+                16,
+                12 + MediaQuery.viewInsetsOf(ctx).bottom,
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Text(
+                    '导入歌单 / AI 识图批量喜欢',
+                    style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    '支持酷狗/网易云/QQ音乐「我喜欢」截图 AI 批量识别，或直接粘贴歌单列表导入',
+                    style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: FilledButton.tonalIcon(
+                          onPressed: busy ? null : () => runVision(ImageSource.gallery),
+                          icon: const Icon(Icons.photo_library_outlined, size: 18),
+                          label: const Text('相册选歌单截图'),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: busy ? null : () => runVision(ImageSource.camera),
+                          icon: const Icon(Icons.photo_camera_outlined, size: 18),
+                          label: const Text('拍照识别'),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: textCtrl,
+                    minLines: 2,
+                    maxLines: 3,
+                    decoration: InputDecoration(
+                      hintText: '或粘贴歌单文本（每行如：晴天 - 周杰伦）',
+                      isDense: true,
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      suffixIcon: IconButton(
+                        tooltip: '解析歌单',
+                        onPressed: busy ? null : runTextParse,
+                        icon: const Icon(Icons.auto_awesome_outlined),
+                      ),
+                    ),
+                  ),
+                  if (err != null) ...[
+                    const SizedBox(height: 6),
+                    Text(err!, style: TextStyle(fontSize: 12, color: cs.error)),
+                  ],
+                  const SizedBox(height: 8),
+                  Expanded(
+                    child: busy
+                        ? const Center(child: CircularProgressIndicator())
+                        : parsed.isEmpty
+                        ? Center(
+                            child: Text(
+                              '选择一张歌单截图或粘贴歌曲列表后，这里会列出待导入曲目',
+                              style: TextStyle(
+                                fontSize: 13,
+                                color: cs.onSurfaceVariant,
+                              ),
+                            ),
+                          )
+                        : ListView.builder(
+                            itemCount: parsed.length,
+                            itemBuilder: (_, i) {
+                              final item = parsed[i];
+                              final checked = selected.contains(i);
+                              return CheckboxListTile(
+                                dense: true,
+                                value: checked,
+                                onChanged: (v) => setModalState(() {
+                                  if (v == true) {
+                                    selected.add(i);
+                                  } else {
+                                    selected.remove(i);
+                                  }
+                                }),
+                                title: Text(
+                                  item.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                                subtitle: Text(
+                                  item.matched != null
+                                      ? '${item.artist.isEmpty ? '已匹配音源' : item.artist} · 可在线播放'
+                                      : (item.artist.isEmpty ? '已识别，加入我喜欢清单' : item.artist),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 12),
+                                ),
+                              );
+                            },
+                          ),
+                  ),
+                  if (parsed.isNotEmpty)
+                    FilledButton.icon(
+                      onPressed: selected.isEmpty ? null : commitSelected,
+                      icon: const Icon(Icons.favorite_rounded, size: 18),
+                      label: Text('批量加入我喜欢（${selected.length} 首）'),
+                    ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+    textCtrl.dispose();
   }
 
   Future<void> _showOnlineMusicSheet() async {
@@ -531,6 +819,12 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> {
               Icons.shuffle_rounded,
               color: _shuffle ? cs.primary : null,
             ),
+          ),
+          IconButton(
+            key: const ValueKey('music_import_playlist_btn'),
+            tooltip: '导入歌单 / 识图批量喜欢',
+            onPressed: _showPlaylistImportSheet,
+            icon: const Icon(Icons.playlist_add_rounded),
           ),
           IconButton(
             key: const ValueKey('music_online_btn'),

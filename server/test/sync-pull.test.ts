@@ -780,7 +780,7 @@ test('want_members + want_briefing：只读复用既有结果（不生成简报�
   const mIds = res.body.members.items.map((m: any) => m.id);
   assert.ok(mIds.includes(ctx.admin.id) && mIds.includes(ctx.a.id) && mIds.includes(ctx.b.id));
   for (const m of res.body.members.items) {
-    assert.deepEqual(Object.keys(m).sort(), ['id', 'is_online', 'last_seen_at', 'name', 'role']);
+    assert.deepEqual(Object.keys(m).sort(), ['avatar_url', 'id', 'is_online', 'last_seen_at', 'name', 'role']);
     assert.equal(typeof m.is_online, 'boolean');
   }
   // briefing：无行 → not_found，不生成

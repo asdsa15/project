@@ -8,7 +8,10 @@
 // 每行仅「图标 + 标题 + 一句话当前摘要 + 右箭头」；原 ProfilePage 的内联表单、成员管理长表单
 // 与全部业务工具入口（周报 / 健康 / 趋势 / 厨房 / 人设…）均已移出：设置类进入本目录下的二级页，
 // 业务工具由全局侧栏与首页「全部功能」承载。
+import 'dart:convert';
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
 import 'message_center_page.dart';
 
 import '../services/app_state.dart';
@@ -19,6 +22,7 @@ import '../utils/feature_catalog.dart';
 import '../utils/feature_directory.dart';
 import '../utils/personal_tool_tip.dart';
 import '../widgets/home/home_sheets.dart';
+import '../widgets/member_avatar.dart';
 import 'admin_console_page.dart';
 import 'home_preferences_page.dart' show AppStateRegistry;
 import 'settings/ai_assistant_settings_page.dart';
@@ -433,25 +437,16 @@ class _IdentityCard extends StatelessWidget {
       statusColor = kSuccess;
     }
 
+    final avatarUrl = (identity?['avatar_url'] ?? '').toString().trim();
     Widget avatar;
-    if (rawName.isNotEmpty) {
-      final first = String.fromCharCode(rawName.runes.first);
-      avatar = Container(
-        width: 42,
-        height: 42,
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          color: cs.primaryContainer,
-          shape: BoxShape.circle,
-        ),
-        child: Text(
-          first,
-          style: TextStyle(
-            fontSize: 17,
-            fontWeight: FontWeight.w700,
-            color: cs.onPrimaryContainer,
-          ),
-        ),
+    if (avatarUrl.isNotEmpty || rawName.isNotEmpty) {
+      avatar = MemberAvatar(
+        name: rawName.isNotEmpty ? rawName : '用户',
+        avatarUrl: avatarUrl.isNotEmpty ? avatarUrl : null,
+        state: s,
+        radius: 21,
+        backgroundColor: cs.primaryContainer,
+        foregroundColor: cs.onPrimaryContainer,
       );
     } else {
       avatar = Container(
@@ -562,6 +557,13 @@ class _IdentityCard extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 6),
+              if (configured && member != null)
+                IconButton(
+                  key: const ValueKey('profile_edit_identity_btn'),
+                  tooltip: '自定义名称与头像',
+                  icon: Icon(Icons.edit_outlined, size: 20, color: cs.primary),
+                  onPressed: () => _showEditProfileDialog(context, s),
+                ),
               Icon(
                 Icons.chevron_right_rounded,
                 size: 22,
@@ -665,4 +667,179 @@ class _ProfileQuickTile extends StatelessWidget {
       ),
     );
   }
+}
+
+/// v2.5.2：自定义名称与头像弹窗（支持相册选图、拍照、恢复默认头像；保存后自动同步到家人聊天与家庭成员列表）。
+Future<void> _showEditProfileDialog(BuildContext context, AppState state) async {
+  final current = state.currentMember;
+  final nameCtrl = TextEditingController(
+    text: (current?['name'] ?? '').toString().trim(),
+  );
+  String? pickedBase64;
+  String? pickedMime;
+  List<int>? previewBytes;
+  bool clearAvatar = false;
+  bool saving = false;
+  String? errText;
+
+  await showDialog<void>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setS) {
+        final cs = Theme.of(ctx).colorScheme;
+        final existingUrl = clearAvatar
+            ? ''
+            : (current?['avatar_url'] ?? '').toString().trim();
+
+        Future<void> pick(ImageSource src) async {
+          try {
+            final picker = ImagePicker();
+            final file = await picker.pickImage(
+              source: src,
+              maxWidth: 512,
+              maxHeight: 512,
+              imageQuality: 82,
+            );
+            if (file == null) return;
+            final bytes = await file.readAsBytes();
+            if (bytes.isEmpty) return;
+            final lower = file.name.toLowerCase();
+            final mime = lower.endsWith('.png')
+                ? 'image/png'
+                : (lower.endsWith('.webp') ? 'image/webp' : 'image/jpeg');
+            setS(() {
+              previewBytes = bytes;
+              pickedBase64 = base64Encode(bytes);
+              pickedMime = mime;
+              clearAvatar = false;
+              errText = null;
+            });
+          } catch (e) {
+            setS(() => errText = '选择图片失败：$e');
+          }
+        }
+
+        return AlertDialog(
+          title: const Text('自定义名称与头像'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (previewBytes != null)
+                  ClipOval(
+                    child: Image.memory(
+                      Uint8List.fromList(previewBytes!),
+                      width: 72,
+                      height: 72,
+                      fit: BoxFit.cover,
+                    ),
+                  )
+                else
+                  MemberAvatar(
+                    name: nameCtrl.text.trim().isNotEmpty
+                        ? nameCtrl.text.trim()
+                        : '用户',
+                    avatarUrl: existingUrl.isNotEmpty ? existingUrl : null,
+                    state: state,
+                    radius: 36,
+                    backgroundColor: cs.primaryContainer,
+                    foregroundColor: cs.onPrimaryContainer,
+                  ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  alignment: WrapAlignment.center,
+                  children: [
+                    OutlinedButton.icon(
+                      onPressed: saving ? null : () => pick(ImageSource.gallery),
+                      icon: const Icon(Icons.photo_library_outlined, size: 16),
+                      label: const Text('相册选图'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: saving ? null : () => pick(ImageSource.camera),
+                      icon: const Icon(Icons.photo_camera_outlined, size: 16),
+                      label: const Text('拍照'),
+                    ),
+                    if (existingUrl.isNotEmpty || previewBytes != null)
+                      TextButton(
+                        onPressed: saving
+                            ? null
+                            : () => setS(() {
+                                previewBytes = null;
+                                pickedBase64 = null;
+                                pickedMime = null;
+                                clearAvatar = true;
+                              }),
+                        child: const Text('恢复默认'),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                TextField(
+                  controller: nameCtrl,
+                  maxLength: 30,
+                  decoration: const InputDecoration(
+                    labelText: '自定义名称（家人聊天同步显示）',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                if (errText != null) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    errText!,
+                    style: TextStyle(fontSize: 12, color: cs.error),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: saving ? null : () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: saving
+                  ? null
+                  : () async {
+                      final nextName = nameCtrl.text.trim();
+                      if (nextName.isEmpty) {
+                        setS(() => errText = '名称不能为空');
+                        return;
+                      }
+                      setS(() {
+                        saving = true;
+                        errText = null;
+                      });
+                      try {
+                        await state.updateMyProfile(
+                          name: nextName,
+                          avatarBase64: pickedBase64,
+                          avatarMime: pickedMime,
+                          clearAvatar: clearAvatar,
+                        );
+                        if (ctx.mounted) Navigator.pop(ctx);
+                        if (context.mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('已保存名称与头像，家人聊天已同步生效')),
+                          );
+                        }
+                      } catch (e) {
+                        if (ctx.mounted) {
+                          setS(() {
+                            saving = false;
+                            errText = '保存失败：$e';
+                          });
+                        }
+                      }
+                    },
+              child: Text(saving ? '保存中…' : '保存'),
+            ),
+          ],
+        );
+      },
+    ),
+  );
+  nameCtrl.dispose();
 }

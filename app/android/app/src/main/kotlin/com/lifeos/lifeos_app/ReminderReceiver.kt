@@ -17,6 +17,15 @@ import java.util.Locale
 //   通知「已发布」或「被划掉/被点开」只表示用户看见过，绝不等于已读/已确认/已完成。
 class ReminderReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action == ACTION_CAPTURE_WATCHDOG) {
+            PaymentNotificationListener.ensureBound(context.applicationContext)
+            return
+        }
+        if (intent.action == Intent.ACTION_BOOT_COMPLETED ||
+            intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+            PaymentNotificationListener.ensureBound(context.applicationContext, force = true)
+            PaymentNotificationListener.scheduleWatchdog(context.applicationContext)
+        }
         if (intent.action == ACTION_FOCUS) {
             showFocusAlarm(context.applicationContext, intent)
             return
@@ -51,6 +60,7 @@ class ReminderReceiver : BroadcastReceiver() {
         private const val MISSED_NOTIFICATION_ID = 0x4C494645 // "LIFE"
 
         const val ACTION_DISMISSED = "com.lifeos.lifeos_app.action.REMINDER_DISMISSED"
+        const val ACTION_CAPTURE_WATCHDOG = "com.lifeos.lifeos_app.action.CAPTURE_WATCHDOG"
         /** 专注计时结束闹钟：独立 action + requestCode(415)，与每日提醒的整体重排(411)互不影响。 */
         const val ACTION_FOCUS = "com.lifeos.lifeos_app.action.FOCUS_ALARM"
         private const val FOCUS_CHANNEL = "lifeos_focus"

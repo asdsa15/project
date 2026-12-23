@@ -161,9 +161,30 @@ class _HealthPageState extends State<HealthPage> {
   }
 
   Future<HealthPickedImage?> _pickFromGallery() async {
+    final source = await showModalBottomSheet<ImageSource>(
+      context: context,
+      builder: (sheetCtx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.photo_library_outlined),
+              title: const Text('从相册选择截图'),
+              onTap: () => Navigator.pop(sheetCtx, ImageSource.gallery),
+            ),
+            ListTile(
+              leading: const Icon(Icons.photo_camera_outlined),
+              title: const Text('拍照识别'),
+              onTap: () => Navigator.pop(sheetCtx, ImageSource.camera),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (source == null) return null;
     final picker = ImagePicker();
     final file = await picker.pickImage(
-      source: ImageSource.gallery,
+      source: source,
       maxWidth: 1600,
       maxHeight: 1600,
       imageQuality: 88,

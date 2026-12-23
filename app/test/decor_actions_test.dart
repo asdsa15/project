@@ -14,7 +14,7 @@ void main() {
   group('app_version', () {
     test('kAppVersion 为可解析的 x.y.z 版本号', () {
       expect(isParsableVersion(kAppVersion), isTrue);
-      expect(kAppVersion, '2.5.1');
+      expect(kAppVersion, '2.5.2');
     });
 
     test('parseVersion 取前三段并忽略前后缀', () {

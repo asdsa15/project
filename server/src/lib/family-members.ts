@@ -5,6 +5,7 @@ export type FamilyMemberItem = {
   id: string;
   name: string;
   role: string;
+  avatar_url: string | null;
   last_seen_at: string | null;
   is_online: boolean;
 };
@@ -16,13 +17,13 @@ export type FamilyMemberItem = {
 export function listFamilyMembers(db: BetterSqlite3.Database = getDb()): FamilyMemberItem[] {
   const rows = db
     .prepare(
-      `SELECT id, name, role, last_seen_at FROM members WHERE deleted_at IS NULL AND is_active = 1 ORDER BY joined_at ASC`,
+      `SELECT id, name, role, avatar_url, last_seen_at FROM members WHERE deleted_at IS NULL AND is_active = 1 ORDER BY joined_at ASC`,
     )
-    .all() as Array<{ id: string; name: string; role: string; last_seen_at: string | null }>;
+    .all() as Array<{ id: string; name: string; role: string; avatar_url?: string | null; last_seen_at: string | null }>;
   const now = Date.now();
   return rows.map((r) => {
     const ts = r.last_seen_at ? Date.parse(r.last_seen_at) : 0;
     const isOnline = Number.isFinite(ts) && ts > 0 && now - ts <= 5 * 60_000;
-    return { ...r, is_online: isOnline };
+    return { ...r, avatar_url: r.avatar_url ?? null, is_online: isOnline };
   });
 }
