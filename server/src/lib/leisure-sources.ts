@@ -21,7 +21,7 @@ export interface RemoteMusicTrack {
   duration_sec: number;
   stream_url: string;
   cover_url?: string;
-  provider: 'subsonic' | 'custom_api' | 'radio_browser';
+  provider: 'subsonic' | 'custom_api' | 'radio_browser' | 'kugou';
   is_live?: boolean;
 }
 

@@ -107,6 +107,8 @@ const EnvSchema = z.object({
   /** 路线 D · 音乐外部源：自定义开源音乐 API 根地址（兼容 /search?keywords= 与 /url?id=） */
   MUSIC_API_URL: z.string().optional(),
   MUSIC_API_TOKEN: z.string().optional(),
+  /** v2.5.3 · 酷狗音乐旁挂服务（KuGouMusicApi，如 http://kugou-api:3001；仅走内网） */
+  KUGOU_API_URL: z.string().optional(),
   /** 路线 D · 阅读外部源：标准 OPDS 1.2 书库地址（Calibre-Web / Kavita / Komga） */
   READER_OPDS_URL: z.string().optional(),
   READER_OPDS_USER: z.string().optional(),

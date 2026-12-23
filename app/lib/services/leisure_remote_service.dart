@@ -73,6 +73,63 @@ class LeisureRemoteBook {
   }
 }
 
+class KugouStatus {
+  const KugouStatus({
+    required this.configured,
+    required this.loggedIn,
+    required this.authExpired,
+    required this.nickname,
+    required this.vipType,
+    required this.shareStreamWithFamily,
+    required this.usingSharedStream,
+    this.sharedFromNickname,
+  });
+
+  final bool configured;
+  final bool loggedIn;
+  final bool authExpired;
+  final String nickname;
+  final int vipType;
+  final bool shareStreamWithFamily;
+  final bool usingSharedStream;
+  final String? sharedFromNickname;
+
+  factory KugouStatus.fromJson(Map<String, dynamic> m) => KugouStatus(
+    configured: m['configured'] == true,
+    loggedIn: m['logged_in'] == true,
+    authExpired: m['auth_expired'] == true,
+    nickname: (m['nickname'] ?? '').toString(),
+    vipType: (m['vip_type'] as num?)?.toInt() ?? 0,
+    shareStreamWithFamily: m['share_stream_with_family'] == true,
+    usingSharedStream: m['using_shared_stream'] == true,
+    sharedFromNickname: m['shared_from_nickname']?.toString(),
+  );
+}
+
+class KugouPlaylist {
+  const KugouPlaylist({
+    required this.id,
+    required this.name,
+    required this.count,
+    required this.pic,
+    required this.isLiked,
+  });
+
+  final String id;
+  final String name;
+  final int count;
+  final String pic;
+  final bool isLiked;
+
+  factory KugouPlaylist.fromJson(Map<String, dynamic> m) => KugouPlaylist(
+    id: (m['id'] ?? '').toString(),
+    name: (m['name'] ?? '未命名歌单').toString(),
+    count: (m['count'] as num?)?.toInt() ?? 0,
+    pic: (m['pic'] ?? '').toString(),
+    isLiked: m['is_liked'] == true,
+  );
+}
+
 class LeisureSearchResult<T> {
   const LeisureSearchResult({
     required this.provider,
@@ -203,6 +260,118 @@ class LeisureRemoteService {
         matched: matched,
       );
     }).where((e) => e.title.isNotEmpty).toList();
+  }
+
+  // ===== v2.5.3 酷狗扫码登录、本人歌单同步、直连播放链接 =====
+
+  Future<Map<String, dynamic>> _sendJson(
+    String method,
+    String path, {
+    Map<String, dynamic>? body,
+  }) async {
+    final origin = serverOrigin;
+    if (origin.isEmpty) throw Exception('尚未配置服务器地址');
+    final uri = Uri.parse('$origin$path');
+    final headers = <String, String>{
+      ...authHeaders,
+      if (body != null) 'Content-Type': 'application/json',
+    };
+    final http.Response res;
+    if (method == 'POST') {
+      res = await _http
+          .post(uri, headers: headers, body: body != null ? jsonEncode(body) : null)
+          .timeout(const Duration(seconds: 20));
+    } else if (method == 'PATCH') {
+      res = await _http
+          .patch(uri, headers: headers, body: body != null ? jsonEncode(body) : null)
+          .timeout(const Duration(seconds: 20));
+    } else {
+      res = await _http.get(uri, headers: headers).timeout(const Duration(seconds: 20));
+    }
+    final decoded = jsonDecode(utf8.decode(res.bodyBytes));
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      final msg = decoded is Map
+          ? (decoded['message'] ?? decoded['error'] ?? '请求失败').toString()
+          : 'HTTP ${res.statusCode}';
+      throw Exception(msg);
+    }
+    return decoded is Map ? Map<String, dynamic>.from(decoded) : <String, dynamic>{};
+  }
+
+  Future<KugouStatus> getKugouStatus() async =>
+      KugouStatus.fromJson(await _getJson('/api/leisure/kugou/status'));
+
+  Future<({String key, String qrUrl, String qrImg})> createKugouQr() async {
+    final data = await _sendJson('POST', '/api/leisure/kugou/qr/create');
+    return (
+      key: (data['key'] ?? '').toString(),
+      qrUrl: (data['qr_url'] ?? '').toString(),
+      qrImg: (data['qr_img'] ?? '').toString(),
+    );
+  }
+
+  Future<({int status, String message, bool loggedIn, String? nickname})> checkKugouQr(
+    String key,
+  ) async {
+    final data = await _getJson(
+      '/api/leisure/kugou/qr/check?key=${Uri.encodeQueryComponent(key)}',
+    );
+    return (
+      status: (data['status'] as num?)?.toInt() ?? 0,
+      message: (data['message'] ?? '').toString(),
+      loggedIn: data['logged_in'] == true,
+      nickname: data['nickname']?.toString(),
+    );
+  }
+
+  Future<KugouStatus> logoutKugou() async {
+    final data = await _sendJson('POST', '/api/leisure/kugou/logout');
+    final s = data['status'] is Map
+        ? Map<String, dynamic>.from(data['status'] as Map)
+        : const <String, dynamic>{};
+    return KugouStatus.fromJson(s);
+  }
+
+  Future<KugouStatus> setKugouShareStream(bool share) async {
+    final data = await _sendJson(
+      'PATCH',
+      '/api/leisure/kugou/settings',
+      body: {'share_stream_with_family': share},
+    );
+    final s = data['status'] is Map
+        ? Map<String, dynamic>.from(data['status'] as Map)
+        : const <String, dynamic>{};
+    return KugouStatus.fromJson(s);
+  }
+
+  Future<List<KugouPlaylist>> listKugouPlaylists() async {
+    final data = await _getJson('/api/leisure/kugou/playlists');
+    final raw = data['items'] is List ? data['items'] as List : const [];
+    return raw
+        .whereType<Map>()
+        .map((m) => KugouPlaylist.fromJson(Map<String, dynamic>.from(m)))
+        .toList();
+  }
+
+  Future<List<LeisureRemoteTrack>> listKugouPlaylistTracks(String playlistId) async {
+    final data = await _getJson(
+      '/api/leisure/kugou/playlists/${Uri.encodeComponent(playlistId)}/tracks',
+    );
+    final raw = data['items'] is List ? data['items'] as List : const [];
+    return raw
+        .whereType<Map>()
+        .map((m) => LeisureRemoteTrack.fromJson(Map<String, dynamic>.from(m)))
+        .toList();
+  }
+
+  /// 换取酷狗直连播放地址（手机直连酷狗 CDN，省服务器流量；失败时用 proxyUrl 兜底）。
+  Future<({String directUrl, String proxyUrl})> resolveKugouPlayUrl(String hash) async {
+    final clean = hash.replaceFirst(RegExp(r'^kugou:', caseSensitive: false), '').trim();
+    final data = await _getJson('/api/leisure/kugou/play/${Uri.encodeComponent(clean)}');
+    return (
+      directUrl: (data['direct_url'] ?? '').toString().trim(),
+      proxyUrl: resolveStreamUrl((data['proxy_url'] ?? '').toString().trim()),
+    );
   }
 
   Future<LeisureSearchResult<LeisureRemoteBook>> searchBooks(String query) async {

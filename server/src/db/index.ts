@@ -1131,6 +1131,33 @@ export function migrateExtraColumns(db: Database.Database): void {
   } catch {
     // 最小测试库缺 wishlist_items：留给 schema.sql 新建时直接带列
   }
+  // v2.5.3 酷狗成员独立会话（按 owner_id 隔离；支持可选仅共享播放流、绝不共享个人歌单）与成员私有自建歌单
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS kugou_sessions (
+        owner_id                 TEXT PRIMARY KEY REFERENCES members(id),
+        userid                   TEXT NOT NULL DEFAULT '',
+        token                    TEXT NOT NULL DEFAULT '',
+        dfid                     TEXT NOT NULL DEFAULT '',
+        nickname                 TEXT NOT NULL DEFAULT '',
+        vip_type                 INTEGER NOT NULL DEFAULT 0,
+        share_stream_with_family INTEGER NOT NULL DEFAULT 0,
+        auth_status              TEXT NOT NULL DEFAULT 'active',
+        updated_at               TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS member_playlists (
+        id          TEXT PRIMARY KEY,
+        owner_id    TEXT NOT NULL REFERENCES members(id),
+        name        TEXT NOT NULL,
+        tracks_json TEXT NOT NULL DEFAULT '[]',
+        created_at  TEXT NOT NULL,
+        updated_at  TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_member_playlists_owner ON member_playlists(owner_id, updated_at DESC);
+    `);
+  } catch {
+    // 最小测试库缺 members 外键时跳过
+  }
   // v2.5.2 成员自定义头像（旧库幂等补列）
   try {
     const memCols = db.prepare(`PRAGMA table_info(members)`).all() as Array<{ name?: string }>;

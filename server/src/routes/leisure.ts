@@ -8,9 +8,23 @@
  */
 import type { FastifyInstance } from 'fastify';
 import { Readable } from 'node:stream';
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { env } from '../config.js';
+import { getDb, nowIso } from '../db/index.js';
 import { chatCompletion, extractJsonObject, isLlmConfigured } from '../lib/llm.js';
+import {
+  clearKugouSession,
+  getKugouStatusForMember,
+  isKugouConfigured,
+  kugouListPlaylistTracks,
+  kugouListUserPlaylists,
+  kugouQrCheck,
+  kugouQrCreate,
+  kugouResolvePlayUrl,
+  kugouSearch,
+  setKugouShareStream,
+} from '../lib/kugou.js';
 import {
   buildSubsonicStreamUrl,
   fetchBookText,
@@ -23,22 +37,140 @@ import {
 import { HttpError } from '../lib/sync.js';
 
 export async function registerLeisureRoutes(app: FastifyInstance): Promise<void> {
-  app.get('/api/leisure/status', async () => ({
-    music: getMusicSourceStatus(),
+  app.get('/api/leisure/status', async (req) => ({
+    music: isKugouConfigured()
+      ? {
+          provider: 'kugou',
+          configured: true,
+          label: '酷狗音乐（直连优先）',
+          hint: '支持成员独立扫码登录、同步本人歌单/我喜欢，音频默认直连酷狗 CDN 省服务器流量',
+        }
+      : getMusicSourceStatus(),
+    kugou: getKugouStatusForMember(req.member.id),
     books: getBookSourceStatus(),
   }));
+
+  // ===== v2.5.3 酷狗音乐接口（成员独立会话；个人歌单严格隔离；音频直连优先、代理兜底） =====
+  app.get('/api/leisure/kugou/status', async (req) => getKugouStatusForMember(req.member.id));
+
+  app.post('/api/leisure/kugou/qr/create', async () => kugouQrCreate());
+
+  app.get('/api/leisure/kugou/qr/check', async (req) => {
+    const key = String((req.query as { key?: string }).key ?? '').trim();
+    if (!key) throw new HttpError(400, 'missing_key', '缺少二维码 key');
+    return kugouQrCheck(key, req.member.id);
+  });
+
+  app.post('/api/leisure/kugou/logout', async (req) => {
+    clearKugouSession(req.member.id);
+    return { ok: true, status: getKugouStatusForMember(req.member.id) };
+  });
+
+  app.patch('/api/leisure/kugou/settings', async (req) => {
+    const body = z
+      .object({ share_stream_with_family: z.boolean() })
+      .safeParse(req.body ?? {});
+    if (!body.success) throw new HttpError(400, 'invalid_body', body.error.message);
+    setKugouShareStream(req.member.id, body.data.share_stream_with_family);
+    return { ok: true, status: getKugouStatusForMember(req.member.id) };
+  });
+
+  app.get('/api/leisure/kugou/playlists', async (req) => {
+    const items = await kugouListUserPlaylists(req.member.id);
+    return { items };
+  });
+
+  app.get('/api/leisure/kugou/playlists/:id/tracks', async (req) => {
+    const id = String((req.params as { id?: string }).id ?? '').trim();
+    if (!id) throw new HttpError(400, 'missing_id', '缺少歌单 ID');
+    const items = await kugouListPlaylistTracks(req.member.id, id);
+    return { items };
+  });
+
+  app.get('/api/leisure/kugou/play/:hash', async (req) => {
+    const hash = String((req.params as { hash?: string }).hash ?? '').trim();
+    return kugouResolvePlayUrl(hash, req.member.id);
+  });
+
+  // ===== v2.5.3 成员私有自建歌单（按 owner_id 严格隔离，家人互不可见） =====
+  app.get('/api/leisure/playlists', async (req) => {
+    const rows = getDb()
+      .prepare(`SELECT id, name, tracks_json, created_at, updated_at FROM member_playlists WHERE owner_id = ? ORDER BY updated_at DESC`)
+      .all(req.member.id) as Array<{ id: string; name: string; tracks_json: string; created_at: string; updated_at: string }>;
+    return {
+      items: rows.map((r) => ({
+        id: r.id,
+        name: r.name,
+        tracks: (() => {
+          try {
+            return JSON.parse(r.tracks_json);
+          } catch {
+            return [];
+          }
+        })(),
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+      })),
+    };
+  });
+
+  app.post('/api/leisure/playlists', async (req) => {
+    const body = z
+      .object({
+        id: z.string().trim().max(64).optional(),
+        name: z.string().trim().min(1, '歌单名不能为空').max(60),
+        tracks: z.array(z.record(z.string(), z.unknown())).max(500).optional(),
+      })
+      .safeParse(req.body ?? {});
+    if (!body.success) throw new HttpError(400, 'invalid_body', body.error.issues[0]?.message ?? body.error.message);
+    const id = body.data.id || randomUUID();
+    const ts = nowIso();
+    const tracksJson = JSON.stringify(body.data.tracks ?? []);
+    getDb()
+      .prepare(
+        `INSERT INTO member_playlists (id, owner_id, name, tracks_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           tracks_json = excluded.tracks_json,
+           updated_at = excluded.updated_at
+         WHERE member_playlists.owner_id = ?`,
+      )
+      .run(id, req.member.id, body.data.name, tracksJson, ts, ts, req.member.id);
+    return { ok: true, id, name: body.data.name };
+  });
+
+  app.delete('/api/leisure/playlists/:id', async (req) => {
+    const id = String((req.params as { id?: string }).id ?? '').trim();
+    getDb().prepare(`DELETE FROM member_playlists WHERE id = ? AND owner_id = ?`).run(id, req.member.id);
+    return { ok: true };
+  });
 
   app.get('/api/leisure/music/search', async (req) => {
     const query = req.query as { q?: string; limit?: string };
     const q = (query.q ?? '').trim();
     const limit = Number(query.limit ?? 20) || 20;
     try {
+      if (isKugouConfigured() && q) {
+        const items = await kugouSearch(q, req.member.id, limit);
+        return {
+          provider: 'kugou',
+          items,
+          status: {
+            provider: 'kugou',
+            configured: true,
+            label: '酷狗音乐（直连优先）',
+            hint: '默认手机直连酷狗 CDN 播放，省服务器流量',
+          },
+        };
+      }
       const result = await searchMusic(q, { limit });
       return {
         ...result,
         status: getMusicSourceStatus(),
       };
     } catch (e) {
+      if (e instanceof HttpError) throw e;
       const msg = e instanceof Error ? e.message : String(e);
       throw new HttpError(502, 'music_source_error', `音乐外部源暂不可用：${msg}`);
     }
@@ -160,7 +292,10 @@ export async function registerLeisureRoutes(app: FastifyInstance): Promise<void>
     }
     const status = getMusicSourceStatus();
     let upstreamUrl: string | null = null;
-    if (status.provider === 'subsonic') {
+    if (trackId.startsWith('kugou:') && isKugouConfigured()) {
+      const resolved = await kugouResolvePlayUrl(trackId, req.member.id);
+      upstreamUrl = resolved.direct_url;
+    } else if (status.provider === 'subsonic') {
       upstreamUrl = buildSubsonicStreamUrl(trackId);
     } else if (status.provider === 'custom_api') {
       upstreamUrl = await resolveCustomApiStreamUrl(trackId);

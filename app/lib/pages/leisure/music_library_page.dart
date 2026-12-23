@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:image_picker/image_picker.dart';
@@ -150,11 +151,86 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> {
     }
   }
 
+  String? _extractKugouHash(LeisureMediaItem track) {
+    if (track.id.startsWith('remote-kugou-kugou:')) {
+      return track.id.substring('remote-kugou-kugou:'.length);
+    }
+    if (track.id.startsWith('remote-kugou-')) {
+      return track.id.substring('remote-kugou-'.length);
+    }
+    final m = RegExp(r'kugou(?::|%3A)([A-Za-z0-9]+)', caseSensitive: false)
+        .firstMatch(track.uri);
+    return m?.group(1);
+  }
+
+  LeisureMediaItem _withUri(LeisureMediaItem t, String nextUri) => LeisureMediaItem(
+    id: t.id,
+    memberScope: t.memberScope,
+    mediaType: t.mediaType,
+    uri: nextUri,
+    displayName: t.displayName,
+    fingerprint: t.fingerprint,
+    durationMs: t.durationMs,
+    favorite: t.favorite,
+    updatedAt: t.updatedAt,
+  );
+
   Future<void> _playTrack(
     List<LeisureMediaItem> queue,
     LeisureMediaItem track,
   ) async {
     final remote = LeisureRemoteService(widget.state.client);
+    final hash = _extractKugouHash(track);
+    if (hash != null && hash.isNotEmpty && widget.state.isConfigured) {
+      try {
+        final resolved = await remote.resolveKugouPlayUrl(hash);
+        if (resolved.directUrl.isNotEmpty) {
+          final directItem = _withUri(track, resolved.directUrl);
+          final directQueue = queue
+              .map((e) => e.id == track.id ? directItem : e)
+              .toList(growable: false);
+          try {
+            await _audio.start(
+              directQueue,
+              directItem,
+              repeat: _repeatOne,
+              shuffle: _shuffle,
+              serverHeaders: const <String, String>{},
+              serverOrigin: '',
+            );
+            return;
+          } catch (_) {
+            // 直连酷狗 CDN 失败（如防盗链 403）自动降级走服务端代理流
+          }
+        }
+        final proxyItem = _withUri(track, resolved.proxyUrl);
+        final proxyQueue = queue
+            .map((e) => e.id == track.id ? proxyItem : e)
+            .toList(growable: false);
+        await _audio.start(
+          proxyQueue,
+          proxyItem,
+          repeat: _repeatOne,
+          shuffle: _shuffle,
+          serverHeaders: remote.authHeaders,
+          serverOrigin: remote.serverOrigin,
+        );
+        return;
+      } catch (e) {
+        final msg = e.toString().replaceFirst('Exception: ', '');
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(msg),
+              action: msg.contains('过期') || msg.contains('扫码') || msg.contains('登录')
+                  ? SnackBarAction(label: '去扫码', onPressed: _showKugouSheet)
+                  : null,
+            ),
+          );
+        }
+        return;
+      }
+    }
     await _audio.start(
       queue,
       track,
@@ -187,6 +263,362 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> {
         SnackBar(content: Text('已加入曲库：${t.title}')),
       );
     }
+  }
+
+  Future<void> _showKugouSheet() async {
+    if (!widget.state.isConfigured) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('请先连接服务器再登录酷狗账号')),
+      );
+      return;
+    }
+    final remote = LeisureRemoteService(widget.state.client);
+    KugouStatus? status;
+    List<KugouPlaylist> playlists = const [];
+    String? qrKey;
+    Uint8List? qrBytes;
+    String? qrTip;
+    String? err;
+    bool loading = true;
+    bool busy = false;
+    Timer? pollTimer;
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      useSafeArea: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModalState) {
+          final cs = Theme.of(ctx).colorScheme;
+
+          Future<void> loadAll() async {
+            setModalState(() {
+              loading = true;
+              err = null;
+            });
+            try {
+              final st = await remote.getKugouStatus();
+              List<KugouPlaylist> pls = const [];
+              if (st.configured && st.loggedIn) {
+                try {
+                  pls = await remote.listKugouPlaylists();
+                } catch (_) {}
+              }
+              if (!ctx.mounted) return;
+              setModalState(() {
+                status = st;
+                playlists = pls;
+                loading = false;
+              });
+            } catch (e) {
+              if (!ctx.mounted) return;
+              setModalState(() {
+                loading = false;
+                err = e.toString().replaceFirst('Exception: ', '');
+              });
+            }
+          }
+
+          if (loading && status == null && err == null) {
+            unawaited(loadAll());
+          }
+
+          Future<void> startQrLogin() async {
+            pollTimer?.cancel();
+            setModalState(() {
+              busy = true;
+              err = null;
+              qrTip = '正在生成酷狗登录二维码…';
+            });
+            try {
+              final qr = await remote.createKugouQr();
+              final rawB64 = qr.qrImg
+                  .replaceFirst(RegExp(r'^data:image\/[^;]+;base64,'), '')
+                  .trim();
+              final bytes = rawB64.isNotEmpty ? base64Decode(rawB64) : null;
+              if (!ctx.mounted) return;
+              setModalState(() {
+                qrKey = qr.key;
+                qrBytes = bytes;
+                qrTip = '请打开手机「酷狗音乐」App 扫一扫登录';
+                busy = false;
+              });
+              pollTimer = Timer.periodic(const Duration(seconds: 2), (t) async {
+                final k = qrKey;
+                if (k == null || !ctx.mounted) {
+                  t.cancel();
+                  return;
+                }
+                try {
+                  final ck = await remote.checkKugouQr(k);
+                  if (!ctx.mounted) {
+                    t.cancel();
+                    return;
+                  }
+                  setModalState(() => qrTip = ck.message);
+                  if (ck.loggedIn) {
+                    t.cancel();
+                    qrKey = null;
+                    qrBytes = null;
+                    await loadAll();
+                  } else if (ck.status == 0) {
+                    t.cancel();
+                  }
+                } catch (_) {
+                  // 单次轮询网络抖动不中断
+                }
+              });
+            } catch (e) {
+              if (!ctx.mounted) return;
+              setModalState(() {
+                busy = false;
+                err = e.toString().replaceFirst('Exception: ', '');
+              });
+            }
+          }
+
+          Future<void> importKugouPlaylist(KugouPlaylist pl) async {
+            if (busy) return;
+            setModalState(() {
+              busy = true;
+              err = null;
+            });
+            try {
+              final tracks = await remote.listKugouPlaylistTracks(pl.id);
+              final nowMs = DateTime.now().millisecondsSinceEpoch;
+              var count = 0;
+              for (final t in tracks) {
+                final resolved = remote.resolveStreamUrl(t.streamUrl);
+                final display =
+                    t.artist.isEmpty ? t.title : '${t.title} · ${t.artist}';
+                final item = LeisureMediaItem(
+                  id: 'remote-${t.provider}-${t.id}',
+                  memberScope: _scope,
+                  mediaType: 'music',
+                  uri: resolved,
+                  displayName: display,
+                  fingerprint: resolved,
+                  durationMs: t.durationSec * 1000,
+                  favorite: pl.isLiked,
+                  updatedAt: nowMs + count,
+                );
+                await _db.upsertItem(item);
+                count++;
+              }
+              await _reload();
+              if (mounted) {
+                await _db.replaceQueue(_scope, _tracks.map((e) => e.id).toList());
+              }
+              if (!ctx.mounted) return;
+              setModalState(() => busy = false);
+              if (mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text('已导入「${pl.name}」共 $count 首到你的专属曲库')),
+                );
+              }
+            } catch (e) {
+              if (!ctx.mounted) return;
+              setModalState(() {
+                busy = false;
+                err = e.toString().replaceFirst('Exception: ', '');
+              });
+            }
+          }
+
+          return SizedBox(
+            height: MediaQuery.sizeOf(ctx).height * 0.80,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+              child: loading
+                  ? const Center(child: CircularProgressIndicator())
+                  : ListView(
+                      children: [
+                        Row(
+                          children: [
+                            const Expanded(
+                              child: Text(
+                                '酷狗音乐（成员独立账号）',
+                                style: TextStyle(
+                                  fontSize: 17,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                            ),
+                            if (status?.loggedIn == true)
+                              TextButton(
+                                onPressed: busy
+                                    ? null
+                                    : () async {
+                                        await remote.logoutKugou();
+                                        await loadAll();
+                                      },
+                                child: const Text('退出登录'),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          '音频默认手机直连酷狗 CDN 播放（不占服务器流量），你的歌单与「我喜欢」仅本人可见',
+                          style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                        ),
+                        const SizedBox(height: 12),
+                        if (err != null)
+                          Container(
+                            padding: const EdgeInsets.all(10),
+                            margin: const EdgeInsets.only(bottom: 10),
+                            decoration: BoxDecoration(
+                              color: cs.errorContainer,
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Text(
+                              err!,
+                              style: TextStyle(color: cs.onErrorContainer, fontSize: 12),
+                            ),
+                          ),
+                        if (status?.configured != true)
+                          Container(
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: cs.surfaceContainerHighest,
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: const Text(
+                              '服务端尚未启动酷狗旁挂容器（KUGOU_API_URL 未配置）。请按升级说明在服务器启动 docker-compose.kugou.yml 后刷新。',
+                              style: TextStyle(fontSize: 13),
+                            ),
+                          )
+                        else ...[
+                          if (status?.authExpired == true)
+                            Container(
+                              padding: const EdgeInsets.all(12),
+                              margin: const EdgeInsets.only(bottom: 10),
+                              decoration: BoxDecoration(
+                                color: cs.errorContainer,
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                              child: Row(
+                                children: [
+                                  Icon(Icons.warning_amber_rounded, color: cs.error),
+                                  const SizedBox(width: 8),
+                                  const Expanded(
+                                    child: Text(
+                                      '酷狗登录已过期（20017/20018），请重新扫码恢复播放与歌单同步',
+                                      style: TextStyle(fontSize: 12),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          if (status?.loggedIn == true) ...[
+                            Card(
+                              margin: EdgeInsets.zero,
+                              child: Column(
+                                children: [
+                                  ListTile(
+                                    leading: CircleAvatar(
+                                      backgroundColor: cs.primaryContainer,
+                                      child: Icon(Icons.verified_user_outlined, color: cs.primary),
+                                    ),
+                                    title: Text(status!.nickname),
+                                    subtitle: Text(
+                                      status!.vipType > 0 ? '酷狗 VIP 已生效 · 直连播放' : '酷狗已登录 · 直连播放',
+                                    ),
+                                  ),
+                                  SwitchListTile(
+                                    title: const Text('允许家人借用播放音源'),
+                                    subtitle: const Text(
+                                      '开启后家人可借用你的会员通道搜歌播放，但绝不共享你的歌单与「我喜欢」',
+                                      style: TextStyle(fontSize: 12),
+                                    ),
+                                    value: status!.shareStreamWithFamily,
+                                    onChanged: busy
+                                        ? null
+                                        : (v) async {
+                                            final next = await remote.setKugouShareStream(v);
+                                            if (ctx.mounted) {
+                                              setModalState(() => status = next);
+                                            }
+                                          },
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(height: 14),
+                            Text(
+                              '同步我的酷狗歌单（${playlists.length} 个）',
+                              style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+                            ),
+                            const SizedBox(height: 6),
+                            if (playlists.isEmpty)
+                              Text(
+                                '暂未拉取到歌单，可点上方退出后重新扫码刷新',
+                                style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                              )
+                            else
+                              for (final pl in playlists)
+                                ListTile(
+                                  contentPadding: EdgeInsets.zero,
+                                  leading: Icon(
+                                    pl.isLiked
+                                        ? Icons.favorite_rounded
+                                        : Icons.queue_music_rounded,
+                                    color: pl.isLiked ? cs.error : cs.primary,
+                                  ),
+                                  title: Text(pl.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                                  subtitle: Text('${pl.count} 首'),
+                                  trailing: FilledButton.tonal(
+                                    onPressed: busy ? null : () => importKugouPlaylist(pl),
+                                    child: const Text('导入'),
+                                  ),
+                                ),
+                          ] else ...[
+                            if (status?.usingSharedStream == true)
+                              Container(
+                                padding: const EdgeInsets.all(10),
+                                margin: const EdgeInsets.only(bottom: 10),
+                                decoration: BoxDecoration(
+                                  color: cs.primaryContainer.withValues(alpha: 0.45),
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                child: Text(
+                                  '当前已可借用「${status!.sharedFromNickname ?? '家人'}」的酷狗音源搜歌播放，你自己的喜欢与自建歌单完全独立。如需同步你自己的酷狗歌单，可扫码登录：',
+                                  style: const TextStyle(fontSize: 12),
+                                ),
+                              ),
+                            FilledButton.icon(
+                              onPressed: busy ? null : startQrLogin,
+                              icon: const Icon(Icons.qr_code_rounded),
+                              label: Text(qrBytes == null ? '生成酷狗扫码登录二维码' : '刷新二维码'),
+                            ),
+                            if (qrBytes != null) ...[
+                              const SizedBox(height: 14),
+                              Center(
+                                child: ClipRRect(
+                                  borderRadius: BorderRadius.circular(12),
+                                  child: Image.memory(qrBytes!, width: 200, height: 200),
+                                ),
+                              ),
+                            ],
+                            if (qrTip != null) ...[
+                              const SizedBox(height: 8),
+                              Center(
+                                child: Text(
+                                  qrTip!,
+                                  style: TextStyle(fontSize: 13, color: cs.primary),
+                                ),
+                              ),
+                            ],
+                          ],
+                        ],
+                      ],
+                    ),
+            ),
+          );
+        },
+      ),
+    );
+    pollTimer?.cancel();
   }
 
   Future<void> _showPlaylistImportSheet() async {
@@ -819,6 +1251,12 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> {
               Icons.shuffle_rounded,
               color: _shuffle ? cs.primary : null,
             ),
+          ),
+          IconButton(
+            key: const ValueKey('music_kugou_btn'),
+            tooltip: '酷狗账号与歌单',
+            onPressed: _showKugouSheet,
+            icon: const Icon(Icons.qr_code_2_rounded),
           ),
           IconButton(
             key: const ValueKey('music_import_playlist_btn'),
