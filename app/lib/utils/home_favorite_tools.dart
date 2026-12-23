@@ -1,7 +1,7 @@
-// v2.3 H2 / H4：「我的常用」可替换的 4 个常用工具，以及「固定到常用」。
+// v2.3 H2 / H4：「我的常用」可替换的 8 个常用工具，以及「固定到常用」。
 //
-// - 默认四项：记一笔 / 添待办 / 问 AI / 家庭聊天（与旧首页四个快捷动作一致）。
-// - 用户固定或移除后，按保存的顺序优先展示；不足 4 项用默认项补齐。
+// - 常用最多八项，保留旧版设置。
+// - 用户固定或移除后，按保存的顺序优先展示；不足 8 项用默认项补齐。
 // - 「说一句」偏好（voiceFirst）是已有的自定义配置，优先级最高：把问 AI 提到第一位
 //   并显示为「说一句」。
 // - 常用列表按账号归属隔离（已确认身份用 AccountScope.scopeKey，未确认时用本机
@@ -13,17 +13,21 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'feature_catalog.dart';
 import 'feature_directory.dart';
 
-const int kHomeFavoriteMax = 4;
+const int kHomeFavoriteMax = 8;
 
 /// 未确认身份时的本机分区（不算跨账号数据）。
 const String kHomeFavoriteLocalScope = 'local';
 
-/// 首页常用区默认四项（顺序即展示顺序）。
+/// 首页常用区默认项（顺序即展示顺序）。
 const List<String> kHomeFavoriteDefaultKeys = <String>[
   'quick_expense',
   'quick_todo',
   'ask_ai',
   'family_chat',
+  'music_library',
+  'reader_library',
+  'travel_map',
+  'family_kitchen',
 ];
 
 /// 可以被固定到「我的常用」的功能（都能从首页直接打开）。
@@ -32,6 +36,10 @@ const List<String> kHomeFavoriteSupportedKeys = <String>[
   'quick_todo',
   'ask_ai',
   'family_chat',
+  'music_library',
+  'reader_library',
+  'travel_map',
+  'family_kitchen',
   'reconcile',
   'work_reminders',
   'mistake_book',
@@ -42,7 +50,10 @@ const List<String> kHomeFavoriteSupportedKeys = <String>[
   'todo_goals',
   'trends_budget',
   'anniversary',
-  'travel_map',
+  'wish_package',
+  'health_trends',
+  'focus_timer',
+  'image_extract',
   'price_tracker',
 ];
 
@@ -76,7 +87,7 @@ bool favoriteKeyAllowed(
 }
 
 /// 解析要展示的常用项：voiceFirst 优先 → 已保存的自定义顺序（含用户主动移除后的
-/// 结果，不再擅自补回）→ 从未自定义过（保存为空或全部失效）时使用默认四项。
+/// 结果，不再擅自补回）→ 从未自定义过（保存为空或全部失效）时使用默认项。
 /// 最多 [max] 项。
 List<String> resolveHomeFavorites(
   Iterable<String> saved, {
@@ -100,7 +111,7 @@ List<String> resolveHomeFavorites(
     add(key);
   }
   // 保存里有当前仍可展示的自定义项时，尊重用户选择（含主动移除后的较短列表），
-  // 不补回被移除的默认项；从未自定义或自定义全部失效时回到默认四项。
+  // 不补回被移除的默认项；从未自定义或自定义全部失效时回到默认项。
   final hasCustom = out.length > beforeSaved;
   if (!hasCustom) {
     for (final key in kHomeFavoriteDefaultKeys) {
@@ -113,7 +124,7 @@ List<String> resolveHomeFavorites(
 /// 常用项展示名：voiceFirst 时问 AI 显示为「说一句」。
 String homeFavoriteLabel(String key, {bool voiceFirst = false}) {
   if (key == 'ask_ai' && voiceFirst) return '说一句';
-  return FeatureCatalog.byKey(key)?.label ?? key;
+  return const {'music_library':'音乐','reader_library':'阅读','family_kitchen':'厨房','travel_map':'足迹','wish_package':'快递'}[key] ?? FeatureCatalog.byKey(key)?.label ?? key;
 }
 
 Future<List<String>> loadHomeFavorites(String scopeId) async {
@@ -147,7 +158,7 @@ enum HomeFavoritePinResult {
   unsupported,
 }
 
-/// 固定到常用：已存在 → already；已满 4 项 → full；不支持 → unsupported。
+/// 固定到常用：已存在 → already；已满 8 项 → full；不支持 → unsupported。
 Future<HomeFavoritePinResult> pinHomeFavorite(
   String scopeId,
   String featureKey, {

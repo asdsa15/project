@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'auto_record_guide_page.dart';
 
 import '../services/api_client.dart';
 import '../services/app_state.dart';
@@ -352,6 +353,7 @@ class _ReconcilePageState extends State<ReconcilePage> {
       appBar: AppBar(
         title: const Text('今日待核对'),
         actions: [
+if(_state!=null)IconButton(tooltip:'自动记账健康',icon:const Icon(Icons.health_and_safety_outlined,size:21),onPressed:()=>Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>AutoRecordGuidePage(state:_state!)))),
           IconButton(
             tooltip: '刷新',
             onPressed: _loading ? null : () => _fetch(silent: true),

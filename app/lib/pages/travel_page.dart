@@ -19,6 +19,9 @@
 // 非空：悬浮 FAB「点亮城市」/ 时间轴空态按钮 → 全屏编辑器 [showTravelEditor]。
 
 import 'package:flutter/material.dart';
+import 'family_album_page.dart';
+import 'cash_calendar_page.dart';
+import 'life_planner/trip_import_page.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
 
@@ -644,6 +647,8 @@ class _TravelPageState extends State<TravelPage> {
         scrolledUnderElevation: 0,
         title: const Text('足迹'),
         actions: [
+IconButton(tooltip:'导入行程',icon:const Icon(Icons.add_road),onPressed:()=>Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>TripImportPage(state:widget.state)))),
+IconButton(tooltip:'家庭相册',icon:const Icon(Icons.photo_library_outlined,size:21),onPressed:()=>Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>FamilyAlbumPage(state:widget.state)))),
           IconButton(
             key: const ValueKey('travel-city-diary-appbar'),
             tooltip: '城记',
@@ -1282,8 +1287,7 @@ class _TravelPageState extends State<TravelPage> {
                     final myStatus = meId.isEmpty ? '' : result.participantStatusOf(rowId, meId);
                     final isOwner = meId.isNotEmpty && tripOwnerIdOf(trip) == meId;
                     final pendingNames = isLegacy ? const <String>[] : result.invitedNamesOf(rowId);
-                    return _TravelTripCard(
-                      trip: trip,
+                    return _TravelTripCard(state:widget.state,trip: trip,
                       client: client,
                       companions: result.companionsOf(rowId),
                       isPlanned: result.isPlannedTrip(rowId),
@@ -1527,8 +1531,7 @@ class _TravelPageState extends State<TravelPage> {
     final pendingNames = isLegacy ? const <String>[] : result.invitedNamesOf(rowId);
     return Padding(
       padding: const EdgeInsets.only(bottom: kGapItem + 2),
-      child: _TravelTripCard(
-        trip: trip,
+      child: _TravelTripCard(state:widget.state,trip: trip,
         client: client,
         companions: result.companionsOf(rowId),
         isPlanned: result.isPlannedTrip(rowId),
@@ -1758,8 +1761,7 @@ class _TravelPageState extends State<TravelPage> {
                   Expanded(
                   child: Padding(
                     padding: const EdgeInsets.only(left: 6, bottom: kGapItem + 2),
-                    child: _TravelTripCard(
-                      trip: trip,
+                    child: _TravelTripCard(state:widget.state,trip: trip,
                       client: client,
                       companions: result.companionsOf(rowId),
                       isPlanned: result.isPlannedTrip(rowId),
@@ -2025,7 +2027,8 @@ class _StatItem extends StatelessWidget {
 // ---------------------------------------------------------------------------
 
 class _TravelTripCard extends StatelessWidget {
-  const _TravelTripCard({
+  final AppState state;
+  const _TravelTripCard({required this.state,
     required this.trip,
     required this.client,
     required this.onEdit,
@@ -2100,6 +2103,8 @@ class _TravelTripCard extends StatelessWidget {
     final isSelf = tripVisibilityOf(trip) == 'self';
     final visitType = tripVisitTypeOf(trip);
     final transportMode = tripTransportModeOf(trip);
+    final start=DateTime.tryParse('${trip['start_date']}');
+    final finish=DateTime.tryParse('${trip['end_date']}')??start;
 
     return AppCard(
       key: ValueKey('travel-trip-${trip['id'] ?? title}'),
@@ -2108,10 +2113,11 @@ class _TravelTripCard extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            title,
-            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700, height: 1.3, color: cs.onSurface),
-          ),
+          Row(children:[Expanded(child:Text(title,style:TextStyle(fontSize:16,fontWeight:FontWeight.w700,height:1.3,color:cs.onSurface))),
+            if(start!=null&&finish!=null)TextButton(onPressed:()async{
+              final date=await showDatePicker(context:context,helpText:'查看本人当日流水 · 含非行程开销',initialDate:start,firstDate:start,lastDate:finish.isBefore(start)?start:finish);
+              if(date!=null&&context.mounted)Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>CashCalendarPage(state:state,date:date)));
+            },child:const Text('按日查账'))]),
           const SizedBox(height: 6),
           Wrap(
             spacing: 6,

@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'family_hub_page.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../services/api_client.dart';
@@ -233,6 +234,7 @@ class _KitchenPageState extends State<KitchenPage>
       appBar: AppBar(
         title: const Text('家庭厨房'),
         actions: [
+IconButton(tooltip:'购物清单',icon:const Icon(Icons.shopping_cart_outlined,size:21),onPressed:()=>Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>FamilyHubPage(state:_state)))),
           IconButton(
             key: const ValueKey('kitchen_insights_entry'),
             tooltip: '库存预警',

@@ -563,7 +563,7 @@ void main() {
       await tester.pumpAndSettle();
 
       // 默认顺序：相册 → 聊天 → 共同回忆 → 家庭周报。
-      double topOf(String key) => tester.getTopLeft(find.byKey(ValueKey(key))).dy;
+      double topOf(String key) => tester.getTopLeft(find.byKey(ValueKey(key))).dx;
       expect(topOf('family-hub-album-entry'), lessThan(topOf('family-hub-chat-entry')));
       expect(topOf('family-hub-chat-entry'), lessThan(topOf('family-hub-memories-entry')));
       expect(topOf('family-hub-memories-entry'), lessThan(topOf('family-hub-weekly-entry')));

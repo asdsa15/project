@@ -373,12 +373,13 @@ void main() {
     expect(find.byKey(const ValueKey('home_card_metrics')), findsOneWidget);
     expect(find.byKey(const ValueKey('home_card_today')), findsOneWidget);
     expect(find.byKey(const ValueKey('home_card_weather')), findsOneWidget);
-    expect(find.byKey(const ValueKey('home_card_oil')), findsOneWidget);
     final todayTop = tester.getRect(find.byKey(const ValueKey('home_card_today'))).top;
     final metricsTop = tester.getRect(find.byKey(const ValueKey('home_card_metrics'))).top;
     final dateTop = tester.getRect(find.byKey(const ValueKey('home_card_date'))).top;
     expect(todayTop, lessThan(metricsTop), reason: '置顶的「接下来」应排到预算卡之前');
     expect(metricsTop, lessThan(dateTop), reason: 'order 生效：metrics 在 date 之前');
+    await tester.scrollUntilVisible(find.byKey(const ValueKey('home_card_oil')),120,scrollable:find.byType(Scrollable).first);
+    expect(find.byKey(const ValueKey('home_card_oil')), findsOneWidget);
     await tester.scrollUntilVisible(
       find.byKey(const ValueKey('home_card_ai')),
       200,

@@ -5,6 +5,7 @@
 // violations_notes/notes）+ vehicleAlerts（保险/年检/ETC/保养日期+里程）。
 
 import 'package:flutter/material.dart';
+import '../../widgets/oil_price_card.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../services/app_state.dart';
@@ -563,7 +564,7 @@ class _VehiclesPageState extends State<VehiclesPage> {
     final cs = Theme.of(context).colorScheme;
     return Scaffold(
       key: const ValueKey('vehicles-page'),
-      appBar: AppBar(title: const Text('车辆全生命周期')),
+      appBar: AppBar(title: const Text('车辆全生命周期'),actions:[IconButton(tooltip:'当地油价',icon:const Icon(Icons.local_gas_station_outlined,size:21),onPressed:()=>showOilPriceDetailSheet(context,widget.state)),]),
       floatingActionButton: FloatingActionButton.extended(
         key: const ValueKey('vehicle-add'),
         onPressed: () => _openForm(),

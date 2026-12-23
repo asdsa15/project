@@ -1459,7 +1459,7 @@ class _AllFeaturesSheetState extends State<_AllFeaturesSheet> {
         voiceFirst: voiceFirst,
       );
       if (res == HomeFavoritePinResult.full) {
-        message = '常用已满 4 项，先在首页「我的常用」长按一项移除';
+        message = '常用已满 8 项，先在首页「我的常用」长按一项移除';
       } else if (res == HomeFavoritePinResult.unsupported) {
         message = '这个功能暂时不能固定到常用';
       } else if (res == HomeFavoritePinResult.already) {
@@ -2509,6 +2509,8 @@ class _HomeWeatherSheet extends StatefulWidget {
 
 class _HomeWeatherSheetState extends State<_HomeWeatherSheet> {
   WeatherNow? _current;
+  Future<List<String>>? _outlook;
+  String? _forecastCity;
   bool _locating = false;
   bool _loadingWeather = false;
   String? _status;
@@ -2754,6 +2756,19 @@ class _HomeWeatherSheetState extends State<_HomeWeatherSheet> {
                   ],
                 ),
         ),
+        if(state.region.cityQuery.trim().isNotEmpty) _SheetCard(child:Column(crossAxisAlignment:CrossAxisAlignment.stretch,children:[
+          TextButton.icon(icon:const Icon(Icons.cloud_outlined),label:Text('${state.region.cityQuery} · 逐时与三日预报'),onPressed:()=>setState((){
+            _forecastCity=state.region.cityQuery;
+            _outlook=WeatherService.instance.cityOutlook(_forecastCity!);
+          })),
+          if(_outlook!=null&&_forecastCity==state.region.cityQuery)FutureBuilder<List<String>>(future:_outlook,builder:(ctx,snap){
+            if(snap.connectionState!=ConnectionState.done)return const LinearProgressIndicator();
+            if(snap.data?.isNotEmpty!=true)return const Text('暂未取得预报，点上方重试');
+            return Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
+              for(final line in snap.data!)Padding(padding:const EdgeInsets.symmetric(vertical:4),child:Text(line)),
+              const Text('Open-Meteo · 城市预报',style:TextStyle(fontSize:11))]);
+          }),
+        ])),
         if (tip.isNotEmpty) ...[
           const SizedBox(height: 10),
           _SheetCard(

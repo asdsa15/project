@@ -12,6 +12,7 @@ import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'tools/image_extract_page.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
@@ -878,7 +879,7 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('万能拍一拍')),
+      appBar: AppBar(title: const Text('万能拍一拍'),actions:[IconButton(tooltip:'图片取字',icon:const Icon(Icons.text_snippet_outlined,size:21),onPressed:()=>Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>const ImageExtractPage()))),]),
       body: SafeArea(
         child: ListView(
           padding: const EdgeInsets.fromLTRB(14, 10, 14, 28),

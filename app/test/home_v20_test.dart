@@ -327,9 +327,9 @@ void main() {
       expect(icon, findsOneWidget);
       expect(_inKey('home_card_date', icon), findsOneWidget);
       expect(find.byTooltip('全部功能'), findsOneWidget);
-      // v2.3：右上改为「全部功能 ›」文字胶囊（文字 + 图标整体可点，不再是纯图标）。
-      expect(_inKey('home_all_features_icon', find.text('全部功能')), findsOneWidget,
-          reason: '胶囊内应有可读文字「全部功能」');
+      // v2.5 顶栏保留四格图标与语义提示。
+      expect(_inKey('home_all_features_icon', find.byIcon(Icons.grid_view_rounded)), findsOneWidget,
+          reason: '图标与语义提示均应可见');
       final iconRect = tester.getRect(icon);
       expect(iconRect.right, lessThanOrEqualTo(360));
       expect(iconRect.height, greaterThanOrEqualTo(48),
@@ -511,6 +511,8 @@ void main() {
       expect(tester.takeException(), isNull);
 
       // 移除 + 撤销。
+      await tester.ensureVisible(find.byKey(const ValueKey('home_edit_remove_oil')));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('home_edit_remove_oil')));
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('home_edit_card_oil')), findsNothing);
@@ -558,9 +560,11 @@ void main() {
       // 用多步小增量拖拽（单步大位移会落到视口外，代理中心不更新、不触发重排）。
       final oilHandle = find.byKey(const ValueKey('home_edit_drag_oil'));
       expect(oilHandle, findsOneWidget);
+      await tester.ensureVisible(oilHandle);
+      await tester.pumpAndSettle();
       final reorderGesture = await tester.startGesture(tester.getCenter(oilHandle));
       await tester.pump(const Duration(milliseconds: 60));
-      for (var i = 0; i < 28; i++) {
+      for (var i = 0; i < 45; i++) {
         await reorderGesture.moveBy(const Offset(0, -10));
         await tester.pump(const Duration(milliseconds: 16));
       }

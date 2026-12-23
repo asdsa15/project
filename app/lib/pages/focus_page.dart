@@ -663,6 +663,13 @@ class _FocusPageState extends State<FocusPage> with WidgetsBindingObserver {
       textInputAction: TextInputAction.done,
       decoration: InputDecoration(
         labelText: '任务名（可选）',
+        suffixIcon:_locked?null:PopupMenuButton<String>(tooltip:'选择未完成待办',icon:const Icon(Icons.checklist),
+          onSelected:(title)=>setState(()=>_taskCtrl.text=title),
+          itemBuilder:(_){
+            final open=widget.state.todos.where((t)=>![true,1].contains(t['is_completed'])&&t['title']!=null).toList();
+            return [if(open.isEmpty)const PopupMenuItem(enabled:false,child:Text('暂无待办')),
+              for(final t in open)PopupMenuItem(value:t['title'].toString(),child:Text(t['title'].toString()))];
+          }),
         hintText: '例如：复习高数第三章',
         prefixIcon: const Icon(Icons.edit_outlined),
         border: OutlineInputBorder(

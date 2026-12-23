@@ -389,17 +389,12 @@ class _LifePlannerPageState extends State<LifePlannerPage> {
                     ),
                   ),
                 ),
-                Card(
-                  child: Column(
-                    children: [
-                      for (var i = 0; i < section.entries.length; i++) ...[
-                        _buildEntryTile(cs, section.entries[i]),
-                        if (i < section.entries.length - 1)
-                          Divider(height: 1, indent: 52, color: cs.outlineVariant.withValues(alpha: 0.4)),
-                      ],
-                    ],
-                  ),
-                ),
+                LayoutBuilder(builder:(ctx,c){
+                  final columns=MediaQuery.textScalerOf(context).scale(12)>15?2:c.maxWidth>=420?4:3;
+                  return Card(child:Wrap(runSpacing:4,children:[
+                    for(final entry in section.entries)SizedBox(width:(c.maxWidth-10)/columns,child:_buildEntryTile(cs,entry))
+                  ]));
+                }),
               ],
               const SizedBox(height: 8),
               const PlannerNote('生活规划的新功能不占首页卡片，统一收在这里；需要提醒的事项会汇总到顶部「需要留意」一行式提示。'),
@@ -440,27 +435,11 @@ class _LifePlannerPageState extends State<LifePlannerPage> {
   }
 
   Widget _buildEntryTile(ColorScheme cs, _PlannerEntry entry) {
-    return ListTile(
-      key: ValueKey('life-planner-entry-${entry.id}'),
-      leading: Container(
-        width: 34,
-        height: 34,
-        decoration: BoxDecoration(
-          color: cs.primaryContainer.withValues(alpha: 0.7),
-          borderRadius: BorderRadius.circular(10),
-        ),
-        child: Icon(entry.icon, size: 18, color: cs.onPrimaryContainer),
-      ),
-      title: Text(
-        entry.title,
-        style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w700),
-      ),
-      subtitle: Text(
-        entry.subtitle,
-        style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
-      ),
-      trailing: Icon(Icons.chevron_right_rounded, size: 20, color: cs.onSurfaceVariant),
-      onTap: () => _open(entry.builder(context)),
-    );
+    return Tooltip(message:entry.subtitle,child:InkWell(
+      key:ValueKey('life-planner-entry-${entry.id}'),onTap:()=>_open(entry.builder(context)),
+      child:Padding(padding:const EdgeInsets.symmetric(horizontal:4,vertical:10),child:Column(children:[
+        Icon(entry.icon,color:cs.primary,size:22),const SizedBox(height:6),Text(entry.title,textAlign:TextAlign.center,style:const TextStyle(fontWeight:FontWeight.w600,fontSize:13))
+      ]))));
+
   }
 }

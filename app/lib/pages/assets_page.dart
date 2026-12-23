@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'cash_calendar_page.dart';
 import '../services/app_state.dart';
 import '../utils/recognize_fields.dart';
 import '../widgets/common/common.dart';
@@ -357,6 +358,7 @@ class _AssetsPageState extends State<AssetsPage> {
             : null,
         title: Text(_tab == 0 ? '个人私密账本' : '家庭共享资产与足迹'),
         actions: [
+IconButton(tooltip:'资金日历',icon:const Icon(Icons.calendar_month_outlined,size:21),onPressed:()=>Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>CashCalendarPage(state:s)))),
           if (_tab == 0 && s.isConfigured)
             IconButton(
               tooltip: '拉取本机支付通知',

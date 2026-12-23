@@ -1042,6 +1042,53 @@ class _ElderHomeViewState extends State<ElderHomeView> {
                   _buildHeader(context, now),
                   const SizedBox(height: 24),
 
+                  _buildVoiceSection(context),
+                  const SizedBox(height:12),
+                  LayoutBuilder(
+                    builder: (context, constraints) {
+                      final tileWidth = (constraints.maxWidth - 12) / 2;
+                      return Wrap(
+                        spacing: 12,
+                        runSpacing: 12,
+                        children: [
+                          _actionTile(
+                            context,
+                            tileKey: 'elder_action_expense',
+                            icon: Icons.edit_note_rounded,
+                            label: '记一笔',
+                            onTap: widget.onQuickExpense,
+                            width: tileWidth,
+                          ),
+                          _actionTile(
+                            context,
+                            tileKey: 'elder_action_todo',
+                            icon: Icons.playlist_add_rounded,
+                            label: '添待办',
+                            onTap: widget.onQuickTodo,
+                            width: tileWidth,
+                          ),
+                          _actionTile(
+                            context,
+                            tileKey: 'elder_action_scan',
+                            icon: Icons.camera_alt_outlined,
+                            label: '拍一拍 / 识图',
+                            onTap: widget.onUniversalScan,
+                            width: tileWidth,
+                          ),
+                          _actionTile(
+                            context,
+                            tileKey: 'elder_action_ai',
+                            icon: Icons.smart_toy_outlined,
+                            label: '问 AI',
+                            onTap: widget.onOpenAi,
+                            width: tileWidth,
+                          ),
+                        ],
+                      );
+                    },
+                  ),
+                  const SizedBox(height: 24),
+
                   // b. 今天要做什么
                   _sectionTitle(context, '今天要做什么'),
                   if (pendingTodos.isEmpty)
@@ -1134,60 +1181,11 @@ class _ElderHomeViewState extends State<ElderHomeView> {
                     ),
                   ),
                   const SizedBox(height: 12),
-                  LayoutBuilder(
-                    builder: (context, constraints) {
-                      final tileWidth = (constraints.maxWidth - 12) / 2;
-                      return Wrap(
-                        spacing: 12,
-                        runSpacing: 12,
-                        children: [
-                          _actionTile(
-                            context,
-                            tileKey: 'elder_action_expense',
-                            icon: Icons.edit_note_rounded,
-                            label: '记一笔',
-                            onTap: widget.onQuickExpense,
-                            width: tileWidth,
-                          ),
-                          _actionTile(
-                            context,
-                            tileKey: 'elder_action_todo',
-                            icon: Icons.playlist_add_rounded,
-                            label: '添待办',
-                            onTap: widget.onQuickTodo,
-                            width: tileWidth,
-                          ),
-                          _actionTile(
-                            context,
-                            tileKey: 'elder_action_scan',
-                            icon: Icons.camera_alt_outlined,
-                            label: '拍一拍 / 识图',
-                            onTap: widget.onUniversalScan,
-                            width: tileWidth,
-                          ),
-                          _actionTile(
-                            context,
-                            tileKey: 'elder_action_ai',
-                            icon: Icons.smart_toy_outlined,
-                            label: '问 AI',
-                            onTap: widget.onOpenAi,
-                            width: tileWidth,
-                          ),
-                        ],
-                      );
-                    },
-                  ),
-                  const SizedBox(height: 24),
-
                   // e. 一键联系（v2.3 独立开关：关闭后隐藏拨号区，联系人仍保留）
                   if (HomeA11yPrefs.instance.oneTapContacts) ...[
                     _buildContactsSection(context),
                     const SizedBox(height: 24),
                   ],
-
-                  // f. 语音
-                  _buildVoiceSection(context),
-                  const SizedBox(height: 24),
 
                   // g. 底部求助
                   _buildFooter(context),

@@ -147,6 +147,8 @@ class TodayPage extends StatelessWidget {
     final noteCtrl = TextEditingController();
     String category = '餐饮';
 
+    bool income=false;
+    String? error;
     await showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -164,13 +166,84 @@ class TodayPage extends StatelessWidget {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                SegmentedButton<bool>(segments:const [
+                  ButtonSegment(value:false,label:Text('支出'),icon:Icon(Icons.north_east)),
+                  ButtonSegment(value:true,label:Text('收入'),icon:Icon(Icons.south_west)),
+                ],selected:{income},onSelectionChanged:(v)=>setS((){income=v.first;category=income?'工资':'餐饮';error=null;})),
+                const Divider(height: 20),
                 Row(
                   children: [
-                    Text(
-                      '快速记一笔（常用模板一键记）',
-                      style: Theme.of(ctx).textTheme.titleMedium,
+                    Expanded(
+                      child: TextField(
+                        controller: amtCtrl,
+                        keyboardType: const TextInputType.numberWithOptions(
+                          decimal: true,
+                        ),
+                        decoration: const InputDecoration(
+                          labelText: '自定义金额',
+                          prefixText: '¥ ',
+                          isDense: true,
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
                     ),
-                    const Spacer(),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: TextField(
+                        controller: noteCtrl,
+                        decoration: const InputDecoration(
+                          labelText: '备注',
+                          isDense: true,
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  children: (income?['工资','奖金','兼职','利息','其他']:['餐饮', '交通', '日用', '学习', '娱乐', '其他']).map((c) {
+                    return ChoiceChip(
+                      label: Text(c),
+                      selected: category == c,
+                      visualDensity: VisualDensity.compact,
+                      onSelected: (_) => setS(() => category = c),
+                    );
+                  }).toList(),
+                ),
+                if(error!=null)Text(error!,style:TextStyle(color:Theme.of(ctx).colorScheme.error)),
+                const SizedBox(height: 10),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton(
+                    onPressed: () async {
+                      final amt = double.tryParse(amtCtrl.text.trim());
+                      if (amt == null || !amt.isFinite || amt<.005){setS(()=>error='请填写有效金额，至少 0.01 元');return;}
+                      Navigator.pop(ctx);
+                      await state.addTransaction(
+                        amount: amt,
+                        type:income?'income':'expense',
+                        category: category,
+                        note: noteCtrl.text.trim(),
+                      );
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text(
+                              '已记账：$category ${income?'+':'-'}¥${amt.toStringAsFixed(2)}',
+                            ),
+                          ),
+                        );
+                      }
+                    },
+                    child: Text(income?'保存收入':'保存支出'),
+                  ),
+                ),
+                if(!income)...[
+                Row(
+                  children: [
+                    Expanded(child: Text('一键记支出',style:Theme.of(ctx).textTheme.titleMedium)),
                     TextButton.icon(
                       style: TextButton.styleFrom(
                         visualDensity: VisualDensity.compact,
@@ -263,7 +336,7 @@ class TodayPage extends StatelessWidget {
                 const SizedBox(height: 8),
                 Wrap(
                   spacing: 8,
-                  runSpacing: 8,
+                  runSpacing: 0,
                   children: [
                     for (int i = 0; i < state.quickExpenseTemplates.length; i++)
                       Builder(
@@ -304,75 +377,7 @@ class TodayPage extends StatelessWidget {
                       ),
                   ],
                 ),
-                const Divider(height: 20),
-                Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        controller: amtCtrl,
-                        keyboardType: const TextInputType.numberWithOptions(
-                          decimal: true,
-                        ),
-                        decoration: const InputDecoration(
-                          labelText: '自定义金额',
-                          prefixText: '¥ ',
-                          isDense: true,
-                          border: OutlineInputBorder(),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: TextField(
-                        controller: noteCtrl,
-                        decoration: const InputDecoration(
-                          labelText: '备注',
-                          isDense: true,
-                          border: OutlineInputBorder(),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 6,
-                  children: ['餐饮', '交通', '日用', '学习', '娱乐', '其他'].map((c) {
-                    return ChoiceChip(
-                      label: Text(c),
-                      selected: category == c,
-                      visualDensity: VisualDensity.compact,
-                      onSelected: (_) => setS(() => category = c),
-                    );
-                  }).toList(),
-                ),
-                const SizedBox(height: 10),
-                SizedBox(
-                  width: double.infinity,
-                  child: FilledButton(
-                    onPressed: () async {
-                      final amt = double.tryParse(amtCtrl.text.trim());
-                      if (amt == null || amt <= 0) return;
-                      Navigator.pop(ctx);
-                      await state.addTransaction(
-                        amount: amt,
-                        type: 'expense',
-                        category: category,
-                        note: noteCtrl.text.trim(),
-                      );
-                      if (context.mounted) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            content: Text(
-                              '已记账：$category -¥${amt.toStringAsFixed(2)}',
-                            ),
-                          ),
-                        );
-                      }
-                    },
-                    child: const Text('保存支出'),
-                  ),
-                ),
+                ],
               ],
             ),
           ),

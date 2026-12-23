@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../widgets/home/home_sheets.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../services/app_state.dart';
 import '../widgets/oil_price_card.dart';
@@ -595,6 +596,7 @@ class BriefingDetailPage extends StatelessWidget {
           builder: (_, _) => Text('每日简报 · ${state.region.label}', overflow: TextOverflow.ellipsis),
         ),
         actions: [
+IconButton(tooltip:'天气',icon:const Icon(Icons.wb_sunny_outlined,size:21),onPressed:()=>showHomeWeatherSheet(context,state)),
           IconButton(
             tooltip: '自定义抓取主题',
             icon: const Icon(Icons.tune),

@@ -9,6 +9,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'reimbursements_page.dart';
 import 'package:uuid/uuid.dart';
 
 import '../services/app_state.dart';
@@ -271,7 +272,7 @@ class _ShiftPageState extends State<ShiftPage> {
 
         return Scaffold(
           key: const ValueKey('shift-page'),
-          appBar: AppBar(title: const Text('班次排班')),
+          appBar: AppBar(title: const Text('班次排班'),actions:[IconButton(tooltip:'报销',icon:const Icon(Icons.receipt_long,size:21),onPressed:()=>Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>ReimbursementsPage(state:_state)))),]),
           floatingActionButton: FloatingActionButton.extended(
             key: const ValueKey('shift-fab'),
             onPressed: () => _openTemplateForm(),

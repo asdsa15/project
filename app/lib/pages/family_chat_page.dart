@@ -1869,7 +1869,7 @@ class _FamilyChatPageState extends State<FamilyChatPage>
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Text('家庭聊天'),
+                Flexible(child:Text('家庭聊天',maxLines:1,overflow:TextOverflow.ellipsis)),
                 SizedBox(width: 2),
                 Icon(Icons.chevron_right, size: 20),
               ],
@@ -1887,6 +1887,8 @@ class _FamilyChatPageState extends State<FamilyChatPage>
             tooltip: '搜索聊天记录',
             onPressed: () => unawaited(_openSearch()),
           ),
+          if(MediaQuery.sizeOf(context).width>=345&&MediaQuery.textScalerOf(context).scale(12)<=13)
+            IconButton(tooltip:'会话信息与成员',icon:const Icon(Icons.group_outlined),onPressed:()=>unawaited(_openChatInfo())),
           PopupMenuButton<String>(
             key: const Key('family_chat_more'),
             tooltip: '更多',

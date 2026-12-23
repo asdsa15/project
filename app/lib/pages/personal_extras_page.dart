@@ -38,6 +38,28 @@ class PersonalExtrasPage extends StatefulWidget {
 }
 
 class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
+  bool _sendingPickup=false;
+  Future<void> _delegate(Map<String,dynamic> p)async{
+    if(_sendingPickup)return;
+    final state=widget.state;
+    final scope=state.accountScopeId;
+    final station=(p['pickup_station']??'').toString().trim();
+    final code=(p['pickup_code']??'').toString().trim();
+    bool include=false;
+    String message()=>'谁方便帮我取一下快递？${station.isEmpty?'':' 地点：$station'}${include?' 取件码：$code':''}';
+    final result=await showDialog<String>(context:context,builder:(ctx)=>StatefulBuilder(builder:(ctx,refresh)=>AlertDialog(
+      scrollable:true,title:const Text('发到家庭群'),content:Column(mainAxisSize:MainAxisSize.min,children:[
+        Text(message()),if(code.isNotEmpty)CheckboxListTile(contentPadding:EdgeInsets.zero,value:include,title:const Text('附上取件码'),onChanged:(v)=>refresh(()=>include=v==true)),
+        const Text('全体家庭成员可见。发送后仍需确认签收。',style:TextStyle(fontSize:12))]),
+      actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('取消')),FilledButton(onPressed:()=>Navigator.pop(ctx,message()),child:const Text('确认发送'))])));
+    if(!mounted||result==null||scope!=state.accountScopeId||!state.packages.any((e)=>e['id']==p['id']&&e['status']=='pickup'))return;
+    _sendingPickup=true;
+    try{
+      await state.postFamilyMessage(result);
+      if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('代取请求已加入家庭聊天')));
+    }catch(_){if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('发送失败，请检查家庭聊天')));}
+    finally{_sendingPickup=false;}
+  }
   /// GPA 目标配置（prefs `gpa_goal_v1`）。
   static const String kGpaGoalPrefsKey = 'gpa_goal_v1';
 
@@ -936,6 +958,7 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
         .where((p) => (p['status'] ?? '').toString() == 'delivered')
         .length;
 
+    final sorted=[...s.packages.where((p)=>p['status']=='pickup'),...s.packages.where((p)=>p['status']!='pickup')];
     return ListView.builder(
       padding: const EdgeInsets.fromLTRB(12, 6, 12, 92),
       itemCount: s.packages.length + 1,
@@ -954,7 +977,7 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
             ),
           );
         }
-        final p = s.packages[index - 1];
+        final p = sorted[index - 1];
         final id = p['id']?.toString() ?? '';
         final st = (p['status'] ?? 'in_transit').toString();
         final meta = statusMap[st] ??
@@ -1175,6 +1198,7 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
                         },
                       ),
                     ),
+                  if(st=='pickup'&&s.isConfigured)TextButton.icon(icon:const Icon(Icons.family_restroom),label:const Text('请家人代取'),onPressed:()=>_delegate(p)),
                   if (latestInfo.isNotEmpty || notes.isNotEmpty) ...[
                     const SizedBox(height: 10),
                     Container(

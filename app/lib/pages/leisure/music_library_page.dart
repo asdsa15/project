@@ -409,11 +409,13 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> {
           children: [
             Padding(
               padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-              child: Text(
-                track.displayName,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
+              child:Row(children:[
+                Container(width:48,height:48,decoration:BoxDecoration(borderRadius:BorderRadius.circular(12),gradient:LinearGradient(colors:[cs.primary,cs.tertiary])),child:Icon(Icons.album_rounded,color:cs.onPrimary,size:32)),
+                const SizedBox(width:12),Expanded(child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
+                  Text(track.displayName,maxLines:1,overflow:TextOverflow.ellipsis,style:const TextStyle(fontWeight:FontWeight.bold)),
+                  Text('正在播放 · ${_shuffle?'随机':_repeatOne?'单曲':'列表'}循环',style:const TextStyle(fontSize:12)),
+                ])),
+              ]),
             ),
             StreamBuilder<Duration>(
               stream: player.positionStream,

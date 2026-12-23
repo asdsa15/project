@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'life_planner/subscriptions_page.dart';
 import '../services/app_state.dart';
 import '../utils/asset_insights.dart';
 import '../widgets/common/common.dart';
@@ -166,7 +167,7 @@ class AssetsDepreciationPage extends StatelessWidget {
   Widget build(BuildContext context) {
     final textTheme = Theme.of(context).textTheme;
     return Scaffold(
-      appBar: AppBar(title: const Text('大件资产折旧')),
+      appBar: AppBar(title: const Text('大件资产折旧'),actions:[IconButton(tooltip:'周期订阅',icon:const Icon(Icons.autorenew,size:21),onPressed:()=>Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>SubscriptionsPage(state:state)))),]),
       floatingActionButton: state.isConfigured
           ? FloatingActionButton(
               onPressed: () => _showAddAsset(context),

@@ -24,6 +24,8 @@ import 'family_hub_page.dart';
 import 'handoffs_page.dart';
 import 'payment_inbox_page.dart';
 import 'personal_extras_page.dart';
+import 'cash_calendar_page.dart';
+import '../widgets/attention_strip.dart';
 import 'reconcile_page.dart';
 import 'reimbursements_page.dart';
 import 'wishlist_page.dart';
@@ -73,6 +75,26 @@ class _ActionPageState extends State<ActionPage> {
   bool _importing = false;
   final Set<String> _ignoredDuplicateGroups = <String>{};
   // v1.7：待办过滤 / 已完成折叠 / 完成按钮防重复，记账筛选，收集箱操作防重复。
+  DateTime? _todoDate;
+
+  Widget _week(DateTime now,List<Map<String,dynamic>> todos){
+    final cs=Theme.of(context).colorScheme;
+    final monday=DateTime(now.year,now.month,now.day-now.weekday+1);
+    return Row(children:List.generate(7,(i){
+      final d=DateUtils.addDaysToDate(monday,i);
+      final active=DateUtils.isSameDay(_todoDate,d);
+      final today=DateUtils.isSameDay(now,d);
+      final count=todos.where((t)=>DateUtils.isSameDay(d,DateTime.tryParse('${t['due_date']}')?.toLocal())).length;
+      return Expanded(child:Material(color:active?cs.primary:today?cs.primaryContainer:Colors.transparent,borderRadius:BorderRadius.circular(15),child:InkWell(
+        onTap:()=>setState(()=>_todoDate=active?null:d),
+        child:Semantics(selected:active,label:'${d.month}月${d.day}日，$count 项',child:Padding(padding:const EdgeInsets.symmetric(vertical:5),child:Column(children:[
+          Text(today?'今':'一二三四五六日'[i],style:TextStyle(fontSize:11,color:active?cs.onPrimary:today?cs.onPrimaryContainer:cs.onSurfaceVariant)),
+          Text('${d.day}',style:TextStyle(fontWeight:FontWeight.bold,color:active?cs.onPrimary:today?cs.onPrimaryContainer:cs.onSurface)),
+          CircleAvatar(radius:2,backgroundColor:count==0?Colors.transparent:active?cs.onPrimary:cs.primary)
+        ]))))));
+    }));
+  }
+  bool _hideTotals=false;
   String _todoFilter = 'all'; // all / open / done
   bool _showCompleted = false;
   final Set<String> _todoBusy = <String>{};
@@ -219,8 +241,8 @@ class _ActionPageState extends State<ActionPage> {
     }
   }
 
-  Future<void> _addTodoDialog() async {
-    final ctrl = TextEditingController();
+  Future<void> _addTodoDialog({String? initial}) async {
+    final ctrl = TextEditingController(text:initial);
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -727,7 +749,7 @@ class _ActionPageState extends State<ActionPage> {
         Text(label, style: const TextStyle(fontSize: 11, color: Colors.grey)),
         const SizedBox(height: 2),
         Text(
-          '$prefix¥${formatMoney(value.abs())}',
+          _hideTotals?'••••':'$prefix¥${formatMoney(value.abs())}',
           key: key,
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
@@ -869,6 +891,7 @@ class _ActionPageState extends State<ActionPage> {
             ),
           ),
           const SizedBox(width: 6),
+          IconButton.filledTonal(tooltip:'资金日历',onPressed:()=>Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>CashCalendarPage(state:s))),icon:const Icon(Icons.calendar_month_outlined,size:19)),
           Expanded(
             child: OutlinedButton.icon(
               key: const ValueKey('ledger-tools-button'),
@@ -1696,7 +1719,8 @@ class _ActionPageState extends State<ActionPage> {
 
   Widget _buildTodos(AppState s) {
     final now = DateTime.now();
-    final groups = groupTodos(s.todos, now);
+    final list=_todoDate==null?s.todos:s.todos.where((t)=>DateUtils.isSameDay(_todoDate,DateTime.tryParse('${t['due_date']}')?.toLocal())).toList();
+    final groups = groupTodos(list, now);
     final openCount = groups.pinned.length + groups.overdue.length + groups.today.length + groups.later.length;
     final doneCount = groups.completed.length;
     final sections = <(String, IconData, Color, List<Map<String, dynamic>>)>[
@@ -1712,7 +1736,8 @@ class _ActionPageState extends State<ActionPage> {
     // v2.3 B1：统一待核对任务作为「一件待办任务」置顶展示（不进 todos，不可勾选/共享）。
     // 仅在「全部 / 未完成」下展示；「已完成」筛选只关心已完成事项。
     final reviewBoard = s.reconcileBoard;
-    final showReviewTask = reviewBoard.count > 0 && showOpen;
+    final showReviewTask = reviewBoard.count > 0 && showOpen && _todoDate==null;
+    final pickup=showOpen && _todoDate==null && pickupCount(s)>0;
 
     return ListView(
       key: const Key('todo-list'),
@@ -1720,9 +1745,12 @@ class _ActionPageState extends State<ActionPage> {
       children: [
         // v1.8.1：顶部只留清爽的 1 行状态筛选 + 右侧紧凑「快捷工具」菜单；
         // 心愿单与价格追踪已合并为统一入口「心愿与追价」（WishlistPage）。
+        _week(now,s.todos),
+        if(_todoDate!=null)TextButton(onPressed:()=>setState(()=>_todoDate=null),child:Text('显示全部日期 · 当天 ${list.length} 项')),
         _todoFilterBar(s, openCount, doneCount),
+        if(pickup)AttentionStrip(s,review:false),
         if (showReviewTask) _pendingReviewTodoCard(s),
-        if (s.todos.isEmpty && !showReviewTask)
+        if (s.todos.isEmpty && !showReviewTask && !pickup && _todoDate==null)
           // v1.9 O1：唯一空态（图标 + 文案 + 主按钮）；此时 FAB 已隐藏，只有一个主入口。
           Padding(
             padding: const EdgeInsets.only(top: 48),
@@ -1761,7 +1789,7 @@ class _ActionPageState extends State<ActionPage> {
           // v1.9 O1：空态提示与「已完成」分区互斥显示——
           // 「全部」下未完成清空时直接展示已完成的折叠分区（FAB 仍是唯一新增入口）；
           // 仅「未完成」筛选下无内容时才显示纯文案提示，不再放第二个「新增待办」大按钮。
-          if (_todoFilter == 'open' && openCount == 0)
+          if (_todoFilter == 'open' && openCount == 0 && !pickup && !showReviewTask)
             _todoEmptyHint(
               key: const ValueKey('todo-all-done'),
               icon: Icons.task_alt,
@@ -2075,7 +2103,7 @@ class _ActionPageState extends State<ActionPage> {
         child: InkWell(
           borderRadius: BorderRadius.circular(12),
           onTap: () async {
-            if (_pendingAnchorKey.currentContext != null) {
+            if (widget.state.pendingTransactions.length==count && _pendingAnchorKey.currentContext != null) {
               _scrollToPending();
               return;
             }
@@ -2304,7 +2332,7 @@ class _ActionPageState extends State<ActionPage> {
     double monthIncome = 0;
     double monthExpense = 0;
     for (final tx in visible) {
-      final at = parseLedgerTimestamp(tx['occurred_at']);
+      final at = parseLedgerTimestamp(tx['occurred_at'])?.toLocal();
       if (at == null || monthKeyLocal(at) != monthKey) continue;
       final amt = (tx['amount'] as num?)?.toDouble() ?? 0;
       if (_isPositiveTx(tx)) {
@@ -2320,7 +2348,7 @@ class _ActionPageState extends State<ActionPage> {
     final sevenDayTotals = List<double>.filled(7, 0);
     for (final tx in visible) {
       if (_isPositiveTx(tx)) continue;
-      final at = parseLedgerTimestamp(tx['occurred_at']);
+      final at = parseLedgerTimestamp(tx['occurred_at'])?.toLocal();
       if (at == null) continue;
       final day = DateTime(at.year, at.month, at.day);
       final diff = todayStart.difference(day).inDays;
@@ -2350,6 +2378,7 @@ class _ActionPageState extends State<ActionPage> {
       controller: _ledgerScrollCtrl,
       padding: EdgeInsets.fromLTRB(12, 4, 12, _listBottomPadding()),
       children: [
+
         // 渐变财务总览看板卡片
         Container(
           margin: const EdgeInsets.only(bottom: 5),
@@ -2371,7 +2400,8 @@ class _ActionPageState extends State<ActionPage> {
               Row(
                 children: [
                   Expanded(child: Text('个人私人账本（仅本人可见）', style: TextStyle(color: Colors.white.withValues(alpha: 0.9), fontSize: 12))),
-                  Icon(Icons.lock_outline, size: 15, color: Colors.white.withValues(alpha: 0.85)),
+                  IconButton(tooltip:_hideTotals?'显示汇总金额':'隐藏汇总金额',onPressed:()=>setState(()=>_hideTotals=!_hideTotals),
+                    icon:Icon(_hideTotals?Icons.visibility_off_outlined:Icons.visibility_outlined,size:18,color:Colors.white)),
                 ],
               ),
               const SizedBox(height: 10),
@@ -2384,7 +2414,7 @@ class _ActionPageState extends State<ActionPage> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          '¥${formatMoney(totalExpense)}',
+                          _hideTotals?'••••':'¥${formatMoney(totalExpense)}',
                           key: const ValueKey('ledger-total-expense'),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
@@ -2405,7 +2435,7 @@ class _ActionPageState extends State<ActionPage> {
                           style: TextStyle(color: Colors.white.withValues(alpha: 0.72), fontSize: 10),
                         ),
                         const SizedBox(height: 2),
-                        LedgerSevenDayMiniChart(
+                        if(_hideTotals)const Text('••••',style:TextStyle(color:Colors.white))else LedgerSevenDayMiniChart(
                           points: sevenDayPoints,
                           onTapDay: (p) {
                             ScaffoldMessenger.of(context)
@@ -2434,7 +2464,7 @@ class _ActionPageState extends State<ActionPage> {
                       children: [
                         Text('累计收入', style: TextStyle(color: Colors.white.withValues(alpha: 0.78), fontSize: 11)),
                         Text(
-                          '¥${formatMoney(totalIncome)}',
+                          _hideTotals?'••••':'¥${formatMoney(totalIncome)}',
                           key: const ValueKey('ledger-total-income'),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
@@ -2449,7 +2479,7 @@ class _ActionPageState extends State<ActionPage> {
                       children: [
                         Text('账面结余', style: TextStyle(color: Colors.white.withValues(alpha: 0.78), fontSize: 11)),
                         Text(
-                          '${balance >= 0 ? '+' : '-'}¥${formatMoney(balance.abs())}',
+                          _hideTotals?'••••':'${balance >= 0 ? '+' : '-'}¥${formatMoney(balance.abs())}',
                           key: const ValueKey('ledger-total-balance'),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
@@ -2473,8 +2503,9 @@ class _ActionPageState extends State<ActionPage> {
             ],
           ),
         ),
-        _buildMonthOverview(monthKey, monthIncome, monthExpense, monthBalance),
         _buildLedgerShortcuts(s),
+        _buildMonthOverview(monthKey, monthIncome, monthExpense, monthBalance),
+        if(!_hideTotals && s.budgets.any((b)=>b['month']==s.currentMonthKey)) _buildBudgetCard(s),
         // v1.9 O7 / P1：待核对横幅置顶，点击滚动到待确认分区。
         if (pendingTotal > 0) _buildPendingBanner(pendingTotal),
         // 自动记账健康提醒：移到筛选栏下方、快捷入口上方（顶部轻量条），
@@ -2576,7 +2607,7 @@ class _ActionPageState extends State<ActionPage> {
           }),
         ],
         if (dupGroups.isNotEmpty) _buildDuplicateBanner(dupGroups),
-        _buildBudgetCard(s),
+        if(_hideTotals||!s.budgets.any((b)=>b['month']==s.currentMonthKey)) _buildBudgetCard(s),
         if (s.isAdmin && s.showAdminFamilyLedger && s.adminFamilyTx != null)
           Card(
             color: Theme.of(context).colorScheme.tertiaryContainer,
@@ -2755,19 +2786,25 @@ class _ActionPageState extends State<ActionPage> {
         final progress = target > 0 ? (cur / target).clamp(0.0, 1.0) : 0.0;
         return Card(
           child: ListTile(
+            leading:CircleAvatar(child:FittedBox(child:Text('${(progress*100).round()}%'))),
             title: Text(g['title']?.toString() ?? ''),
             subtitle: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 const SizedBox(height: 6),
                 LinearProgressIndicator(value: progress),
+                if(progress<1&&s.isConfigured)TextButton.icon(icon:const Icon(Icons.add_task,size:16),label:const Text('安排下一步'),onPressed:()=>_addTodoDialog(initial:'${g['title']} · ')),
                 const SizedBox(height: 4),
                 Text('${cur.toStringAsFixed(0)} / ${target.toStringAsFixed(0)} ${g['unit'] ?? ''} (${g['goal_type']})'),
               ],
             ),
             trailing: IconButton(
               icon: const Icon(Icons.delete_outline, size: 20),
-              onPressed: () => s.deleteItem('goals', g['id'].toString()),
+              onPressed: () async {
+                final sure=await showDialog<bool>(context:context,builder:(ctx)=>AlertDialog(title:const Text('删除目标？'),content:Text('${g['title']}'),actions:[
+                  TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('取消')),TextButton(onPressed:()=>Navigator.pop(ctx,true),child:const Text('删除'))]));
+                if(sure==true&&mounted)await s.deleteItem('goals',g['id'].toString());
+              },
             ),
           ),
         );
@@ -2800,7 +2837,7 @@ class _ActionPageState extends State<ActionPage> {
                 ),
               ],
             ),
-            if (monthBudgets.isEmpty)
+            if(_hideTotals&&monthBudgets.isNotEmpty)const Text("••••") else if (monthBudgets.isEmpty)
               const Text('未设置本月预算，点击右上角「设预算」可开启分类超支预警', style: TextStyle(fontSize: 12, color: Colors.grey))
             else
               ...monthBudgets.map((b) {
@@ -2895,6 +2932,7 @@ class _ActionPageState extends State<ActionPage> {
         physics: const AlwaysScrollableScrollPhysics(),
         padding: EdgeInsets.fromLTRB(0, 24, 0, _listBottomPadding()),
         children: [
+          AttentionStrip(s),
           AppEmptyState(
             key: const ValueKey('inbox-empty'),
             icon: Icons.inbox_outlined,
@@ -2913,8 +2951,11 @@ class _ActionPageState extends State<ActionPage> {
       physics: const AlwaysScrollableScrollPhysics(),
       // 末尾留白 = SafeArea 底部 + FAB 高度 + 间距 + 额外留白，最后一行不被 FAB 遮挡。
       padding: EdgeInsets.fromLTRB(0, 4, 0, _listBottomPadding()),
-      itemCount: s.inbox.length,
-      itemBuilder: (_, i) {
+      itemCount: s.inbox.length+(s.pendingReviewCount+pickupCount(s)>0?1:0),
+      itemBuilder: (_, index) {
+        final hasStrip=s.pendingReviewCount+pickupCount(s)>0;
+        if(index==0&&hasStrip)return AttentionStrip(s);
+        final i=index-(hasStrip?1:0);
         final item = s.inbox[i];
         final id = item['id'].toString();
         final busy = _inboxBusy.contains(id);

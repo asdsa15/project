@@ -79,10 +79,10 @@ void main() {
       expect(kCardBorder(darkCs).a, closeTo(0.06, 0.002));
       expect(kCardShadowOf(lightCs), kShadowCard);
       expect(kCardShadowOf(darkCs), isEmpty);
-      expect(kPageBackgroundOf(lightCs), kBgWarm);
-      expect(kPageBackgroundOf(darkCs), kBgDark);
-      expect(kCardColorOf(lightCs), kCardLight);
-      expect(kCardColorOf(darkCs), kCardDark);
+      expect(kPageBackgroundOf(lightCs), lightCs.surfaceContainerLowest);
+      expect(kPageBackgroundOf(darkCs), darkCs.surfaceContainerLowest);
+      expect(kCardColorOf(lightCs), lightCs.surfaceContainerLow);
+      expect(kCardColorOf(darkCs), darkCs.surfaceContainerLow);
     });
 
     test('五个 seed 都能构建主题且 primary 跟随 seed', () {

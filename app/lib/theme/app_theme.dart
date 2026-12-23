@@ -54,14 +54,14 @@ ThemeData buildLifeOsTheme({
     onPrimaryContainer: template?.accent ?? base.onPrimaryContainer,
     secondary: template != null ? base.secondary : isDark ? const Color(0xFFA9B8CC) : kMist,
     onSecondary: template != null ? base.onSecondary : isDark ? const Color(0xFF1A2430) : Colors.white,
-    error: kDanger,
-    onError: Colors.white,
+    error: template == null ? kDanger : base.error,
+    onError: template == null ? Colors.white : base.onError,
     surface: template?.pageBg ?? cardBg,
-    onSurface: isDark ? const Color(0xFFF1EEE8) : const Color(0xFF24211D),
-    onSurfaceVariant: isDark ? const Color(0xFFA9AEB8) : const Color(0xFF77726A),
+    onSurface: template?.ink ?? (isDark ? const Color(0xFFF1EEE8) : const Color(0xFF24211D)),
+    onSurfaceVariant: template?.subInk ?? (isDark ? const Color(0xFFA9AEB8) : const Color(0xFF77726A)),
     outline: isDark ? const Color(0xFF5A606B) : const Color(0xFFA8A297),
     outlineVariant: template == null ? isDark ? const Color(0xFF2E333D) : const Color(0xFFE8E4DB) : Color.alphaBlend(template.hairline, cardBg),
-    surfaceContainerLowest: template?.pageBg ?? (isDark ? kBgDark : kCardLight),
+    surfaceContainerLowest: template?.pageBg ?? (isDark ? kBgDark : kBgWarm),
     surfaceContainerLow: cardBg,
     surfaceContainer: cardBg,
     surfaceContainerHigh: mutedBg,
@@ -183,6 +183,26 @@ ThemeData buildLifeOsTheme({
     scaffoldBackgroundColor: pageBg,
     canvasColor: pageBg,
     dividerColor: divider,
+    cardColor: cardBg,
+    popupMenuTheme: PopupMenuThemeData(
+      color: cardBg, surfaceTintColor: Colors.transparent,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16))),
+    datePickerTheme: DatePickerThemeData(
+      backgroundColor: cardBg, headerBackgroundColor: mutedBg, headerForegroundColor: cs.onSurface),
+    searchBarTheme: SearchBarThemeData(
+      backgroundColor: WidgetStatePropertyAll(cardBg), elevation: const WidgetStatePropertyAll(0)),
+    timePickerTheme: TimePickerThemeData(backgroundColor: cardBg),
+    tabBarTheme: TabBarThemeData(
+      labelColor: primary, unselectedLabelColor: cs.onSurfaceVariant,
+      indicatorColor: primary, dividerColor: divider,
+      labelStyle: textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w700)),
+    floatingActionButtonTheme: FloatingActionButtonThemeData(
+      backgroundColor: primary, foregroundColor: cs.onPrimary, elevation: 2),
+    bottomAppBarTheme: BottomAppBarThemeData(color: cardBg, elevation: 0),
+    menuTheme: MenuThemeData(style: MenuStyle(
+      backgroundColor: WidgetStatePropertyAll(cardBg),
+      surfaceTintColor: const WidgetStatePropertyAll(Colors.transparent))),
+    textSelectionTheme: TextSelectionThemeData(cursorColor: primary, selectionColor: primary.withValues(alpha:.22)),
     textTheme: textTheme,
     iconTheme: IconThemeData(color: cs.onSurfaceVariant, size: 22),
     dividerTheme: DividerThemeData(color: divider, thickness: 1),
@@ -192,6 +212,7 @@ ThemeData buildLifeOsTheme({
       circularTrackColor: cs.primary.withValues(alpha: 0.12),
     ),
     appBarTheme: AppBarTheme(
+      toolbarHeight: template == null ? null : 50,
       backgroundColor: pageBg,
       foregroundColor: cs.onSurface,
       surfaceTintColor: Colors.transparent,
@@ -212,8 +233,8 @@ ThemeData buildLifeOsTheme({
       color: cardBg,
       surfaceTintColor: Colors.transparent,
       shadowColor: Colors.black.withValues(alpha: 0.04),
-      elevation: isDark ? 0 : 4,
-      margin: const EdgeInsets.only(bottom: kGapCard),
+      elevation: template != null ? 0 : isDark ? 0 : 4,
+      margin: EdgeInsets.only(bottom: template == null ? kGapCard : 8),
       clipBehavior: Clip.antiAlias,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(kRadiusCard),
@@ -235,8 +256,8 @@ ThemeData buildLifeOsTheme({
       backgroundColor: template?.barBg ?? cardBg,
       surfaceTintColor: Colors.transparent,
       elevation: 0,
-      height: template == null ? 66 : 60,
-      indicatorColor: cs.primary.withValues(alpha: 0.14),
+      height: template == null ? 66 : 62,
+      indicatorColor: template?.accentSoft ?? cs.primary.withValues(alpha: 0.14),
       indicatorShape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(kRadiusControl),
       ),
@@ -252,7 +273,7 @@ ThemeData buildLifeOsTheme({
       iconTheme: WidgetStateProperty.resolveWith((states) {
         final selected = states.contains(WidgetState.selected);
         return IconThemeData(
-          size: 24,
+          size: 22,
           color: selected ? cs.primary : cs.onSurfaceVariant,
         );
       }),
@@ -378,6 +399,7 @@ ThemeData buildLifeOsTheme({
       ),
     ),
     listTileTheme: ListTileThemeData(
+      minVerticalPadding: 5, horizontalTitleGap: 10, minLeadingWidth: 28,
       iconColor: cs.onSurfaceVariant,
       textColor: cs.onSurface,
       shape: controlShape,

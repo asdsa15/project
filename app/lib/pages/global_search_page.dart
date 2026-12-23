@@ -14,6 +14,9 @@ import 'dart:async';
 // 与项目其余页面保持一致使用 flutter/material；Flutter 3.50 的迁移提示不影响构建。
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'fixed_costs_page.dart';
+import 'personal_extras_page.dart';
+import 'reconcile_page.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../services/api_client.dart' show ApiException;
@@ -1101,6 +1104,17 @@ class _GlobalSearchPageState extends State<GlobalSearchPage> {
     );
   }
 
+  Widget _directLinks(){
+    final q=_controller.text.trim();
+    final entries=<(String,String,WidgetBuilder)>[
+      ('转账找不到 还款到账 通知 自动记账 漏记 核对','待核对',(_)=>ReconcilePage(state:widget.state)),
+      ('取件码 驿站 代取 快递 包裹','快递',(_)=>PersonalExtrasPage(state:widget.state,initialTab:2)),
+      ('还卡 信用卡 资金 还款 固定支出 房租','固定收支',(_)=>FixedCostsPage(state:widget.state)),
+    ];
+    return Wrap(spacing:6,children:[for(final e in entries)
+      if(q.isEmpty||e.$1.split(' ').any((word)=>word.contains(q)||q.contains(word)))
+        ActionChip(label:Text(e.$2),onPressed:()=>Navigator.push(context,MaterialPageRoute<void>(builder:e.$3)))]);
+  }
   Widget _buildBody() {
     final inputEmpty = _controller.text.trim().isEmpty;
     if (inputEmpty && !_hasSearched) return _buildGuide();
@@ -1179,6 +1193,7 @@ class _GlobalSearchPageState extends State<GlobalSearchPage> {
               _buildTypeChips(theme)
             else
               _buildWebFilters(theme),
+            if(_scope==_SearchScope.local&&(_controller.text.isNotEmpty||MediaQuery.viewInsetsOf(context).bottom==0))_directLinks(),
             Expanded(child: _buildBody()),
           ],
         ),

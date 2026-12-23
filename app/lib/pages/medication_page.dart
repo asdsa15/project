@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'health_page.dart';
 
 import '../services/api_client.dart';
 import '../services/app_state.dart';
@@ -331,7 +332,7 @@ class _MedicationPageState extends State<MedicationPage> {
     if (payload == null || (_loading && payload.medications.isEmpty && _offline == false && _notice == null)) {
       final loading = const Center(child: CircularProgressIndicator());
       if (widget.embedded) return loading;
-      return Scaffold(appBar: AppBar(title: const Text('服药打卡')), body: loading);
+      return Scaffold(appBar: AppBar(title: const Text('服药打卡'),actions:[IconButton(tooltip:'健康数据',icon:const Icon(Icons.monitor_heart_outlined,size:21),onPressed:()=>Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>HealthPage(state:widget.state)))),]), body: loading);
     }
     final scheme = Theme.of(context).colorScheme;
     final content = RefreshIndicator(

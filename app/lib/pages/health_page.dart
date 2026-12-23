@@ -14,6 +14,7 @@
 //  4) 近 7 天趋势（CustomPaint 柱状图，可切换步数/静息心率/睡眠评分/睡眠时长；缺失日留空显示「—」）。
 
 import 'package:flutter/material.dart';
+import 'medication_page.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../services/app_state.dart';
@@ -225,6 +226,7 @@ class _HealthPageState extends State<HealthPage> {
       appBar: AppBar(
         title: const Text('健康数据'),
         actions: [
+if(widget.state!=null)IconButton(tooltip:'服药打卡',icon:const Icon(Icons.medication_outlined,size:21),onPressed:()=>Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>MedicationPage(state:widget.state!)))),
           IconButton(
             key: const Key('health-refresh'),
             tooltip: '刷新',

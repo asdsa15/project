@@ -72,15 +72,15 @@ const Color kDividerLight = Color(0xFFECE8E0);
 
 /// 按 ColorScheme 亮度取卡片底色。
 Color kCardColorOf(ColorScheme cs) =>
-    cs.brightness == Brightness.dark ? kCardDark : kCardLight;
+    cs.surfaceContainerLow;
 
 /// 按 ColorScheme 亮度取弱表面底色。
 Color kMutedSurfaceOf(ColorScheme cs) =>
-    cs.brightness == Brightness.dark ? kSurfaceMutedDark : kSurfaceMuted;
+    cs.surfaceContainerHigh;
 
 /// 按 ColorScheme 亮度取页面底色。
 Color kPageBackgroundOf(ColorScheme cs) =>
-    cs.brightness == Brightness.dark ? kBgDark : kBgWarm;
+    cs.surfaceContainerLowest;
 
 // ============================================================================
 // 辅助语义色（低饱和）
@@ -229,4 +229,4 @@ Color kCardBorder(ColorScheme cs) {
 
 /// 按亮暗取分隔线颜色。
 Color kDividerOf(ColorScheme cs) =>
-    cs.brightness == Brightness.dark ? kCardBorder(cs) : kDividerLight;
+    cs.outlineVariant;

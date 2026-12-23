@@ -8,6 +8,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import '../widgets/attention_strip.dart';
 
 import '../services/announcement_service.dart';
 import '../services/app_state.dart';
@@ -125,7 +126,7 @@ class _MessageCenterPageState extends State<MessageCenterPage> {
       ),
       body: SafeArea(
         top: false,
-        child: _loading
+        child:Column(children:[AttentionStrip(widget.state),Expanded(child: _loading
             ? const Center(
                 child: CircularProgressIndicator(key: ValueKey('message_center_loading')),
               )
@@ -229,7 +230,7 @@ class _MessageCenterPageState extends State<MessageCenterPage> {
                           ],
                       ],
                     ],
-                  ),
+                  ))]),
       ),
     );
   }

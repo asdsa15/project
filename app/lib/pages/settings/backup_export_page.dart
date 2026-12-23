@@ -8,6 +8,7 @@
 import 'dart:io' show Platform;
 
 import 'package:flutter/material.dart';
+import 'version_sync_diagnostics_page.dart';
 import 'package:flutter/services.dart';
 
 import '../../services/admin_ops_service.dart';
@@ -569,7 +570,11 @@ class _BackupExportPageState extends State<BackupExportPage> {
         return SettingsScaffold(
           title: '数据备份与导出',
           children: [
-            const SettingsSectionLabel('导出与备份'),
+            Card(color:Theme.of(context).colorScheme.primaryContainer,child:ListTile(
+                leading:const Icon(Icons.cloud_done_outlined),title:Text(s.isSyncing?'同步中':'最近同步 · ${s.lastSyncTime??'暂无记录'}'),
+                subtitle:Text('待上传 ${s.pendingOutboxCount} · 失败 ${s.failedOutboxCount}'),trailing:const Icon(Icons.chevron_right),
+                onTap:()=>Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>VersionSyncDiagnosticsPage(state:s))))),
+              const SettingsSectionLabel('导出与备份'),
             SettingsCard(
               padding: const EdgeInsets.all(16),
               children: [

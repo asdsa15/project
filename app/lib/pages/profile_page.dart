@@ -9,6 +9,7 @@
 // 与全部业务工具入口（周报 / 健康 / 趋势 / 厨房 / 人设…）均已移出：设置类进入本目录下的二级页，
 // 业务工具由全局侧栏与首页「全部功能」承载。
 import 'package:flutter/material.dart';
+import 'message_center_page.dart';
 
 import '../services/app_state.dart';
 import '../services/kitchen_feature_flag.dart';
@@ -196,6 +197,7 @@ class _ProfilePageState extends State<ProfilePage> {
       appBar: AppBar(
         title: const Text('我的'),
         actions: [
+IconButton(tooltip:'消息中心',icon:const Icon(Icons.notifications_outlined,size:21),onPressed:()=>Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>MessageCenterPage(state:s)))),
           // v2.3 §13.3：系统健康与数据体检入口（不新增一级页卡片/行，保持 3 区块结构）。
           IconButton(
             key: const ValueKey('profile_v23_health_entry'),

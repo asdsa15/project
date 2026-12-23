@@ -1918,7 +1918,7 @@ Widget _actionButton({
 }
 
 Color _mutedOf(ColorScheme cs) =>
-    cs.brightness == Brightness.dark ? kSurfaceMutedDark : kSurfaceMuted;
+    cs.surfaceContainerHigh;
 
 Color _dividerOf(ColorScheme cs) =>
     cs.brightness == Brightness.dark ? cs.outlineVariant : kDividerLight;

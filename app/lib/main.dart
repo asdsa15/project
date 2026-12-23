@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'package:just_audio_background/just_audio_background.dart';
 import 'services/local_playback.dart';
+import 'services/leisure_store.dart';
+import 'pages/leisure/music_library_page.dart';
 import 'dart:ui' show PlatformDispatcher;
 
 import 'package:flutter/material.dart';
@@ -496,9 +498,11 @@ class _LifeOsAppState extends State<LifeOsApp> with WidgetsBindingObserver {
     return buildLifeOsTheme(
       brightness: brightness,
       seed: kSeedColorOf(_state.themeKey),
-      template: HomeTemplateStyle.of(HomeTemplateStore.instance.effectiveFor(_templateMember),
-          dark: brightness == Brightness.dark),
-      followTemplateAccent: _state.themeKey == 'blue',
+      template: HomeTemplateStyle.of(
+        HomeTemplateStore.instance.effectiveFor(_templateMember),
+        dark: brightness == Brightness.dark,
+      ),
+      followTemplateAccent: true,
     );
   }
 
@@ -512,6 +516,9 @@ class _LifeOsAppState extends State<LifeOsApp> with WidgetsBindingObserver {
       builder: (context, _) {
         return MaterialApp(
           title: 'LifeOS',
+          builder:(ctx,child)=> MediaQuery(
+            data:MediaQuery.of(ctx).copyWith(textScaler:TextScaler.linear(_state.fontScale)),
+            child:child!),
           debugShowCheckedModeBanner: false,
           navigatorObservers: <NavigatorObserver>[_routeObserver],
           // 中文优先：日期选择器 / 时间选择器等 Material 内置文案不再显示英文
@@ -548,10 +555,7 @@ class _LifeOsAppState extends State<LifeOsApp> with WidgetsBindingObserver {
                 ProfilePage(state: _state, onOpenLlmAdmin: _openLlmAdmin),
               ];
 
-              final mq = MediaQuery.of(ctx);
-              return MediaQuery(
-                data: mq.copyWith(textScaler: TextScaler.linear(_state.fontScale)),
-                child: Scaffold(
+              return Scaffold(
                   key: _scaffoldKey,
                   drawer: AppDrawer(
                     state: _state,
@@ -561,33 +565,57 @@ class _LifeOsAppState extends State<LifeOsApp> with WidgetsBindingObserver {
                     onUniversalScan: _openUniversalScan,
                   ),
                   body: IndexedStack(index: _index, children: pages),
-                  bottomNavigationBar: NavigationBar(
-                    selectedIndex: _index,
-                    onDestinationSelected: (i) => setState(() => _index = i),
-                    destinations: const [
-                      NavigationDestination(
-                        icon: Icon(Icons.wb_sunny_outlined),
-                        selectedIcon: Icon(Icons.wb_sunny),
-                        label: '今日',
+                  bottomNavigationBar: Column(mainAxisSize:MainAxisSize.min,children:[
+                    ListenableBuilder(listenable:LocalPlayback.instance,builder:(ctx,_){
+                      final audio=LocalPlayback.instance;
+                      final track=audio.current;
+                      final player=audio.player;
+                      if(track==null||track.memberScope!=leisureScopeOfMember(_state.currentMember)||player==null||MediaQuery.viewInsetsOf(ctx).bottom>0)return const SizedBox.shrink();
+                      return Material(color:Theme.of(ctx).colorScheme.primaryContainer,child:Row(children:[
+                        const SizedBox(width:14),const Icon(Icons.album_outlined),const SizedBox(width:10),
+                        Expanded(child:InkWell(onTap:()=>Navigator.push(ctx,MaterialPageRoute<void>(builder:(_)=>MusicLibraryPage(state:_state))),
+                          child:Padding(padding:const EdgeInsets.symmetric(vertical:11),child:Text(track.displayName,maxLines:1,overflow:TextOverflow.ellipsis)))),
+                        IconButton(tooltip:player.playing?'暂停':'播放',onPressed:audio.toggle,icon:Icon(player.playing?Icons.pause:Icons.play_arrow)),
+                        IconButton(tooltip:'下一首',onPressed:player.hasNext?player.seekToNext:null,icon:const Icon(Icons.skip_next)),
+                        IconButton(tooltip:'关闭播放',onPressed:audio.reset,icon:const Icon(Icons.close)),
+                      ]));
+                    }),
+                    DecoratedBox(
+                      decoration: BoxDecoration(
+                        border: Border(
+                          top: BorderSide(
+                            color: Theme.of(ctx).dividerColor,
+                            width: 1,
+                          ),
+                        ),
                       ),
-                      NavigationDestination(
-                        icon: Icon(Icons.task_alt_outlined),
-                        selectedIcon: Icon(Icons.task_alt),
-                        label: '行动',
+                      child: NavigationBar(
+                        selectedIndex: _index,
+                        onDestinationSelected: (i) => setState(() => _index = i),
+                        destinations: const [
+                          NavigationDestination(
+                            icon: Icon(Icons.home_outlined),
+                            selectedIcon: Icon(Icons.home_rounded),
+                            label: '今日',
+                          ),
+                          NavigationDestination(
+                            icon: Icon(Icons.assignment_outlined),
+                            selectedIcon: Icon(Icons.assignment_rounded),
+                            label: '行动',
+                          ),
+                          NavigationDestination(
+                            icon: Icon(Icons.chat_bubble_outline_rounded),
+                            selectedIcon: Icon(Icons.chat_bubble_rounded),
+                            label: '家庭',
+                          ),
+                          NavigationDestination(
+                            icon: Icon(Icons.person_outline_rounded),
+                            selectedIcon: Icon(Icons.person_rounded),
+                            label: '我的',
+                          ),
+                        ],
                       ),
-                      NavigationDestination(
-                        icon: Icon(Icons.home_outlined),
-                        selectedIcon: Icon(Icons.home),
-                        label: '家庭',
-                      ),
-                      NavigationDestination(
-                        icon: Icon(Icons.person_outline),
-                        selectedIcon: Icon(Icons.person),
-                        label: '我的',
-                      ),
-                    ],
-                  ),
-                ),
+                    ),]),
               );
             },
           ),

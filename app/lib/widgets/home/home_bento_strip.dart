@@ -66,7 +66,7 @@ class HomeBentoStrip extends StatelessWidget {
     final textScale = MediaQuery.textScalerOf(context).scale(1.0);
     return LayoutBuilder(
       builder: (context, constraints) {
-        final useGrid = constraints.maxWidth < 340 || textScale >= 1.25;
+        final useGrid = constraints.maxWidth < 296 || textScale >= 1.25;
         return Container(
           key: const ValueKey('home_bento_strip'),
           decoration: BoxDecoration(
@@ -159,7 +159,7 @@ class HomeBentoStrip extends StatelessWidget {
       child: ConstrainedBox(
         constraints: const BoxConstraints(minHeight: 54),
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             crossAxisAlignment: CrossAxisAlignment.start,

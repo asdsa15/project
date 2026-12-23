@@ -10,17 +10,23 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../pages/action_page.dart';
 import '../pages/admin_console_page.dart';
 import '../pages/aa_settlement_page.dart';
 import '../pages/assets_depreciation_page.dart';
 import '../pages/auto_record_guide_page.dart';
 import '../pages/briefing_detail_page.dart';
 import '../pages/family_album_page.dart';
+import '../pages/family_chat_page.dart';
 import '../pages/feature_map_page.dart';
 import '../pages/fixed_costs_page.dart';
 import '../pages/health_page.dart';
 import '../pages/home_preferences_page.dart';
 import '../pages/homework_page.dart';
+import '../pages/leisure/music_library_page.dart';
+import '../pages/leisure/reader_library_page.dart';
+import '../pages/settings/appearance_home_settings_page.dart';
+import '../pages/settings/privacy_sharing_settings_page.dart';
 import '../pages/life_planner/life_planner_page.dart';
 import '../pages/kitchen_page.dart';
 import '../pages/medication_page.dart';
@@ -36,8 +42,11 @@ import '../pages/week_view_page.dart';
 import '../pages/weekly_report_detail_page.dart';
 import '../services/app_state.dart';
 import '../services/kitchen_feature_flag.dart';
+import '../theme/template_style.dart';
 import '../theme/tokens.dart';
 import '../utils/feature_catalog.dart';
+import '../utils/home_template_prefs.dart';
+import 'home/home_sheets.dart';
 
 /// 侧栏条目 id（同时用作 `ValueKey('drawer_v18_item_<id>')`，便于测试与第二波接线）。
 class AppDrawerIds {
@@ -498,75 +507,374 @@ class _AppDrawerState extends State<AppDrawer> {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     final isDark = cs.brightness == Brightness.dark;
-    final muted = cs.onSurfaceVariant;
+    final memberId = (widget.state.currentMember?['id'] ?? '').toString();
+    final activeTpl = HomeTemplateStore.instance.effectiveFor(memberId);
+    final tplStyle = HomeTemplateStyle.of(activeTpl, dark: isDark);
+    final screenW = MediaQuery.sizeOf(context).width;
+    final drawerW = (screenW * 0.80).clamp(260.0, 316.0);
 
     return Drawer(
-      width: 316,
-      backgroundColor: kCardColorOf(cs),
+      width: drawerW,
+      backgroundColor: tplStyle.pageBg,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.zero),
       child: SafeArea(
-        child: AnimatedBuilder(
-          animation: widget.state,
+        child: ListenableBuilder(
+          listenable: Listenable.merge(<Listenable>[
+            widget.state,
+            HomeTemplateStore.instance,
+          ]),
           builder: (context, _) {
-            final isSyncing = widget.state.isSyncing;
+            final curTpl = HomeTemplateStore.instance.effectiveFor(memberId);
+            final style = HomeTemplateStyle.of(curTpl, dark: isDark);
+            final rawName =
+                (widget.state.currentMember?['name'] ?? '').toString().trim();
+            final displayName = rawName.isEmpty ? '本机' : rawName;
+            final initial = displayName.characters.first;
+            final syncText = widget.state.isSyncing ? '同步中' : '已同步';
+
+            void pushFromDrawer(Widget page) {
+              Navigator.of(context).pop();
+              Navigator.of(context).push(
+                MaterialPageRoute<void>(builder: (_) => page),
+              );
+            }
+
+            Widget cardRow({
+              Key? key,
+              required IconData icon,
+              required String label,
+              String? subtitle,
+              bool showDivider = true,
+              required VoidCallback onTap,
+            }) {
+              return InkWell(
+                key: key,
+                onTap: onTap,
+                borderRadius: BorderRadius.circular(12),
+                child: Column(
+                  children: <Widget>[
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 10),
+                      child: Row(
+                        children: <Widget>[
+                          Container(
+                            width: 34,
+                            height: 34,
+                            decoration: BoxDecoration(
+                              color: Color.lerp(style.cardBg, style.accent, 0.12),
+                              borderRadius: BorderRadius.circular(11),
+                            ),
+                            child: Icon(icon, size: 18, color: style.accent),
+                          ),
+                          const SizedBox(width: 11),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: <Widget>[
+                                Text(
+                                  label,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w600,
+                                    color: style.ink,
+                                  ),
+                                ),
+                                if (subtitle != null && subtitle.isNotEmpty)
+                                  Text(
+                                    subtitle,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: style.subInk,
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                          Icon(
+                            Icons.chevron_right_rounded,
+                            size: 18,
+                            color: style.subInk.withValues(alpha: 0.72),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (showDivider)
+                      Divider(height: 1, thickness: 1, color: style.hairline),
+                  ],
+                ),
+              );
+            }
+
+            Widget groupBox(List<Widget> children) => Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: style.cardBg,
+                    borderRadius: BorderRadius.circular(18),
+                  ),
+                  child: Column(children: children),
+                );
+
             return Column(
               key: const ValueKey(AppDrawerIds.header),
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
-                _buildHeader(context, isDark: isDark, muted: muted, isSyncing: isSyncing),
-                Expanded(
-                  child: SingleChildScrollView(
-                    key: const ValueKey(AppDrawerIds.scroll),
-                    padding: const EdgeInsets.fromLTRB(kPadCard, 4, kPadCard, 12),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: <Widget>[
-                        _buildQuickActions(context, muted: muted),
-                        // v1.8.1 §2.4：管理员专属「管理员控制台」快捷入口（普通成员不可见）。
-                        if (widget.state.isAdmin) ...[
-                          const SizedBox(height: 10),
-                          _buildAdminConsoleEntry(context, muted: muted, isDark: isDark),
-                        ],
-                        const SizedBox(height: 10),
-                        _buildSearchField(context, muted: muted, isDark: isDark),
-                        ...(() {
-                          final q = _query.trim().toLowerCase();
-                          final searching = q.isNotEmpty;
-                          final role = featureRoleOfScene(widget.state.sceneMode);
-                          final groups = _buildGroups();
-                          final hasHits = groups.any(
-                            (g) => g.entries.any((e) => _entryMatches(e, q)),
-                          );
-                          return <Widget>[
-                            for (final group in groups)
-                              ..._buildGroupSection(
-                                context,
-                                group,
-                                muted: muted,
-                                role: role,
-                                q: q,
-                                searching: searching,
-                              ),
-                            if (searching && !hasHits)
-                              Padding(
-                                key: const ValueKey('drawer_search_empty'),
-                                padding: const EdgeInsets.symmetric(vertical: 24),
-                                child: Text(
-                                  '没有匹配',
-                                  textAlign: TextAlign.center,
-                                  style: TextStyle(color: muted, fontSize: 13),
-                                ),
-                              ),
-                            if (!searching) ...[
-                              const SizedBox(height: 16),
-                              _buildModuleSwitches(context, muted: muted),
-                            ],
-                          ];
-                        })(),
-                      ],
-                    ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 10, 10, 4),
+                  child: Row(
+                    children: <Widget>[
+                      Text(
+                        '侧边栏',
+                        style: TextStyle(
+                          fontSize: 18,
+                          fontWeight: FontWeight.w700,
+                          color: style.ink,
+                        ),
+                      ),
+                      const Spacer(),
+                      IconButton(
+                        tooltip: '全局搜索',
+                        onPressed: () {
+                          Navigator.of(context).pop();
+                          widget.onGlobalSearch?.call();
+                        },
+                        icon: Icon(Icons.search_rounded, size: 21, color: style.ink),
+                      ),
+                      IconButton(
+                        tooltip: '关闭',
+                        onPressed: () => Navigator.of(context).pop(),
+                        icon: Icon(Icons.close_rounded, size: 21, color: style.ink),
+                      ),
+                    ],
                   ),
                 ),
-                _buildFooter(context, isDark: isDark, muted: muted),
+                Expanded(
+                  child: ListView(
+                    key: const ValueKey(AppDrawerIds.scroll),
+                    padding: const EdgeInsets.fromLTRB(14, 6, 14, 20),
+                    children: <Widget>[
+                      // 顶部成员卡 + 主导航分组（对齐导航与发现.png）
+                      Container(
+                        padding: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          color: style.cardBg,
+                          borderRadius: BorderRadius.circular(18),
+                        ),
+                        child: Column(
+                          children: <Widget>[
+                            Row(
+                              children: <Widget>[
+                                Container(
+                                  width: 48,
+                                  height: 48,
+                                  decoration: BoxDecoration(
+                                    color: style.accentSoft,
+                                    shape: BoxShape.circle,
+                                  ),
+                                  alignment: Alignment.center,
+                                  child: Text(
+                                    initial,
+                                    style: TextStyle(
+                                      fontFamily: 'serif',
+                                      fontSize: 21,
+                                      color: style.accent,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 12),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: <Widget>[
+                                      Text(
+                                        displayName,
+                                        key: const ValueKey('drawer_v18_member_name'),
+                                        style: TextStyle(
+                                          fontSize: 17,
+                                          fontWeight: FontWeight.w700,
+                                          color: style.ink,
+                                        ),
+                                      ),
+                                      Text(
+                                        '个人空间 · $syncText',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          color: style.subInk,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                IconButton(
+                                  tooltip: '共享隐私',
+                                  onPressed: () => pushFromDrawer(
+                                    PrivacySharingSettingsPage(state: widget.state),
+                                  ),
+                                  icon: Icon(
+                                    Icons.lock_outline_rounded,
+                                    size: 20,
+                                    color: style.ink,
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 10),
+                            cardRow(
+                              icon: Icons.home_outlined,
+                              label: '今日',
+                              subtitle: '回到当前模板（${curTpl.label}）',
+                              onTap: () => Navigator.of(context).pop(),
+                            ),
+                            cardRow(
+                              key: const ValueKey(AppDrawerIds.globalSearch),
+                              icon: Icons.grid_view_rounded,
+                              label: '全部功能',
+                              subtitle: '按用途分组',
+                              onTap: () {
+                                Navigator.of(context).pop();
+                                openFeatureDirectoryPage(
+                                  context,
+                                  state: widget.state,
+                                  kitchenFlag: _kitchen,
+                                );
+                              },
+                            ),
+                            cardRow(
+                              icon: Icons.notifications_none_rounded,
+                              label: '提醒中心',
+                              subtitle: '任务、消息与提醒',
+                              showDivider: false,
+                              onTap: () => pushFromDrawer(
+                                MessageCenterPage(state: widget.state),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                      Padding(
+                        padding: const EdgeInsets.only(left: 4, bottom: 6),
+                        child: Text(
+                          '最近访问',
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w700,
+                            color: style.ink,
+                          ),
+                        ),
+                      ),
+                      groupBox(<Widget>[
+                        cardRow(
+                          icon: Icons.account_balance_wallet_outlined,
+                          label: '记账',
+                          onTap: () => pushFromDrawer(
+                            ActionPage(state: widget.state, initialTab: 1),
+                          ),
+                        ),
+                        cardRow(
+                          icon: Icons.map_outlined,
+                          label: '足迹',
+                          onTap: () => pushFromDrawer(
+                            TravelPage(state: widget.state),
+                          ),
+                        ),
+                        cardRow(
+                          icon: Icons.music_note_outlined,
+                          label: '本地音乐',
+                          showDivider: false,
+                          onTap: () => pushFromDrawer(
+                            MusicLibraryPage(state: widget.state),
+                          ),
+                        ),
+                      ]),
+                      const SizedBox(height: 14),
+                      Padding(
+                        padding: const EdgeInsets.only(left: 4, bottom: 6),
+                        child: Text(
+                          '个性化',
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w700,
+                            color: style.ink,
+                          ),
+                        ),
+                      ),
+                      groupBox(<Widget>[
+                        // 三套模板一键切换胶囊行
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 10),
+                          child: Row(
+                            children: <Widget>[
+                              for (final tpl in HomeTemplate.values)
+                                Expanded(
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(horizontal: 2),
+                                    child: InkWell(
+                                      onTap: () => HomeTemplateStore.instance
+                                          .apply(memberId, tpl),
+                                      borderRadius: BorderRadius.circular(10),
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          vertical: 7,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: curTpl == tpl
+                                              ? style.accentSoft
+                                              : Colors.transparent,
+                                          borderRadius: BorderRadius.circular(10),
+                                        ),
+                                        alignment: Alignment.center,
+                                        child: Text(
+                                          tpl.label,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: curTpl == tpl
+                                                ? FontWeight.w700
+                                                : FontWeight.w500,
+                                            color: curTpl == tpl
+                                                ? style.accent
+                                                : style.subInk,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                        Divider(height: 1, thickness: 1, color: style.hairline),
+                        cardRow(
+                          icon: Icons.tune_rounded,
+                          label: '外观与首页',
+                          onTap: () => pushFromDrawer(
+                            AppearanceHomeSettingsPage(state: widget.state),
+                          ),
+                        ),
+                        cardRow(
+                          key: const ValueKey(AppDrawerIds.themeToggle),
+                          icon: isDark
+                              ? Icons.light_mode_outlined
+                              : Icons.dark_mode_outlined,
+                          label: isDark ? '切换浅色模式' : '切换深色模式',
+                          onTap: widget.onToggleTheme,
+                        ),
+                        cardRow(
+                          key: const ValueKey(AppDrawerIds.settings),
+                          icon: Icons.settings_outlined,
+                          label: '更多设置',
+                          showDivider: false,
+                          onTap: widget.onOpenSettings,
+                        ),
+                      ]),
+                    ],
+                  ),
+                ),
               ],
             );
           },
@@ -597,7 +905,7 @@ class _AppDrawerState extends State<AppDrawer> {
       margin: const EdgeInsets.fromLTRB(kPadCard, 12, kPadCard, 10),
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: isDark ? kSurfaceMutedDark : kBgWarm,
+        color: cs.surfaceContainerHigh,
         borderRadius: BorderRadius.circular(kRadiusHero - 2),
       ),
       child: Row(
@@ -850,7 +1158,7 @@ class _AppDrawerState extends State<AppDrawer> {
         hintStyle: TextStyle(fontSize: 13, color: muted.withValues(alpha: 0.8)),
         isDense: true,
         filled: true,
-        fillColor: isDark ? kSurfaceMutedDark : kBgWarm,
+        fillColor: cs.surfaceContainerHigh,
         prefixIcon: Icon(Icons.search_rounded, size: 18, color: muted),
         prefixIconConstraints: const BoxConstraints(minWidth: 36, minHeight: 36),
         suffixIcon: _query.isEmpty
@@ -1042,7 +1350,7 @@ class _AppDrawerState extends State<AppDrawer> {
     }
 
     return Material(
-      color: isDark ? kSurfaceMutedDark : kBgWarm,
+      color: cs.surfaceContainerHigh,
       borderRadius: BorderRadius.circular(kRadiusCard - 4),
       clipBehavior: Clip.antiAlias,
       child: Padding(
@@ -1153,7 +1461,7 @@ class _AppDrawerState extends State<AppDrawer> {
               label: '设置',
               onTap: widget.onOpenSettings,
               color: cs.onSurface,
-              background: isDark ? kSurfaceMutedDark : kBgWarm,
+              background: cs.surfaceContainerHigh,
             ),
           ),
         ],
@@ -1184,9 +1492,8 @@ class _QuickAction extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final isDark = cs.brightness == Brightness.dark;
     return Material(
-      color: isDark ? kSurfaceMutedDark : kBgWarm,
+      color: cs.surfaceContainerHigh,
       borderRadius: BorderRadius.circular(kRadiusControl + 2),
       child: InkWell(
         onTap: onTap,

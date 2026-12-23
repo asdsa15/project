@@ -439,32 +439,30 @@ class _ReaderLibraryPageState extends State<ReaderLibraryPage> {
                 ),
               ),
             )
-          : ListView.builder(
-              padding: const EdgeInsets.all(12),
-              itemCount: _books.length,
-              itemBuilder: (context, index) {
-                final book = _books[index];
-                return Card(
-                  child: ListTile(
-                    leading: const Icon(Icons.menu_book_rounded),
-                    title: Text(
-                      book.displayName,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    subtitle: Text(
-                      '第 ${book.chapterIndex + 1} 章 · 编码 ${book.encoding}',
-                    ),
-                    trailing: IconButton(
-                      tooltip: '移出书架',
-                      icon: const Icon(Icons.delete_outline),
-                      onPressed: () => _removeBook(book),
-                    ),
-                    onTap: () => _openBook(book),
-                  ),
-                );
-              },
-            ),
+          : LayoutBuilder(builder:(ctx,c){
+             final cols=c.maxWidth>=600?5:c.maxWidth<325||MediaQuery.textScalerOf(ctx).scale(12)>15?2:3;
+             final first=_books.first;
+             return CustomScrollView(slivers:[
+              SliverToBoxAdapter(child:Card(color:cs.primaryContainer,margin:const EdgeInsets.all(12),child:ListTile(
+                contentPadding:const EdgeInsets.symmetric(horizontal:16,vertical:8),
+                leading:const Icon(Icons.auto_stories_rounded),title:Text(first.displayName,maxLines:2,overflow:TextOverflow.ellipsis),
+                subtitle:Text('继续阅读 · 第 ${first.chapterIndex+1} 章'),trailing:const Icon(Icons.chevron_right),onTap:()=>_openBook(first)))),
+              SliverPadding(padding:const EdgeInsets.all(12),sliver:SliverGrid.builder(
+                gridDelegate:SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount:cols,mainAxisExtent:145+MediaQuery.textScalerOf(ctx).scale(36),crossAxisSpacing:10,mainAxisSpacing:12),
+                itemCount:_books.length,itemBuilder:(_,i){
+                  final book=_books[i];
+                  final color=[cs.primaryContainer,cs.tertiaryContainer,cs.secondaryContainer][i%3];
+                  return Material(color:color,clipBehavior:Clip.antiAlias,borderRadius:BorderRadius.circular(12),child:InkWell(
+                    onTap:()=>_openBook(book),onLongPress:()=>_removeBook(book),
+                    child:Container(decoration:BoxDecoration(border:Border(left:BorderSide(color:cs.onSurface.withValues(alpha:.12),width:5))),
+                      padding:const EdgeInsets.fromLTRB(8,2,4,8),child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
+                        Align(alignment:Alignment.centerRight,child:IconButton(tooltip:'移出书架',icon:const Icon(Icons.more_horiz),onPressed:()=>_removeBook(book))),
+                        Expanded(child:Text(book.displayName,style:const TextStyle(fontWeight:FontWeight.bold),overflow:TextOverflow.ellipsis,maxLines:3)),
+                        Text('第 ${book.chapterIndex+1} 章\n${book.encoding}',style:const TextStyle(fontSize:11)),
+                      ]))));
+                })),
+             ]);
+           }),
     );
   }
 }

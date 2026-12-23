@@ -822,4 +822,4 @@ Widget _tag(
 }
 
 Color _mutedOf(ColorScheme cs) =>
-    cs.brightness == Brightness.dark ? kSurfaceMutedDark : kSurfaceMuted;
+    cs.surfaceContainerHigh;

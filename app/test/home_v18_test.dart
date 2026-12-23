@@ -367,7 +367,7 @@ void main() {
     WeatherService.instance.clearCache();
   });
 
-  testWidgets('v2.3 顶部：菜单 + 可读同步状态 + 唯一「全部功能 ›」胶囊；日期/星期/农历/问候/地区/搜索/扫描；天气独立卡', (tester) async {
+  testWidgets('v2.3 顶部：菜单 + 可读同步状态 + 唯一四格入口；日期/星期/农历/问候/地区/搜索/扫描；天气独立卡', (tester) async {
     _useViewport(tester);
     WeatherService.debugDirectFetcher = ({
       required String query,
@@ -414,15 +414,15 @@ void main() {
       );
       expect(tip.message ?? '', contains('同步'));
     }
-    // 右上只保留一个「全部功能 ›」胶囊（方格入口已移除），点击区 ≥48dp。
+    // 右上只保留一个四格入口（方格入口已移除），点击区 ≥48dp。
     final allPill = find.byKey(const ValueKey('home_all_features_icon'));
     expect(_inKey('home_card_date', allPill), findsOneWidget);
-    expect(_inKey('home_all_features_icon', find.text('全部功能')), findsOneWidget);
-    expect(_inKey('home_all_features_icon', find.byIcon(Icons.chevron_right_rounded)), findsOneWidget);
+    expect(_inKey('home_all_features_icon', find.byIcon(Icons.grid_view_rounded)), findsOneWidget);
+    expect(_inKey('home_all_features_icon', find.text('全部功能')), findsNothing);
     expect(tester.getSize(allPill).height, greaterThanOrEqualTo(48));
     // 编辑入口不在顶栏（移到「我的常用 → 编辑」与侧栏菜单），右上不能出现两个相似入口。
     expect(_inKey('home_card_date', find.byKey(const ValueKey('home_edit_entry'))), findsNothing);
-    expect(_inKey('home_card_date', find.byIcon(Icons.grid_view_rounded)), findsNothing);
+    expect(_inKey('home_card_date', find.byIcon(Icons.grid_view_rounded)), findsOneWidget);
     // 首屏搜索功能 / 扫描入口在顶部区。
     final search = find.byKey(const ValueKey('home_search_entry'));
     final scan = find.byKey(const ValueKey('home_scan_entry'));
@@ -468,7 +468,7 @@ void main() {
     final nav = Navigator.of(tester.element(find.byKey(const ValueKey('home_sync_status_sheet'))));
     nav.pop();
     await tester.pumpAndSettle();
-    // 右上「全部功能 ›」胶囊打开同一份功能目录（底部面板）。
+    // 右上四格入口打开同一份功能目录（底部面板）。
     await tester.tap(find.byKey(const ValueKey('home_all_features_icon')));
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('feature_directory_search')), findsOneWidget);
@@ -1082,7 +1082,7 @@ void main() {
         expect(r.right, lessThanOrEqualTo(width + 0.01), reason: '$k 超出屏宽');
         expect(r.height, greaterThanOrEqualTo(48), reason: '$k 点击区应 ≥48dp');
       }
-      expect(_inKey('home_all_features_icon', find.text('全部功能')), findsOneWidget);
+      expect(_inKey('home_all_features_icon', find.byIcon(Icons.grid_view_rounded)), findsOneWidget);
 
       // 关键内容在窄屏仍完整：逐张滚到可见再断言（首页可滚动，不强制一屏）。
       // 按首页实际顺序验证：天气在预算卡上方。先滚到下方再回头找上方卡片，
@@ -1145,21 +1145,10 @@ void main() {
       expect(all, findsOneWidget);
       expect(all.hitTestable(), findsOneWidget);
       expect(tester.getRect(all).right, lessThanOrEqualTo(width + 0.01));
-      expect(_inKey('home_all_features_icon', find.text('全部功能')), findsOneWidget);
+      expect(_inKey('home_all_features_icon', find.byIcon(Icons.grid_view_rounded)), findsOneWidget);
       // 顶栏容器高度不随大字体重叠出界。
       final headerRect = tester.getRect(find.byKey(const ValueKey('home_card_date')));
       expect(headerRect.height, greaterThanOrEqualTo(120));
-
-      // AI 独立卡输入条在大字体下仍 ≥56dp。
-      await _reveal(tester, find.byKey(const ValueKey('home_card_ai')));
-      final aiPill = find.byKey(const ValueKey('home_ai_entry'), skipOffstage: false);
-      expect(aiPill, findsOneWidget);
-      expect(tester.getRect(find.byKey(const ValueKey('home_ai_entry'))).height, greaterThanOrEqualTo(56));
-
-      // 时间轴标题仍可读（字体放大后不裁切）。
-      await _reveal(tester, find.byKey(const ValueKey('home_card_today')));
-      final title = tester.widget<Text>(_inKey('home_card_today', find.text('接下来')));
-      expect(title.data, '接下来');
 
       // 大字体（或窄屏）下「我的常用」自动改 2 列：四格均可达、不超出屏宽、每格 ≥48dp。
       await _reveal(tester, find.byKey(const ValueKey('home_favorites_card')));
@@ -1179,6 +1168,17 @@ void main() {
       expect(r2.top, greaterThan(r0.bottom - 0.5));
       expect(r3.top, closeTo(r2.top, 0.5), reason: '第 3、4 格应同处第二行');
       expect(tester.takeException(), isNull);
+
+      // 时间轴标题仍可读（字体放大后不裁切）。
+      await _reveal(tester, find.byKey(const ValueKey('home_card_today')));
+      final title = tester.widget<Text>(_inKey('home_card_today', find.text('接下来')));
+      expect(title.data, '接下来');
+
+      // AI 独立卡输入条在大字体下仍 ≥56dp。
+      await _reveal(tester, find.byKey(const ValueKey('home_card_ai')));
+      final aiPill = find.byKey(const ValueKey('home_ai_entry'), skipOffstage: false);
+      expect(aiPill, findsOneWidget);
+      expect(tester.getRect(find.byKey(const ValueKey('home_ai_entry'))).height, greaterThanOrEqualTo(56));
 
       // 一路滚到底也无异常。
       await tester.drag(find.byKey(const ValueKey('home_scroll')), const Offset(0, -3000));

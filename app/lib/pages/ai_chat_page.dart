@@ -5333,6 +5333,7 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
         ),
         title: _buildModeTitle(Theme.of(context).colorScheme),
         actions: [
+          if(MediaQuery.sizeOf(context).width>=340)IconButton(tooltip:'上下文范围',icon:const Icon(Icons.layers_outlined),onPressed:_sending?null:_showContextTierPicker),
           IconButton(
             key: const ValueKey('ai-chat-new'),
             tooltip: '新对话',

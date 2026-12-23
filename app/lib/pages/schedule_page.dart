@@ -1,5 +1,6 @@
 ﻿import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'life_planner/course_materials_page.dart';
 import 'package:image_picker/image_picker.dart';
 import '../services/app_state.dart';
 import '../utils/course_time.dart';
@@ -135,6 +136,7 @@ class _SchedulePageState extends State<SchedulePage> {
         appBar: AppBar(
           title: Text(_tab == 0 ? '课表 · 第 $_viewWeek 周' : '考试倒计时'),
           actions: [
+IconButton(tooltip:'课程资料',icon:const Icon(Icons.folder_open_outlined,size:21),onPressed:()=>Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>CourseMaterialsPage(state:s)))),
             if (_tab == 0)
               IconButton(
                 tooltip: '图片 AI 识别导入课表',

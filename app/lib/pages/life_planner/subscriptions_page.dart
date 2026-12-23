@@ -5,6 +5,7 @@
 // 停用/自动续费更新 is_active / auto_renew；「记账」调用 state.renewSubscriptionToLedger。
 
 import 'package:flutter/material.dart';
+import '../cash_calendar_page.dart';
 
 import '../../services/app_state.dart';
 import '../../services/population_store.dart';
@@ -313,7 +314,7 @@ class _SubscriptionsPageState extends State<SubscriptionsPage> {
     final cs = Theme.of(context).colorScheme;
     return Scaffold(
       key: const ValueKey('subscriptions-page'),
-      appBar: AppBar(title: const Text('订阅续费管理')),
+      appBar: AppBar(title: const Text('订阅续费管理'),actions:[IconButton(tooltip:'资金日历',icon:const Icon(Icons.calendar_month_outlined,size:21),onPressed:()=>Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>CashCalendarPage(state:s)))),]),
       floatingActionButton: FloatingActionButton.extended(
         key: const ValueKey('subscription-add'),
         onPressed: () => _openForm(),

@@ -286,15 +286,14 @@ class _AppearanceHomeSettingsPageState
                   ListTile(
                     key: ValueKey('home_template_option_${tpl.key}'),
                     contentPadding: const EdgeInsets.symmetric(horizontal: 4),
-                    leading: Icon(
-                      tpl == (previewTpl ?? savedTpl)
-                          ? Icons.radio_button_checked
-                          : Icons.radio_button_off,
-                      color: tpl == (previewTpl ?? savedTpl)
-                          ? cs.primary
-                          : cs.onSurfaceVariant,
-                    ),
-                    title: Text(tpl.label),
+                    leading: Builder(builder:(ctx){
+                    final style=HomeTemplateStyle.of(tpl,dark:s.darkMode);
+                    return Container(width:48,height:48,decoration:BoxDecoration(borderRadius:BorderRadius.circular(14),
+                      border:Border.all(color:tpl==(previewTpl??savedTpl)?style.accent:style.hairline,width:2),
+                      gradient:LinearGradient(begin:Alignment.topLeft,end:Alignment.bottomRight,colors:[style.heroTop,style.pageBg])),
+                      child:Icon([Icons.landscape_outlined,Icons.auto_stories_outlined,Icons.headphones_rounded][tpl.index],color:style.accent));
+                  }),
+                  title: Text(tpl.label),
                     subtitle: Text(tpl.description),
                     trailing: tpl == savedTpl && previewTpl == null
                         ? const Text('当前', style: TextStyle(fontSize: 12))

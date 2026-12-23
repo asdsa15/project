@@ -1891,7 +1891,7 @@ void main() {
         findsOneWidget,
       );
       expect(
-        find.descendant(of: memoriesEntry, matching: find.text('那年今日 · 年度地图 · 同城今昔')),
+        find.byTooltip('那年今日 · 年度地图 · 同城今昔'),
         findsOneWidget,
       );
 
@@ -1903,7 +1903,7 @@ void main() {
         findsOneWidget,
       );
       expect(
-        find.descendant(of: weeklyEntry, matching: find.text('公共支出 · 家务交接 · 共同足迹')),
+        find.byTooltip('公共支出 · 家务交接 · 共同足迹'),
         findsOneWidget,
       );
 

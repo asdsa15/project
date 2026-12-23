@@ -773,21 +773,157 @@ class _FamilyPageState extends State<FamilyPage> {
           key: const ValueKey('family_scroll'),
           padding: const EdgeInsets.only(bottom: 96),
           children: [
-          // v1.7 C1 / v2.3：固定首位「家庭聊天」入口卡（不参与排序，始终保持第一）。
+          // 完整版（日常与远方）家庭页温馨小屋插画 Hero + 微叠成员圆头像条
           Padding(
-            padding: const EdgeInsets.fromLTRB(kGapPage, 6, kGapPage, 0),
-            child: AppCard(
-              key: const ValueKey('family-entry-chat'),
-              color: Theme.of(context).colorScheme.primaryContainer,
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-              margin: EdgeInsets.zero,
-              onTap: _openChat,
-              child: _buildEntryRow(
-                context,
-                icon: Icons.chat_bubble_outline,
-                title: '家庭聊天',
-                subtitle: _chatEntrySubtitle(s),
-              ),
+            padding: EdgeInsets.zero,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                InkWell(
+                  key: const ValueKey('family-entry-chat'),
+                  onTap: _openChat,
+                  child: CustomPaint(
+                    painter: _FamilyHeroArtPainter(
+                      dark: Theme.of(context).brightness == Brightness.dark,
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(18, 16, 18, 28),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Text(
+                            '我们的小家 · ${s.familyMembers.length} 位成员',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: Theme.of(context).brightness == Brightness.dark
+                                  ? Colors.white.withValues(alpha: 0.85)
+                                  : const Color(0xFF1F3630),
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            _chatEntrySubtitle(s),
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontFamily: 'serif',
+                              fontSize: 22,
+                              height: 1.3,
+                              fontWeight: FontWeight.w600,
+                              color: Theme.of(context).brightness == Brightness.dark
+                                  ? Colors.white
+                                  : const Color(0xFF1F3630),
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 11,
+                              vertical: 5,
+                            ),
+                            decoration: BoxDecoration(
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .surfaceContainerLow
+                                  .withValues(alpha: 0.92),
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Text(
+                              '家庭聊天 · 查看留言 ›',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                color: Theme.of(context).colorScheme.primary,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                if (s.familyMembers.isNotEmpty)
+                  Transform.translate(
+                    offset: const Offset(0, -12),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: kGapPage),
+                      child: Builder(
+                        builder: (ctx) => Material(
+                          color: Theme.of(ctx).colorScheme.surfaceContainerLow,
+                          borderRadius: BorderRadius.circular(16),
+                          elevation: Theme.of(ctx).brightness == Brightness.dark
+                              ? 0
+                              : 1.5,
+                          shadowColor: const Color(0xFF213D33).withValues(alpha: 0.12),
+                          clipBehavior: Clip.antiAlias,
+                          child: InkWell(
+                            onTap: () => Scaffold.of(ctx).openEndDrawer(),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 10,
+                              ),
+                              child: Row(
+                                children: <Widget>[
+                                  for (final m in s.familyMembers.take(4))
+                                    Padding(
+                                      padding: const EdgeInsets.only(right: 8),
+                                      child: Badge(
+                                        isLabelVisible: m['is_online'] == true,
+                                        backgroundColor:
+                                            Theme.of(ctx).colorScheme.primary,
+                                        child: CircleAvatar(
+                                          radius: 17,
+                                          backgroundColor: Theme.of(ctx)
+                                              .colorScheme
+                                              .primaryContainer,
+                                          foregroundColor:
+                                              Theme.of(ctx).colorScheme.primary,
+                                          child: Text(
+                                            (m['name'] ?? '')
+                                                    .toString()
+                                                    .characters
+                                                    .firstOrNull ??
+                                                '家',
+                                            style: const TextStyle(
+                                              fontFamily: 'serif',
+                                              fontSize: 14,
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  const Spacer(),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 5,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: Theme.of(ctx)
+                                          .colorScheme
+                                          .primaryContainer,
+                                      borderRadius: BorderRadius.circular(12),
+                                    ),
+                                    child: Text(
+                                      '成员空间 ($onlineCount 在线) ›',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w600,
+                                        color: Theme.of(ctx).colorScheme.primary,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
             ),
           ),
           Padding(
@@ -899,16 +1035,13 @@ class _FamilyPageState extends State<FamilyPage> {
   /// v2.3：家庭页可排序/显隐的入口卡（聊天固定首位，不在此列）。
   Widget _entryGroup(List<String> ids, AppState s, String panel) {
     if (ids.isEmpty) return const SizedBox.shrink();
-    return Card(
-      margin: const EdgeInsets.only(bottom: 8),
-      clipBehavior: Clip.antiAlias,
-      child: Column(children: [
-        for (final id in ids) ...[
-          if (id != ids.first) const Divider(height: 1, indent: 58, endIndent: 14),
-          _buildFamilyEntryCard(id, s, panel),
-        ],
-      ]),
-    );
+    return LayoutBuilder(builder:(ctx,c){
+      final two=c.maxWidth>=300&&MediaQuery.textScalerOf(ctx).scale(12)<16;
+      return Wrap(spacing:6,runSpacing:6,children:[
+        for(final id in ids)SizedBox(width:two&&!(ids.length.isOdd&&id==ids.last)?(c.maxWidth-6)/2:c.maxWidth,
+          child:Card(clipBehavior:Clip.antiAlias,margin:EdgeInsets.zero,child:_buildFamilyEntryCard(id,s,panel))),
+      ]);
+    });
   }
 
   Widget _entry({required Key key, required VoidCallback onTap, required Widget child}) =>
@@ -999,6 +1132,11 @@ class _FamilyPageState extends State<FamilyPage> {
     required String subtitle,
   }) {
     final cs = Theme.of(context).colorScheme;
+    return LayoutBuilder(builder:(ctx,c){
+      if(c.maxWidth<220)return Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
+        Row(children:[Icon(icon,color:cs.primary,size:19),const SizedBox(width:5),Expanded(child:Text(title,style:const TextStyle(fontWeight:FontWeight.bold,fontSize:13)))]),
+        const SizedBox(height:4),Text(subtitle,style:TextStyle(color:cs.onSurfaceVariant,fontSize:11.5)),
+      ]);
     return Row(
       children: [
         Container(
@@ -1034,7 +1172,7 @@ class _FamilyPageState extends State<FamilyPage> {
         const SizedBox(width: 8),
         Icon(Icons.chevron_right, color: cs.onSurfaceVariant),
       ],
-    );
+    );});
   }
 
   /// 足迹入口卡副标题：已点亮省份数 / 城市数（复用足迹页「全家」同一套口径）。
@@ -1273,4 +1411,72 @@ class _FamilyPageState extends State<FamilyPage> {
     );
   }
 
+}
+
+/// 完整版「日常与远方」家庭页温馨小屋插画背景（浅青天 + 暖日 + 绿坡 + 三座红顶小屋）。
+class _FamilyHeroArtPainter extends CustomPainter {
+  const _FamilyHeroArtPainter({required this.dark});
+
+  final bool dark;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final w = size.width;
+    final h = size.height;
+    if (w <= 0 || h <= 0) return;
+
+    canvas.drawRect(
+      Rect.fromLTWH(0, 0, w, h),
+      Paint()..color = dark ? const Color(0xFF233936) : const Color(0xFFDCEBE5),
+    );
+    // 暖橙太阳
+    canvas.drawCircle(
+      Offset(w * 0.72, h * 0.36),
+      (h * 0.17).clamp(18.0, 28.0),
+      Paint()..color = dark ? const Color(0xFFD5A66C) : const Color(0xFFF5BD78),
+    );
+    // 柔和草坡
+    final hill = Path()
+      ..moveTo(0, h * 0.85)
+      ..quadraticBezierTo(w * 0.42, h * 0.64, w, h * 0.70)
+      ..lineTo(w, h)
+      ..lineTo(0, h)
+      ..close();
+    canvas.drawPath(
+      hill,
+      Paint()..color = dark ? const Color(0xFF39594E) : const Color(0xFF96BCA2),
+    );
+    // 三座红顶小屋
+    final houseX = <double>[w * 0.59, w * 0.72, w * 0.85];
+    final houseY = <double>[h * 0.57, h * 0.50, h * 0.57];
+    final hw = (w * 0.11).clamp(32.0, 44.0);
+    final hh = (h * 0.25).clamp(34.0, 46.0);
+    for (var i = 0; i < 3; i++) {
+      final x = houseX[i];
+      final y = houseY[i];
+      // 屋身
+      canvas.drawRect(
+        Rect.fromLTWH(x, y, hw, hh),
+        Paint()..color = dark ? const Color(0xFF423D36) : const Color(0xFFFFF4DC),
+      );
+      // 红棕三角屋顶
+      final roof = Path()
+        ..moveTo(x - 4, y)
+        ..lineTo(x + hw * 0.5, y - hh * 0.42)
+        ..lineTo(x + hw + 4, y)
+        ..close();
+      canvas.drawPath(
+        roof,
+        Paint()..color = dark ? const Color(0xFF8A5440) : const Color(0xFFB36B50),
+      );
+      // 门
+      canvas.drawRect(
+        Rect.fromLTWH(x + hw * 0.35, y + hh * 0.34, hw * 0.28, hh * 0.66),
+        Paint()..color = dark ? const Color(0xFF284540) : const Color(0xFF48746C),
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _FamilyHeroArtPainter old) => old.dark != dark;
 }

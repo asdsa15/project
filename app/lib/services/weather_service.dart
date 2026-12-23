@@ -816,6 +816,36 @@ class WeatherService {
   static final Map<String, ({double lat, double lon})?> _geocodeCache = {};
 
   /// 城市名 → 经纬度（Open-Meteo geocoding，匿名免密钥）；失败返回 null，不抛异常。
+  // 预报仅在用户展开时按城市查询，不传本机定位或账号凭据。
+  Future<List<String>> cityOutlook(String city) async {
+    final point=await geocode(city);
+    if(point==null)return [];
+    final client=HttpClient()..connectionTimeout=_timeout;
+    try{
+      final data=await _getJson(client,Uri.https('api.open-meteo.com','/v1/forecast',{
+        'latitude':point.lat.toStringAsFixed(2),'longitude':point.lon.toStringAsFixed(2),
+        'daily':'weather_code,temperature_2m_max,temperature_2m_min',
+        'hourly':'temperature_2m','timezone':'auto','forecast_days':'3',
+      }));
+      final daily=data?['daily'],hourly=data?['hourly'];
+      if(daily is! Map||hourly is! Map)return [];
+      final now=DateTime.now();
+      final hours=<String>[];
+      for(int n=now.hour+1;n<=now.hour+10;n+=3){
+        final temp=_asDouble(hourly['temperature_2m'][n]);
+        if(temp!=null)hours.add('${n%24}时 ${temp.round()}°');
+      }
+      final result=<String>[hours.join('  ·  ')];
+      for(int i=0;i<3;i++){
+        final lo=_asDouble(daily['temperature_2m_min'][i]);
+        final hi=_asDouble(daily['temperature_2m_max'][i]);
+        final code=_asDouble(daily['weather_code'][i]);
+        if(lo!=null&&hi!=null&&code!=null)result.add('${daily['time'][i].toString().substring(5)}    ${wmoLabel(code.round())}    ${lo.round()}° ~ ${hi.round()}°');
+      }
+      return result;
+    }catch(_){return [];}finally{client.close(force:true);}
+  }
+
   Future<({double lat, double lon})?> geocode(String name) async {
     final q = name.trim();
     if (q.isEmpty) return null;

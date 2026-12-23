@@ -873,7 +873,13 @@ class _FamilySharingPageState extends State<FamilySharingPage> {
           _buildIntroCard(context),
           _buildScopeCard(context),
           const SizedBox(height: 2),
-          for (final spec in _kModuleSpecs) _buildModuleCard(context, spec),
+          Wrap(spacing:5,children:[
+            ChoiceChip(label:const Text('全部'),selected:_moduleFilter==null,onSelected:(_)=>setState(()=>_moduleFilter=null)),
+            for(final spec in _kModuleSpecs)ChoiceChip(
+              showCheckmark:false,label:Text('${spec.label} · ${prefs.module(spec.key).shareNew?'共享':'私有'}'),selected:_moduleFilter==spec.key,
+              onSelected:(v)=>setState(()=>_moduleFilter=v?spec.key:null)),
+          ]),
+          for (final spec in _kModuleSpecs)if(_moduleFilter==null||_moduleFilter==spec.key)_buildModuleCard(context, spec),
           _buildManageHistory(context),
         ],
       ),
@@ -986,6 +992,7 @@ class _FamilySharingPageState extends State<FamilySharingPage> {
     );
   }
 
+  String? _moduleFilter;
   Widget _buildModuleCard(BuildContext context, _SharingModuleSpec spec) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;

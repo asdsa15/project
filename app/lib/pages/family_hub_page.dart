@@ -4,7 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../services/app_state.dart';
 import '../services/family_entry_prefs.dart';
-import '../theme/tokens.dart';
+
 import '../utils/recognize_fields.dart';
 import '../widgets/common/common.dart';
 import '../widgets/recognize_fill_button.dart';
@@ -102,31 +102,7 @@ class _FamilyHubPageState extends State<FamilyHubPage> {
           children: [
             Padding(
               padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-              child: Builder(
-                builder: (context) {
-                  final cs = Theme.of(context).colorScheme;
-                  return AppCard(
-                    key: const ValueKey('family-hub-entries'),
-                    margin: EdgeInsets.zero,
-                    padding: EdgeInsets.zero,
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        for (var i = 0; i < _entryOrder.length; i++) ...[
-                          if (i > 0)
-                            Divider(
-                              height: 1,
-                              indent: kGapItem,
-                              endIndent: kGapItem,
-                              color: cs.outlineVariant.withValues(alpha: 0.5),
-                            ),
-                          _buildHubEntryRow(context, _entryOrder[i], s),
-                        ],
-                      ],
-                    ),
-                  );
-                },
-              ),
+              child:AppCard(key:const ValueKey('family-hub-entries'),margin:EdgeInsets.zero,padding:EdgeInsets.zero,child:Row(children:[for(final id in _entryOrder)Expanded(child:_buildHubEntryRow(context,id,s))])),
             ),
             Padding(
               padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
@@ -379,48 +355,17 @@ class _FamilyHubPageState extends State<FamilyHubPage> {
           () => FamilyAlbumPage(state: s),
         ),
     };
-    return InkWell(
-      key: key,
-      onTap: () => Navigator.of(context).push(
-        MaterialPageRoute<void>(builder: (_) => page()),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(
-          horizontal: kGapItem,
-          vertical: 10,
-        ),
-        child: Row(
-          children: [
-            Icon(icon, color: cs.primary),
-            const SizedBox(width: kGapItem),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    title,
-                    style: const TextStyle(fontWeight: FontWeight.w600),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    subtitle,
-                    style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
-                  ),
-                ],
-              ),
-            ),
-            Icon(Icons.chevron_right, color: cs.onSurfaceVariant),
-          ],
-        ),
-      ),
-    );
+    return Tooltip(message:subtitle,child:InkWell(key:key,onTap:()=>Navigator.of(context).push(MaterialPageRoute<void>(builder:(_)=>page())),
+      child:Padding(padding:const EdgeInsets.symmetric(vertical:8),child:Column(mainAxisSize:MainAxisSize.min,children:[
+        Icon(icon,color:cs.primary,size:20),const SizedBox(height:4),Text(title,textAlign:TextAlign.center,style:const TextStyle(fontSize:12,fontWeight:FontWeight.w600)),if(id=='album')FittedBox(fit:BoxFit.scaleDown,child:Text(subtitle,style:const TextStyle(fontSize:10)))
+      ]))));
   }
 
   /// 当前分区的标题与数量：把「待办任务 / 家庭事件 / 健康提醒」分区说清楚。
   Widget _sectionHeader(AppState s) {
     final cs = Theme.of(context).colorScheme;
     final (IconData icon, String title, String count) = switch (_tab) {
-      0 => (Icons.checklist_rounded, '待办任务 · 购物清单', '${s.shopping.length} 项'),
+      0 => (Icons.checklist_rounded, '待办任务 · 购物清单', '${s.shopping.where((t)=>t['is_done']!=1).length}/${s.shopping.length} 待购'),
       1 => (Icons.cleaning_services_outlined, '待办任务 · 家务轮值', '${s.chores.length} 项'),
       2 => (Icons.event_outlined, '家庭事件 · 纪念日与倒数日', '${s.events.length} 个'),
       _ => (Icons.health_and_safety_outlined, '健康提醒 · 家庭用药', '${s.medicationSlots.length} 项'),

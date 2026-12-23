@@ -29,8 +29,10 @@ void _useSurface(WidgetTester tester, [Size size = const Size(400, 1500)]) {
   addTearDown(tester.view.reset);
 }
 
-double _top(WidgetTester tester, String key) =>
-    tester.getTopLeft(find.byKey(ValueKey(key))).dy;
+double _readingOrder(WidgetTester tester,String key){
+  final point=tester.getTopLeft(find.byKey(ValueKey(key)));
+  return point.dy*tester.view.physicalSize.width+point.dx;
+}
 
 void main() {
   setUp(() {
@@ -115,12 +117,12 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
 
-      expect(_top(tester, 'family-entry-chat'), lessThan(_top(tester, 'family-entry-hub')));
-      expect(_top(tester, 'family-entry-hub'), lessThan(_top(tester, 'family-entry-trips')));
-      expect(_top(tester, 'family-entry-trips'), lessThan(_top(tester, 'family-entry-certs')));
+      expect(_readingOrder(tester, 'family-entry-chat'), lessThan(_readingOrder(tester, 'family-entry-hub')));
+      expect(_readingOrder(tester, 'family-entry-hub'), lessThan(_readingOrder(tester, 'family-entry-trips')));
+      expect(_readingOrder(tester, 'family-entry-trips'), lessThan(_readingOrder(tester, 'family-entry-certs')));
       expect(find.byKey(const ValueKey('family-more-label')), findsOneWidget);
-      expect(_top(tester, 'family-more-label'), lessThan(_top(tester, 'family-entry-subs')));
-      expect(_top(tester, 'family-entry-subs'), lessThan(_top(tester, 'family-entry-assets')));
+      expect(_readingOrder(tester, 'family-more-label'), lessThan(_readingOrder(tester, 'family-entry-subs')));
+      expect(_readingOrder(tester, 'family-entry-subs'), lessThan(_readingOrder(tester, 'family-entry-assets')));
       // 默认展开证件保单面板，订阅列表默认不展示。
       expect(find.byKey(const ValueKey('family-panel-title')), findsOneWidget);
       expect(find.textContaining('证件保单（'), findsOneWidget);
@@ -146,7 +148,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
 
-      expect(_top(tester, 'family-entry-trips'), lessThan(_top(tester, 'family-entry-hub')));
+      expect(_readingOrder(tester, 'family-entry-trips'), lessThan(_readingOrder(tester, 'family-entry-hub')));
       expect(find.byKey(const ValueKey('family-entry-certs')), findsNothing);
       // 隐藏证件保单不撤权：编辑面板仍可重新开启（开关存在且为关）。
       final prefs = await SharedPreferences.getInstance();
@@ -157,7 +159,7 @@ void main() {
       // 重新进入页面：顺序与隐藏保持。
       await tester.pumpWidget(MaterialApp(home: FamilyPage(key: const ValueKey('fam-2'), state: state)));
       await tester.pumpAndSettle();
-      expect(_top(tester, 'family-entry-trips'), lessThan(_top(tester, 'family-entry-hub')));
+      expect(_readingOrder(tester, 'family-entry-trips'), lessThan(_readingOrder(tester, 'family-entry-hub')));
       expect(find.byKey(const ValueKey('family-entry-certs')), findsNothing);
 
       // 打开编辑面板恢复默认。
@@ -169,13 +171,13 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('family-entries-done')));
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('family-entry-certs')), findsOneWidget);
-      expect(_top(tester, 'family-entry-hub'), lessThan(_top(tester, 'family-entry-trips')));
+      expect(_readingOrder(tester, 'family-entry-hub'), lessThan(_readingOrder(tester, 'family-entry-trips')));
 
       // 换成另一成员：默认顺序，不受 mA 影响。
       final other = _FamilyFakeState(memberId: 'mB');
       await tester.pumpWidget(MaterialApp(home: FamilyPage(key: const ValueKey('fam-3'), state: other)));
       await tester.pumpAndSettle();
-      expect(_top(tester, 'family-entry-hub'), lessThan(_top(tester, 'family-entry-trips')));
+      expect(_readingOrder(tester, 'family-entry-hub'), lessThan(_readingOrder(tester, 'family-entry-trips')));
       expect(find.byKey(const ValueKey('family-entry-certs')), findsOneWidget);
     });
 

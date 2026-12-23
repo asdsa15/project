@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'cash_calendar_page.dart';
 import '../services/app_state.dart';
 import '../services/report_service.dart';
 import '../utils/budget_view.dart';
@@ -224,6 +225,7 @@ class TrendsPage extends StatelessWidget {
       appBar: AppBar(
         title: const Text('趋势与预算'),
         actions: [
+IconButton(tooltip:'资金日历',icon:const Icon(Icons.calendar_month_outlined,size:21),onPressed:()=>Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>CashCalendarPage(state:state)))),
           IconButton(
             key: const Key('reports-center-entry'),
             tooltip: '报告中心',

@@ -10,6 +10,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'reconcile_page.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../services/app_state.dart';
@@ -394,6 +395,7 @@ class _AutoRecordGuidePageState extends State<AutoRecordGuidePage>
       appBar: AppBar(
         title: const Text('自动记账健康'),
         actions: [
+if(_state!=null)IconButton(tooltip:'待核对',icon:const Icon(Icons.fact_check_outlined,size:21),onPressed:()=>Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>ReconcilePage(state:_state!)))),
           IconButton(
             key: const ValueKey('guide_refresh'),
             tooltip: '重新检测',

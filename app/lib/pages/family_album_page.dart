@@ -167,6 +167,7 @@ class _FamilyAlbumPageState extends State<FamilyAlbumPage> {
       appBar: AppBar(
         title: const Text('家庭相册'),
         actions: [
+          IconButton(tooltip:'切换照片密度',onPressed:()=>setState(()=>_compact=!_compact),icon:Icon(_compact?Icons.grid_view:Icons.apps)),
           if (_uploading)
             const Padding(
               padding: EdgeInsets.symmetric(horizontal: 16),
@@ -223,13 +224,14 @@ class _FamilyAlbumPageState extends State<FamilyAlbumPage> {
     );
   }
 
+  bool _compact=false;
   Widget _buildGrid(BuildContext context, List<Map<String, dynamic>> photos) {
     final cs = Theme.of(context).colorScheme;
     final textScale = MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 1.6);
     final dpr = MediaQuery.devicePixelRatioOf(context);
     return LayoutBuilder(
       builder: (context, constraints) {
-        final cols = constraints.maxWidth >= 600 ? 3 : 2;
+        final cols = constraints.maxWidth >= 600 ? (_compact?5:3) : (_compact&&textScale<=1.2?3:2);
         const gap = 10.0;
         final tile =
             (constraints.maxWidth - kGapPage * 2 - gap * (cols - 1)) / cols;

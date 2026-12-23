@@ -3,6 +3,11 @@
 // 支持上一周 / 下一周 / 回本周；随 AppState 变化自动刷新。
 
 import 'package:flutter/material.dart';
+import 'homework_page.dart';
+import 'family_hub_page.dart';
+import 'action_page.dart';
+import 'shift_page.dart';
+import 'schedule_page.dart';
 
 import '../services/app_state.dart';
 import '../utils/home_prefs.dart';
@@ -386,8 +391,14 @@ class _WeekViewPageState extends State<WeekViewPage> {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     final color = typeColor(item.type, cs);
-
-    return Padding(
+    final state=_state;
+    return InkWell(onTap:state==null?null:()=>Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>switch(item.type){
+      WeekItemType.course || WeekItemType.exam => SchedulePage(state:state),
+      WeekItemType.shift=>ShiftPage(state:state),
+      WeekItemType.todo=>ActionPage(state:state),
+      WeekItemType.event=>FamilyHubPage(state:state,initialTab:2),
+      WeekItemType.homework=>HomeworkPage(state:state),
+    })),child:Padding(
       padding: const EdgeInsets.symmetric(vertical: 3),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -451,6 +462,6 @@ class _WeekViewPageState extends State<WeekViewPage> {
           ),
         ],
       ),
-    );
+    ));
   }
 }
