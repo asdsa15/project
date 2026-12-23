@@ -772,148 +772,196 @@ class _FamilyPageState extends State<FamilyPage> {
           key: const ValueKey('family_scroll'),
           padding: const EdgeInsets.only(bottom: 96),
           children: [
-          // 完整版（日常与远方）家庭页温馨小屋插画 Hero + 微叠成员圆头像条
+          // v2.5.8：顶部改为清爽克制的「我们的小家」成员概览卡（不再把聊天记录铺在首页顶部插画里）
           Padding(
-            padding: EdgeInsets.zero,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                InkWell(
-                  key: const ValueKey('family-entry-chat'),
-                  onTap: _openChat,
-                  child: CustomPaint(
-                    painter: _FamilyHeroArtPainter(
-                      tint:Theme.of(context).colorScheme.primary,
-                      dark: Theme.of(context).brightness == Brightness.dark,
+            padding: const EdgeInsets.fromLTRB(kGapPage, 10, kGapPage, 6),
+            child: Builder(
+              builder: (ctx) {
+                final cs = Theme.of(ctx).colorScheme;
+                final isDark = Theme.of(ctx).brightness == Brightness.dark;
+                return Container(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      colors: isDark
+                          ? [
+                              Color.alphaBlend(cs.primary.withValues(alpha: 0.24), cs.surfaceContainerLow),
+                              cs.surfaceContainerLow,
+                            ]
+                          : [
+                              cs.primaryContainer.withValues(alpha: 0.65),
+                              cs.surfaceContainerLow,
+                            ],
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
                     ),
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(
+                      color: cs.outlineVariant.withValues(alpha: 0.35),
+                    ),
+                  ),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(18),
+                    onTap: () => Scaffold.of(ctx).openEndDrawer(),
                     child: Padding(
-                      padding: EdgeInsets.fromLTRB(18, 16, MediaQuery.sizeOf(context).width * .43, 28),
+                      padding: const EdgeInsets.fromLTRB(16, 14, 14, 14),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
-                        children: <Widget>[
-                          Text(
-                            '我们的小家 · ${s.familyMembers.length} 位成员',
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              color: Theme.of(context).brightness == Brightness.dark
-                                  ? Colors.white.withValues(alpha: 0.85)
-                                  : const Color(0xFF1F3630),
-                            ),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            _chatEntrySubtitle(s),
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 17,
-                              height: 1.3,
-                              fontWeight: FontWeight.w600,
-                              color: Theme.of(context).brightness == Brightness.dark
-                                  ? Colors.white
-                                  : const Color(0xFF1F3630),
-                            ),
-                          ),
-                          const SizedBox(height: 12),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 11,
-                              vertical: 5,
-                            ),
-                            decoration: BoxDecoration(
-                              color: Theme.of(context)
-                                  .colorScheme
-                                  .surfaceContainerLow
-                                  .withValues(alpha: 0.92),
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            child: Text(
-                              '家庭聊天 ›',
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w600,
-                                color: Theme.of(context).colorScheme.primary,
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      '我们的小家',
+                                      style: TextStyle(
+                                        fontSize: 17,
+                                        fontWeight: FontWeight.w800,
+                                        color: cs.onSurface,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      '${s.familyMembers.length} 位家庭成员 · $onlineCount 人在线',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: cs.onSurfaceVariant,
+                                      ),
+                                    ),
+                                  ],
+                                ),
                               ),
-                            ),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 5,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: cs.surface.withValues(alpha: isDark ? 0.45 : 0.85),
+                                  borderRadius: BorderRadius.circular(999),
+                                ),
+                                child: Text(
+                                  '成员空间 ›',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                    color: cs.primary,
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
+                          if (s.familyMembers.isNotEmpty) ...[
+                            const SizedBox(height: 12),
+                            Row(
+                              children: <Widget>[
+                                for (final m in s.familyMembers.take(5))
+                                  Padding(
+                                    padding: const EdgeInsets.only(right: 10),
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Badge(
+                                          isLabelVisible: m['is_online'] == true,
+                                          backgroundColor: const Color(0xFF10B981),
+                                          child: MemberAvatar(
+                                            name: (m['name'] ?? '家').toString(),
+                                            avatarUrl: (m['avatar_url'] ?? '').toString().trim(),
+                                            state: s,
+                                            radius: 19,
+                                            backgroundColor: cs.primaryContainer,
+                                            foregroundColor: cs.primary,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 4),
+                                        SizedBox(
+                                          width: 44,
+                                          child: Text(
+                                            (m['name'] ?? '家人').toString(),
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            textAlign: TextAlign.center,
+                                            style: TextStyle(
+                                              fontSize: 10.5,
+                                              color: cs.onSurfaceVariant,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ],
                         ],
                       ),
                     ),
                   ),
-                ),
-                if (s.familyMembers.isNotEmpty)
-                  Transform.translate(
-                    offset: const Offset(0, -12),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: kGapPage),
-                      child: Builder(
-                        builder: (ctx) => Material(
-                          color: Theme.of(ctx).colorScheme.surfaceContainerLow,
-                          borderRadius: BorderRadius.circular(16),
-                          elevation: Theme.of(ctx).brightness == Brightness.dark
-                              ? 0
-                              : 1.5,
-                          shadowColor: const Color(0xFF213D33).withValues(alpha: 0.12),
-                          clipBehavior: Clip.antiAlias,
-                          child: InkWell(
-                            onTap: () => Scaffold.of(ctx).openEndDrawer(),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 14,
-                                vertical: 10,
-                              ),
-                              child: Row(
-                                children: <Widget>[
-                                  for (final m in s.familyMembers.take(4))
-                                    Padding(
-                                      padding: const EdgeInsets.only(right: 8),
-                                      child: Badge(
-                                        isLabelVisible: m['is_online'] == true,
-                                        backgroundColor:
-                                            Theme.of(ctx).colorScheme.primary,
-                                        child: MemberAvatar(
-                                          name: (m['name'] ?? '家').toString(),
-                                          avatarUrl: (m['avatar_url'] ?? '').toString().trim(),
-                                          state: s,
-                                          radius: 17,
-                                          backgroundColor: Theme.of(ctx)
-                                              .colorScheme
-                                              .primaryContainer,
-                                          foregroundColor:
-                                              Theme.of(ctx).colorScheme.primary,
-                                        ),
-                                      ),
-                                    ),
-                                  const Spacer(),
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 10,
-                                      vertical: 5,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: Theme.of(ctx)
-                                          .colorScheme
-                                          .primaryContainer,
-                                      borderRadius: BorderRadius.circular(12),
-                                    ),
-                                    child: Text(
-                                      '成员空间 ($onlineCount 在线) ›',
-                                      style: TextStyle(
-                                        fontSize: 12,
-                                        fontWeight: FontWeight.w600,
-                                        color: Theme.of(ctx).colorScheme.primary,
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
+                );
+              },
+            ),
+          ),
+          // 独立清爽的「家庭聊天」功能入口卡（归入入口区，不再占据首页顶部大插画）
+          Padding(
+            padding: const EdgeInsets.fromLTRB(kGapPage, 2, kGapPage, 4),
+            child: Material(
+              color: Theme.of(context).colorScheme.surfaceContainerLow,
+              borderRadius: BorderRadius.circular(16),
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                key: const ValueKey('family-entry-chat'),
+                onTap: _openChat,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 40,
+                        height: 40,
+                        decoration: BoxDecoration(
+                          color: Theme.of(context).colorScheme.primaryContainer,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Icon(
+                          Icons.chat_bubble_outline_rounded,
+                          size: 20,
+                          color: Theme.of(context).colorScheme.primary,
                         ),
                       ),
-                    ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              '家庭聊天',
+                              style: TextStyle(
+                                fontSize: 14.5,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              _chatEntrySubtitle(s),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: Theme.of(context).colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Icon(
+                        Icons.chevron_right_rounded,
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      ),
+                    ],
                   ),
-              ],
+                ),
+              ),
             ),
           ),
           Padding(

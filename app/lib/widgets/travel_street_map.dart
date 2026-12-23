@@ -17,7 +17,7 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:maplibre_gl/maplibre_gl.dart';
 
-import '../utils/coord_transform.dart' show wgs84ToGcj02;
+import '../utils/coord_transform.dart' show gcj02ToWgs84, wgs84ToGcj02;
 import '../utils/footprint.dart';
 import 'travel_city_marks.dart';
 
@@ -219,6 +219,12 @@ class TravelStreetMapState extends State<TravelStreetMap> {
   @override
   void didUpdateWidget(covariant TravelStreetMap oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.customStyleString != widget.customStyleString ||
+        oldWidget.dark != widget.dark ||
+        oldWidget.useGcj02 != widget.useGcj02) {
+      _styleLoaded = false;
+      _didInitialFit = false;
+    }
     if (oldWidget.marks != widget.marks) {
       _pushGeoJson();
     }
@@ -364,7 +370,10 @@ class TravelStreetMapState extends State<TravelStreetMap> {
   }
 
   void _onMapClick(LatLng latlng) {
-    final city = nearestStreetCity(widget.marks.pins, latlng.latitude, latlng.longitude);
+    final coord = widget.useGcj02
+        ? gcj02ToWgs84(latlng.latitude, latlng.longitude)
+        : (latlng.latitude, latlng.longitude);
+    final city = nearestStreetCity(widget.marks.pins, coord.$1, coord.$2);
     if (city != null) widget.onCityTap?.call(city);
   }
 

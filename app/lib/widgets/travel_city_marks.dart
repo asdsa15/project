@@ -12,6 +12,7 @@ import 'dart:ui' show Color;
 import 'package:maplibre_gl/maplibre_gl.dart' show LatLng;
 
 import '../utils/china_cities.dart';
+import '../utils/coord_transform.dart' show gcj02ToWgs84;
 import '../utils/footprint.dart';
 import '../utils/travel_stats.dart';
 import 'place_services.dart';
@@ -258,21 +259,31 @@ TravelCityMarks buildTravelCityMarks({
     bool located;
     String key;
 
+    final la = _asDouble(trip['lat']);
+    final ln = _asDouble(trip['lng']);
+    final hasTripGps = la != null && ln != null && _isValidLatLng(la, ln);
+
     if (found != null) {
       name = found.city.name;
       province = found.province.isNotEmpty ? found.province : prov;
-      // WGS-84 原始坐标（内置城市表）。
-      lat = found.city.lat;
-      lng = found.city.lng;
+      if (hasTripGps) {
+        // 优先使用行程自带的真实 WGS-84 GPS 坐标，不强行覆盖成市政府中心点。
+        lat = la;
+        lng = ln;
+      } else {
+        // 内置中国城市表坐标多源自 GCJ-02（如高德/百度行政中心），统一反解为标准 WGS-84，
+        // 避免在 OpenFreeMap 街道图偏移 500m 或在高德图层二次纠偏偏移 ~1km。
+        final wgs = gcj02ToWgs84(found.city.lat, found.city.lng);
+        lat = wgs.$1;
+        lng = wgs.$2;
+      }
       located = true;
       key = '$province|${cityStem(name)}';
     } else {
-      final la = _asDouble(trip['lat']);
-      final ln = _asDouble(trip['lng']);
       name = label;
       province = prov;
-      if (la != null && ln != null && _isValidLatLng(la, ln)) {
-        // 行程自带 GPS 也是 WGS-84（系统 LocationManager）。
+      if (hasTripGps) {
+        // 行程自带 GPS 也是 WGS-84（系统 LocationManager / 照片 EXIF）。
         lat = la;
         lng = ln;
         located = true;

@@ -585,12 +585,8 @@ class _TravelPageState extends State<TravelPage> {
       memories: visibleMemories,
     );
     final timelineItems = buildTravelTimeline(trips, visibleMemories);
-    // F5：立体视图仅在进入时创建；低内存提示 / 不可用时保留二维地图（同一筛选）。
-    final globeActive = _globeMode &&
-        !shouldUseGlobeFallback(
-          globeEnabled: _globeMode,
-          lowMemoryDevice: widget.globeLowMemoryHint,
-        );
+    // v2.5.8：下线自绘 3D 线框球，专注做好平面足迹图与 MapLibre 矢量/暗夜/高德真实地图。
+    const globeActive = false;
     TravelCityMark? selectedCity;
     if (_selectedCityKey != null) {
       for (final c in marks.all) {
@@ -670,7 +666,6 @@ IconButton(tooltip:'家庭相册',icon:const Icon(Icons.photo_library_outlined,s
                     disableAnimations: widget.disableMapAnimations,
                     selectedCityKey: _selectedCityKey,
                     year: selectedYear,
-                    headerLeading: _buildGlobeToggle(context, globeActive: false),
                   ),
           ),
           // F5 + H6：二维时 3D 开关作为 headerLeading 交给地图与定位/图层/离线横幅统一排布；
