@@ -11,10 +11,13 @@
 // 返回安全默认值，界面如实显示「暂时无法读取」而不是误报为「未开启」。
 // 本文件同时提供纯逻辑（状态判定、横幅触发条件、时间格式化），便于独立单测。
 
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+
+import 'app_state.dart';
 
 /// 原生通道名称（与 MainActivity.kt 的 channelName 一致）。
 const String kNativeChannelName = 'com.lifeos/native';
@@ -339,14 +342,58 @@ class CaptureHealthService {
 
   final MethodChannel _channel;
 
-  /// 读取原生健康快照；任何异常都返回 [CaptureHealth.unavailable]。
+  /// 读取原生健康快照，并与本机账单列表中最新一条自动捕获流水的时间取较大值，
+  /// 确保健康状态与实际已捕获账单完全一致（含升级前已捕获的流水）。
   Future<CaptureHealth> fetch() async {
     try {
       final raw = await _channel.invokeMethod<dynamic>('getCaptureHealth');
-      return CaptureHealth.fromNative(raw);
+      final native = CaptureHealth.fromNative(raw);
+      if (!native.available) return native;
+      final txLatest = _latestCapturedTxTime();
+      if (txLatest != null &&
+          (native.lastEventAt == null || txLatest.isAfter(native.lastEventAt!))) {
+        unawaited(recordCaptureEvent(txLatest));
+        return CaptureHealth(
+          available: native.available,
+          notificationAccess: native.notificationAccess,
+          listenerConnected: native.listenerConnected,
+          lastHeartbeatAt: native.lastHeartbeatAt,
+          batteryOptimizationIgnored: native.batteryOptimizationIgnored,
+          batteryOptimizationSupported: native.batteryOptimizationSupported,
+          autostartSettingsAvailable: native.autostartSettingsAvailable,
+          manufacturer: native.manufacturer,
+          lastEventAt: txLatest,
+          pendingPaymentCount: native.pendingPaymentCount,
+          pendingReviewCount: native.pendingReviewCount,
+        );
+      }
+      return native;
     } catch (_) {
       return CaptureHealth.unavailable();
     }
+  }
+
+  static DateTime? _latestCapturedTxTime() {
+    final s = AppState.activeInstance;
+    if (s == null) return null;
+    DateTime? latest;
+    for (final tx in s.transactions) {
+      if (tx['deleted_at'] != null || tx['is_deleted'] == true) continue;
+      final src = (tx['source'] ?? '').toString().trim().toLowerCase();
+      final dedup = (tx['dedup_hash'] ?? '').toString().trim();
+      final isAuto =
+          dedup.isNotEmpty ||
+          src.contains('auto') ||
+          src.contains('notification') ||
+          src.contains('sms') ||
+          src.contains('payment_event');
+      if (!isAuto) continue;
+      final rawTs = (tx['occurred_at'] ?? tx['created_at'] ?? '').toString().trim();
+      final parsed = DateTime.tryParse(rawTs)?.toLocal();
+      if (parsed == null) continue;
+      if (latest == null || parsed.isAfter(latest)) latest = parsed;
+    }
+    return latest;
   }
 
   /// 是否已加入电池优化白名单；异常时返回 false。

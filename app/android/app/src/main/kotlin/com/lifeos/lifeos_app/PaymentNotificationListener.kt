@@ -354,14 +354,14 @@ class PaymentNotificationListener : NotificationListenerService() {
         // 脱敏摘要（标题/正文合并、长数字串打码、<=200 字符），用于事件留痕与人工核对，不保存通知原文。
         val rawSummary = PaymentReviewQueue.sanitizeSummary(body)
 
-        // 去重键：解析器去重源（交易号优先，否则 包名|kind|type|金额|对方|分钟桶）+ 通知身份。
-        // 同一交易号的多条通知（同一 key 更新文本/不同通知）→ dedupSource 相同但 notificationKeyHash 可能不同；
-        // 为保持「同一交易号只留一条」，有交易号时不再混入通知身份。
+        // 去重键：有交易号时按交易号幂等去重；无交易号时采用 5 秒高频桶 + textHash，
+        // 避免微信/支付宝高频连刷同金额（复用同一 notification key）在 1 分钟内被误合并。
+        val burstBucket = postTime / 5000L
         val dedupBasis = PaymentParser.dedupSource(parsed, pkg, minuteBucket)
         val dedupHash = if (!parsed.serialNo.isNullOrBlank()) {
             PaymentParser.sha256Hex(dedupBasis)
         } else {
-            PaymentParser.sha256Hex("$dedupBasis|$notificationKeyHash")
+            PaymentParser.sha256Hex("$dedupBasis|$notificationKeyHash|$burstBucket|$textHash")
         }
         val eventId = PaymentParser.sha256Hex("$pkg|event|$dedupHash")
 
@@ -455,7 +455,8 @@ class PaymentNotificationListener : NotificationListenerService() {
             }
             if (cap > 0) while (arr.length() >= cap) arr.remove(0)
             arr.put(item)
-            prefs.edit().putString(key, arr.toString()).apply()
+            // 高频付款场景使用 commit() 同步落盘，避免进程被系统瞬间回收时丢失本机兜底队列
+            prefs.edit().putString(key, arr.toString()).commit()
             val eventMs = item.optLong("post_time", 0L)
             recordCaptureEvent(context, if (eventMs > 0L) eventMs else System.currentTimeMillis())
         }
