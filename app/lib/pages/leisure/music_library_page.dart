@@ -1210,6 +1210,46 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> {
     );
   }
 
+  Widget _musicQuickEntry({
+    Key? key,
+    required ColorScheme cs,
+    required IconData icon,
+    required String label,
+    required VoidCallback onTap,
+  }) {
+    return Material(
+      key: key,
+      color: cs.surfaceContainerLow,
+      borderRadius: BorderRadius.circular(12),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: <Widget>[
+              Icon(icon, size: 17, color: cs.primary),
+              const SizedBox(width: 5),
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: cs.onSurface,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
@@ -1218,63 +1258,19 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> {
         : _tracks;
     return Scaffold(
       appBar: AppBar(
-        title: const Text('本地音乐'),
+        title: const Text('音乐'),
         actions: <Widget>[
           IconButton(
-            tooltip: _onlyFavorites ? '显示全部' : '只看喜欢',
-            onPressed: () => setState(() => _onlyFavorites = !_onlyFavorites),
-            icon: Icon(
-              _onlyFavorites
-                  ? Icons.favorite_rounded
-                  : Icons.favorite_border_rounded,
-            ),
-          ),
-          IconButton(
-            tooltip: _repeatOne ? '单曲循环' : '列表循环',
-            onPressed: () {
-              setState(() => _repeatOne = !_repeatOne);
-              _audio.player?.setLoopMode(
-                _repeatOne ? LoopMode.one : LoopMode.all,
-              );
-            },
-            icon: Icon(
-              _repeatOne ? Icons.repeat_one_rounded : Icons.repeat_rounded,
-            ),
-          ),
-          IconButton(
-            tooltip: _shuffle ? '随机播放' : '顺序播放',
-            onPressed: () {
-              setState(() => _shuffle = !_shuffle);
-              _audio.player?.setShuffleModeEnabled(_shuffle);
-            },
-            icon: Icon(
-              Icons.shuffle_rounded,
-              color: _shuffle ? cs.primary : null,
-            ),
+            key: const ValueKey('music_online_btn'),
+            tooltip: '在线搜歌',
+            onPressed: _showOnlineMusicSheet,
+            icon: const Icon(Icons.search_rounded),
           ),
           IconButton(
             key: const ValueKey('music_kugou_btn'),
             tooltip: '酷狗账号与歌单',
             onPressed: _showKugouSheet,
             icon: const Icon(Icons.qr_code_2_rounded),
-          ),
-          IconButton(
-            key: const ValueKey('music_import_playlist_btn'),
-            tooltip: '导入歌单 / 识图批量喜欢',
-            onPressed: _showPlaylistImportSheet,
-            icon: const Icon(Icons.playlist_add_rounded),
-          ),
-          IconButton(
-            key: const ValueKey('music_online_btn'),
-            tooltip: '在线音源',
-            onPressed: _showOnlineMusicSheet,
-            icon: const Icon(Icons.cloud_outlined),
-          ),
-          IconButton(
-            key: const ValueKey('music_add_btn'),
-            tooltip: '导入音频',
-            onPressed: _addTrackDialog,
-            icon: const Icon(Icons.audio_file_outlined),
           ),
         ],
       ),
@@ -1283,26 +1279,117 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> {
           ? const Center(child: CircularProgressIndicator())
           : Column(
               children: <Widget>[
-                Container(
-                  width: double.infinity,
-                  margin: const EdgeInsets.fromLTRB(12, 8, 12, 4),
-                  padding: const EdgeInsets.all(10),
-                  decoration: BoxDecoration(
-                    color: cs.surfaceContainerLow,
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: Text(
-                    _audio.error ??
-                        (_importing
-                            ? '正在导入…'
-                            : '本机曲库 · ${visible.length} 首 · ${_shuffle
-                                  ? "随机播放"
-                                  : _repeatOne
-                                  ? "单曲循环"
-                                  : "列表循环"}'),
-                    style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+                  child: Row(
+                    children: <Widget>[
+                      Expanded(
+                        child: _musicQuickEntry(
+                          cs: cs,
+                          icon: Icons.queue_music_rounded,
+                          label: '酷狗歌单',
+                          onTap: _showKugouSheet,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: _musicQuickEntry(
+                          key: const ValueKey('music_import_playlist_btn'),
+                          cs: cs,
+                          icon: Icons.playlist_add_rounded,
+                          label: '识图/导入',
+                          onTap: _showPlaylistImportSheet,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: _musicQuickEntry(
+                          key: const ValueKey('music_add_btn'),
+                          cs: cs,
+                          icon: Icons.audio_file_outlined,
+                          label: '本地音频',
+                          onTap: _addTrackDialog,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
+                  child: Row(
+                    children: <Widget>[
+                      ChoiceChip(
+                        label: Text('全部 (${_tracks.length})'),
+                        selected: !_onlyFavorites,
+                        onSelected: (_) => setState(() => _onlyFavorites = false),
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      const SizedBox(width: 6),
+                      ChoiceChip(
+                        avatar: Icon(
+                          _onlyFavorites
+                              ? Icons.favorite_rounded
+                              : Icons.favorite_border_rounded,
+                          size: 15,
+                        ),
+                        label: const Text('我喜欢'),
+                        selected: _onlyFavorites,
+                        onSelected: (_) => setState(() => _onlyFavorites = true),
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      const SizedBox(width: 6),
+                      ActionChip(
+                        avatar: Icon(
+                          _repeatOne
+                              ? Icons.repeat_one_rounded
+                              : Icons.repeat_rounded,
+                          size: 15,
+                        ),
+                        label: Text(_repeatOne ? '单曲循环' : '列表循环'),
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () {
+                          setState(() => _repeatOne = !_repeatOne);
+                          _audio.player?.setLoopMode(
+                            _repeatOne ? LoopMode.one : LoopMode.all,
+                          );
+                        },
+                      ),
+                      const SizedBox(width: 6),
+                      FilterChip(
+                        avatar: const Icon(Icons.shuffle_rounded, size: 15),
+                        label: const Text('随机'),
+                        selected: _shuffle,
+                        visualDensity: VisualDensity.compact,
+                        onSelected: (v) {
+                          setState(() => _shuffle = v);
+                          _audio.player?.setShuffleModeEnabled(_shuffle);
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+                if (_audio.error != null || _importing)
+                  Container(
+                    width: double.infinity,
+                    margin: const EdgeInsets.fromLTRB(12, 2, 12, 4),
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: _audio.error != null
+                          ? cs.errorContainer
+                          : cs.surfaceContainerLow,
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      _audio.error ?? '正在导入音频…',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: _audio.error != null
+                            ? cs.onErrorContainer
+                            : cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
                 Expanded(
                   child: visible.isEmpty
                       ? Center(
