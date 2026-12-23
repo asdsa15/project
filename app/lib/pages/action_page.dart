@@ -2972,9 +2972,9 @@ class _ActionPageState extends State<ActionPage> {
           Padding(padding:const EdgeInsets.symmetric(horizontal:12),child:Material(
             borderRadius:BorderRadius.circular(18),color:Theme.of(context).colorScheme.surfaceContainerLow,
             child:Column(children:[
-              ListTile(leading:const Icon(Icons.task_alt_outlined),title:const Text('查看待办清单'),subtitle:Text('未完成 ${s.todos.where((t)=>t['is_completed']!=1&&t['is_completed']!=true).length} 项'),trailing:const Icon(Icons.chevron_right),onTap:()=>setState((){_tab=0;_todoDate=null;_todoFilter='open';})),
-              ListTile(leading:const Icon(Icons.flag_outlined),title:const Text('管理个人目标'),subtitle:Text(s.goals.isEmpty?'从目标模板开始':'共 ${s.goals.length} 个目标'),trailing:const Icon(Icons.chevron_right),onTap:()=>setState(()=>_tab=2)),
-              ListTile(leading:const Icon(Icons.fact_check_outlined),title:const Text('核对支付通知'),subtitle:Text('待核对 ${s.pendingReviewCount} 笔'),trailing:const Icon(Icons.chevron_right),onTap:()=>Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>ReconcilePage(state:s)))),
+              ListTile(leading:const Icon(Icons.task_alt_outlined),title:const Text('查看待办清单'),subtitle:Text('未完成 ${s.todos.where((t)=>t['is_completed']!=1&&t['is_completed']!=true).length} 项'),contentPadding:const EdgeInsets.fromLTRB(16,0,76,0),onTap:()=>setState((){_tab=0;_todoDate=null;_todoFilter='open';})),
+              ListTile(leading:const Icon(Icons.flag_outlined),title:const Text('管理个人目标'),subtitle:Text(s.goals.isEmpty?'从目标模板开始':'共 ${s.goals.length} 个目标'),contentPadding:const EdgeInsets.fromLTRB(16,0,76,0),onTap:()=>setState(()=>_tab=2)),
+              ListTile(leading:const Icon(Icons.fact_check_outlined),title:const Text('核对支付通知'),subtitle:Text('待核对 ${s.pendingReviewCount} 笔'),contentPadding:const EdgeInsets.fromLTRB(16,0,76,0),onTap:()=>Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>ReconcilePage(state:s)))),
             ]),
           )),
 

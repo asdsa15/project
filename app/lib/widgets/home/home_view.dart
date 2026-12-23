@@ -1075,6 +1075,14 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
         label: '待同步 ${data.pendingOutbox}',
       );
     }
+    if (state.currentMember == null && state.displayMemberId != null) {
+      return (
+        syncing: false,
+        color: p.terracotta,
+        tooltip: '正在显示该账号的本地缓存，点击查看同步状态',
+        label: '待验证',
+      );
+    }
     if (state.syncErrors.isNotEmpty) {
       return (
         syncing: false,

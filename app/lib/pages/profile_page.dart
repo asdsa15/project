@@ -174,6 +174,7 @@ class _ProfilePageState extends State<ProfilePage> {
     final host = (uri != null && uri.host.isNotEmpty)
         ? (uri.hasPort ? '${uri.host}:${uri.port}' : uri.host)
         : s.serverUrl.trim();
+    if(s.currentMember==null&&s.displayMemberId!=null)return '已配置 $host';
     return '已连接 $host';
   }
 
@@ -183,6 +184,7 @@ class _ProfilePageState extends State<ProfilePage> {
     if (s.isSyncing) return '$version · 同步中…';
     if (s.failedOutboxCount > 0) return '$version · ${s.failedOutboxCount} 项待重试';
     if (s.pendingOutboxCount > 0) return '$version · ${s.pendingOutboxCount} 项待同步';
+    if(s.currentMember==null&&s.displayMemberId!=null)return '$version · 待验证';
     if (s.lastSyncTime != null) return '$version · 已同步';
     return '$version · 等待首次同步';
   }
