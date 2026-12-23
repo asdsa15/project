@@ -1,0 +1,64 @@
+name: LifeOS CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+
+jobs:
+  server-test:
+    name: Server Build & Test
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: server/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Build TypeScript
+        run: npm run build
+      - name: Run server tests
+        run: npm test
+      - name: Verify version consistency
+        working-directory: .
+        run: python3 deploy/versions.py --check
+
+  architecture-health:
+    name: Architecture Health Signals (Warning Only)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check oversized files and hardcoded colors (warn only)
+        shell: python3 {0}
+        run: |
+          import pathlib, re
+
+          root = pathlib.Path("app/lib")
+          page_warn = []
+          service_warn = []
+          color_count = 0
+          color_re = re.compile(r"Color\(0x[0-9A-Fa-f]{8}\)")
+
+          for p in sorted(root.rglob("*.dart")):
+              text = p.read_text(encoding="utf-8", errors="ignore")
+              lines = text.count("\n") + 1
+              rel = p.as_posix()
+              if "/pages/" in rel and lines > 1500:
+                  page_warn.append((rel, lines))
+                  print(f"::warning file={rel}::Page file has {lines} lines (>1500 advisory threshold). Consider domain split.")
+              elif ("/services/" in rel or "/utils/" in rel) and lines > 2000:
+                  service_warn.append((rel, lines))
+                  print(f"::warning file={rel}::Service/util file has {lines} lines (>2000 advisory threshold). Consider domain split.")
+              if "/theme/" not in rel:
+                  color_count += len(color_re.findall(text))
+
+          print(f"Health summary: pages>1500={len(page_warn)}, services>2000={len(service_warn)}, non-theme hardcoded colors={color_count}")
+          if color_count > 0:
+              print(f"::warning::Found {color_count} hardcoded Color(0x...) usages outside app/lib/theme/. Prefer Theme/tokens for new code.")

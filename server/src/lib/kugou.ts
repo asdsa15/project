@@ -284,22 +284,28 @@ export function resolveStreamSessionForMember(memberId: string): {
   return { session: null, borrowed: false };
 }
 
-/** 3. 酷狗在线搜歌 */
+/** 3. 酷狗在线搜歌（支持分页，不再写死 20 首上限） */
 export async function kugouSearch(
   query: string,
   memberId: string,
-  limit = 20,
-): Promise<RemoteMusicTrack[]> {
+  limit = 30,
+  page = 1,
+): Promise<{ items: RemoteMusicTrack[]; page: number; page_size: number; total: number; has_more: boolean }> {
   const q = query.trim();
-  if (!q) return [];
+  const pageSize = Math.min(Math.max(Math.round(limit) || 30, 1), 50);
+  const safePage = Math.max(Math.round(page) || 1, 1);
+  if (!q) return { items: [], page: safePage, page_size: pageSize, total: 0, has_more: false };
   const { session } = resolveStreamSessionForMember(memberId);
   const res = await kugouFetch(
-    `/search?keywords=${encodeURIComponent(q)}&pagesize=${Math.min(Math.max(limit, 1), 30)}`,
+    `/search?keywords=${encodeURIComponent(q)}&page=${safePage}&pagesize=${pageSize}`,
     session,
   );
   const data = (res['data'] as Record<string, unknown> | undefined) ?? res;
   const rawList = (data['lists'] ?? data['info'] ?? []) as Array<Record<string, unknown>>;
-  if (!Array.isArray(rawList)) return [];
+  const total = Number(data['total'] ?? 0) || 0;
+  if (!Array.isArray(rawList)) {
+    return { items: [], page: safePage, page_size: pageSize, total, has_more: false };
+  }
   const tracks: RemoteMusicTrack[] = [];
   for (const item of rawList) {
     const hash = String(item['FileHash'] ?? item['SQFileHash'] ?? item['HQFileHash'] ?? item['hash'] ?? '').trim();
@@ -318,7 +324,14 @@ export async function kugouSearch(
       provider: 'kugou',
     });
   }
-  return tracks;
+  const hasMore = total > 0 ? safePage * pageSize < total : rawList.length >= pageSize;
+  return {
+    items: tracks,
+    page: safePage,
+    page_size: pageSize,
+    total,
+    has_more: hasMore,
+  };
 }
 
 /** 4. 换取酷狗单曲直链（客户端直连酷狗 CDN 播放，省服务器流量；失败时客户端自动降级走 proxy_url） */

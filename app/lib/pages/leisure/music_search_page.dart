@@ -31,10 +31,16 @@ class MusicSearchPage extends StatefulWidget {
 
 class _MusicSearchPageState extends State<MusicSearchPage> {
   final _ctrl = TextEditingController();
+  final _scrollCtrl = ScrollController();
   final _audio = LocalPlayback.instance;
   bool _searching = false;
+  bool _loadingMore = false;
   String? _error;
   String _providerLabel = '';
+  String _activeQuery = '';
+  int _page = 1;
+  int _total = 0;
+  bool _hasMore = false;
   List<LeisureRemoteTrack> _results = const [];
   late final Set<String> _savedIds = Set<String>.of(widget.savedIds);
   String? _playingRemoteId;
@@ -43,13 +49,22 @@ class _MusicSearchPageState extends State<MusicSearchPage> {
   void initState() {
     super.initState();
     _audio.addListener(_onAudio);
+    _scrollCtrl.addListener(_onScroll);
   }
 
   @override
   void dispose() {
     _audio.removeListener(_onAudio);
+    _scrollCtrl.dispose();
     _ctrl.dispose();
     super.dispose();
+  }
+
+  void _onScroll() {
+    if (!_hasMore || _loadingMore || _searching) return;
+    if (_scrollCtrl.position.pixels >= _scrollCtrl.position.maxScrollExtent - 240) {
+      unawaited(_loadMore());
+    }
   }
 
   void _onAudio() {
@@ -65,16 +80,24 @@ class _MusicSearchPageState extends State<MusicSearchPage> {
     FocusScope.of(context).unfocus();
     setState(() {
       _searching = true;
+      _loadingMore = false;
       _error = null;
+      _activeQuery = q;
+      _page = 1;
+      _total = 0;
+      _hasMore = false;
     });
     try {
       final remote = LeisureRemoteService(widget.state.client);
-      final res = await remote.searchMusic(q);
+      final res = await remote.searchMusic(q, page: 1, limit: 30);
       if (!mounted) return;
       setState(() {
         _searching = false;
         _results = res.items;
         _providerLabel = res.label;
+        _page = res.page;
+        _total = res.total;
+        _hasMore = res.hasMore;
       });
     } catch (e) {
       if (!mounted) return;
@@ -82,6 +105,39 @@ class _MusicSearchPageState extends State<MusicSearchPage> {
         _searching = false;
         _error = e.toString().replaceFirst('Exception: ', '');
       });
+    }
+  }
+
+  Future<void> _loadMore() async {
+    if (_activeQuery.isEmpty || !_hasMore || _loadingMore || _searching) return;
+    setState(() => _loadingMore = true);
+    try {
+      final remote = LeisureRemoteService(widget.state.client);
+      final nextPage = _page + 1;
+      final res = await remote.searchMusic(_activeQuery, page: nextPage, limit: 30);
+      if (!mounted) return;
+      final seen = _results.map((e) => e.id).toSet();
+      final merged = List<LeisureRemoteTrack>.of(_results);
+      var added = 0;
+      for (final item in res.items) {
+        if (seen.add(item.id)) {
+          merged.add(item);
+          added++;
+        }
+      }
+      setState(() {
+        _loadingMore = false;
+        _results = merged;
+        _page = res.page;
+        _total = res.total > 0 ? res.total : _total;
+        _hasMore = res.hasMore && added > 0;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _loadingMore = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('加载下一页失败：${e.toString().replaceFirst('Exception: ', '')}')),
+      );
     }
   }
 
@@ -155,7 +211,7 @@ class _MusicSearchPageState extends State<MusicSearchPage> {
               width: double.infinity,
               padding: const EdgeInsets.fromLTRB(16, 4, 16, 6),
               child: Text(
-                '当前音源：$_providerLabel · 共 ${_results.length} 首（点击直接播放）',
+                '当前音源：$_providerLabel · 已加载 ${_results.length}${_total > _results.length ? ' / $_total' : ''} 首（点击直接播放）',
                 style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
               ),
             ),
@@ -203,14 +259,44 @@ class _MusicSearchPageState extends State<MusicSearchPage> {
                         ),
                       )
                     : ListView.separated(
+                        controller: _scrollCtrl,
                         padding: const EdgeInsets.fromLTRB(12, 4, 12, 16),
-                        itemCount: _results.length,
-                        separatorBuilder: (_, _) => Divider(
-                          height: 1,
-                          indent: 56,
-                          color: cs.outlineVariant.withValues(alpha: 0.3),
-                        ),
+                        itemCount: _results.length + 1,
+                        separatorBuilder: (_, i) => i >= _results.length - 1
+                            ? const SizedBox.shrink()
+                            : Divider(
+                                height: 1,
+                                indent: 56,
+                                color: cs.outlineVariant.withValues(alpha: 0.3),
+                              ),
                         itemBuilder: (_, i) {
+                          if (i == _results.length) {
+                            return Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 14),
+                              child: Center(
+                                child: _loadingMore
+                                    ? const SizedBox(
+                                        width: 22,
+                                        height: 22,
+                                        child: CircularProgressIndicator(strokeWidth: 2),
+                                      )
+                                    : _hasMore
+                                        ? OutlinedButton.icon(
+                                            key: const ValueKey('music_search_load_more'),
+                                            onPressed: _loadMore,
+                                            icon: const Icon(Icons.expand_more_rounded, size: 18),
+                                            label: Text('加载下一页（第 ${_page + 1} 页）'),
+                                          )
+                                        : Text(
+                                            '已加载全部 ${_results.length} 首结果',
+                                            style: TextStyle(
+                                              fontSize: 12,
+                                              color: cs.onSurfaceVariant,
+                                            ),
+                                          ),
+                              ),
+                            );
+                          }
                           final t = _results[i];
                           final itemId = 'remote-${t.provider}-${t.id}';
                           final isCurrent = cur?.id == itemId;

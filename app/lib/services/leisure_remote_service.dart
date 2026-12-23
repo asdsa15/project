@@ -136,12 +136,18 @@ class LeisureSearchResult<T> {
     required this.label,
     required this.hint,
     required this.items,
+    this.page = 1,
+    this.total = 0,
+    this.hasMore = false,
   });
 
   final String provider;
   final String label;
   final String hint;
   final List<T> items;
+  final int page;
+  final int total;
+  final bool hasMore;
 }
 
 class LeisureRemoteService {
@@ -194,9 +200,13 @@ class LeisureRemoteService {
         : <String, dynamic>{};
   }
 
-  Future<LeisureSearchResult<LeisureRemoteTrack>> searchMusic(String query) async {
+  Future<LeisureSearchResult<LeisureRemoteTrack>> searchMusic(
+    String query, {
+    int page = 1,
+    int limit = 30,
+  }) async {
     final q = Uri.encodeQueryComponent(query.trim());
-    final data = await _getJson('/api/leisure/music/search?q=$q&limit=20');
+    final data = await _getJson('/api/leisure/music/search?q=$q&page=$page&limit=$limit');
     final status = data['status'] is Map
         ? Map<String, dynamic>.from(data['status'] as Map)
         : const <String, dynamic>{};
@@ -210,6 +220,9 @@ class LeisureRemoteService {
       label: (status['label'] ?? '在线音源').toString(),
       hint: (status['hint'] ?? '').toString(),
       items: items,
+      page: (data['page'] as num?)?.toInt() ?? page,
+      total: (data['total'] as num?)?.toInt() ?? items.length,
+      hasMore: data['has_more'] == true,
     );
   }
 

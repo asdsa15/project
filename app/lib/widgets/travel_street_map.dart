@@ -17,6 +17,7 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:maplibre_gl/maplibre_gl.dart';
 
+import '../utils/coord_transform.dart' show wgs84ToGcj02;
 import '../utils/footprint.dart';
 import 'travel_city_marks.dart';
 
@@ -80,11 +81,18 @@ StreetMapConfig buildStreetMapConfig({
 
 /// 把城市光点与年度航线转成 GeoJSON FeatureCollection。
 ///
-/// 坐标顺序为 GeoJSON 标准 `[lng, lat]`，**WGS-84 原值**（OpenFreeMap 不需要纠偏）。
+/// 坐标顺序为 GeoJSON 标准 `[lng, lat]`；默认 WGS-84 原值，若 [useGcj02] 为 true 则纠偏为 GCJ-02。
 Map<String, dynamic> buildStreetMapGeoJson({
   required List<TravelCityMark> pins,
   required List<TravelRoute> routes,
+  bool useGcj02 = false,
 }) {
+  List<double> coord(double lat, double lng) {
+    if (!useGcj02) return [lng, lat];
+    final g = wgs84ToGcj02(lat, lng);
+    return [g.$2, g.$1];
+  }
+
   final features = <Map<String, dynamic>>[];
   for (final r in routes) {
     if (r.points.length < 2) continue;
@@ -99,7 +107,7 @@ Map<String, dynamic> buildStreetMapGeoJson({
       'geometry': <String, dynamic>{
         'type': 'LineString',
         'coordinates': [
-          for (final p in r.points) [p.longitude, p.latitude],
+          for (final p in r.points) coord(p.latitude, p.longitude),
         ],
       },
     });
@@ -116,7 +124,7 @@ Map<String, dynamic> buildStreetMapGeoJson({
       },
       'geometry': <String, dynamic>{
         'type': 'Point',
-        'coordinates': [c.lng, c.lat],
+        'coordinates': coord(c.lat, c.lng),
       },
     });
   }
@@ -161,9 +169,12 @@ class TravelStreetMap extends StatefulWidget {
     this.enableNativeMap = true,
     this.mapBuilder,
     this.disableAnimations = false,
+    this.customStyleString,
+    this.useGcj02 = false,
+    this.attributionText = '© OpenFreeMap · OpenStreetMap',
   });
 
-  /// 城市标记 + 年度航线（WGS-84）。
+  /// 城市标记 + 年度航线（WGS-84；若 [useGcj02] 为 true 则在渲染时纠偏为 GCJ-02）。
   final TravelCityMarks marks;
   final bool dark;
   final ValueChanged<TravelCityMark>? onCityTap;
@@ -177,6 +188,15 @@ class TravelStreetMap extends StatefulWidget {
 
   /// 关闭相机动画（测试瞬时移动）。
   final bool disableAnimations;
+
+  /// 可选自定义 MapLibre 样式（URL 或内联 JSON 字符串，例如高德栅格瓦片样式）。
+  final String? customStyleString;
+
+  /// 是否对叠加的城市光点与航线做 WGS-84 → GCJ-02 纠偏（高德图层为 true）。
+  final bool useGcj02;
+
+  /// 左下角底图归属文案。
+  final String attributionText;
 
   @override
   State<TravelStreetMap> createState() => TravelStreetMapState();
@@ -233,13 +253,17 @@ class TravelStreetMapState extends State<TravelStreetMap> {
   }
 
   Map<String, dynamic> _citiesGeoJson(List<TravelCityMark> pins) {
-    final all = buildStreetMapGeoJson(pins: pins, routes: const []);
-    return all;
+    return buildStreetMapGeoJson(pins: pins, routes: const [], useGcj02: widget.useGcj02);
   }
 
   Map<String, dynamic> _routesGeoJson(List<TravelRoute> routes) {
-    final all = buildStreetMapGeoJson(pins: const [], routes: routes);
-    return all;
+    return buildStreetMapGeoJson(pins: const [], routes: routes, useGcj02: widget.useGcj02);
+  }
+
+  LatLng _cityLatLng(TravelCityMark c) {
+    if (!widget.useGcj02) return LatLng(c.lat, c.lng);
+    final g = wgs84ToGcj02(c.lat, c.lng);
+    return LatLng(g.$1, g.$2);
   }
 
   // ---------------------------------------------------------------------------
@@ -352,16 +376,18 @@ class TravelStreetMapState extends State<TravelStreetMap> {
       return;
     }
     if (pins.length == 1) {
-      _move(CameraUpdate.newLatLngZoom(LatLng(pins.first.lat, pins.first.lng), 10.0), animate: animate);
+      _move(CameraUpdate.newLatLngZoom(_cityLatLng(pins.first), 10.0), animate: animate);
       return;
     }
-    var minLat = pins.first.lat, maxLat = pins.first.lat;
-    var minLng = pins.first.lng, maxLng = pins.first.lng;
+    final firstPt = _cityLatLng(pins.first);
+    var minLat = firstPt.latitude, maxLat = firstPt.latitude;
+    var minLng = firstPt.longitude, maxLng = firstPt.longitude;
     for (final p in pins) {
-      if (p.lat < minLat) minLat = p.lat;
-      if (p.lat > maxLat) maxLat = p.lat;
-      if (p.lng < minLng) minLng = p.lng;
-      if (p.lng > maxLng) maxLng = p.lng;
+      final pt = _cityLatLng(p);
+      if (pt.latitude < minLat) minLat = pt.latitude;
+      if (pt.latitude > maxLat) maxLat = pt.latitude;
+      if (pt.longitude < minLng) minLng = pt.longitude;
+      if (pt.longitude > maxLng) maxLng = pt.longitude;
     }
     final south = (minLat - 1.2).clamp(-85.0, 85.0).toDouble();
     final north = (maxLat + 1.2).clamp(-85.0, 85.0).toDouble();
@@ -379,13 +405,13 @@ class TravelStreetMapState extends State<TravelStreetMap> {
     );
   }
 
-  /// 点击城市清单 / 城市光点：相机落到该城市（WGS-84 原值，不偏移）。
+  /// 点击城市清单 / 城市光点：相机落到该城市。
   void _focusCity(TravelCityMark city, {bool animate = true}) {
     final c = _controller;
     if (c == null) return;
     final zoom = c.cameraPosition?.zoom ?? 2.6;
     final target = zoom < 9.5 ? 9.5 : zoom;
-    _move(CameraUpdate.newLatLngZoom(LatLng(city.lat, city.lng), target), animate: animate);
+    _move(CameraUpdate.newLatLngZoom(_cityLatLng(city), target), animate: animate);
   }
 
   void zoomBy(double delta) {
@@ -411,8 +437,8 @@ class TravelStreetMapState extends State<TravelStreetMap> {
       mapArea = widget.mapBuilder!(context, config);
     } else if (_useRealNative) {
       mapArea = MapLibreMap(
-        key: const ValueKey('travel-street-native'),
-        styleString: config.styleUrl,
+        key: ValueKey('travel-street-native-${widget.customStyleString?.hashCode ?? (dark ? 1 : 0)}'),
+        styleString: widget.customStyleString ?? config.styleUrl,
         initialCameraPosition: CameraPosition(target: config.initialTarget, zoom: config.initialZoom),
         onMapCreated: _onMapCreated,
         onStyleLoadedCallback: _onStyleLoaded,
@@ -444,7 +470,7 @@ class TravelStreetMapState extends State<TravelStreetMap> {
             bottom: 150,
             child: IgnorePointer(
               child: Text(
-                '© OpenFreeMap · OpenStreetMap',
+                widget.attributionText,
                 key: const ValueKey('travel-street-attribution'),
                 style: TextStyle(
                   fontSize: 9,

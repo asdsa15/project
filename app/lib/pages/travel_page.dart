@@ -22,8 +22,6 @@ import 'package:flutter/material.dart';
 import 'family_album_page.dart';
 import 'cash_calendar_page.dart';
 import 'life_planner/trip_import_page.dart';
-import 'package:flutter_map/flutter_map.dart';
-import 'package:latlong2/latlong.dart';
 
 import '../data/china_region_tree.dart';
 import '../services/api_client.dart';
@@ -59,7 +57,6 @@ class TravelPage extends StatefulWidget {
   const TravelPage({
     super.key,
     required this.state,
-    this.tileProvider,
     this.enableTileLayer = true,
     this.initialStyle,
     this.disableMapAnimations = false,
@@ -67,9 +64,6 @@ class TravelPage extends StatefulWidget {
   });
 
   final AppState state;
-
-  /// 测试 / 离线包注入的瓦片源；null 用默认网络瓦片。
-  final TileProvider? tileProvider;
 
   /// 测试时可关闭在线瓦片层（不发起任何网络请求）。
   final bool enableTileLayer;
@@ -93,8 +87,7 @@ class _TravelPageState extends State<TravelPage> {
   String _view = kTripScopeAll;
   final Set<String> _memberIds = <String>{};
   int? _year;
-  // v1.8：地图相机 / 底部抽屉 / 城市故事选中态 / 离线降级提示。
-  final MapController _mapController = MapController();
+  // v2.5.6：底部抽屉 / 城市故事选中态 / 离线降级提示（相机由 MapLibre 单引擎通过 selectedCityKey 联动）。
   final DraggableScrollableController _sheetController = DraggableScrollableController();
   ScrollController? _innerScroll;
   String? _selectedCityKey;
@@ -128,7 +121,6 @@ class _TravelPageState extends State<TravelPage> {
   void dispose() {
     widget.state.removeListener(_onStateChanged);
     _sheetController.dispose();
-    _mapController.dispose();
     super.dispose();
   }
 
@@ -406,13 +398,6 @@ class _TravelPageState extends State<TravelPage> {
   /// 3D 地球通过 selectedCityKey 联动（街道图相机直接用 WGS-84，足迹视图高亮+平移，
   /// 3D 地球相机飞越）。
   void _onCityChipTap(TravelCityMark city) {
-    if (!_globeMode && _activeStyle.isAmap) {
-      try {
-        final zoom = _mapController.camera.zoom;
-        final g = travelLayerCoord(_activeStyle, city.lat, city.lng);
-        _mapController.move(LatLng(g.$1, g.$2), zoom < 9.5 ? 9.5 : zoom);
-      } catch (_) {}
-    }
     _focusCity(city);
   }
 
@@ -443,13 +428,6 @@ class _TravelPageState extends State<TravelPage> {
     setState(() => _selectedCityKey = target.key);
     // 收起抽屉露出地图，镜头由地图组件按 selectedCityKey 平移 / 飞越。
     _expandSheet(kTravelSheetCollapsed);
-    if (!_globeMode && _activeStyle.isAmap) {
-      try {
-        final zoom = _mapController.camera.zoom;
-        final g = travelLayerCoord(_activeStyle, target.lat, target.lng);
-        _mapController.move(LatLng(g.$1, g.$2), zoom < 9.5 ? 9.5 : zoom);
-      } catch (_) {}
-    }
   }
 
   /// F5：切换 3D 立体视图 / 返回二维地图（筛选状态 _view/_memberIds/_year 不变）。
@@ -688,9 +666,7 @@ IconButton(tooltip:'家庭相册',icon:const Icon(Icons.photo_library_outlined,s
                     onAddTrip: () => _openEditor(),
                     initialStyle: widget.initialStyle,
                     onStyleChanged: _handleStyleChanged,
-                    tileProvider: widget.tileProvider,
                     enableTileLayer: widget.enableTileLayer,
-                    mapController: _mapController,
                     disableAnimations: widget.disableMapAnimations,
                     selectedCityKey: _selectedCityKey,
                     year: selectedYear,

@@ -148,15 +148,20 @@ export async function registerLeisureRoutes(app: FastifyInstance): Promise<void>
   });
 
   app.get('/api/leisure/music/search', async (req) => {
-    const query = req.query as { q?: string; limit?: string };
+    const query = req.query as { q?: string; limit?: string; page?: string };
     const q = (query.q ?? '').trim();
-    const limit = Number(query.limit ?? 20) || 20;
+    const limit = Math.min(Math.max(Number(query.limit ?? 30) || 30, 1), 50);
+    const page = Math.max(Number(query.page ?? 1) || 1, 1);
     try {
       if (isKugouConfigured() && q) {
-        const items = await kugouSearch(q, req.member.id, limit);
+        const paged = await kugouSearch(q, req.member.id, limit, page);
         return {
           provider: 'kugou',
-          items,
+          items: paged.items,
+          page: paged.page,
+          page_size: paged.page_size,
+          total: paged.total,
+          has_more: paged.has_more,
           status: {
             provider: 'kugou',
             configured: true,
@@ -168,6 +173,10 @@ export async function registerLeisureRoutes(app: FastifyInstance): Promise<void>
       const result = await searchMusic(q, { limit });
       return {
         ...result,
+        page,
+        page_size: limit,
+        total: result.items.length,
+        has_more: false,
         status: getMusicSourceStatus(),
       };
     } catch (e) {

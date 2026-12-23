@@ -9,7 +9,7 @@
 
 import 'dart:ui' show Color;
 
-import 'package:latlong2/latlong.dart';
+import 'package:maplibre_gl/maplibre_gl.dart' show LatLng;
 
 import '../utils/china_cities.dart';
 import '../utils/footprint.dart';

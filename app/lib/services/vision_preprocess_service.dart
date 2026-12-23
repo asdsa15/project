@@ -9,12 +9,10 @@
 //  - 构造器可注入 compressFn / ocrFn，单测不依赖真实插件。
 
 import 'dart:async';
-import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_image_compress/flutter_image_compress.dart';
-import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
-import 'package:path_provider/path_provider.dart';
+import 'package:image_picker/image_picker.dart';
 
 /// 识图上传的体积上限：400KB。
 const int kVisionMaxBytes = 400 * 1024;
@@ -165,42 +163,9 @@ Future<Uint8List?> _defaultVisionCompress(
   return out;
 }
 
-/// 默认端侧 OCR：ML Kit 中文文本识别（chinese 脚本同时支持中英文与数字）。
-/// 任何异常（无 GMS / 引擎未下载 / 平台通道缺失）都返回 null。
-Future<String?> _defaultVisionOcr(Uint8List bytes, String? filePath) async {
-  TextRecognizer? recognizer;
-  File? tempFile;
-  try {
-    final path = (filePath ?? '').trim();
-    InputImage input;
-    if (path.isNotEmpty && File(path).existsSync()) {
-      input = InputImage.fromFilePath(path);
-    } else {
-      // XFile.fromData（或 path 不可读）时落临时文件，ML Kit 的 fromFilePath 兼容性最好。
-      final dir = await getTemporaryDirectory();
-      tempFile = File('${dir.path}/lifeos_ocr_${DateTime.now().microsecondsSinceEpoch}.jpg');
-      await tempFile.writeAsBytes(bytes, flush: true);
-      input = InputImage.fromFilePath(tempFile.path);
-    }
-    recognizer = TextRecognizer(script: TextRecognitionScript.chinese);
-    final recognized = await recognizer.processImage(input);
-    final text = recognized.text.trim();
-    return text.isEmpty ? null : text;
-  } catch (_) {
-    return null;
-  } finally {
-    try {
-      await recognizer?.close();
-    } catch (_) {
-      // 忽略关闭异常
-    }
-    try {
-      if (tempFile != null && tempFile.existsSync()) await tempFile.delete();
-    } catch (_) {
-      // 忽略临时文件清理异常
-    }
-  }
-}
+/// 默认端侧 OCR（v2.5.6 已移除 MLKit 原生大体积依赖，直接交由云端日日新 6.9 Flash 多模态识图；
+/// 保留 [ocrFn] 注入点供测试或后续按需扩展）。
+Future<String?> _defaultVisionOcr(Uint8List bytes, String? filePath) async => null;
 
 /// 端侧图片预处理服务（无状态，可复用；每次 [process] 独立）。
 class VisionPreprocessService {
