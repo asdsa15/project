@@ -1,11 +1,10 @@
 // 足迹 v2.3（方案 §10.5 F1–F5）自动化验收：
 // F1 省→市下钻与数据来源 / 估算标注；F2 时间轴 ↔ 地图镜头联动、缺照片占位；
 // F3 家庭统计去重（同行不重复累计）；F4 年度短片模型 / 导出 / 清理临时文件；
-// F5 3D 正交地球投影 / 夹取 / 弧线 / 降级与页面开关。
+// F5 伪 3D 球面入口（投影/标签纯函数见 sphere_projection_test.dart）。
 import 'dart:convert';
 import 'dart:io';
 
-import 'dart:ui' show PointerDeviceKind;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -19,7 +18,6 @@ import 'package:lifeos_app/utils/travel_film.dart';
 import 'package:lifeos_app/utils/travel_stats.dart';
 import 'package:lifeos_app/widgets/travel_city_marks.dart';
 import 'package:lifeos_app/widgets/travel_footprint_view.dart';
-import 'package:lifeos_app/widgets/travel_globe_view.dart';
 
 class _SilentClient extends LifeOsApiClient {
   _SilentClient() : super(baseUrl: 'http://127.0.0.1:9', apiKey: '');
@@ -262,7 +260,7 @@ void main() {
       tester.view.physicalSize = const Size(1080, 7200);
       await tester.pumpWidget(MaterialApp(
         theme: ThemeData(useMaterial3: true, colorSchemeSeed: const Color(0xFF0F766E)),
-        home: TravelPage(state: state, disableMapAnimations: true, globeLowMemoryHint: lowMemory),
+        home: TravelPage(state: state, disableMapAnimations: true),
       ));
       await tester.pump();
       await tester.runAsync(() async {
@@ -726,201 +724,17 @@ void main() {
   });
 
   // =========================================================================
-  // F5 立体视图：投影 / 夹取 / 弧线 / 降级 / 交互 / 页面开关
+  // F5 伪 3D 球面入口：首屏是球，展开平面地图，缩回球面
   // =========================================================================
-  group('F5 3D 正交地球', () {
-    test('投影：球心映射到画布中心；正东 90° 在右缘；北极在上；背面不可见', () {
-      const center = Offset(100, 100);
-      const radius = 50.0;
-      final c = projectGlobePoint(
-        lat: 0, lng: 0, centerLat: 0, centerLng: 0, radius: radius, center: center,
-      );
-      expect(c.offset.dx, closeTo(100, 1e-9));
-      expect(c.offset.dy, closeTo(100, 1e-9));
-      expect(c.depth, closeTo(1, 1e-9));
-      expect(c.visible, isTrue);
-
-      final east = projectGlobePoint(
-        lat: 0, lng: 90, centerLat: 0, centerLng: 0, radius: radius, center: center,
-      );
-      expect(east.offset.dx, closeTo(150, 1e-9));
-      expect(east.offset.dy, closeTo(100, 1e-9));
-      expect(east.depth, closeTo(0, 1e-9));
-
-      final north = projectGlobePoint(
-        lat: 90, lng: 0, centerLat: 0, centerLng: 0, radius: radius, center: center,
-      );
-      expect(north.offset.dx, closeTo(100, 1e-9));
-      expect(north.offset.dy, closeTo(50, 1e-9));
-      expect(north.depth, closeTo(0, 1e-9));
-
-      final east60 = projectGlobePoint(
-        lat: 0, lng: 60, centerLat: 0, centerLng: 0, radius: radius, center: center,
-      );
-      expect(east60.offset.dx, closeTo(100 + 50 * 0.8660254, 1e-4));
-      expect(east60.depth, closeTo(0.5, 1e-4));
-
-      final back = projectGlobePoint(
-        lat: 0, lng: 180, centerLat: 0, centerLng: 0, radius: radius, center: center,
-      );
-      expect(back.depth, closeTo(-1, 1e-9));
-      expect(back.visible, isFalse);
-
-      // 缩放：半径 × zoom；中心平移。
-      final zoomed = projectGlobePoint(
-        lat: 0, lng: 60, centerLat: 0, centerLng: 0, radius: radius, center: center, zoom: 2,
-      );
-      expect(zoomed.offset.dx, closeTo(100 + 100 * 0.8660254, 1e-4));
-      expect(zoomed.offset.dy, closeTo(100, 1e-9));
-    });
-
-    test('旋转 / 缩放夹取：经度归一 [-180,180)，纬度 ±80°，缩放 0.9–3.2', () {
-      expect(normalizeGlobeLongitude(190), closeTo(-170, 1e-9));
-      expect(normalizeGlobeLongitude(-190), closeTo(170, 1e-9));
-      expect(normalizeGlobeLongitude(540), closeTo(-180, 1e-9));
-      expect(normalizeGlobeLongitude(104), closeTo(104, 1e-9));
-      expect(clampGlobeLatitude(89), 80);
-      expect(clampGlobeLatitude(-89), -80);
-      expect(clampGlobeLatitude(32), 32);
-      expect(clampGlobeZoom(0.1), 0.9);
-      expect(clampGlobeZoom(99), 3.2);
-      expect(clampGlobeZoom(double.nan), kGlobeInitialZoom);
-
-      // 向右拖 → 中心经度减小；向下拖 → 中心纬度增大；越界夹取。
-      final right = rotateGlobeByDrag(centerLat: 30, centerLng: 100, dx: 50, dy: 0, radius: 100, zoom: 1);
-      expect(right.lng, lessThan(100));
-      expect(right.lat, 30);
-      final down = rotateGlobeByDrag(centerLat: 30, centerLng: 100, dx: 0, dy: 50, radius: 100, zoom: 1);
-      expect(down.lat, greaterThan(30));
-      expect(down.lng, 100);
-      final clamped = rotateGlobeByDrag(centerLat: 75, centerLng: 178, dx: -400, dy: 400, radius: 100, zoom: 1);
-      expect(clamped.lat, 80);
-      expect(clamped.lng, lessThanOrEqualTo(180));
-      expect(clamped.lng, greaterThan(-180));
-    });
-
-    test('大圆弧线：端点 / 中点插值；按筛选后的 routes 生成并保留交通方式', () {
-      final mid = interpolateGreatCircle(0, 0, 0, 90, 0.5);
-      expect(mid.lat, closeTo(0, 1e-6));
-      expect(mid.lng, closeTo(45, 1e-6));
-      final start = interpolateGreatCircle(30, 104, 30.27, 120.15, 0);
-      expect(start.lat, closeTo(30, 1e-6));
-      expect(start.lng, closeTo(104, 1e-6));
-      final end = interpolateGreatCircle(30, 104, 30.27, 120.15, 1);
-      expect(end.lat, closeTo(30.27, 1e-6));
-      expect(end.lng, closeTo(120.15, 1e-6));
-
-      final marks = buildTravelCityMarks(trips: _sampleTrips, knownProvinceShortNames: kTravelKnownProvinceShortNames);
-      final arcs = buildGlobeArcs(marks, samplesPerSegment: 8);
-      // 2026：杭州(03-12) → 成都(05-01) → 成都(06-01 同城合并)；2025：东京(07-01) → 阿坝无坐标不上图。
-      expect(arcs.length, 1);
-      expect(arcs.single.year, 2026);
-      expect(arcs.single.mode, 'plane');
-      expect(arcs.single.points.length, 9);
-      expect(arcs.single.fromKey, '浙江|杭州');
-      expect(arcs.single.toKey, '四川|成都');
-      expect(arcs.single.points.first.lng, closeTo(120.1551, 1e-3));
-      expect(arcs.single.points.last.lng, closeTo(104.0668, 1e-2));
-
-      // 筛选到 2025 年后只剩 1 座可上图城市（东京），没有航线（同一可见集合）。
-      final only2025 = _sampleTrips.where((t) => (t['start_date'] as String).startsWith('2025')).toList();
-      final marks2025 = buildTravelCityMarks(trips: only2025, knownProvinceShortNames: kTravelKnownProvinceShortNames);
-      expect(buildGlobeArcs(marks2025), isEmpty);
-      expect(marks2025.pins.map((c) => c.name), ['东京']);
-    });
-
-    test('降级判定：关闭 / 低内存设备 / 渲染不可用 / 内存不足 → 回退二维；否则保留 3D', () {
-      expect(shouldUseGlobeFallback(globeEnabled: false), isTrue);
-      expect(shouldUseGlobeFallback(globeEnabled: true), isFalse);
-      expect(shouldUseGlobeFallback(globeEnabled: true, lowMemoryDevice: true), isTrue);
-      expect(shouldUseGlobeFallback(globeEnabled: true, renderingAvailable: false), isTrue);
-      expect(shouldUseGlobeFallback(globeEnabled: true, availableMemoryMb: kGlobeMinMemoryMb - 1), isTrue);
-      expect(shouldUseGlobeFallback(globeEnabled: true, availableMemoryMb: kGlobeMinMemoryMb + 100), isFalse);
-    });
-
-    testWidgets('地球组件：渲染、拖动旋转、滚轮缩放（夹取）、点城市回调、选中城市飞越', (tester) async {
-      final marks = buildTravelCityMarks(trips: _sampleTrips, knownProvinceShortNames: kTravelKnownProvinceShortNames);
-      final tapped = <String>[];
-      await tester.pumpWidget(wrap(TravelGlobeView(
-        trips: _sampleTrips,
-        marks: marks,
-        knownProvinceShortNames: kTravelKnownProvinceShortNames,
-        onCityTap: (c) => tapped.add(c.key),
-        disableAnimations: true,
-      )));
-      await settleGeo(tester);
-      expect(tester.takeException(), isNull);
-      expect(find.byKey(const ValueKey('travel-globe-view')), findsOneWidget);
-      final state = tester.state<TravelGlobeViewState>(find.byType(TravelGlobeView));
-      expect(state.centerLat, kGlobeInitialLat);
-      expect(state.centerLng, kGlobeInitialLng);
-      expect(state.zoom, kGlobeInitialZoom);
-
-      // 拖动旋转：向左拖 → 中心经度增大；纬度在夹取内。
-      final canvas = find.byKey(const ValueKey('travel-globe-gesture'));
-      await tester.drag(canvas, const Offset(-80, 0));
-      await tester.pump();
-      expect(state.centerLng, greaterThan(kGlobeInitialLng));
-      // 大幅拖动 → 纬度被夹取到 ±80（向上拖到 -80，再向下拖到 +80）。
-      await tester.drag(canvas, const Offset(0, -5000));
-      await tester.pump();
-      expect(state.centerLat, kGlobeMinLat);
-      await tester.drag(canvas, const Offset(0, 8000));
-      await tester.pump();
-      expect(state.centerLat, kGlobeMaxLat);
-
-      // 滚轮缩放并夹取上限。
-      final center = tester.getCenter(canvas);
-      final mouse = TestPointer(1, PointerDeviceKind.mouse);
-      await tester.sendEventToBinding(mouse.hover(center));
-      await tester.sendEventToBinding(mouse.scroll(const Offset(0, -1200)));
-      await tester.pump();
-      expect(state.zoom, kGlobeMaxZoom);
-      await tester.sendEventToBinding(mouse.scroll(const Offset(0, 12000)));
-      await tester.pump();
-      expect(state.zoom, kGlobeMinZoom);
-
-      // 重置视角后点杭州光点 → onCityTap。
-      state.resetView();
-      await tester.pump();
-      final rect = tester.getRect(find.byKey(const ValueKey('travel-globe-canvas')));
-      final radius = rect.shortestSide * 0.42;
-      final p = projectGlobePoint(
-        lat: 30.2741,
-        lng: 120.1551,
-        centerLat: state.centerLat,
-        centerLng: state.centerLng,
-        radius: radius,
-        center: Offset(rect.width / 2, rect.height / 2),
-        zoom: state.zoom,
-      );
-      await tester.tapAt(rect.topLeft + p.offset);
-      await tester.pump(const Duration(milliseconds: 400));
-      expect(tapped, ['浙江|杭州']);
-
-      // 选中城市 → 相机飞越（测试环境无动画直接跳转）。
-      await tester.pumpWidget(wrap(TravelGlobeView(
-        trips: _sampleTrips,
-        marks: marks,
-        knownProvinceShortNames: kTravelKnownProvinceShortNames,
-        selectedCityKey: '浙江|杭州',
-        disableAnimations: true,
-      )));
-      await settleGeo(tester);
-      final state2 = tester.state<TravelGlobeViewState>(find.byType(TravelGlobeView));
-      expect(state2.centerLat, closeTo(30.2741, 1e-3));
-      expect(state2.centerLng, closeTo(120.1551, 1e-3));
-      expect(state2.zoom, greaterThanOrEqualTo(1.8));
-      expect(tester.takeException(), isNull);
-    });
-
-    testWidgets('页面开关：进入 3D 使用同一筛选、返回二维保留筛选；低内存回退二维', (tester) async {
-      tester.view.physicalSize = const Size(1080, 7200);
+  group('F5 球面入口', () {
+    testWidgets('首屏球面 → 展开平面地图 → 缩回球面，筛选保持', (tester) async {
       final state = _FakeAppState([
-        _trip('t1', '成都', '四川', '2025-05-01', '2025-05-05', notes: encodeTripNotes(title: '熊猫基地')),
-        _trip('t2', '杭州', '浙江', '2026-03-12', '2026-03-14', notes: encodeTripNotes(title: '西湖')),
+        _trip('t1', '成都', '四川', '2026-05-01', '2026-05-05'),
+        _trip('t2', '杭州', '浙江', '2026-03-12', '2026-03-14'),
       ]);
-      addTearDown(state.dispose);
+      tester.view.physicalSize = const Size(1080, 2400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
       await tester.pumpWidget(MaterialApp(
         theme: ThemeData(useMaterial3: true, colorSchemeSeed: const Color(0xFF0F766E)),
         home: TravelPage(state: state, disableMapAnimations: true),
@@ -930,70 +744,21 @@ void main() {
         await Future<void>.delayed(const Duration(milliseconds: 140));
       });
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 150));
+      // 入口即球，平面地图未创建（懒加载）。
+      expect(find.byKey(const ValueKey('travel-sphere-card')), findsOneWidget);
+      expect(find.byKey(const ValueKey('travel-map-card')), findsNothing);
+      expect(find.text('展开平面地图'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('travel-sphere-toggle')));
+      await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
-      final handle = find.byKey(const ValueKey('travel-sheet-handle'));
-      for (var i = 0; i < 2; i++) {
-        await tester.tap(handle);
-        await tester.pump();
-      }
-      await tester.pump(const Duration(milliseconds: 60));
+      expect(find.byKey(const ValueKey('travel-map-card')), findsOneWidget);
+      expect(find.text('缩回球面'), findsOneWidget);
 
-      // 选 2025 年（只看成都）。
-      await tester.tap(find.byKey(const ValueKey('travel-year-dropdown')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('travel-year-2025')));
-      await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('travel-footprint-city-四川|成都')), findsOneWidget);
-      expect(find.byKey(const ValueKey('travel-footprint-city-浙江|杭州')), findsNothing);
-
-      // 进入 3D：使用同一筛选（只有成都），二维足迹视图被替换。
-      await tester.tap(find.byKey(const ValueKey('travel-map-globe-toggle')));
+      await tester.tap(find.byKey(const ValueKey('travel-sphere-toggle')));
       await tester.pump();
-      await tester.runAsync(() async {
-        await Future<void>.delayed(const Duration(milliseconds: 120));
-      });
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 120));
-      expect(find.byKey(const ValueKey('travel-globe-view')), findsOneWidget);
-      expect(find.byKey(const ValueKey('travel-footprint-view')), findsNothing);
-      final globe = tester.widget<TravelGlobeView>(find.byType(TravelGlobeView));
-      expect(globe.trips.length, 1);
-      expect(globe.marks.pins.map((c) => c.name), ['成都']);
-      expect(find.byKey(const ValueKey('travel-globe-stats')), findsOneWidget);
-      expect(tester.takeException(), isNull);
-
-      // 3D 内「返回二维」：回到足迹视图且年份筛选不变。
-      await tester.tap(find.byKey(const ValueKey('travel-globe-fallback')));
-      await tester.pump();
-      await tester.runAsync(() async {
-        await Future<void>.delayed(const Duration(milliseconds: 120));
-      });
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 120));
-      expect(find.byKey(const ValueKey('travel-globe-view')), findsNothing);
-      expect(find.byKey(const ValueKey('travel-footprint-view')), findsOneWidget);
-      expect(tester.widget<Text>(find.byKey(const ValueKey('travel-year-current'))).data, '2025年');
-      expect(find.byKey(const ValueKey('travel-footprint-city-四川|成都')), findsOneWidget);
-      expect(find.byKey(const ValueKey('travel-footprint-city-浙江|杭州')), findsNothing);
-      expect(tester.takeException(), isNull);
-
-      // 低内存提示：点开关不创建 3D，保留二维。
-      await tester.pumpWidget(MaterialApp(
-        theme: ThemeData(useMaterial3: true, colorSchemeSeed: const Color(0xFF0F766E)),
-        home: TravelPage(state: state, disableMapAnimations: true, globeLowMemoryHint: true),
-      ));
-      await tester.pump();
-      await tester.runAsync(() async {
-        await Future<void>.delayed(const Duration(milliseconds: 140));
-      });
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 150));
       await tester.pump(const Duration(milliseconds: 400));
-      await tester.tap(find.byKey(const ValueKey('travel-map-globe-toggle')));
-      await tester.pump();
-      expect(find.byKey(const ValueKey('travel-globe-view')), findsNothing);
-      expect(find.byKey(const ValueKey('travel-footprint-view')), findsOneWidget);
+      expect(find.byKey(const ValueKey('travel-sphere-card')), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
   });

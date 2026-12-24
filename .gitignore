@@ -1,7 +1,8 @@
 node_modules/
 dist/
-data/
+/data/
 server/data/
+!app/lib/data/
 *.db
 *.db-wal
 *.db-shm

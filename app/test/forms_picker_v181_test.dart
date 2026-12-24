@@ -127,7 +127,7 @@ class _FakeState extends AppState {
   }
 
   @override
-  Future<void> addTrip({
+  Future<String> addTrip({
     required String cityName,
     String province = '',
     required String startDate,
@@ -145,6 +145,7 @@ class _FakeState extends AppState {
         'notes': notes,
       },
     });
+    return 'fake-trip-id';
   }
 }
 

@@ -158,6 +158,7 @@ void main() {
       MaterialApp(
         theme: ThemeData(useMaterial3: true, brightness: brightness, colorSchemeSeed: const Color(0xFF0F766E)),
         home: TravelPage(
+          initialSphereMode: false,
           state: state,
           tileProvider: tileProvider,
           initialStyle: initialStyle,

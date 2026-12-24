@@ -4,6 +4,8 @@
     <!-- 实时天气：仅在使用「使用当前定位」时申请，坐标只发给 Open-Meteo，不写入服务器 -->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <!-- 相册回填：读取用户所选原图 EXIF 定位（Android 10+ 无此权限系统会抹掉照片 GPS） -->
+    <uses-permission android:name="android.permission.ACCESS_MEDIA_LOCATION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- 自动记账权限引导：仅用户点「去设置」时请求忽略电池优化；未声明/不可用时回退系统电池优化列表 -->

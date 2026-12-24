@@ -266,6 +266,9 @@ class MainActivity : AudioServiceActivity() {
                         PaymentNotificationListener.ackCaptureOutage(this)
                         result.success(true)
                     }
+                    "requestMediaLocationPermission" -> {
+                        requestMediaLocationPermission(result)
+                    }
                     "ackPayment" -> {
                         ackPaymentItem(call.arguments as? String)
                         result.success(null)
@@ -312,12 +315,49 @@ class MainActivity : AudioServiceActivity() {
             }
     }
 
+    private var pendingMediaLocationResult: MethodChannel.Result? = null
+
+    private fun requestMediaLocationPermission(result: MethodChannel.Result) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            result.success(true)
+            return
+        }
+        val needed = mutableListOf<String>()
+        if (checkSelfPermission(Manifest.permission.ACCESS_MEDIA_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.ACCESS_MEDIA_LOCATION)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES) != PackageManager.PERMISSION_GRANTED) {
+                needed.add(Manifest.permission.READ_MEDIA_IMAGES)
+            }
+        } else {
+            if (checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                needed.add(Manifest.permission.READ_EXTERNAL_STORAGE)
+            }
+        }
+        if (needed.isEmpty()) {
+            result.success(true)
+            return
+        }
+        pendingMediaLocationResult?.success(false)
+        pendingMediaLocationResult = result
+        requestPermissions(needed.toTypedArray(), REQ_MEDIA_LOCATION_PERMISSIONS)
+    }
+
     override fun onRequestPermissionsResult(
         requestCode: Int,
         permissions: Array<out String>,
         grantResults: IntArray,
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_MEDIA_LOCATION_PERMISSIONS) {
+            val cb = pendingMediaLocationResult
+            pendingMediaLocationResult = null
+            val ok = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+                checkSelfPermission(Manifest.permission.ACCESS_MEDIA_LOCATION) == PackageManager.PERMISSION_GRANTED
+            cb?.success(ok)
+            return
+        }
         if (requestCode != REQ_LOCATION_PERMISSIONS) return
         val attempt = activeAttempt ?: return
         if (attempt.completed.get()) return
@@ -963,6 +1003,8 @@ class MainActivity : AudioServiceActivity() {
         private const val REQ_LOCATION_PERMISSIONS = 414
         /** 选择账单文本文件（ACTION_OPEN_DOCUMENT）的 requestCode，与定位权限 414 区分。 */
         private const val REQ_PICK_TEXT_FILE = 416
+        /** 相册 EXIF 回填申请 ACCESS_MEDIA_LOCATION 的 requestCode。 */
+        private const val REQ_MEDIA_LOCATION_PERMISSIONS = 418
         /** 单个账单文本文件的大小上限（2MB），超过直接报错不读入内存。 */
         private const val MAX_IMPORT_BYTES = 2 * 1024 * 1024
         /** 单个定位源的最长等待时间；超时后回退下一个定位源。 */

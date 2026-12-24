@@ -190,6 +190,12 @@ class _TravelInteractiveMapState extends State<TravelInteractiveMap> {
   void initState() {
     super.initState();
     _style = widget.initialStyle ?? TravelMapStyle.footprint;
+    final initKey = widget.selectedCityKey;
+    if (initKey != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _focusSelectedCity(initKey);
+      });
+    }
   }
 
   @override

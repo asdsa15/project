@@ -5031,7 +5031,8 @@ class AppState extends ChangeNotifier {
     });
   }
 
-  Future<void> addTrip({
+  /// 新增一条足迹，返回新行程 id（相册回填需用它挂照片回忆）。
+  Future<String> addTrip({
     required String cityName,
     String province = '',
     required String startDate,
@@ -5040,8 +5041,9 @@ class AppState extends ChangeNotifier {
     double? lat,
     double? lng,
   }) async {
+    final id = _uuid.v4();
     await _optimisticUpsert('trips', <String, dynamic>{
-      'id': _uuid.v4(),
+      'id': id,
       'city_name': cityName.trim(),
       'province': province.trim(),
       'start_date': startDate,
@@ -5050,6 +5052,7 @@ class AppState extends ChangeNotifier {
       'lat': ?lat,
       'lng': ?lng,
     });
+    return id;
   }
 
   /// 编辑一条已有足迹（保留原 id，走同一套 upsert 同步）。

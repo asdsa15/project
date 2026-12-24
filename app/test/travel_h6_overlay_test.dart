@@ -64,6 +64,7 @@ Future<_FakeAppState> _pumpOffline(WidgetTester tester, Size physicalSize) async
   await tester.pumpWidget(MaterialApp(
     theme: ThemeData(useMaterial3: true, colorSchemeSeed: const Color(0xFF0F766E)),
     home: TravelPage(
+      initialSphereMode: false,
       state: state,
       initialStyle: TravelMapStyle.offline,
       disableMapAnimations: true,
@@ -179,6 +180,7 @@ void main() {
     await tester.pumpWidget(MaterialApp(
       theme: ThemeData(useMaterial3: true, colorSchemeSeed: const Color(0xFF0F766E)),
       home: TravelPage(
+        initialSphereMode: false,
         state: state,
         disableMapAnimations: true,
         enableTileLayer: false,

@@ -80,7 +80,11 @@ import '../../utils/home_card_display.dart';
 import '../../utils/home_prefs.dart';
 import '../../utils/home_template_prefs.dart';
 import '../../utils/scene_inference.dart';
+import '../../data/china_region_tree.dart';
+import '../../utils/footprint.dart';
 import '../oil_price_card.dart';
+import '../travel_city_marks.dart';
+import '../travel_sphere_view.dart';
 import 'home_bento_strip.dart';
 import 'home_daily_view.dart';
 import 'favorites_editor.dart';
@@ -251,6 +255,10 @@ class _HomeViewState extends State<HomeView> {
   ];
 
   WeatherNow? _weather;
+  // 首页足迹小球的数据缓存：trips 列表引用不变时不重复聚合城市标记。
+  List<Map<String, dynamic>>? _sphereTripsRef;
+  TravelCityMarks? _sphereMarks;
+  Set<String> _sphereLitProvinces = const <String>{};
   bool _weatherLoading = false;
   String _weatherKey = '';
 
@@ -6127,6 +6135,7 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
     String size = HomeCardSizes.m,
     double progress = -1,
     String? progressLabel,
+    Widget? leading,
   }) {
     final showBar = progress >= 0 && size != HomeCardSizes.s;
     return DecoratedBox(
@@ -6143,13 +6152,14 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
             child: Row(
               children: <Widget>[
-                Container(
-                  width: 30,
-                  height: 30,
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(color: soft, shape: BoxShape.circle),
-                  child: Icon(icon, size: 16, color: color),
-                ),
+                leading ??
+                    Container(
+                      width: 30,
+                      height: 30,
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(color: soft, shape: BoxShape.circle),
+                      child: Icon(icon, size: 16, color: color),
+                    ),
                 const SizedBox(width: 10),
                 Expanded(
                   child: Column(
@@ -6240,10 +6250,29 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
     final empty = data.footprintProvinces <= 0 &&
         data.footprintCities <= 0 &&
         data.tripCount <= 0;
+    // 首页足迹卡嵌伪 3D 小球（静态绘制、无地图引擎），与足迹页入口球面一致。
+    if (!identical(_sphereTripsRef, state.trips)) {
+      _sphereTripsRef = state.trips;
+      final known = ChinaRegionTree.instance.provinces
+          .map((e) => regionShortName(e.name))
+          .toList(growable: false);
+      _sphereMarks = buildTravelCityMarks(
+        trips: state.trips,
+        knownProvinceShortNames: known,
+      );
+      _sphereLitProvinces = summarizeTrips(state.trips, known).litProvinces;
+    }
     return _miniCard(
       key: const ValueKey('home_footprint_card'),
       p: p,
       size: size,
+      leading: TravelSphereMini(
+        marks: _sphereMarks ??
+            const TravelCityMarks(pins: [], unlocated: [], routes: []),
+        litProvinces: _sphereLitProvinces,
+        size: 42,
+        memberId: state.currentMember?['id']?.toString(),
+      ),
       icon: Icons.map_outlined,
       color: p.blue,
       soft: p.blueSoft,

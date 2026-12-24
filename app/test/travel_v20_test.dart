@@ -448,7 +448,7 @@ void main() {
   group('v2.0 TravelPage：胶囊 / 城记 / 时间轴 / 长图 / 隐私', () {
     Widget wrap(AppState state) => MaterialApp(
           theme: ThemeData(useMaterial3: true, colorSchemeSeed: const Color(0xFF0F766E)),
-          home: TravelPage(state: state, disableMapAnimations: true),
+          home: TravelPage(state: state, disableMapAnimations: true, initialSphereMode: false),
         );
 
     Future<void> pumpPage(WidgetTester tester, AppState state) async {

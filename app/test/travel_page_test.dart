@@ -1,4 +1,4 @@
-﻿import 'dart:convert';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -190,6 +190,7 @@ void main() {
   Widget wrap(AppState state) => MaterialApp(
         theme: ThemeData(useMaterial3: true, colorSchemeSeed: const Color(0xFF0F766E)),
         home: TravelPage(
+          initialSphereMode: false,
           state: state,
           tileProvider: _FakeTileProvider(),
           disableMapAnimations: true,

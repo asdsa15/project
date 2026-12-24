@@ -113,6 +113,15 @@ class NativeBridge {
     }
   }
 
+  /// 申请 Android 10+ 媒体位置权限（ACCESS_MEDIA_LOCATION），防止系统剥离相册原图 EXIF GPS 坐标。
+  static Future<bool> requestMediaLocationPermission() async {
+    try {
+      return await _channel.invokeMethod<bool>('requestMediaLocationPermission') ?? true;
+    } catch (_) {
+      return true;
+    }
+  }
+
   /// 打开系统文件选择器读取一个文本文件（CSV/TSV 账单）。
   /// 原生端读取 URI（≤2MB，UTF-8 去 BOM，非法 UTF-8 回退 GBK），返回 {name, content}；取消返回 null。
   /// 非 Android / 测试环境没有原生实现时会抛 MissingPluginException，由调用方 catch 并提示。

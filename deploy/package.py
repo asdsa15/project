@@ -3,7 +3,7 @@ import hashlib
 import tarfile
 from pathlib import Path
 
-VERSION = '2.5.12'
+VERSION = '2.5.13'
 root = Path(__file__).resolve().parents[1]
 out = root / 'release' / VERSION
 out.mkdir(parents=True, exist_ok=True)

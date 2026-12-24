@@ -1,7 +1,8 @@
 // 足迹页（LifeOS v1.8 / 方案 §2.5C「足迹地图与运作方式彻底重做」）。
 //
 // 页面结构：
-// 0. 全屏真地图 [TravelInteractiveMap]（flutter_map + marker cluster）：高德矢量浅色 /
+// 0. 入口即球：伪 3D 球面 [TravelSphereView]（正对中国、省界正射投影、城市气泡错层），
+//    点「展开平面地图」/ 放大球面才进入平面层 [TravelInteractiveMap]（MapLibre 单引擎）：高德矢量浅色 /
 //    高德矢量暗色矩阵 / 卫星图 / 离线矢量地图可切换（免 Key，GCJ-02 纠偏，支持海外坐标）；
 //    自由缩放、拖拽、旋转；远景聚合气泡带数量，拉近展开为城市圆形缩略照片 Pin；
 //    同年城市连柔虚线航线；瓦片失败自动降级为离线 Canvas 地图（TravelMapView 接口保留）。
@@ -36,7 +37,8 @@ import '../widgets/place_photo.dart';
 import '../widgets/place_services.dart';
 import '../widgets/travel_share_card.dart';
 import '../widgets/trip_memories_sheet.dart';
-import '../widgets/travel_globe_view.dart';
+import '../widgets/travel_album_backfill_sheet.dart';
+import '../widgets/travel_sphere_view.dart';
 import '../widgets/travel_interactive_map.dart';
 import '../widgets/trip_editor_sheet.dart';
 import 'travel_annual_review_page.dart';
@@ -52,7 +54,7 @@ const double kTravelSheetCollapsed = 0.16;
 const double kTravelSheetHalf = 0.45;
 const double kTravelSheetFull = 0.88;
 
-/// 足迹页：全屏真地图 + 三段式底部抽屉；唯一录入路径是全屏编辑器。
+/// 足迹页：入口即球（伪 3D 球面）→ 平面地图深入层 + 三段式底部抽屉；录入走全屏编辑器或相册回填。
 class TravelPage extends StatefulWidget {
   const TravelPage({
     super.key,
@@ -60,7 +62,7 @@ class TravelPage extends StatefulWidget {
     this.enableTileLayer = true,
     this.initialStyle,
     this.disableMapAnimations = false,
-    this.globeLowMemoryHint = false,
+    this.initialSphereMode = true,
   });
 
   final AppState state;
@@ -74,9 +76,9 @@ class TravelPage extends StatefulWidget {
   /// 关闭地图聚合 / 适配动画，便于 widget 测试。
   final bool disableMapAnimations;
 
-  /// F5：设备低内存提示（无法在纯 Dart 读取系统可用内存；由宿主侧 / 测试注入）。
-  /// 为 true 时进入 3D 立体视图会直接回退二维地图并保留同一筛选。
-  final bool globeLowMemoryHint;
+  /// 是否以球面为入口（默认 true，入口即球）；测试平面层时可传 false。
+  final bool initialSphereMode;
+
 
   @override
   State<TravelPage> createState() => _TravelPageState();
@@ -92,19 +94,17 @@ class _TravelPageState extends State<TravelPage> {
   ScrollController? _innerScroll;
   String? _selectedCityKey;
   bool _offlineNoticeShown = false;
-  // v1.9：当前底图图层（默认自绘足迹视图；高德图层才做 GCJ-02 纠偏）。
-  TravelMapStyle _activeStyle = TravelMapStyle.footprint;
   // v2.0：时间轴视图开关（默认年份分组，保持既有布局与断言）。
   bool _timelineMode = false;
-  // v2.3 F5：立体视图（3D 地球）开关；默认关闭，仅进入时创建。
-  bool _globeMode = false;
+  // 入口即球：打开足迹先看到伪 3D 球面，平面地图是点「展开」后才进入的深入层。
+  late bool _sphereMode;
   // 当前筛选下的城市标记（时间轴定位 / 恢复使用，与地图同一可见集合）。
   TravelCityMarks? _lastMarks;
 
   @override
   void initState() {
     super.initState();
-    _activeStyle = widget.initialStyle ?? TravelMapStyle.footprint;
+    _sphereMode = widget.initialSphereMode;
     widget.state.addListener(_onStateChanged);
   }
 
@@ -425,60 +425,62 @@ class _TravelPageState extends State<TravelPage> {
       _toast('${target.name} 还没有坐标，先看看城市故事');
       return;
     }
-    setState(() => _selectedCityKey = target.key);
+    setState(() {
+      _selectedCityKey = target.key;
+      _sphereMode = false; // 时间轴「定位」直接展开平面地图层
+    });
     // 收起抽屉露出地图，镜头由地图组件按 selectedCityKey 平移 / 飞越。
     _expandSheet(kTravelSheetCollapsed);
   }
 
-  /// F5：切换 3D 立体视图 / 返回二维地图（筛选状态 _view/_memberIds/_year 不变）。
-  void _toggleGlobe() {
-    final enabling = !_globeMode;
-    if (enabling &&
-        shouldUseGlobeFallback(
-          globeEnabled: true,
-          lowMemoryDevice: widget.globeLowMemoryHint,
-        )) {
-      setState(() => _globeMode = false);
-      _toast('内存受限，已保留二维地图（筛选保持不变）');
-      return;
+  /// 球面 ↔ 平面地图切换（筛选状态 _view/_memberIds/_year 不变）。
+  void _setSphereMode(bool sphere) {
+    if (_sphereMode == sphere) return;
+    setState(() => _sphereMode = sphere);
+  }
+
+  /// 相册回填：选原图本地解析 EXIF 定位，聚类成行程草稿确认后点亮。
+  Future<void> _openAlbumBackfill() async {
+    final created = await showTravelAlbumBackfill(context, widget.state);
+    if (!mounted) return;
+    if (created != null && created > 0) {
+      _toast('相册回填完成，点亮了 $created 段行程');
+      setState(() {});
     }
-    setState(() => _globeMode = enabling);
-    _toast(enabling ? '已进入 3D 立体视图 · 拖动旋转，双指 / 滚轮缩放' : '已返回二维地图（筛选保持不变）');
   }
 
-  /// F5：立体视图内部主动关闭 / 渲染不可用时的回退（保留同一筛选）。
-  void _fallbackFromGlobe() {
-    if (!_globeMode) return;
-    setState(() => _globeMode = false);
-    _toast('已返回二维地图（筛选保持不变）');
-  }
-
-  /// F5 + H6：3D 立体视图开关（二维 ↔ 三维互切，筛选保持不变）。
-  /// 只构建按钮本体，位置统一由 TravelInteractiveMap 的顶部控件层决定（二维），
-  /// 或在地球全屏时由页面右上角承接（三维无离线横幅/地图控件，不会重叠）。
-  Widget _buildGlobeToggle(BuildContext context, {required bool globeActive}) {
+  /// 球面 / 平面切换胶囊：球面时「展开平面地图」，平面时「缩回球面」。
+  Widget _buildSphereToggle(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    return Tooltip(
-      message: globeActive ? '返回二维地图' : '3D 立体视图',
-      child: Material(
-        color: cs.surface.withValues(alpha: 0.96),
-        elevation: 3,
-        shape: CircleBorder(
-          side: BorderSide(color: cs.outlineVariant.withValues(alpha: 0.5)),
-        ),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          key: const ValueKey('travel-map-globe-toggle'),
-          customBorder: const CircleBorder(),
-          onTap: _toggleGlobe,
-          child: SizedBox(
-            width: 44,
-            height: 44,
-            child: Icon(
-              globeActive ? Icons.map_outlined : Icons.public_rounded,
-              size: 21,
-              color: globeActive ? cs.primary : cs.onSurface,
-            ),
+    return Material(
+      color: cs.surface.withValues(alpha: 0.96),
+      elevation: 3,
+      borderRadius: BorderRadius.circular(999),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        key: const ValueKey('travel-sphere-toggle'),
+        borderRadius: BorderRadius.circular(999),
+        onTap: () => _setSphereMode(!_sphereMode),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                _sphereMode ? Icons.map_outlined : Icons.public_rounded,
+                size: 17,
+                color: cs.primary,
+              ),
+              const SizedBox(width: 5),
+              Text(
+                _sphereMode ? '展开平面地图' : '缩回球面',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w800,
+                  color: cs.onSurface,
+                ),
+              ),
+            ],
           ),
         ),
       ),
@@ -490,7 +492,6 @@ class _TravelPageState extends State<TravelPage> {
   }
 
   void _handleStyleChanged(TravelMapStyle style) {
-    _activeStyle = style;
     if (style.isOffline && !_offlineNoticeShown && mounted) {
       _offlineNoticeShown = true;
       _toast('已切换到离线矢量地图，不消耗流量');
@@ -508,9 +509,9 @@ class _TravelPageState extends State<TravelPage> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text('双指缩放、拖动平移，双击可快速放大；底部抽屉收起时地图整屏可拖动。', style: TextStyle(fontSize: 13.5, height: 1.5, color: cs.onSurface)),
+              Text('打开足迹先看到球面：拖动可小幅旋转，点城市气泡看城市故事；点右上角「展开平面地图」或双指放大球面，进入平面地图层，点「缩回球面」返回。', style: TextStyle(fontSize: 13.5, height: 1.5, color: cs.onSurface)),
               const SizedBox(height: 10),
-              Text('默认是自绘的省级足迹视图：已点亮省份填色、城市光点按年份着色，同年的城市用虚线串成航线。点城市光点查看城市故事，点未点亮的省份可以「去点亮」。', style: TextStyle(fontSize: 13.5, height: 1.5, color: cs.onSurface)),
+              Text('球面是伪 3D 呈现：已点亮省份填色、城市光点与弧线、气泡错层排布不重叠；平面层默认是自绘省级足迹视图，点城市光点查看城市故事。相册回填可选原图，本地识别照片定位自动生成行程草稿。', style: TextStyle(fontSize: 13.5, height: 1.5, color: cs.onSurface)),
               const SizedBox(height: 10),
               Text('点击城市图钉，地图会飞入居中并展开底部抽屉到 88%，展示该城市的故事、照片与行程。', style: TextStyle(fontSize: 13.5, height: 1.5, color: cs.onSurface)),
               const SizedBox(height: 10),
@@ -585,8 +586,8 @@ class _TravelPageState extends State<TravelPage> {
       memories: visibleMemories,
     );
     final timelineItems = buildTravelTimeline(trips, visibleMemories);
-    // v2.5.8：下线自绘 3D 线框球，专注做好平面足迹图与 MapLibre 矢量/暗夜/高德真实地图。
-    const globeActive = false;
+    // 入口即球（伪 3D 球面）；平面地图懒加载，展开后才创建 MapLibre 等图层。
+    final sphereActive = _sphereMode;
     TravelCityMark? selectedCity;
     if (_selectedCityKey != null) {
       for (final c in marks.all) {
@@ -599,7 +600,7 @@ class _TravelPageState extends State<TravelPage> {
     final dark = Theme.of(context).brightness == Brightness.dark;
     // v1.9：默认自绘足迹视图；initialStyle 仅用于测试 / 强制指定图层。
     final baseStyle = widget.initialStyle ?? TravelMapStyle.footprint;
-    final scaffoldBg = dark && baseStyle.isFootprint ? const Color(0xFF0E141B) : baseStyle.backgroundColor;
+    final scaffoldBg = sphereActive ? Theme.of(context).colorScheme.surface : baseStyle.backgroundColor;
     final topPad = MediaQuery.paddingOf(context).top + kToolbarHeight;
 
     // 防止在 build 期间直接 sync 触发 setState：移除已不存在的选中城市（筛选切换后）。
@@ -641,41 +642,52 @@ IconButton(tooltip:'家庭相册',icon:const Icon(Icons.photo_library_outlined,s
         fit: StackFit.expand,
         children: [
           Positioned.fill(
-            child: globeActive
-                ? TravelGlobeView(
-                    key: const ValueKey('travel-globe-card'),
-                    trips: occurred,
-                    marks: marks,
-                    knownProvinceShortNames: kTravelKnownProvinceShortNames,
-                    selectedCityKey: _selectedCityKey,
-                    onCityTap: _onMapCityTap,
-                    onFallbackTo2D: _fallbackFromGlobe,
-                    disableAnimations: widget.disableMapAnimations,
-                    lowMemoryDevice: widget.globeLowMemoryHint,
-                  )
-                : TravelInteractiveMap(
-                    key: const ValueKey('travel-map-card'),
-                    state: state,
-                    trips: occurred,
-                    knownProvinceShortNames: kTravelKnownProvinceShortNames,
-                    onCityTap: _onMapCityTap,
-                    onAddTrip: () => _openEditor(),
-                    initialStyle: widget.initialStyle,
-                    onStyleChanged: _handleStyleChanged,
-                    enableTileLayer: widget.enableTileLayer,
-                    disableAnimations: widget.disableMapAnimations,
-                    selectedCityKey: _selectedCityKey,
-                    year: selectedYear,
-                  ),
-          ),
-          // F5 + H6：二维时 3D 开关作为 headerLeading 交给地图与定位/图层/离线横幅统一排布；
-          // 三维地球接管全屏（无地图控件与离线横幅）时，由页面在右上角单独承接「返回二维」。
-          if (globeActive)
-            Positioned(
-              right: 12,
-              top: topPad + 6,
-              child: _buildGlobeToggle(context, globeActive: true),
+            child: AnimatedSwitcher(
+              duration: widget.disableMapAnimations
+                  ? Duration.zero
+                  : const Duration(milliseconds: 460),
+              switchInCurve: Curves.easeInOutCubic,
+              switchOutCurve: Curves.easeInOutCubic,
+              transitionBuilder: (child, animation) {
+                // 球摊平 / 缩回球：只动缩放与透明度，不重绘纹理，保证过渡流畅。
+                final scale = Tween<double>(begin: 0.92, end: 1.0).animate(animation);
+                return FadeTransition(
+                  opacity: animation,
+                  child: ScaleTransition(scale: scale, child: child),
+                );
+              },
+              child: sphereActive
+                  ? TravelSphereView(
+                      key: const ValueKey('travel-sphere-card'),
+                      marks: marks,
+                      litProvinces: summary.litProvinces,
+                      selectedCityKey: _selectedCityKey,
+                      onCityTap: _onMapCityTap,
+                      onExpand: () => _setSphereMode(false),
+                      disableAnimations: widget.disableMapAnimations,
+                      memberId: state.currentMember?['id']?.toString(),
+                    )
+                  : TravelInteractiveMap(
+                      key: const ValueKey('travel-map-card'),
+                      state: state,
+                      trips: occurred,
+                      knownProvinceShortNames: kTravelKnownProvinceShortNames,
+                      onCityTap: _onMapCityTap,
+                      onAddTrip: () => _openEditor(),
+                      initialStyle: widget.initialStyle,
+                      onStyleChanged: _handleStyleChanged,
+                      enableTileLayer: widget.enableTileLayer,
+                      disableAnimations: widget.disableMapAnimations,
+                      selectedCityKey: _selectedCityKey,
+                      year: selectedYear,
+                    ),
             ),
+          ),
+          Positioned(
+            right: 12,
+            top: topPad + 6,
+            child: _buildSphereToggle(context),
+          ),
           // 顶部渐变遮罩：保证 AppBar 标题与地图控件在任意底图上可读；不拦截任何地图手势。
           Positioned(
             left: 0,
@@ -1073,6 +1085,12 @@ IconButton(tooltip:'家庭相册',icon:const Icon(Icons.photo_library_outlined,s
             icon: Icons.movie_filter_outlined,
             label: '年度短片',
             onTap: _openAnnualReview,
+          ),
+          action(
+            key: const ValueKey('travel-album-backfill-btn'),
+            icon: Icons.photo_library_outlined,
+            label: '相册回填',
+            onTap: _openAlbumBackfill,
           ),
           action(
             key: const ValueKey('travel-privacy-btn'),
