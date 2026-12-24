@@ -3,9 +3,11 @@ package com.lifeos.lifeos_app
 import android.app.AlarmManager
 import android.app.Notification
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.os.Build
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
@@ -152,24 +154,30 @@ class PaymentNotificationListener : NotificationListenerService() {
         private const val OUTAGE_MIN_GAP_MS = 2L * 3600L * 1000L
         private const val MAX_DIAG_ITEMS = 20
 
+        /** v2.5.12：跨进程触发 :capture 轻进程扫描通知栏现存支付通知的定向内部广播。 */
+        const val ACTION_SCAN_ACTIVE_NOTIFICATIONS = "com.lifeos.lifeos_app.ACTION_SCAN_ACTIVE_NOTIFICATIONS"
+
         @Volatile
         private var activeInstance: PaymentNotificationListener? = null
 
-        /** 主动扫描通知栏中尚未划掉的现存支付通知（防止漏记，自带 dedup 去重）。 */
-        fun scanActiveNotificationsNow(): Int {
-            val svc = activeInstance ?: return 0
-            return svc.scanActiveNotificationsInternal()
+        /** 主动扫描通知栏中尚未划掉的现存支付通知（同进程直接扫，跨进程通过内部广播唤醒 :capture 进程扫）。 */
+        fun scanActiveNotificationsNow(context: Context? = null): Int {
+            val svc = activeInstance
+            if (svc != null) return svc.scanActiveNotificationsInternal()
+            if (context != null) {
+                try {
+                    val intent = Intent(ACTION_SCAN_ACTIVE_NOTIFICATIONS).setPackage(context.packageName)
+                    context.applicationContext.sendBroadcast(intent)
+                } catch (_: Exception) {
+                }
+            }
+            return 0
         }
 
         /** 标记最近一次中断提示已核对，关闭记账页补录横幅。 */
         fun ackCaptureOutage(context: Context) {
-            try {
-                context.applicationContext
-                    .getSharedPreferences(HEALTH_PREFS_NAME, Context.MODE_PRIVATE)
-                    .edit()
-                    .putBoolean(HEALTH_KEY_OUTAGE_ACKED, true)
-                    .commit()
-            } catch (_: Exception) {
+            CaptureSharedStore.updateHealth(context) { obj ->
+                obj.put(HEALTH_KEY_OUTAGE_ACKED, true)
             }
         }
 
@@ -178,23 +186,18 @@ class PaymentNotificationListener : NotificationListenerService() {
             if (prevHeartbeatMs <= 0L) return
             val gap = nowMs - prevHeartbeatMs
             if (gap < OUTAGE_MIN_GAP_MS) return
-            try {
-                val prefs = context.applicationContext.getSharedPreferences(HEALTH_PREFS_NAME, Context.MODE_PRIVATE)
-                prefs.edit()
-                    .putLong(HEALTH_KEY_OUTAGE_START_MS, prevHeartbeatMs)
-                    .putLong(HEALTH_KEY_OUTAGE_END_MS, nowMs)
-                    .putBoolean(HEALTH_KEY_OUTAGE_ACKED, false)
-                    .commit()
-            } catch (_: Exception) {
+            CaptureSharedStore.updateHealth(context) { obj ->
+                obj.put(HEALTH_KEY_OUTAGE_START_MS, prevHeartbeatMs)
+                obj.put(HEALTH_KEY_OUTAGE_END_MS, nowMs)
+                obj.put(HEALTH_KEY_OUTAGE_ACKED, false)
             }
         }
 
         /** 记录最近 20 条支付通道通知的脱敏诊断摘要（绝不存敏感原文，便于排查漏记原因）。 */
         fun recordCaptureDiag(context: Context, pkg: String, channel: String, outcome: String, summary: String) {
-            try {
-                val prefs = context.applicationContext.getSharedPreferences(HEALTH_PREFS_NAME, Context.MODE_PRIVATE)
+            CaptureSharedStore.updateHealth(context) { obj ->
                 val arr = try {
-                    JSONArray(prefs.getString(HEALTH_KEY_RECENT_DIAG, "[]") ?: "[]")
+                    JSONArray(obj.optString(HEALTH_KEY_RECENT_DIAG, "[]"))
                 } catch (_: Exception) {
                     JSONArray()
                 }
@@ -207,44 +210,39 @@ class PaymentNotificationListener : NotificationListenerService() {
                 }
                 arr.put(item)
                 while (arr.length() > MAX_DIAG_ITEMS) arr.remove(0)
-                prefs.edit().putString(HEALTH_KEY_RECENT_DIAG, arr.toString()).apply()
-            } catch (_: Exception) {
+                obj.put(HEALTH_KEY_RECENT_DIAG, arr.toString())
             }
         }
         private const val WATCHDOG_INTERVAL_MS = 2 * 60 * 60 * 1000L
         private const val WATCHDOG_STALE_MS = 3 * 60 * 60 * 1000L
         private const val WATCHDOG_REQ_CODE = 417
+        private const val KEEP_ALIVE_CHANNEL = "lifeos_capture_keepalive"
+        private const val KEEP_ALIVE_NOTIFICATION_ID = 41901
 
         fun recordCaptureEvent(context: Context, eventMs: Long) {
             val now = System.currentTimeMillis()
             val effective = if (eventMs > 0L) eventMs else now
-            try {
-                val prefs = context.applicationContext.getSharedPreferences(HEALTH_PREFS_NAME, Context.MODE_PRIVATE)
-                val prev = prefs.getLong(HEALTH_KEY_LAST_EVENT_AT, 0L)
-                val edit = prefs.edit()
-                if (effective > prev) edit.putLong(HEALTH_KEY_LAST_EVENT_AT, effective)
-                edit.putLong(HEALTH_KEY_LAST_HEARTBEAT_AT, now)
-                edit.apply()
-            } catch (_: Exception) {
+            CaptureSharedStore.updateHealth(context) { obj ->
+                val prev = obj.optLong(HEALTH_KEY_LAST_EVENT_AT, 0L)
+                if (effective > prev) obj.put(HEALTH_KEY_LAST_EVENT_AT, effective)
+                obj.put(HEALTH_KEY_LAST_HEARTBEAT_AT, now)
             }
         }
 
         fun updateHeartbeat(context: Context, connected: Boolean, isReconnect: Boolean = false) {
             val now = System.currentTimeMillis()
-            try {
-                val prefs = context.applicationContext.getSharedPreferences(HEALTH_PREFS_NAME, Context.MODE_PRIVATE)
-                val wasConnected = prefs.getBoolean(HEALTH_KEY_LISTENER_CONNECTED, false)
-                val prevBeat = prefs.getLong(HEALTH_KEY_LAST_HEARTBEAT_AT, 0L)
+            CaptureSharedStore.updateHealth(context) { obj ->
+                val wasConnected = obj.optBoolean(HEALTH_KEY_LISTENER_CONNECTED, false)
+                val prevBeat = obj.optLong(HEALTH_KEY_LAST_HEARTBEAT_AT, 0L)
                 // 仅在真实断连恢复或服务重建重连（onListenerConnected）时判定中断，
                 // 避免服务一直存活但 2 小时内未收到通知导致误报中断。
-                if (connected && prevBeat > 0L && (!wasConnected || isReconnect)) {
-                    recordOutageIfNeeded(context, prevBeat, now)
+                if (connected && prevBeat > 0L && (!wasConnected || isReconnect) && (now - prevBeat) >= OUTAGE_MIN_GAP_MS) {
+                    obj.put(HEALTH_KEY_OUTAGE_START_MS, prevBeat)
+                    obj.put(HEALTH_KEY_OUTAGE_END_MS, now)
+                    obj.put(HEALTH_KEY_OUTAGE_ACKED, false)
                 }
-                prefs.edit()
-                    .putBoolean(HEALTH_KEY_LISTENER_CONNECTED, connected)
-                    .putLong(HEALTH_KEY_LAST_HEARTBEAT_AT, now)
-                    .apply()
-            } catch (_: Exception) {
+                obj.put(HEALTH_KEY_LISTENER_CONNECTED, connected)
+                obj.put(HEALTH_KEY_LAST_HEARTBEAT_AT, now)
             }
         }
 
@@ -265,9 +263,9 @@ class PaymentNotificationListener : NotificationListenerService() {
                 updateHeartbeat(app, connected = true, isReconnect = false)
                 return true
             }
-            val prefs = app.getSharedPreferences(HEALTH_PREFS_NAME, Context.MODE_PRIVATE)
-            val connected = prefs.getBoolean(HEALTH_KEY_LISTENER_CONNECTED, false)
-            val lastBeat = prefs.getLong(HEALTH_KEY_LAST_HEARTBEAT_AT, 0L)
+            val health = CaptureSharedStore.readHealth(app)
+            val connected = health.optBoolean(HEALTH_KEY_LISTENER_CONNECTED, false)
+            val lastBeat = health.optLong(HEALTH_KEY_LAST_HEARTBEAT_AT, 0L)
             val stale = !connected || (lastBeat > 0L && System.currentTimeMillis() - lastBeat > WATCHDOG_STALE_MS)
             if (!force && !stale) return true
             return try {
@@ -321,15 +319,99 @@ class PaymentNotificationListener : NotificationListenerService() {
         }
     }
 
+    private var scanReceiver: BroadcastReceiver? = null
+
+    /**
+     * 在独立纯原生子进程（:capture，不启动 Flutter 引擎、无任何定时轮询、内存仅 ~10MB）内
+     * 挂载静默前台服务，既防止国产 ROM 过夜杀监听，又让主 Flutter 进程退后台彻底休眠省电。
+     */
+    private fun startSilentForegroundKeepAlive() {
+        try {
+            val mgr = getSystemService(android.app.NotificationManager::class.java) ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val ch = android.app.NotificationChannel(
+                    KEEP_ALIVE_CHANNEL,
+                    "自动记账独立轻量守护",
+                    android.app.NotificationManager.IMPORTANCE_MIN,
+                ).apply {
+                    description = "仅保活独立纯原生监听轻进程，不拉起主界面，极低功耗"
+                    setShowBadge(false)
+                    enableLights(false)
+                    enableVibration(false)
+                    setSound(null, null)
+                }
+                mgr.createNotificationChannel(ch)
+            }
+            val open = PendingIntent.getActivity(
+                this,
+                419,
+                Intent(this, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Notification.Builder(this, KEEP_ALIVE_CHANNEL)
+            } else {
+                @Suppress("DEPRECATION")
+                Notification.Builder(this)
+            }
+            val noti = builder
+                .setSmallIcon(android.R.drawable.ic_menu_agenda)
+                .setContentTitle("LifeOS 轻量记账守护")
+                .setContentText("独立轻进程静默监听支付通知")
+                .setOngoing(true)
+                .setContentIntent(open)
+                .build()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    KEEP_ALIVE_NOTIFICATION_ID,
+                    noti,
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                )
+            } else {
+                startForeground(KEEP_ALIVE_NOTIFICATION_ID, noti)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun registerScanReceiver() {
+        if (scanReceiver != null) return
+        val r = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action == ACTION_SCAN_ACTIVE_NOTIFICATIONS) {
+                    scanActiveNotificationsInternal()
+                }
+            }
+        }
+        try {
+            val filter = IntentFilter(ACTION_SCAN_ACTIVE_NOTIFICATIONS)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(r, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                registerReceiver(r, filter)
+            }
+            scanReceiver = r
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun unregisterScanReceiver() {
+        val r = scanReceiver ?: return
+        scanReceiver = null
+        try {
+            unregisterReceiver(r)
+        } catch (_: Exception) {
+        }
+    }
+
     override fun onListenerConnected() {
         super.onListenerConnected()
         activeInstance = this
-        // v2.5.11：不再常驻前台服务（避免阻止系统 Doze 深度休眠导致整晚息屏耗电）；
-        // 覆盖升级时主动撤掉旧版遗留的前台服务通知。
-        try {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-        } catch (_: Exception) {
-        }
+        CaptureSharedStore.ensureMigrated(applicationContext)
+        registerScanReceiver()
+        startSilentForegroundKeepAlive()
         updateHeartbeat(applicationContext, connected = true, isReconnect = true)
         scheduleWatchdog(applicationContext)
         // 服务恢复连上后，立刻补扫通知栏里现存未划掉的支付通知
@@ -337,6 +419,7 @@ class PaymentNotificationListener : NotificationListenerService() {
     }
 
     override fun onListenerDisconnected() {
+        unregisterScanReceiver()
         if (activeInstance === this) activeInstance = null
         try {
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -586,33 +669,23 @@ class PaymentNotificationListener : NotificationListenerService() {
         }
     }
 
-    /** 按 dedup_hash 去重入队，并检查持久化指纹库防止更新 App 后重复识别已处理的旧通知。 */
+    private fun fileForKey(key: String): String = when (key) {
+        KEY_QUEUE -> CaptureSharedStore.FILE_QUEUE
+        KEY_REVIEW -> CaptureSharedStore.FILE_REVIEW
+        KEY_EVENTS -> CaptureSharedStore.FILE_EVENTS
+        else -> CaptureSharedStore.FILE_QUEUE
+    }
+
+    /** 按 dedup_hash 去重入队，并检查跨进程持久化指纹库防止更新 App 后重复识别已处理的旧通知。 */
     private fun enqueueByDedup(context: Context, key: String, item: JSONObject, cap: Int) {
-        synchronized(EVENT_QUEUE_LOCK) {
-            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val hash = item.optString("dedup_hash")
-            val seenKey = "$key|$hash"
-            val seenArr = readArray(prefs.getString(KEY_SEEN_FINGERPRINTS, "[]"))
-            if (hash.isNotEmpty()) {
-                for (i in 0 until seenArr.length()) {
-                    if (seenArr.optString(i) == seenKey) return
-                }
-            }
-            val arr = readArray(prefs.getString(key, "[]"))
-            for (i in 0 until arr.length()) {
-                if (arr.optJSONObject(i)?.optString("dedup_hash") == hash) return
-            }
-            if (cap > 0) while (arr.length() >= cap) arr.remove(0)
-            arr.put(item)
-            if (hash.isNotEmpty()) {
-                while (seenArr.length() >= MAX_SEEN_FINGERPRINTS) seenArr.remove(0)
-                seenArr.put(seenKey)
-            }
-            // 高频付款场景使用 commit() 同步落盘，避免进程被系统瞬间回收时丢失本机兜底队列
-            prefs.edit()
-                .putString(key, arr.toString())
-                .putString(KEY_SEEN_FINGERPRINTS, seenArr.toString())
-                .commit()
+        val inserted = CaptureSharedStore.enqueueWithSeenDedup(
+            context = context,
+            queueFile = fileForKey(key),
+            item = item,
+            cap = cap,
+            maxSeen = MAX_SEEN_FINGERPRINTS,
+        )
+        if (inserted) {
             val eventMs = item.optLong("post_time", 0L)
             recordCaptureEvent(context, if (eventMs > 0L) eventMs else System.currentTimeMillis())
         }
@@ -649,19 +722,14 @@ class PaymentNotificationListener : NotificationListenerService() {
      * 业务校验 400/422 不出队也不阻断后续（跳过，留待规则修复后重传；服务端按 dedup_key 幂等）。
      */
     private fun uploadPendingEvents(context: Context) {
-        val snapshot: List<JSONObject> = synchronized(EVENT_QUEUE_LOCK) {
-            val arr = readArray(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(KEY_EVENTS, "[]"))
-            val list = ArrayList<JSONObject>()
-            for (i in 0 until arr.length()) {
-                arr.optJSONObject(i)?.let { list.add(it) }
-            }
-            list
+        val arr = CaptureSharedStore.readArray(context, CaptureSharedStore.FILE_EVENTS)
+        val snapshot = ArrayList<JSONObject>()
+        for (i in 0 until arr.length()) {
+            arr.optJSONObject(i)?.let { snapshot.add(it) }
         }
         if (snapshot.isEmpty()) return
 
-        val flutterPrefs = context.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
-        val baseUrl = (flutterPrefs.getString("flutter.server_url", null) ?: return).trim().trimEnd('/')
-        val apiKey = flutterPrefs.getString("flutter.api_key", null)?.trim().orEmpty()
+        val (baseUrl, apiKey) = CaptureSharedStore.readServerConfig(context)
         if (baseUrl.isEmpty() || apiKey.isEmpty()) return
         val endpoint = if (baseUrl.endsWith("/api")) "$baseUrl/payment-events" else "$baseUrl/api/payment-events"
 
@@ -735,15 +803,17 @@ class PaymentNotificationListener : NotificationListenerService() {
     }
 
     private fun removeEvents(context: Context, hashes: List<String>) {
-        synchronized(EVENT_QUEUE_LOCK) {
-            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val arr = readArray(prefs.getString(KEY_EVENTS, "[]"))
-            val out = JSONArray()
-            for (i in 0 until arr.length()) {
-                val o = arr.optJSONObject(i) ?: continue
-                if (o.optString("dedup_hash") !in hashes) out.put(o)
+        if (hashes.isEmpty()) return
+        val drop = hashes.toSet()
+        CaptureSharedStore.updateArray(context, CaptureSharedStore.FILE_EVENTS) { arr ->
+            var changed = false
+            for (i in arr.length() - 1 downTo 0) {
+                if (arr.optJSONObject(i)?.optString("dedup_hash") in drop) {
+                    arr.remove(i)
+                    changed = true
+                }
             }
-            prefs.edit().putString(KEY_EVENTS, out.toString()).apply()
+            changed
         }
     }
 

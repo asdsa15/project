@@ -176,7 +176,21 @@ class MainActivity : AudioServiceActivity() {
 
     override fun onResume() {
         super.onResume()
+        syncServerConfigToCaptureStore()
         PaymentNotificationListener.ensureBound(this)
+    }
+
+    /** 把 Flutter 主进程的 server_url / api_key 镜像到多进程共享文件，供 :capture 轻进程读取。 */
+    private fun syncServerConfigToCaptureStore() {
+        try {
+            val flutterPrefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+            val baseUrl = flutterPrefs.getString("flutter.server_url", null) ?: ""
+            val apiKey = flutterPrefs.getString("flutter.api_key", null) ?: ""
+            if (baseUrl.isNotBlank() && apiKey.isNotBlank()) {
+                CaptureSharedStore.saveServerConfig(this, baseUrl, apiKey)
+            }
+        } catch (_: Exception) {
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -241,12 +255,12 @@ class MainActivity : AudioServiceActivity() {
                     "rebindCaptureService" -> {
                         val ok = PaymentNotificationListener.ensureBound(this, force = true)
                         PaymentNotificationListener.scheduleWatchdog(this)
-                        val scanned = PaymentNotificationListener.scanActiveNotificationsNow()
+                        val scanned = PaymentNotificationListener.scanActiveNotificationsNow(this)
                         result.success(ok || scanned > 0)
                     }
                     "scanActivePaymentNotifications" -> {
                         PaymentNotificationListener.ensureBound(this)
-                        result.success(PaymentNotificationListener.scanActiveNotificationsNow())
+                        result.success(PaymentNotificationListener.scanActiveNotificationsNow(this))
                     }
                     "ackCaptureOutage" -> {
                         PaymentNotificationListener.ackCaptureOutage(this)
@@ -779,29 +793,35 @@ class MainActivity : AudioServiceActivity() {
         var reviewCount = 0
         var latestEventMs = 0L
         try {
-            synchronized(PENDING_TX_LOCK) {
-                val prefs = getSharedPreferences(PaymentNotificationListener.PREFS_NAME, Context.MODE_PRIVATE)
-                val queue = readJsonArray(prefs.getString(PaymentNotificationListener.KEY_QUEUE, "[]"))
-                val review = readJsonArray(prefs.getString(PaymentNotificationListener.KEY_REVIEW, "[]"))
-                queueCount = queue.length()
-                reviewCount = review.length()
-                latestEventMs = maxOf(latestCapturedEventMillis(queue), latestCapturedEventMillis(review))
-            }
+            val queue = CaptureSharedStore.readArray(this, CaptureSharedStore.FILE_QUEUE)
+            val review = CaptureSharedStore.readArray(this, CaptureSharedStore.FILE_REVIEW)
+            queueCount = queue.length()
+            reviewCount = review.length()
+            latestEventMs = maxOf(latestCapturedEventMillis(queue), latestCapturedEventMillis(review))
         } catch (_: Exception) {
-            // 队列损坏/不可读只影响计数与最近时间，不影响权限状态返回。
         }
         var lastEventAtMs = latestEventMs
         var listenerConnected = false
         var lastHeartbeatAtMs = 0L
+        var outageStart = 0L
+        var outageEnd = 0L
+        var outageAcked = true
+        var recentDiag = "[]"
         try {
-            val healthPrefs = getSharedPreferences(CAPTURE_HEALTH_PREFS_NAME, Context.MODE_PRIVATE)
-            val watermark = healthPrefs.getLong(CAPTURE_HEALTH_KEY_LAST_EVENT_AT, 0L)
+            val health = CaptureSharedStore.readHealth(this)
+            val watermark = health.optLong(PaymentNotificationListener.HEALTH_KEY_LAST_EVENT_AT, 0L)
             if (watermark > lastEventAtMs) lastEventAtMs = watermark
             if (latestEventMs > watermark) {
-                healthPrefs.edit().putLong(CAPTURE_HEALTH_KEY_LAST_EVENT_AT, latestEventMs).apply()
+                CaptureSharedStore.updateHealth(this) { obj ->
+                    obj.put(PaymentNotificationListener.HEALTH_KEY_LAST_EVENT_AT, latestEventMs)
+                }
             }
-            listenerConnected = healthPrefs.getBoolean(PaymentNotificationListener.HEALTH_KEY_LISTENER_CONNECTED, false)
-            lastHeartbeatAtMs = healthPrefs.getLong(PaymentNotificationListener.HEALTH_KEY_LAST_HEARTBEAT_AT, 0L)
+            listenerConnected = health.optBoolean(PaymentNotificationListener.HEALTH_KEY_LISTENER_CONNECTED, false)
+            lastHeartbeatAtMs = health.optLong(PaymentNotificationListener.HEALTH_KEY_LAST_HEARTBEAT_AT, 0L)
+            outageStart = health.optLong(PaymentNotificationListener.HEALTH_KEY_OUTAGE_START_MS, 0L)
+            outageEnd = health.optLong(PaymentNotificationListener.HEALTH_KEY_OUTAGE_END_MS, 0L)
+            outageAcked = health.optBoolean(PaymentNotificationListener.HEALTH_KEY_OUTAGE_ACKED, true)
+            recentDiag = health.optString(PaymentNotificationListener.HEALTH_KEY_RECENT_DIAG, "[]")
         } catch (_: Exception) {
         }
         val notificationAccess = try {
@@ -824,16 +844,12 @@ class MainActivity : AudioServiceActivity() {
                 if (lastEventAtMs > 0L) put("last_event_at", lastEventAtMs) else put("last_event_at", JSONObject.NULL)
                 put("pending_payment_count", queueCount)
                 put("pending_review_count", reviewCount)
-                val hp = getSharedPreferences(CAPTURE_HEALTH_PREFS_NAME, Context.MODE_PRIVATE)
-                val outageStart = hp.getLong(PaymentNotificationListener.HEALTH_KEY_OUTAGE_START_MS, 0L)
-                val outageEnd = hp.getLong(PaymentNotificationListener.HEALTH_KEY_OUTAGE_END_MS, 0L)
-                val outageAcked = hp.getBoolean(PaymentNotificationListener.HEALTH_KEY_OUTAGE_ACKED, true)
                 if (outageStart > 0L && outageEnd > outageStart) {
                     put("outage_start_at", outageStart)
                     put("outage_end_at", outageEnd)
                     put("outage_acked", outageAcked)
                 }
-                put("recent_diag", hp.getString(PaymentNotificationListener.HEALTH_KEY_RECENT_DIAG, "[]") ?: "[]")
+                put("recent_diag", recentDiag)
             }.toString()
         } catch (_: Exception) {
             "{}"
@@ -890,44 +906,39 @@ class MainActivity : AudioServiceActivity() {
     }
 
     private fun drainPendingPayments(): String {
-        synchronized(PENDING_TX_LOCK) {
-            val prefs = getSharedPreferences(PaymentNotificationListener.PREFS_NAME, Context.MODE_PRIVATE)
-            val raw = prefs.getString(PaymentNotificationListener.KEY_QUEUE, "[]") ?: "[]"
-            return raw
-        }
+        return CaptureSharedStore.readArrayRaw(this, CaptureSharedStore.FILE_QUEUE)
     }
 
-    /** 从待确认队列 queue_json 中按 dedup_hash 移除；与 drain/ackReview 共用同一把锁，避免读-改-写互相覆盖。 */
+    /** 从跨进程待确认队列 queue.json 中按 dedup_hash 移除。 */
     private fun ackPaymentItem(dedupHash: String?) {
-        synchronized(PENDING_TX_LOCK) {
-            val prefs = getSharedPreferences(PaymentNotificationListener.PREFS_NAME, Context.MODE_PRIVATE)
-            val key = PaymentNotificationListener.KEY_QUEUE
-            val items = readJsonArray(prefs.getString(key, "[]"))
+        CaptureSharedStore.updateArray(this, CaptureSharedStore.FILE_QUEUE) { items ->
+            var changed = false
             for (i in items.length() - 1 downTo 0) {
-                if (items.optJSONObject(i)?.optString("dedup_hash") == dedupHash) items.remove(i)
+                if (items.optJSONObject(i)?.optString("dedup_hash") == dedupHash) {
+                    items.remove(i)
+                    changed = true
+                }
             }
-            prefs.edit().putString(key, items.toString()).apply()
+            changed
         }
     }
 
-    /** 人工核对队列：与 PaymentNotificationListener.KEY_REVIEW 同一键；只读，不改队列内容。 */
+    /** 人工核对队列：从跨进程共享文件只读。 */
     private fun drainPendingPaymentReviews(): String {
-        synchronized(PENDING_TX_LOCK) {
-            val prefs = getSharedPreferences(PaymentNotificationListener.PREFS_NAME, Context.MODE_PRIVATE)
-            return prefs.getString(PaymentNotificationListener.KEY_REVIEW, "[]") ?: "[]"
-        }
+        return CaptureSharedStore.readArrayRaw(this, CaptureSharedStore.FILE_REVIEW)
     }
 
-    /** 从人工核对队列 review_queue_json 中按 review_id 移除并写回，保留其余项；同步提交，避免确认后又读回旧值。 */
+    /** 从跨进程人工核对队列 review_queue.json 中按 review_id 移除并原子写回。 */
     private fun ackPaymentReviewItem(reviewId: String) {
-        synchronized(PENDING_TX_LOCK) {
-            val prefs = getSharedPreferences(PaymentNotificationListener.PREFS_NAME, Context.MODE_PRIVATE)
-            val key = PaymentNotificationListener.KEY_REVIEW
-            val items = readJsonArray(prefs.getString(key, "[]"))
+        CaptureSharedStore.updateArray(this, CaptureSharedStore.FILE_REVIEW) { items ->
+            var changed = false
             for (i in items.length() - 1 downTo 0) {
-                if (items.optJSONObject(i)?.optString("review_id") == reviewId) items.remove(i)
+                if (items.optJSONObject(i)?.optString("review_id") == reviewId) {
+                    items.remove(i)
+                    changed = true
+                }
             }
-            prefs.edit().putString(key, items.toString()).commit()
+            changed
         }
     }
 
