@@ -88,11 +88,69 @@ class _BillImportPageState extends State<BillImportPage> {
   BillImportPreview? _preview;
   bool _largeFileLoaded = false;
   bool _importing = false;
+  bool _uploadingOffline = false;
   String? _importProgressText;
+  String? _offlineSavedNotice;
   bool _pickingFile = false;
   String? _pickedFileName;
   Map<String, dynamic>? _result;
   String? _importError;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.state.loadOfflineBillImportCount().then((_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  bool _isNetworkUnavailableError(Object e) {
+    final s = e.toString().toLowerCase();
+    return s.contains('socketexception') ||
+        s.contains('clientexception') ||
+        s.contains('connection timed out') ||
+        s.contains('connection refused') ||
+        s.contains('failed host lookup') ||
+        s.contains('network is unreachable') ||
+        s.contains('timeoutexception') ||
+        s.contains('errno = 110') ||
+        s.contains('errno = 111') ||
+        s.contains('errno = 101');
+  }
+
+  Future<void> _uploadOfflineQueue() async {
+    if (_uploadingOffline || _importing) return;
+    setState(() {
+      _uploadingOffline = true;
+      _importProgressText = '正在上传本机暂存账单…';
+      _importError = null;
+      _offlineSavedNotice = null;
+    });
+    try {
+      final res = await widget.state.uploadPendingOfflineBillImports(
+        onProgress: (done, total) {
+          if (mounted && total > 1) {
+            setState(() {
+              _importProgressText = '正在上传本机暂存账单（第 $done/$total 批）…';
+            });
+          }
+        },
+      );
+      if (!mounted) return;
+      setState(() {
+        _uploadingOffline = false;
+        _importProgressText = null;
+        _result = res;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _uploadingOffline = false;
+        _importProgressText = null;
+        _importError = '服务器仍不可达，本机暂存账单已完整保留：${plannerErrorText(e)}';
+      });
+    }
+  }
 
   @override
   void dispose() {
@@ -304,6 +362,7 @@ class _BillImportPageState extends State<BillImportPage> {
           : '正在导入…';
       _result = null;
       _importError = null;
+      _offlineSavedNotice = null;
     });
     try {
       var totalImported = 0;
@@ -367,6 +426,24 @@ class _BillImportPageState extends State<BillImportPage> {
       });
     } catch (e) {
       if (!mounted) return;
+      if (_isNetworkUnavailableError(e)) {
+        // 服务器不可达/超时 → 自动走本机离线兜底写入本地记账并暂存，等用户手动上传
+        final saved = await widget.state.saveOfflineBillImport(
+          importCsv: preview.importCsv,
+          preview: preview,
+        );
+        if (!mounted) return;
+        setState(() {
+          _importing = false;
+          _importProgressText = null;
+          _importError = null;
+          _offlineSavedNotice =
+              '服务器当前不可达，已自动走本机离线兜底：本地入账 ${saved.addedLocal} 条'
+              '${saved.skippedLocal > 0 ? '（去重跳过 ${saved.skippedLocal} 条）' : ''}，'
+              '现在即可在记账页查看统计。等服务器恢复后，回到本页手动点「上传到服务器」即可（不会在刚连上网时自动拉取）。';
+        });
+        return;
+      }
       setState(() {
         _importing = false;
         _importProgressText = null;
@@ -386,9 +463,75 @@ class _BillImportPageState extends State<BillImportPage> {
         padding: const EdgeInsets.fromLTRB(12, 10, 12, 32),
         children: [
           const PlannerNote(
-            '支持直接选择微信/支付宝导出的 Excel（.xlsx）、加密压缩包（.zip）、PDF（含 6 位密码解密）、CSV/TXT（自动兼容 GBK/UTF-8）；大账单（全年数千至数万条）自动分批提交，全部在本机解析预览，确认后才导入。',
+            '支持直接选择微信/支付宝导出的 Excel（.xlsx）、加密压缩包（.zip）、PDF（含 6 位密码解密）、CSV/TXT（自动兼容 GBK/UTF-8）或直接从 Excel 复制粘贴；服务器断连时自动走本机离线兜底，等服务器恢复后由你手动上传。',
             icon: Icons.receipt_long_outlined,
           ),
+          if (widget.state.pendingOfflineBillImportCount > 0) ...[
+            const SizedBox(height: 10),
+            Card(
+              key: const ValueKey('bill-import-offline-queue-card'),
+              color: cs.secondaryContainer.withValues(alpha: 0.55),
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(Icons.cloud_off_rounded, size: 18, color: cs.onSecondaryContainer),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            '本机暂存 ${widget.state.pendingOfflineBillImportCount} 条离线导入账单',
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w700,
+                              color: cs.onSecondaryContainer,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      '离线账单已在本机记账中生效，不会在刚连上网络时自动拉取；确认服务器恢复后点下方按钮手动上传同步。',
+                      style: TextStyle(fontSize: 12, color: cs.onSecondaryContainer),
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      children: [
+                        FilledButton.icon(
+                          onPressed: _uploadingOffline ? null : _uploadOfflineQueue,
+                          icon: _uploadingOffline
+                              ? const SizedBox(
+                                  width: 14,
+                                  height: 14,
+                                  child: CircularProgressIndicator(strokeWidth: 2),
+                                )
+                              : const Icon(Icons.cloud_upload_rounded, size: 16),
+                          label: Text(_uploadingOffline ? (_importProgressText ?? '上传中…') : '手动上传到服务器'),
+                        ),
+                        TextButton(
+                          onPressed: _uploadingOffline
+                              ? null
+                              : () async {
+                                  await widget.state.clearPendingOfflineBillImports();
+                                  if (mounted) setState(() {});
+                                },
+                          child: const Text('清除待上传标记'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+          if (_offlineSavedNotice != null) ...[
+            const SizedBox(height: 10),
+            PlannerNote(_offlineSavedNotice!, icon: Icons.offline_pin_outlined),
+          ],
           const SizedBox(height: 10),
           SizedBox(
             width: double.infinity,
@@ -720,8 +863,13 @@ class _BillImportPageState extends State<BillImportPage> {
       child: Row(
         children: [
           SizedBox(
-            width: 78,
-            child: Text(r.date, style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant)),
+            width: 88,
+            child: Text(
+              r.date,
+              maxLines: 1,
+              softWrap: false,
+              style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
+            ),
           ),
           SizedBox(
             width: 44,

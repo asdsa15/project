@@ -121,11 +121,13 @@ class BillImportPreview {
 // ---------------------------------------------------------------------------
 
 /// RFC4180 简化解析：支持 BOM、CRLF/LF、引号内逗号与换行、`""` 还原为 `"`。
+/// 若输入为 Excel 复制粘贴的 Tab 分隔（TSV），自动按 `\t` 分列。
 List<List<String>> parseCsvRecords(String input) {
   var text = input;
   if (text.isNotEmpty && text.codeUnitAt(0) == 0xFEFF) {
     text = text.substring(1);
   }
+  final delimiter = _detectDelimiter(text);
   final records = <List<String>>[];
   var record = <String>[];
   var field = '';
@@ -168,7 +170,7 @@ List<List<String>> parseCsvRecords(String input) {
       i += 1;
       continue;
     }
-    if (ch == ',') {
+    if (ch == delimiter) {
       endField();
       i += 1;
       continue;
@@ -185,6 +187,18 @@ List<List<String>> parseCsvRecords(String input) {
     endRecord();
   }
   return records;
+}
+
+String _detectDelimiter(String text) {
+  if (!text.contains('\t')) return ',';
+  for (final line in text.split(RegExp(r'\r?\n'))) {
+    final t = line.trim();
+    if (t.isEmpty) continue;
+    final tabs = '\t'.allMatches(line).length;
+    final commas = ','.allMatches(line).length;
+    if (tabs >= 3 && tabs > commas) return '\t';
+  }
+  return ',';
 }
 
 String encodeCsvField(String value) {
@@ -502,6 +516,34 @@ BillImportPreview buildBillImportPreview(String csv, {int previewLimit = 10}) {
     return rec[idx].trim();
   }
 
+  final headerRow = records[headerIndex];
+  final counterpartyIdx = headerRow.indexWhere(
+    (h) => normalizeHeaderCell(h) == '交易对方',
+  );
+  final productIdx = headerRow.indexWhere(
+    (h) => const {'商品', '商品说明', '商品名称'}.contains(normalizeHeaderCell(h)),
+  );
+  final noteIdx = col['note'];
+
+  String mergedNote(List<String> rec) {
+    final cp = counterpartyIdx >= 0 && counterpartyIdx < rec.length
+        ? rec[counterpartyIdx].trim()
+        : '';
+    final prod = productIdx >= 0 && productIdx < rec.length
+        ? rec[productIdx].trim()
+        : '';
+    if (cp.isNotEmpty &&
+        cp != '/' &&
+        prod.isNotEmpty &&
+        prod != '/' &&
+        prod != cp) {
+      return '$cp · $prod';
+    }
+    if (cp.isNotEmpty && cp != '/') return cp;
+    if (prod.isNotEmpty && prod != '/') return prod;
+    return cell(rec, 'note');
+  }
+
   final validRows = <BillPreviewRow>[];
   final errors = <BillRowError>[];
   var expenseTotal = 0.0;
@@ -516,7 +558,7 @@ BillImportPreview buildBillImportPreview(String csv, {int previewLimit = 10}) {
     final rawAmount = cell(rec, 'amount');
     final rawType = cell(rec, 'type');
     final rawCategory = cell(rec, 'category');
-    final rawNote = cell(rec, 'note');
+    final rawNote = mergedNote(rec);
     final rawSerial = cell(rec, 'serial');
     final rawKind = cell(rec, 'kind');
 
@@ -606,9 +648,20 @@ BillImportPreview buildBillImportPreview(String csv, {int previewLimit = 10}) {
       ? '$kBillDuplicateNote 文件内另有 $duplicateSerial 条单号重复，导入时同样会跳过。'
       : kBillDuplicateNote;
 
-  final importCsv = headerIndex == 0
-      ? csv
-      : encodeCsvRecords(records.sublist(headerIndex));
+  // 重编码给服务端时同步把合并后的「交易对方 · 商品」写入 note 列，并自动转为标准逗号 CSV（兼容 TSV 粘贴）。
+  final normalizedForImport = <List<String>>[
+    headerRow,
+    for (var i = headerIndex + 1; i < records.length; i++)
+      if (!_isEmptyRecord(records[i]))
+        (() {
+          final copy = List<String>.from(records[i]);
+          if (noteIdx != null && noteIdx >= 0 && noteIdx < copy.length) {
+            copy[noteIdx] = mergedNote(records[i]);
+          }
+          return copy;
+        })(),
+  ];
+  final importCsv = encodeCsvRecords(normalizedForImport);
 
   return BillImportPreview(
     source: source,

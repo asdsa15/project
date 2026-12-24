@@ -409,8 +409,15 @@ class _LifeOsAppState extends State<LifeOsApp> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached) {
-      // 后台停止 App 级 SSE（不销毁，配置与监听保留）；恢复时由 _syncEventsService 重启。
+      // 后台停止 App 级 SSE 与定时轮询，避免后台持活耗电；恢复前台时重启。
       _eventsService?.stop();
+      _permPollTimer?.cancel();
+      _permPollTimer = null;
+      // 音乐未在播放时进入后台立即释放播放器，防止空挂 AudioService 占电。
+      if (LocalPlayback.instance.player != null &&
+          LocalPlayback.instance.player?.playing != true) {
+        LocalPlayback.instance.reset();
+      }
       if (state == AppLifecycleState.detached) {
         // §13.2：正常销毁时标记干净退出；否则下次启动记为 unknown_exit。
         unawaited(SessionExitTracker.markCleanExit());
@@ -421,8 +428,11 @@ class _LifeOsAppState extends State<LifeOsApp> with WidgetsBindingObserver {
       final now = DateTime.now();
       final last = _lastResumeAt;
       _lastResumeAt = now;
-      // 无论是否重复唤醒都先确保 SSE 已重启。
+      // 无论是否重复唤醒都先确保 SSE 与前台权限轮询已重启。
       _syncEventsService();
+      _permPollTimer ??= Timer.periodic(const Duration(minutes: 5), (_) {
+        unawaited(_state.pollPermVersionsIfDue());
+      });
       // P0-D：800ms 内的重复 resume 唤醒只合并 SSE 重启，不重复整轮恢复动作。
       if (last != null &&
           now.difference(last) < const Duration(milliseconds: 800)) {

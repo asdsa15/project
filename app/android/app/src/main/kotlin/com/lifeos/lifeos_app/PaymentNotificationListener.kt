@@ -61,6 +61,9 @@ class PaymentNotificationListener : NotificationListenerService() {
     companion object {
         const val PREFS_NAME = "lifeos_pending_tx"
         const val KEY_QUEUE = "queue_json"
+        /** v2.5.11：持久化已处理通知指纹（最近 500 条），防止每次更新 App 重连扫通知栏重复识别已确认/已忽略的旧通知。 */
+        const val KEY_SEEN_FINGERPRINTS = "seen_fingerprints_json"
+        private const val MAX_SEEN_FINGERPRINTS = 500
 
         /** 人工核对队列（MainActivity `drainPendingPaymentReviews` / `ackPaymentReviewItem(review_id)` 读取/删除）。 */
         const val KEY_REVIEW = "review_queue_json"
@@ -208,11 +211,9 @@ class PaymentNotificationListener : NotificationListenerService() {
             } catch (_: Exception) {
             }
         }
-        private const val WATCHDOG_INTERVAL_MS = 30 * 60 * 1000L
-        private const val WATCHDOG_STALE_MS = 45 * 60 * 1000L
+        private const val WATCHDOG_INTERVAL_MS = 2 * 60 * 60 * 1000L
+        private const val WATCHDOG_STALE_MS = 3 * 60 * 60 * 1000L
         private const val WATCHDOG_REQ_CODE = 417
-        private const val KEEP_ALIVE_CHANNEL = "lifeos_capture_keepalive"
-        private const val KEEP_ALIVE_NOTIFICATION_ID = 41901
 
         fun recordCaptureEvent(context: Context, eventMs: Long) {
             val now = System.currentTimeMillis()
@@ -281,7 +282,7 @@ class PaymentNotificationListener : NotificationListenerService() {
             }
         }
 
-        /** 定时巡检闹钟（每 30 分钟）：检查监听服务是否假死并自动 requestRebind。 */
+        /** 定时巡检闹钟（每 2 小时，非唤醒 RTC）：绝不在夜间息屏时强行唤醒 CPU，只在系统活跃时顺带检查重连。 */
         fun scheduleWatchdog(context: Context) {
             val app = context.applicationContext
             try {
@@ -292,7 +293,7 @@ class PaymentNotificationListener : NotificationListenerService() {
                 val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 val pending = PendingIntent.getBroadcast(app, WATCHDOG_REQ_CODE, intent, flags)
                 alarms.setInexactRepeating(
-                    AlarmManager.RTC_WAKEUP,
+                    AlarmManager.RTC,
                     System.currentTimeMillis() + WATCHDOG_INTERVAL_MS,
                     WATCHDOG_INTERVAL_MS,
                     pending,
@@ -320,61 +321,15 @@ class PaymentNotificationListener : NotificationListenerService() {
         }
     }
 
-    private fun startSilentForegroundKeepAlive() {
-        try {
-            val mgr = getSystemService(android.app.NotificationManager::class.java) ?: return
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val ch = android.app.NotificationChannel(
-                    KEEP_ALIVE_CHANNEL,
-                    "自动记账后台保活",
-                    android.app.NotificationManager.IMPORTANCE_MIN,
-                ).apply {
-                    description = "保持支付通知监听在线，防止系统过夜杀进程导致漏记"
-                    setShowBadge(false)
-                    enableLights(false)
-                    enableVibration(false)
-                    setSound(null, null)
-                }
-                mgr.createNotificationChannel(ch)
-            }
-            val open = PendingIntent.getActivity(
-                this,
-                419,
-                Intent(this, MainActivity::class.java)
-                    .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
-            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                Notification.Builder(this, KEEP_ALIVE_CHANNEL)
-            } else {
-                @Suppress("DEPRECATION")
-                Notification.Builder(this)
-            }
-            val noti = builder
-                .setSmallIcon(android.R.drawable.ic_menu_agenda)
-                .setContentTitle("LifeOS 自动记账守护中")
-                .setContentText("静默监听支付通知，防止过夜被系统回收")
-                .setOngoing(true)
-                .setContentIntent(open)
-                .build()
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(
-                    KEEP_ALIVE_NOTIFICATION_ID,
-                    noti,
-                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-                )
-            } else {
-                startForeground(KEEP_ALIVE_NOTIFICATION_ID, noti)
-            }
-        } catch (_: Exception) {
-            // Android 14+ 若未授予通知权限等原因无法提升前台，不阻塞正常 NotificationListener 运行
-        }
-    }
-
     override fun onListenerConnected() {
         super.onListenerConnected()
         activeInstance = this
-        startSilentForegroundKeepAlive()
+        // v2.5.11：不再常驻前台服务（避免阻止系统 Doze 深度休眠导致整晚息屏耗电）；
+        // 覆盖升级时主动撤掉旧版遗留的前台服务通知。
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Exception) {
+        }
         updateHeartbeat(applicationContext, connected = true, isReconnect = true)
         scheduleWatchdog(applicationContext)
         // 服务恢复连上后，立刻补扫通知栏里现存未划掉的支付通知
@@ -631,19 +586,33 @@ class PaymentNotificationListener : NotificationListenerService() {
         }
     }
 
-    /** 按 dedup_hash 去重入队；cap>0 时超上限淘汰最旧项（保持原有重写式入队语义）。 */
+    /** 按 dedup_hash 去重入队，并检查持久化指纹库防止更新 App 后重复识别已处理的旧通知。 */
     private fun enqueueByDedup(context: Context, key: String, item: JSONObject, cap: Int) {
         synchronized(EVENT_QUEUE_LOCK) {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val arr = readArray(prefs.getString(key, "[]"))
             val hash = item.optString("dedup_hash")
+            val seenKey = "$key|$hash"
+            val seenArr = readArray(prefs.getString(KEY_SEEN_FINGERPRINTS, "[]"))
+            if (hash.isNotEmpty()) {
+                for (i in 0 until seenArr.length()) {
+                    if (seenArr.optString(i) == seenKey) return
+                }
+            }
+            val arr = readArray(prefs.getString(key, "[]"))
             for (i in 0 until arr.length()) {
                 if (arr.optJSONObject(i)?.optString("dedup_hash") == hash) return
             }
             if (cap > 0) while (arr.length() >= cap) arr.remove(0)
             arr.put(item)
+            if (hash.isNotEmpty()) {
+                while (seenArr.length() >= MAX_SEEN_FINGERPRINTS) seenArr.remove(0)
+                seenArr.put(seenKey)
+            }
             // 高频付款场景使用 commit() 同步落盘，避免进程被系统瞬间回收时丢失本机兜底队列
-            prefs.edit().putString(key, arr.toString()).commit()
+            prefs.edit()
+                .putString(key, arr.toString())
+                .putString(KEY_SEEN_FINGERPRINTS, seenArr.toString())
+                .commit()
             val eventMs = item.optLong("post_time", 0L)
             recordCaptureEvent(context, if (eventMs > 0L) eventMs else System.currentTimeMillis())
         }

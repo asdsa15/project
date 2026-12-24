@@ -1633,7 +1633,7 @@ class _ActionPageState extends State<ActionPage> {
                     cs,
                     Icons.file_upload_outlined,
                     '导入账单',
-                    _importing ? () {} : _importTransactionsCsv,
+                    () => nav.push(MaterialPageRoute<void>(builder: (_) => BillImportPage(state: s))),
                     key: const ValueKey('ledger-import'),
                   ),
                   _sheetAction(
@@ -1659,14 +1659,6 @@ class _ActionPageState extends State<ActionPage> {
                     '支付收件箱',
                     () => nav.push(MaterialPageRoute<void>(builder: (_) => const PaymentInboxPage())),
                     key: const ValueKey('ledger-payment-inbox-entry'),
-                  ),
-                  _sheetAction(
-                    ctx,
-                    cs,
-                    Icons.upload_file_outlined,
-                    '账单向导',
-                    () => nav.push(MaterialPageRoute<void>(builder: (_) => BillImportPage(state: s))),
-                    key: const ValueKey('ledger-bill-import-wizard'),
                   ),
                   _sheetAction(
                     ctx,

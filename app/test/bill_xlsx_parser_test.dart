@@ -190,4 +190,26 @@ void main() {
     expect(lastPreview.canImport, isTrue);
     expect(lastPreview.validRows, 100);
   });
+
+  test('parses pasted WeChat Excel TSV sample and merges counterparty + product into note', () {
+    const sample = '''微信支付账单明细
+微信昵称：[雨]
+起始时间：[2025-12-31 00:00:00] 终止时间：[2026-12-24 11:22:55]
+
+----------------------微信支付账单明细列表--------------------
+交易时间\t交易类型\t交易对方\t商品\t收/支\t金额(元)\t支付方式\t当前状态\t交易单号\t商户单号\t备注
+2026-12-24 11:19:00\t商户消费\t美团\t幸云菌·云南鲜菌炒饭(天府五街店)\t支出\t¥16.00\t零钱通\t支付成功\t4500000635202612249999017761\t20261224111850\t/
+2026-12-24 07:25:16\t商户消费\t面拳师手作冰糖馒头\t面拳师手作冰糖馒头\t支出\t¥5.00\t零钱通\t支付成功\t4500000235202612247642331301\t7895087901957387\t/
+2026-12-23 12:20:16\t商户消费\t谭记面馆\t/\t支出\t¥10.00\t零钱通\t支付成功\t4500000650202612235320851039\t1029635680391797\t/''';
+
+    final preview = buildBillImportPreview(sample);
+    expect(preview.canImport, isTrue);
+    expect(preview.source, BillSource.wechat);
+    expect(preview.validRows, 3);
+    expect(preview.expenseTotal, closeTo(31.0, 0.001));
+    expect(preview.previewRows[0].note, '美团 · 幸云菌·云南鲜菌炒饭(天府五街店)');
+    expect(preview.previewRows[1].note, '面拳师手作冰糖馒头');
+    expect(preview.previewRows[2].note, '谭记面馆');
+    expect(preview.importCsv, contains('美团 · 幸云菌·云南鲜菌炒饭(天府五街店)'));
+  });
 }

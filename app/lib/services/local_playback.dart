@@ -99,16 +99,21 @@ class LocalPlayback extends ChangeNotifier {
     final p = AudioPlayer();
     p.playerStateStream.listen((state) {
       if (p != _player) return;
-      if (!state.playing) unawaited(save());
+      if (state.playing) {
+        _saveTimer ??= Timer.periodic(const Duration(seconds: 10), (_) {
+          if (p.playing) unawaited(save());
+        });
+      } else {
+        _saveTimer?.cancel();
+        _saveTimer = null;
+        unawaited(save());
+      }
       notifyListeners();
     });
     p.currentIndexStream.listen((_) {
       if (p == _player) notifyListeners();
     });
     p.errorStream.listen((_) => _failed(p));
-    _saveTimer = Timer.periodic(const Duration(seconds: 10), (_) {
-      if (p.playing) unawaited(save());
-    });
     return p;
   }
 
