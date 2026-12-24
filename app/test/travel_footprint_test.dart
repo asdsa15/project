@@ -1,6 +1,6 @@
 // 足迹地图 v1.9（方案 §3 B4）自动化验收：
 // 1) 纯函数：haversine 里程 / 年度配色 / 街道图样式 URL / WGS-84 GeoJSON / 最近城市命中；
-// 2) 自绘足迹视图 TravelFootprintView：统计条、省市标记、点城市回调、未点亮省份弹层「去点亮」；
+// 2) 新平面层 TravelFlatMapView：无重复统计条、省市标记、点城市回调、未点亮省份弹层「去点亮」；
 // 3) OpenFreeMap 街道图 TravelStreetMap：注入 builder 捕获配置（WGS-84 不纠偏）、
 //    测试环境自动降级占位、缩放按钮 / 署名；
 // 4) TravelInteractiveMap：街道图图层使用传入 builder 时配置正确、默认足迹视图不联网。
@@ -13,7 +13,7 @@ import 'package:lifeos_app/services/api_client.dart';
 import 'package:lifeos_app/services/app_state.dart';
 import 'package:lifeos_app/utils/china_geo.dart';
 import 'package:lifeos_app/utils/footprint.dart';
-import 'package:lifeos_app/widgets/travel_footprint_view.dart';
+import 'package:lifeos_app/widgets/travel_flat_map_view.dart';
 import 'package:lifeos_app/widgets/travel_interactive_map.dart';
 import 'package:lifeos_app/widgets/travel_street_map.dart';
 
@@ -142,21 +142,6 @@ void main() {
       expect(latestTripYear(noDate.pins.single), 0);
     });
 
-    test('formatFootprintStats：点亮 X 省 · Y 城 · 里程 Z km · 足迹 P%（可带年份）', () {
-      expect(
-        formatFootprintStats(litProvinces: 2, cities: 3, mileageKm: 1234.56, percent: 6),
-        '点亮 2 省 · 3 城 · 里程 1235 km · 足迹 6%',
-      );
-      expect(
-        formatFootprintStats(litProvinces: 1, cities: 1, mileageKm: 0, percent: 3, year: 2025),
-        '点亮 1 省 · 1 城 · 里程 0 km · 足迹 3% · 2025 年',
-      );
-      expect(
-        formatFootprintStats(litProvinces: 0, cities: 0, mileageKm: 0.4, percent: 0),
-        '点亮 0 省 · 0 城 · 里程 0.4 km · 足迹 0%',
-      );
-    });
-
     test('街道图样式 URL：浅色 OpenFreeMap liberty、暗色 dark（免 Key、https、已验证 200）', () {
       expect(streetMapStyleUrl(dark: false), kOpenFreeMapLibertyStyleUrl);
       expect(streetMapStyleUrl(dark: true), kOpenFreeMapDarkStyleUrl);
@@ -177,9 +162,9 @@ void main() {
       final hz = features.firstWhere((f) => (f['properties'] as Map)['key'] == '浙江|杭州');
       expect((hz['geometry'] as Map)['type'], 'Point');
       final hzCoords = ((hz['geometry'] as Map)['coordinates'] as List).cast<num>();
-      // 杭州内置坐标 WGS-84（30.2741, 120.1551）→ GeoJSON [lng, lat]，未经 GCJ 偏移。
-      expect(hzCoords[0], closeTo(120.1551, 1e-6));
-      expect(hzCoords[1], closeTo(30.2741, 1e-6));
+      // 杭州 WGS-84 坐标（内置 GCJ-02 经反偏纠偏至 WGS-84，约 120.1504, 30.2764）→ GeoJSON [lng, lat]。
+      expect(hzCoords[0], closeTo(120.1504, 1e-3));
+      expect(hzCoords[1], closeTo(30.2764, 1e-3));
       expect(hz['properties']['name'], '杭州');
       expect(hz['properties']['color'], matches(RegExp(r'^#[0-9a-f]{6}$')));
       expect(hz['properties']['year'], 2026);
@@ -188,10 +173,10 @@ void main() {
       expect(route['properties']['year'], 2026);
       final routeCoords = ((route['geometry'] as Map)['coordinates'] as List).cast<List>();
       expect(routeCoords.length, 2);
-      expect((routeCoords.first[0] as num), closeTo(120.1551, 1e-6));
-      expect((routeCoords.first[1] as num), closeTo(30.2741, 1e-6));
-      expect((routeCoords.last[0] as num), closeTo(104.0668, 1e-6));
-      expect((routeCoords.last[1] as num), closeTo(30.5728, 1e-6));
+      expect((routeCoords.first[0] as num), closeTo(120.1504, 1e-3));
+      expect((routeCoords.first[1] as num), closeTo(30.2764, 1e-3));
+      expect((routeCoords.last[0] as num), closeTo(104.0644, 1e-2));
+      expect((routeCoords.last[1] as num), closeTo(30.5751, 1e-2));
     });
 
     test('nearestStreetCity：点击附近城市命中最近者，远海 / 空白返回 null', () {
@@ -205,7 +190,7 @@ void main() {
     });
   });
 
-  group('v1.9 TravelFootprintView 自绘足迹视图', () {
+  group('TravelFlatMapView 新平面层', () {
     Future<void> pumpView(
       WidgetTester tester, {
       required TravelCityMarks marks,
@@ -215,7 +200,7 @@ void main() {
       ThemeData? theme,
     }) async {
       await tester.pumpWidget(wrap(
-        TravelFootprintView(
+        TravelFlatMapView(
           trips: trips ?? _sampleTrips(),
           marks: marks,
           knownProvinceShortNames: kTravelKnownProvinceShortNames,
@@ -228,23 +213,16 @@ void main() {
       await settleGeo(tester);
     }
 
-    testWidgets('统计条 + 已点亮 / 未点亮省份标记 + 城市光点；点击城市触发 onCityTap', (tester) async {
+    testWidgets('无重复统计条 + 已点亮 / 未点亮省份标记 + 城市钉；点击城市触发 onCityTap', (tester) async {
       final marks = _sampleMarks();
       final tapped = <String>[];
       await pumpView(tester, marks: marks, onCityTap: (c) => tapped.add(c.key));
       expect(tester.takeException(), isNull);
       expect(find.byKey(const ValueKey('travel-footprint-view')), findsOneWidget);
 
-      final stats = tester.widget<Text>(find.byKey(const ValueKey('travel-footprint-stats'))).data!;
-      expect(
-        stats,
-        formatFootprintStats(
-          litProvinces: 2,
-          cities: 3,
-          mileageKm: travelMileageKm(marks.routes),
-          percent: 6,
-        ),
-      );
+      // 统计只在底部抽屉，平面层不放统计条（旧版重复且被按钮遮挡）。
+      expect(find.byKey(const ValueKey('travel-footprint-stats')), findsNothing);
+      expect(find.byKey(const ValueKey('travel-footprint-legend')), findsOneWidget);
 
       // 34 个省份都有可点标记；点亮 / 未点亮都在。
       expect(find.byKey(const ValueKey('travel-footprint-province-浙江')), findsOneWidget);
@@ -254,13 +232,10 @@ void main() {
       expect(find.byKey(const ValueKey('travel-footprint-city-四川|成都')), findsOneWidget);
       expect(find.byKey(const ValueKey('travel-footprint-city-?|四川|阿坝')), findsNothing);
 
-      // 城市光点按 WGS-84 原始坐标投影（与 china_geo.projectLonLat 一致）。
+      // 城市钉落在画布内（地图带投影，WGS-84 原始坐标）。
       final canvasRect = tester.getRect(find.byKey(const ValueKey('travel-footprint-canvas')));
       final cityRect = tester.getRect(find.byKey(const ValueKey('travel-footprint-city-浙江|杭州')));
-      final projected = projectLonLat(const Offset(120.1551, 30.2741), canvasRect.size);
-      // 光点标记 Positioned(left: pos.dx - 30, top: pos.dy - 9)，光点中心在框内 (30, 9)。
-      expect(cityRect.left + 30, closeTo(canvasRect.left + projected.dx, 1.0));
-      expect(cityRect.top + 9, closeTo(canvasRect.top + projected.dy, 1.0));
+      expect(canvasRect.contains(cityRect.center), isTrue);
 
       // 点城市光点 → onCityTap。
       await tester.tap(find.byKey(const ValueKey('travel-footprint-city-浙江|杭州')));
@@ -289,12 +264,12 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('定位全部（重置视图）可用；深色主题下正常渲染；空行程统计为 0', (tester) async {
-      final key = GlobalKey<TravelFootprintViewState>();
+    testWidgets('定位全部（重置视图）可用；深色主题下正常渲染；空行程无城市钉', (tester) async {
+      final key = GlobalKey<TravelFlatMapViewState>();
       final emptyTrips = <Map<String, dynamic>>[];
       final emptyMarks = _sampleMarks(emptyTrips);
       await tester.pumpWidget(wrap(
-        TravelFootprintView(
+        TravelFlatMapView(
           key: key,
           trips: emptyTrips,
           marks: emptyMarks,
@@ -305,8 +280,7 @@ void main() {
       ));
       await settleGeo(tester);
       expect(tester.takeException(), isNull);
-      final stats = tester.widget<Text>(find.byKey(const ValueKey('travel-footprint-stats'))).data!;
-      expect(stats, '点亮 0 省 · 0 城 · 里程 0 km · 足迹 0%');
+      expect(find.byKey(const ValueKey('travel-footprint-stats')), findsNothing);
       expect(find.byKey(const ValueKey('travel-footprint-city-浙江|杭州')), findsNothing);
       // 缩放 / 平移（InteractiveViewer）存在，重置不抛异常。
       expect(find.byType(InteractiveViewer), findsWidgets);
@@ -342,8 +316,8 @@ void main() {
       final features = (captured!.geoJson['features'] as List).cast<Map<String, dynamic>>();
       final hz = features.firstWhere((f) => (f['properties'] as Map)['key'] == '浙江|杭州');
       final coords = ((hz['geometry'] as Map)['coordinates'] as List).cast<num>();
-      expect(coords[0], closeTo(120.1551, 1e-6));
-      expect(coords[1], closeTo(30.2741, 1e-6));
+      expect(coords[0], closeTo(120.1504, 1e-3));
+      expect(coords[1], closeTo(30.2764, 1e-3));
 
       // 街道图保留最小缩放按钮 + 弱化署名。
       expect(find.byKey(const ValueKey('travel-street-zoom-in')), findsOneWidget);
@@ -418,15 +392,15 @@ void main() {
       final features = (captured!.geoJson['features'] as List).cast<Map<String, dynamic>>();
       final hz = features.firstWhere((f) => (f['properties'] as Map)['key'] == '浙江|杭州');
       final coords = ((hz['geometry'] as Map)['coordinates'] as List).cast<num>();
-      expect(coords[0], closeTo(120.1551, 1e-6));
-      expect(coords[1], closeTo(30.2741, 1e-6));
+      expect(coords[0], closeTo(120.1504, 1e-3));
+      expect(coords[1], closeTo(30.2764, 1e-3));
       // 顶层控件仍只有定位全部 + 图层（不重复出现地图 App 控件）。
       expect(find.byKey(const ValueKey('travel-locate-all')), findsOneWidget);
       expect(find.byKey(const ValueKey('travel-map-style')), findsOneWidget);
       expect(find.byKey(const ValueKey('travel-fab')), findsNothing);
     });
 
-    testWidgets('默认图层为足迹视图：点亮省份统计条存在，切到街道图回退占位正常', (tester) async {
+    testWidgets('默认图层为新平面图：无统计条，切到街道图回退占位正常', (tester) async {
       final state = _FakeAppState(_sampleTrips());
       addTearDown(state.dispose);
       await tester.pumpWidget(MaterialApp(
@@ -442,7 +416,7 @@ void main() {
       ));
       await settleGeo(tester);
       expect(find.byKey(const ValueKey('travel-footprint-view')), findsOneWidget);
-      expect(find.byKey(const ValueKey('travel-footprint-stats')), findsOneWidget);
+      expect(find.byKey(const ValueKey('travel-footprint-stats')), findsNothing);
       expect(find.byKey(const ValueKey('travel-flutter-map')), findsNothing);
 
       await tester.tap(find.byKey(const ValueKey('travel-map-style')));

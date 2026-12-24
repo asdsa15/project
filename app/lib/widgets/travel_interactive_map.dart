@@ -1,7 +1,8 @@
 // 足迹地图底图容器（LifeOS v2.5.6 · 地图单引擎定案：MapLibre 唯一引擎，移除 flutter_map）。
 //
 // 图层架构：
-// 1. 默认 `TravelMapStyle.footprint`：自绘省级足迹视图 [TravelFootprintView]（完全离线）。
+// 1. 默认 `TravelMapStyle.footprint`：新平面层 [TravelFlatMapView]（与球面同色系、
+//    主题适配、完全离线；旧米黄自绘图已删除）。
 // 2. 二级 `TravelMapStyle.street`：OpenFreeMap 矢量样式 + MapLibre [TravelStreetMap]（WGS-84）。
 // 3. 高德兜底 `light` / `dark` / `satellite`：同由 MapLibre 单引擎通过内联 Raster Style JSON
 //    加载高德瓦片（GCJ-02 纠偏），彻底消除 flutter_map 双引擎冗余。
@@ -15,7 +16,7 @@ import '../data/china_region_tree.dart' show regionShortName, ChinaRegionTree;
 import '../services/app_state.dart';
 import '../utils/coord_transform.dart' show wgs84ToGcj02;
 import 'travel_city_marks.dart';
-import 'travel_footprint_view.dart';
+import 'travel_flat_map_view.dart';
 import 'travel_map_view.dart';
 import 'travel_street_map.dart';
 
@@ -81,7 +82,7 @@ String buildAmapMapLibreStyleJson(TravelMapStyle style) {
 
 extension TravelMapStyleX on TravelMapStyle {
   String get label => switch (this) {
-        TravelMapStyle.footprint => '足迹视图',
+        TravelMapStyle.footprint => '足迹平面图',
         TravelMapStyle.nightGlow => '暗夜发光',
         TravelMapStyle.street => '街道图',
         TravelMapStyle.light || TravelMapStyle.dark => '高德矢量',
@@ -101,7 +102,7 @@ extension TravelMapStyleX on TravelMapStyle {
   bool get isDark => this == TravelMapStyle.dark || this == TravelMapStyle.nightGlow;
 
   Color get backgroundColor => switch (this) {
-        TravelMapStyle.footprint => const Color(0xFFF7F2E8),
+        TravelMapStyle.footprint => const Color(0xFF0C1C30),
         TravelMapStyle.nightGlow => const Color(0xFF090F1C),
         TravelMapStyle.street => const Color(0xFFF1F5F9),
         TravelMapStyle.dark => const Color(0xFF0B1220),
@@ -175,7 +176,7 @@ class TravelInteractiveMap extends StatefulWidget {
 }
 
 class _TravelInteractiveMapState extends State<TravelInteractiveMap> {
-  final GlobalKey<TravelFootprintViewState> _footprintKey = GlobalKey<TravelFootprintViewState>();
+  final GlobalKey<TravelFlatMapViewState> _footprintKey = GlobalKey<TravelFlatMapViewState>();
   final GlobalKey<TravelStreetMapState> _streetKey = GlobalKey<TravelStreetMapState>();
 
   late TravelMapStyle _style;
@@ -190,10 +191,11 @@ class _TravelInteractiveMapState extends State<TravelInteractiveMap> {
   void initState() {
     super.initState();
     _style = widget.initialStyle ?? TravelMapStyle.footprint;
-    final initKey = widget.selectedCityKey;
-    if (initKey != null) {
+    // 时间轴「定位」从球面切到平面时 selectedCityKey 已预置，首帧后聚焦。
+    final key = widget.selectedCityKey;
+    if (key != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _focusSelectedCity(initKey);
+        if (mounted) _focusSelectedCity(key);
       });
     }
   }
@@ -256,8 +258,8 @@ class _TravelInteractiveMapState extends State<TravelInteractiveMap> {
         style: TravelMapStyle.footprint,
         keyName: 'travel-layer-footprint',
         icon: Icons.auto_awesome_mosaic_outlined,
-        title: '足迹视图',
-        subtitle: '省级填色 + 城市光点，完全离线',
+        title: '足迹平面图',
+        subtitle: '与球面同色系 · 省级填色 + 照片钉，完全离线',
         selected: _style.isFootprint,
       ),
       _LayerOption(
@@ -307,7 +309,7 @@ class _TravelInteractiveMapState extends State<TravelInteractiveMap> {
       builder: (ctx) {
         final cs = Theme.of(ctx).colorScheme;
         return SafeArea(
-          child: Padding(
+          child: SingleChildScrollView(
             padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
             child: Column(
               key: const ValueKey('travel-layer-sheet'),
@@ -370,7 +372,7 @@ class _TravelInteractiveMapState extends State<TravelInteractiveMap> {
 
     final Widget content;
     if (_style.isFootprint) {
-      content = TravelFootprintView(
+      content = TravelFlatMapView(
         key: _footprintKey,
         trips: widget.trips,
         marks: marks,
@@ -378,8 +380,8 @@ class _TravelInteractiveMapState extends State<TravelInteractiveMap> {
         onCityTap: widget.onCityTap,
         onAddTrip: widget.onAddTrip,
         selectedCityKey: widget.selectedCityKey,
-        year: widget.year,
         disableAnimations: widget.disableAnimations,
+        memberId: widget.state.currentMember?['id']?.toString(),
       );
     } else if (_style.isOffline) {
       content = TravelMapView(
@@ -416,7 +418,7 @@ class _TravelInteractiveMapState extends State<TravelInteractiveMap> {
           Positioned(
             left: 24,
             right: 24,
-            top: topInset + (_style.isFootprint ? 62 : 64),
+            top: topInset + 58,
             child: IgnorePointer(
               child: Center(
                 child: Container(
@@ -440,7 +442,8 @@ class _TravelInteractiveMapState extends State<TravelInteractiveMap> {
         Positioned(
           left: 12,
           right: 12,
-          top: topInset,
+          // 球面/平面切换胶囊在 topInset 行右侧，控件下移一行避免遮挡。
+          top: topInset + 50,
           child: _buildTopOverlay(showingOffline: showingOffline),
         ),
       ],
@@ -453,7 +456,7 @@ class _TravelInteractiveMapState extends State<TravelInteractiveMap> {
       _MapControlButton(
         buttonKey: const ValueKey('travel-locate-all'),
         icon: Icons.my_location_rounded,
-        tooltip: _style.isFootprint ? '重置足迹视图' : '定位到全部足迹',
+        tooltip: _style.isFootprint ? '重置平面图' : '定位到全部足迹',
         onTap: _fitAll,
       ),
       _MapControlButton(
@@ -539,9 +542,9 @@ class _MapControlButton extends StatelessWidget {
           customBorder: const CircleBorder(),
           onTap: onTap,
           child: SizedBox(
-            width: 44,
-            height: 44,
-            child: Icon(icon, size: 21, color: cs.onSurface),
+            width: 38,
+            height: 38,
+            child: Icon(icon, size: 19, color: cs.onSurface),
           ),
         ),
       ),

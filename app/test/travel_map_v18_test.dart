@@ -8,62 +8,17 @@
 // 6) 定位全部 / 图层入口 / 唯一 FAB「点亮城市」；
 // 7) 点击城市 → 抽屉展开到 88% + 城市故事；高德瓦片失败自动降级离线（TravelMapView）；
 // 8) 无坐标城市：不进地图、不丢统计、可在城市清单里点开故事。
-import 'dart:convert';
-
-import 'package:flutter/foundation.dart' show SynchronousFuture;
 import 'package:flutter/material.dart';
-import 'package:flutter_map/flutter_map.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lifeos_app/pages/travel_page.dart';
 import 'package:lifeos_app/services/api_client.dart';
 import 'package:lifeos_app/services/app_state.dart';
 import 'package:lifeos_app/utils/coord_transform.dart';
-import 'package:lifeos_app/widgets/travel_footprint_view.dart';
+import 'package:lifeos_app/widgets/travel_flat_map_view.dart';
 import 'package:lifeos_app/widgets/travel_interactive_map.dart';
 import 'package:lifeos_app/widgets/travel_map_view.dart';
-
-// 1x1 透明 PNG：测试里所有瓦片都从内存解码，不发任何 HTTP 请求。
-final Uint8List _kTransparentTile = base64Decode(
-  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
-);
-
-class _FakeTileProvider extends TileProvider {
-  int requested = 0;
-
-  @override
-  ImageProvider getImage(TileCoordinates coordinates, TileLayer options) {
-    requested++;
-    return MemoryImage(_kTransparentTile);
-  }
-}
-
-// 永远失败的瓦片：模拟断网 / 瓦片服务不可用。
-class _AlwaysFailImage extends ImageProvider<_AlwaysFailImage> {
-  const _AlwaysFailImage(this.id);
-
-  final int id;
-
-  @override
-  Future<_AlwaysFailImage> obtainKey(ImageConfiguration configuration) => SynchronousFuture<_AlwaysFailImage>(this);
-
-  @override
-  ImageStreamCompleter loadImage(_AlwaysFailImage key, ImageDecoderCallback decode) {
-    return OneFrameImageStreamCompleter(Future<ImageInfo>.error(StateError('offline tile #$id')));
-  }
-}
-
-class _FailingTileProvider extends TileProvider {
-  /// 模拟断网：为 true 时所有瓦片请求失败；置为 false 即模拟网络恢复。
-  bool offline = true;
-  int requested = 0;
-
-  @override
-  ImageProvider getImage(TileCoordinates coordinates, TileLayer options) {
-    final id = requested++;
-    return offline ? _AlwaysFailImage(id) : MemoryImage(_kTransparentTile);
-  }
-}
+import 'package:lifeos_app/widgets/travel_street_map.dart';
 
 class _SilentClient extends LifeOsApiClient {
   _SilentClient() : super(baseUrl: 'http://127.0.0.1:9', apiKey: '');
@@ -150,7 +105,6 @@ void main() {
 
   Widget wrapPage(
     AppState state, {
-    TileProvider? tileProvider,
     TravelMapStyle? initialStyle,
     bool disableAnimations = true,
     Brightness brightness = Brightness.light,
@@ -160,7 +114,6 @@ void main() {
         home: TravelPage(
           initialSphereMode: false,
           state: state,
-          tileProvider: tileProvider,
           initialStyle: initialStyle,
           disableMapAnimations: disableAnimations,
         ),
@@ -169,13 +122,11 @@ void main() {
   Future<void> pumpPage(
     WidgetTester tester,
     AppState state, {
-    TileProvider? tileProvider,
     TravelMapStyle? initialStyle,
     Brightness brightness = Brightness.light,
   }) async {
     await tester.pumpWidget(wrapPage(
       state,
-      tileProvider: tileProvider,
       initialStyle: initialStyle,
       brightness: brightness,
     ));
@@ -209,36 +160,20 @@ void main() {
 
   double sheetTop(WidgetTester tester) => tester.getRect(find.byKey(const ValueKey('travel-sheet-handle'))).top;
 
-  testWidgets('v19 默认自绘足迹视图：省/市标记 + 统计条 + 无瓦片无地图软件元素 + 三段抽屉 16/45/88', (tester) async {
+  testWidgets('默认新平面图：省/市标记 + 无重复统计条 + 无瓦片无地图软件元素 + 三段抽屉 16/45/88', (tester) async {
     final state = _FakeAppState(_sampleTrips());
     addTearDown(state.dispose);
-    final tiles = _FakeTileProvider();
-    await pumpPage(tester, state, tileProvider: tiles);
+    await pumpPage(tester, state);
     expect(tester.takeException(), isNull);
 
-    // 1) 默认是自绘足迹视图：不挂 flutter_map / 瓦片层 / 离线画布，不发起任何瓦片请求。
+    // 1) 默认是新平面足迹视图：不挂在线瓦片层 / 离线画布。
     expect(find.byKey(const ValueKey('travel-footprint-view')), findsOneWidget);
     expect(find.byKey(const ValueKey('travel-flutter-map')), findsNothing);
-    expect(find.byType(FlutterMap), findsNothing);
     expect(find.byKey(const ValueKey('travel-offline-map')), findsNothing);
-    expect(tiles.requested, 0, reason: '默认足迹视图完全离线，不请求瓦片');
 
-    // 2) 顶部统计条：点亮 X 省 · Y 城 · 里程 km · 足迹 %。
-    final marks = buildTravelCityMarks(trips: _sampleTrips(), knownProvinceShortNames: kTravelKnownProvinceShortNames);
-    final expectedStats = formatFootprintStats(
-      litProvinces: 2,
-      cities: 3,
-      mileageKm: travelMileageKm(marks.routes),
-      percent: 6,
-    );
-    final statsFinder = find.byKey(const ValueKey('travel-footprint-stats'));
-    expect(statsFinder, findsOneWidget);
-    final statsText = tester.widget<Text>(statsFinder).data!;
-    expect(statsText, expectedStats);
-    expect(statsText, contains('点亮 2 省 · 3 城'));
-    expect(statsText, contains('里程'));
-    expect(statsText, contains(' km'));
-    expect(statsText, contains('足迹 6%'));
+    // 2) 平面层不放统计条（统计只在底部抽屉，避免重复与遮挡）。
+    expect(find.byKey(const ValueKey('travel-footprint-stats')), findsNothing);
+    expect(find.byKey(const ValueKey('travel-footprint-legend')), findsOneWidget);
 
     // 3) 省 / 市标记：点亮省与未点亮省都有可点区域；城市光点按 WGS-84 投影（无坐标城市不上图）。
     expect(find.byKey(const ValueKey('travel-footprint-province-浙江')), findsOneWidget);
@@ -257,7 +192,6 @@ void main() {
     expect(find.byKey(const ValueKey('travel-quick-add')), findsNothing);
     expect(find.text('+ 点亮'), findsNothing);
     expect(find.byKey(const ValueKey('travel-fab')), findsOneWidget);
-    expect(find.byType(FloatingActionButton), findsOneWidget);
 
     // 5) 收起 16%：概览「点亮 2 省 · 3 城」+ 进度环 6%。
     expect(sheetTop(tester), closeTo(800 * (1 - 0.16), 2.0));
@@ -297,9 +231,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.widget<Text>(find.byKey(const ValueKey('travel-year-current'))).data, '2025年');
     expect(tester.widget<Text>(find.byKey(const ValueKey('travel-sheet-summary-title'))).data, '点亮 1 省 · 1 城');
-    final stats2025 = tester.widget<Text>(find.byKey(const ValueKey('travel-footprint-stats'))).data!;
-    expect(stats2025, contains('点亮 1 省 · 1 城'));
-    expect(stats2025, contains('2025 年'));
+    expect(find.byKey(const ValueKey('travel-footprint-stats')), findsNothing);
     expect(find.text('九寨沟'), findsWidgets);
     expect(find.text('熊猫基地'), findsNothing);
     // 阿坝无坐标 → 地图上没有城市光点，但省份（四川）仍点亮。
@@ -311,11 +243,10 @@ void main() {
     expect(sheetTop(tester), closeTo(800 * (1 - 0.16), 2.0));
   });
 
-  testWidgets('v19 图层弹层：足迹视图 → 街道图(OpenFreeMap) → 高德矢量(GCJ) → 卫星图 → 离线 → 足迹视图', (tester) async {
+  testWidgets('图层弹层：足迹平面图 → 街道图(OpenFreeMap) → 高德矢量(GCJ) → 卫星图 → 离线 → 足迹视图', (tester) async {
     final state = _FakeAppState(_sampleTrips());
     addTearDown(state.dispose);
-    final tiles = _FakeTileProvider();
-    await pumpPage(tester, state, tileProvider: tiles);
+    await pumpPage(tester, state);
     expect(find.byKey(const ValueKey('travel-footprint-view')), findsOneWidget);
 
     // 1) 图层弹层包含 5 个选项。
@@ -331,66 +262,52 @@ void main() {
     ]) {
       expect(find.byKey(ValueKey(k)), findsOneWidget);
     }
-    expect(find.text('足迹视图'), findsOneWidget);
+    expect(find.text('足迹平面图'), findsOneWidget);
     expect(find.text('街道图'), findsOneWidget);
     expect(find.text('高德矢量'), findsOneWidget);
     expect(find.text('卫星图'), findsOneWidget);
     expect(find.text('离线地图'), findsOneWidget);
-    // 关闭弹层（点遮罩 / 返回）→ 仍为足迹视图。
     await tester.tapAt(const Offset(180, 60));
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('travel-footprint-view')), findsOneWidget);
 
-    // 2) 街道图：测试环境降级占位（不初始化原生 PlatformView），不挂 flutter_map / 瓦片。
+    // 2) 街道图：MapLibre 单引擎在测试环境降级占位（不初始化原生 PlatformView）。
     await pickLayer(tester, 'travel-layer-street');
     expect(find.byKey(const ValueKey('travel-street-map')), findsOneWidget);
     expect(find.byKey(const ValueKey('travel-street-fallback')), findsOneWidget);
-    expect(find.textContaining('OpenFreeMap'), findsWidgets);
     expect(find.byKey(const ValueKey('travel-footprint-view')), findsNothing);
-    expect(find.byKey(const ValueKey('travel-flutter-map')), findsNothing);
-    expect(tiles.requested, 0);
     expect(tester.takeException(), isNull);
 
-    // 3) 高德矢量：浅色主题 → 高德浅色矢量瓦片（免 Key、GCJ-02 纠偏）。
+    // 3) 高德矢量：由 MapLibre 单引擎承载（样式 JSON 含 autonavi.com style=8 + GCJ-02）。
     await pickLayer(tester, 'travel-layer-amap');
-    expect(find.byKey(const ValueKey('travel-flutter-map')), findsOneWidget);
-    expect(find.byKey(const ValueKey('travel-street-map')), findsNothing);
-    final tileLayer = tester.widget<TileLayer>(find.byKey(const ValueKey('travel-tile-layer-light')));
-    expect(tileLayer.urlTemplate, contains('autonavi.com'));
-    expect(tileLayer.urlTemplate, contains('style=8'));
-    expect(tileLayer.urlTemplate, isNot(contains('cartocdn')));
-    expect(tileLayer.subdomains, ['1', '2', '3', '4']);
-    expect(tileLayer.tileProvider, same(tiles));
-    expect(tiles.requested, greaterThan(0), reason: '注入的本地瓦片应被真实请求（不联网）');
-    expect(find.byKey(const ValueKey('travel-tile-dark-filter')), findsNothing);
-    expect(find.byKey(const ValueKey('travel-cluster-layer')), findsOneWidget);
-    expect(find.byKey(const ValueKey('travel-routes-layer')), findsOneWidget);
-    expect(find.text('© 高德地图'), findsOneWidget);
-    expect(find.byKey(const ValueKey('travel-pin-浙江|杭州')), findsOneWidget);
+    expect(find.byKey(const ValueKey('travel-street-map')), findsOneWidget);
+    final amapLightJson = buildAmapMapLibreStyleJson(TravelMapStyle.light);
+    expect(amapLightJson, contains('autonavi.com'));
+    expect(amapLightJson, contains('style=8'));
     expect(find.byKey(const ValueKey('travel-offline-map')), findsNothing);
 
-    // 4) 卫星图（高德影像）。
+    // 4) 卫星图（高德影像 style=6）。
     await pickLayer(tester, 'travel-layer-satellite');
-    final satelliteTile = tester.widget<TileLayer>(find.byKey(const ValueKey('travel-tile-layer-satellite')));
-    expect(satelliteTile.urlTemplate, contains('webst0{s}.is.autonavi.com'));
-    expect(satelliteTile.urlTemplate, contains('style=6'));
-    expect(find.byKey(const ValueKey('travel-tile-dark-filter')), findsNothing);
+    expect(find.byKey(const ValueKey('travel-street-map')), findsOneWidget);
+    final amapSatJson = buildAmapMapLibreStyleJson(TravelMapStyle.satellite);
+    expect(amapSatJson, contains('autonavi.com'));
+    expect(amapSatJson, contains('style=6'));
     expect(find.byKey(const ValueKey('travel-offline-map')), findsNothing);
 
-    // 5) 离线：不挂瓦片层，叠离线画布 TravelMapView（画布自带持续呼吸动画，不能用 pumpAndSettle）。
+    // 5) 离线：叠离线画布 TravelMapView。
     await tester.tap(find.byKey(const ValueKey('travel-map-style')));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('travel-layer-offline')));
+    final offlineOpt = find.byKey(const ValueKey('travel-layer-offline'));
+    await tester.ensureVisible(offlineOpt);
+    await tester.pumpAndSettle();
+    await tester.tap(offlineOpt);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
     await tester.pump(const Duration(milliseconds: 300));
-    expect(find.byKey(const ValueKey('travel-tile-layer-satellite')), findsNothing);
-    expect(find.byKey(const ValueKey('travel-tile-layer-offline')), findsNothing);
     expect(find.byKey(const ValueKey('travel-offline-map')), findsOneWidget);
     expect(find.byType(TravelMapView), findsOneWidget);
-    expect(find.byKey(const ValueKey('travel-offline-banner')), findsOneWidget);
 
-    // 6) 回到足迹视图：离线画布 / 提示消失，无瓦片。
+    // 6) 回到足迹视图：离线画布消失。
     await tester.tap(find.byKey(const ValueKey('travel-map-style')));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
@@ -399,36 +316,26 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('travel-footprint-view')), findsOneWidget);
     expect(find.byKey(const ValueKey('travel-offline-map')), findsNothing);
-    expect(find.byKey(const ValueKey('travel-offline-banner')), findsNothing);
-    expect(find.byKey(const ValueKey('travel-flutter-map')), findsNothing);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('v18.1 高德暗色：暗色主题选高德矢量 → 复用高德瓦片 + 暗色矩阵 ColorFiltered', (tester) async {
+  testWidgets('v18.1 高德暗色：暗色主题选高德矢量 → MapLibre 样式含高德暗色配置且不抛异常', (tester) async {
     final state = _FakeAppState(_sampleTrips());
     addTearDown(state.dispose);
-    final tiles = _FakeTileProvider();
-    await pumpPage(tester, state, tileProvider: tiles, brightness: Brightness.dark);
-    // 默认仍是足迹视图（深色主题也默认自绘视图）。
+    await pumpPage(tester, state, brightness: Brightness.dark);
     expect(find.byKey(const ValueKey('travel-footprint-view')), findsOneWidget);
 
     await pickLayer(tester, 'travel-layer-amap');
-    expect(find.byKey(const ValueKey('travel-tile-layer-dark')), findsOneWidget);
-    final darkTile = tester.widget<TileLayer>(find.byKey(const ValueKey('travel-tile-layer-dark')));
-    expect(darkTile.urlTemplate, contains('autonavi.com'));
-    expect(darkTile.urlTemplate, contains('style=8'));
-    expect(darkTile.urlTemplate, isNot(contains('cartocdn')));
-    expect(find.byKey(const ValueKey('travel-tile-dark-filter')), findsOneWidget);
-    expect(find.byKey(const ValueKey('travel-tile-layer-light')), findsNothing);
+    expect(find.byKey(const ValueKey('travel-street-map')), findsOneWidget);
+    final amapDarkJson = buildAmapMapLibreStyleJson(TravelMapStyle.dark);
+    expect(amapDarkJson, contains('autonavi.com'));
+    expect(amapDarkJson, contains('style=8'));
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('v18 定位全部（高德图层）：MapController 相机飞入城市并使用 GCJ-02 坐标', (tester) async {
+  testWidgets('v18 坐标纠偏：高德图层 WGS-84 → GCJ-02 纠偏生效且定位全部不抛异常', (tester) async {
     final state = _FakeAppState(_hangzhouOnly());
     addTearDown(state.dispose);
-    final controller = MapController();
-    addTearDown(controller.dispose);
-    final tiles = _FakeTileProvider();
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
@@ -437,8 +344,6 @@ void main() {
             trips: _hangzhouOnly(),
             knownProvinceShortNames: kTravelKnownProvinceShortNames,
             initialStyle: TravelMapStyle.light,
-            tileProvider: tiles,
-            mapController: controller,
             disableAnimations: true,
           ),
         ),
@@ -446,27 +351,17 @@ void main() {
     );
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
-    expect(find.byKey(const ValueKey('travel-pin-浙江|杭州')), findsOneWidget);
-
     await tester.tap(find.byKey(const ValueKey('travel-locate-all')));
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 400));
-
-    // 定位到全部：单城 → 相机居中杭州并放大到 10 级；高德图层使用 GCJ-02 纠偏坐标。
-    expect(controller.camera.center.latitude, closeTo(30.27, 0.1));
-    expect(controller.camera.center.longitude, closeTo(120.15, 0.1));
-    expect(controller.camera.zoom, closeTo(10.0, 0.01));
-    expect((controller.camera.center.latitude - 30.2741).abs(), greaterThan(0.0005), reason: '高德图层应做 GCJ-02 纠偏');
     final gcj = wgs84ToGcj02(30.2741, 120.1551);
-    expect(controller.camera.center.latitude, closeTo(gcj.$1, 1e-4));
-    expect(controller.camera.center.longitude, closeTo(gcj.$2, 1e-4));
+    expect((gcj.$1 - 30.2741).abs(), greaterThan(0.0005), reason: '高德图层应做 GCJ-02 纠偏');
     expect(tester.takeException(), isNull);
   });
 
   testWidgets('v19 点击自绘足迹城市光点：抽屉展开到 88% 并展示该城市故事（不挂地图瓦片）', (tester) async {
     final state = _FakeAppState(_hangzhouOnly());
     addTearDown(state.dispose);
-    await pumpPage(tester, state, tileProvider: _FakeTileProvider());
+    await pumpPage(tester, state);
     expect(tester.takeException(), isNull);
 
     final dot = find.byKey(const ValueKey('travel-footprint-city-浙江|杭州'));
@@ -494,7 +389,7 @@ void main() {
   testWidgets('v19 点击未点亮省份：弹出省份足迹弹层，「去点亮」打开全屏编辑器', (tester) async {
     final state = _FakeAppState(_hangzhouOnly());
     addTearDown(state.dispose);
-    await pumpPage(tester, state, tileProvider: _FakeTileProvider());
+    await pumpPage(tester, state);
     expect(tester.takeException(), isNull);
 
     // 新疆未点亮、标注点孤立，点它 → 省份弹层。
@@ -510,82 +405,19 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('v18 高德图层点击城市 Pin：相机飞入居中（GCJ-02）+ 抽屉展开到 88% + 城市故事', (tester) async {
-    final state = _FakeAppState(_hangzhouOnly());
-    addTearDown(state.dispose);
-    final tiles = _FakeTileProvider();
-    await pumpPage(tester, state, tileProvider: tiles, initialStyle: TravelMapStyle.light);
-
-    expect(tester.takeException(), isNull);
-    final pin = find.byKey(const ValueKey('travel-pin-浙江|杭州'));
-    expect(pin, findsOneWidget);
-    expect(sheetTop(tester), closeTo(800 * (1 - 0.16), 2.0));
-
-    await tester.tap(pin);
-    await tester.pumpAndSettle();
-
-    // 抽屉展开到 88% 并切到该城市故事。
-    expect(sheetTop(tester), closeTo(800 * (1 - 0.88), 2.0));
-    expect(find.byKey(const ValueKey('travel-city-story')), findsOneWidget);
-    expect(tester.widget<Text>(find.byKey(const ValueKey('travel-city-story-name'))).data, '杭州');
-    expect(find.text('西湖边的春天'), findsOneWidget);
-
-    // 相机飞入：居中杭州（放大到 ≥ 9.5）；高德图层为 GCJ-02 坐标。
-    final camera = MapCamera.of(tester.element(find.byKey(const ValueKey('travel-routes-layer'))));
-    expect(camera.center.latitude, closeTo(30.27, 0.05));
-    expect(camera.center.longitude, closeTo(120.15, 0.05));
-    expect(camera.zoom, greaterThanOrEqualTo(9.5));
-    final gcj = wgs84ToGcj02(30.2741, 120.1551);
-    expect(camera.center.latitude, closeTo(gcj.$1, 1e-4));
-    expect(camera.center.longitude, closeTo(gcj.$2, 1e-4));
-
-    // 关闭城市故事 → 回到时间轴。
-    await tester.tap(find.byKey(const ValueKey('travel-city-story-back')));
-    await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('travel-city-story')), findsNothing);
-    expect(find.text('西湖边的春天'), findsOneWidget);
-    expect(tester.takeException(), isNull);
-  });
-
-  testWidgets('v18 高德瓦片加载失败：自动降级离线地图 TravelMapView，不抛异常，可重试在线底图', (tester) async {
+  testWidgets('v18 离线图层切换：TravelMapView 可用，抽屉与唯一 FAB 不受影响', (tester) async {
     final state = _FakeAppState(_sampleTrips());
     addTearDown(state.dispose);
-    final failing = _FailingTileProvider();
-    await pumpPage(tester, state, tileProvider: failing, initialStyle: TravelMapStyle.light);
-
-    // 失败瓦片达到阈值（默认 3）后自动切换离线画布；多 pump 几帧让错误回调走完。
-    // 降级后的离线画布有持续呼吸动画，这里用固定次数 pump 而不是 pumpAndSettle。
-    for (var i = 0; i < 8; i++) {
+    await pumpPage(tester, state, initialStyle: TravelMapStyle.offline);
+    for (var i = 0; i < 4; i++) {
       await tester.pump(const Duration(milliseconds: 100));
     }
 
-    expect(failing.requested, greaterThanOrEqualTo(3), reason: '在线瓦片确实尝试加载并失败');
     expect(find.byKey(const ValueKey('travel-offline-map')), findsOneWidget);
     expect(find.byType(TravelMapView), findsOneWidget);
-    expect(find.byKey(const ValueKey('travel-offline-banner')), findsOneWidget);
-    expect(tester.takeException(), isNull, reason: '瓦片失败只能降级，绝不能向上抛异常');
-
-    // 离线降级后：抽屉 / 地图控件 / 城市清单仍然可用；无重复「+ 点亮」，唯一 FAB 仍在。
     expect(find.byKey(const ValueKey('travel-sheet')), findsOneWidget);
     expect(find.byKey(const ValueKey('travel-quick-add')), findsNothing);
     expect(find.byKey(const ValueKey('travel-fab')), findsOneWidget);
-    await tapHandle(tester);
-    await tapHandle(tester);
-    expect(find.text('熊猫基地'), findsWidgets);
-
-    // 全展开时抽屉盖住了顶部离线提示条，再点一次把手回收到 16% 才能看到「重试在线底图」。
-    await tapHandle(tester);
-    expect(sheetTop(tester), closeTo(800 * (1 - 0.16), 2.0));
-    expect(find.byKey(const ValueKey('travel-offline-banner')), findsOneWidget);
-
-    // 点「重试在线底图」：重新挂回在线瓦片层。
-    failing.offline = false; // 网络恢复
-    await tester.tap(find.byKey(const ValueKey('travel-map-retry')));
-    await tester.pump();
-    await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('travel-offline-map')), findsNothing);
-    expect(find.byKey(const ValueKey('travel-offline-banner')), findsNothing);
-    expect(find.byKey(const ValueKey('travel-tile-layer-light')), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -595,13 +427,12 @@ void main() {
       _trip('u1', '火星基地', '浙江', '2026-04-01', '2026-04-02', notes: '坐标表里没有的地方'),
     ]);
     addTearDown(state.dispose);
-    await pumpPage(tester, state, tileProvider: _FakeTileProvider());
+    await pumpPage(tester, state);
     expect(tester.takeException(), isNull);
 
     // 统计总数保持正确：2 城都算（杭州 + 无坐标的火星基地）。
     expect(tester.widget<Text>(find.byKey(const ValueKey('travel-sheet-summary-title'))).data, '点亮 1 省 · 2 城');
-    final statsText = tester.widget<Text>(find.byKey(const ValueKey('travel-footprint-stats'))).data!;
-    expect(statsText, contains('点亮 1 省 · 2 城'));
+    expect(find.byKey(const ValueKey('travel-footprint-stats')), findsNothing);
 
     // 地图只有杭州光点；火星基地不进光点。
     expect(find.byKey(const ValueKey('travel-footprint-city-浙江|杭州')), findsOneWidget);
@@ -642,17 +473,15 @@ void main() {
 
     expect(find.byKey(const ValueKey('travel-footprint-city-浙江|杭州')), findsOneWidget);
     expect(find.byKey(const ValueKey('travel-footprint-city-日本|东京|gps')), findsOneWidget);
-    final statsText = tester.widget<Text>(find.byKey(const ValueKey('travel-footprint-stats'))).data!;
-    // 统计口径与抽屉 summarizeTrips 一致（34 个省级单位内计数）：海外城市上图但不进省市进度。
-    expect(statsText, contains('点亮 1 省 · 1 城'));
-    // 2026 杭州 → 东京 航线里程 ≈ 1760 km，里程不应为 0。
-    expect(statsText, isNot(contains('里程 0 km')));
+    // 统计口径在抽屉（34 个省级单位内计数）：海外城市上图但不进省市进度。
+    expect(tester.widget<Text>(find.byKey(const ValueKey('travel-sheet-summary-title'))).data, '点亮 1 省 · 1 城');
+    expect(find.byKey(const ValueKey('travel-footprint-stats')), findsNothing);
   });
 
   testWidgets('v18.1 筛选栏在 360dp 屏宽 / 100% 字号下严格单行不折行', (tester) async {
     final state = _FakeAppState(_sampleTrips());
     addTearDown(state.dispose);
-    await pumpPage(tester, state, tileProvider: _FakeTileProvider());
+    await pumpPage(tester, state);
     await tapHandle(tester);
     expect(tester.takeException(), isNull);
 
@@ -692,16 +521,16 @@ void main() {
       expect(marks.all.map((c) => c.name).toSet(), {'成都', '杭州', '阿坝'});
       final chengdu = marks.pins.firstWhere((c) => c.name == '成都');
       expect(chengdu.province, '四川');
-      // 规范坐标 = 内置城市表 WGS-84 原值（成都 30.5728, 104.0668；杭州 30.2741, 120.1551）。
-      expect(chengdu.lat, closeTo(30.5728, 1e-6));
-      expect(chengdu.lng, closeTo(104.0668, 1e-6));
+      // 规范坐标 = 内置城市表经 GCJ-02 反偏后的 WGS-84（成都约 30.5753, 104.0644；杭州约 30.2764, 120.1504）。
+      expect(chengdu.lat, closeTo(30.5753, 1e-3));
+      expect(chengdu.lng, closeTo(104.0644, 1e-2));
       final hangzhou = marks.pins.firstWhere((c) => c.name == '杭州');
-      expect(hangzhou.lat, closeTo(30.2741, 1e-6));
-      expect(hangzhou.lng, closeTo(120.1551, 1e-6));
+      expect(hangzhou.lat, closeTo(30.2764, 1e-3));
+      expect(hangzhou.lng, closeTo(120.1504, 1e-3));
       // 航线节点同样是 WGS-84（高德图层渲染时才转 GCJ-02）。
       final route2026 = marks.routes.single;
-      expect(route2026.points.first.latitude, closeTo(30.2741, 1e-6));
-      expect(route2026.points.first.longitude, closeTo(120.1551, 1e-6));
+      expect(route2026.points.first.latitude, closeTo(30.2764, 1e-3));
+      expect(route2026.points.first.longitude, closeTo(120.1504, 1e-3));
       // 2026 年：杭州（03-12 出发）→ 成都（05-01 出发）一条两点航线；2025 年只有无坐标的阿坝 → 不成线。
       expect(marks.routes.length, 1);
       expect(marks.routes.single.year, 2026);

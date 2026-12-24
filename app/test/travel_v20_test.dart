@@ -14,7 +14,7 @@ import 'package:lifeos_app/services/app_state.dart';
 import 'package:lifeos_app/utils/footprint.dart';
 import 'package:lifeos_app/utils/travel_stats.dart';
 import 'package:lifeos_app/widgets/travel_city_marks.dart';
-import 'package:lifeos_app/widgets/travel_footprint_view.dart';
+import 'package:lifeos_app/widgets/travel_flat_map_view.dart';
 import 'package:lifeos_app/widgets/trip_editor_sheet.dart';
 
 class _SilentClient extends LifeOsApiClient {
@@ -299,7 +299,7 @@ void main() {
         _trip('t4', '广州', '广东', '2026-07-01', '2026-07-02', transportMode: 'other'),
       ];
       final marks = buildTravelCityMarks(trips: trips, knownProvinceShortNames: kTravelKnownProvinceShortNames);
-      await tester.pumpWidget(wrap(TravelFootprintView(
+      await tester.pumpWidget(wrap(TravelFlatMapView(
         trips: trips,
         marks: marks,
         knownProvinceShortNames: kTravelKnownProvinceShortNames,
@@ -307,14 +307,11 @@ void main() {
       )));
       await settleGeo(tester);
       expect(tester.takeException(), isNull);
+      // 新平面层图例为静态小胶囊（已点亮 / 未点亮 / 城市），不再展开占地。
       expect(find.byKey(const ValueKey('travel-footprint-legend')), findsOneWidget);
-      // 路线 C：图例默认收起为轻量胶囊，点击展开后展示游玩状态与航线图例。
-      await tester.tap(find.byKey(const ValueKey('travel-footprint-legend')));
-      await tester.pumpAndSettle();
-      expect(find.text('游玩'), findsWidgets);
-      expect(find.text('飞机'), findsOneWidget);
-      expect(find.text('火车'), findsOneWidget);
-      expect(find.text('自驾'), findsOneWidget);
+      expect(find.text('已点亮'), findsOneWidget);
+      expect(find.text('未点亮'), findsOneWidget);
+      expect(find.text('城市'), findsOneWidget);
 
       // 点已点亮省份 → 省份弹层「城市墙」按到访次数排序（成都 2 次在前）。
       // 省份命中区与城市光点可能重叠，点命中区左上角（避开城市光点手势区）。
@@ -491,10 +488,12 @@ void main() {
       expect(statsLine, contains('停留'));
       expect(statsLine, contains('最长连续出行'));
       expect(statsLine, contains('飞机1/火车1/自驾1/其他0'));
-      // 快捷入口。
+      // 快捷入口（新增相册回填后横向滚动条末尾包含隐私按钮）。
       expect(find.byKey(const ValueKey('travel-city-diary-btn')), findsOneWidget);
       expect(find.byKey(const ValueKey('travel-timeline-toggle')), findsOneWidget);
       expect(find.byKey(const ValueKey('travel-share-long-image')), findsOneWidget);
+      await tester.drag(find.byKey(const ValueKey('travel-share-long-image')), const Offset(-260, 0));
+      await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('travel-privacy-btn')), findsOneWidget);
       expect(find.byKey(const ValueKey('travel-footprint-legend')), findsOneWidget);
     });

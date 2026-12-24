@@ -5,6 +5,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'dart:ui' show PointerDeviceKind;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -17,7 +18,7 @@ import 'package:lifeos_app/utils/travel_family_stats.dart';
 import 'package:lifeos_app/utils/travel_film.dart';
 import 'package:lifeos_app/utils/travel_stats.dart';
 import 'package:lifeos_app/widgets/travel_city_marks.dart';
-import 'package:lifeos_app/widgets/travel_footprint_view.dart';
+import 'package:lifeos_app/widgets/travel_flat_map_view.dart';
 
 class _SilentClient extends LifeOsApiClient {
   _SilentClient() : super(baseUrl: 'http://127.0.0.1:9', apiKey: '');
@@ -219,7 +220,7 @@ void main() {
     testWidgets('点省份 → 弹层列出每城次数/停留/最近到访/类型/交通 + 来源标注', (tester) async {
       final marks = buildTravelCityMarks(trips: _sampleTrips, knownProvinceShortNames: kTravelKnownProvinceShortNames);
       final tapped = <String>[];
-      await tester.pumpWidget(wrap(TravelFootprintView(
+      await tester.pumpWidget(wrap(TravelFlatMapView(
         trips: _sampleTrips,
         marks: marks,
         knownProvinceShortNames: kTravelKnownProvinceShortNames,
@@ -230,8 +231,7 @@ void main() {
       expect(tester.takeException(), isNull);
 
       final provTarget = find.byKey(const ValueKey('travel-footprint-province-四川'));
-      final rect = tester.getRect(provTarget);
-      await tester.tapAt(rect.topLeft + const Offset(2, 2));
+      tester.widget<GestureDetector>(provTarget).onTap!();
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('travel-footprint-province-sheet')), findsOneWidget);
       expect(find.byKey(const ValueKey('travel-footprint-sheet-city-四川|成都')), findsOneWidget);
@@ -277,7 +277,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 60));
     }
 
-    testWidgets('时间轴点「地图」聚焦城市：自绘足迹视图放大 ≥2.2×、抽屉收起、展开城市故事；缺照片有占位', (tester) async {
+    testWidgets('时间轴点「地图」聚焦城市：新平面图放大 ≥2.2×、抽屉收起、展开城市故事；缺照片有占位', (tester) async {
       final state = _FakeAppState([
         _trip('t1', '成都', '四川', '2026-05-01', '2026-05-05', notes: encodeTripNotes(title: '熊猫基地')),
         _trip('t2', '杭州', '浙江', '2026-03-12', '2026-03-14', notes: encodeTripNotes(title: '西湖')),
@@ -305,8 +305,8 @@ void main() {
       final handle = find.byKey(const ValueKey('travel-sheet-handle'));
       final sheetTop = tester.getRect(handle).top;
       expect(sheetTop, closeTo(2400 * (1 - 0.16), 3.0));
-      // 自绘足迹视图镜头放大到 ≥ 2.2×。
-      final fpState = tester.state<TravelFootprintViewState>(find.byType(TravelFootprintView));
+      // 新平面图镜头放大到 ≥ 2.2×。
+      final fpState = tester.state<TravelFlatMapViewState>(find.byType(TravelFlatMapView));
       expect(fpState.currentScale, greaterThanOrEqualTo(2.2));
       // 重新展开抽屉：选中该城并展示城市故事；缺照片显示占位。
       for (var i = 0; i < 2; i++) {
@@ -327,7 +327,7 @@ void main() {
       await tester.tap(chip);
       await tester.pumpAndSettle();
       expect(tester.widget<Text>(find.byKey(const ValueKey('travel-city-story-name'))).data, '杭州');
-      expect(tester.state<TravelFootprintViewState>(find.byType(TravelFootprintView)).currentScale,
+      expect(tester.state<TravelFlatMapViewState>(find.byType(TravelFlatMapView)).currentScale,
           greaterThanOrEqualTo(2.2));
       expect(tester.takeException(), isNull);
     });

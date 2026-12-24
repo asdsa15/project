@@ -1,8 +1,9 @@
 // 足迹页（LifeOS v1.8 / 方案 §2.5C「足迹地图与运作方式彻底重做」）。
 //
 // 页面结构：
-// 0. 入口即球：伪 3D 球面 [TravelSphereView]（正对中国、省界正射投影、城市气泡错层），
-//    点「展开平面地图」/ 放大球面才进入平面层 [TravelInteractiveMap]（MapLibre 单引擎）：高德矢量浅色 /
+// 0. 入口即球：伪 3D 夜灯球面 [TravelSphereView]（固定夜灯配色、正对中国、城市气泡错层），
+//    点「展开平面地图」/ 放大球面才进入平面层 [TravelInteractiveMap]：默认新平面图
+//    （与球同色系、主题适配、离线自绘），二级图层 MapLibre 单引擎：高德矢量浅色 /
 //    高德矢量暗色矩阵 / 卫星图 / 离线矢量地图可切换（免 Key，GCJ-02 纠偏，支持海外坐标）；
 //    自由缩放、拖拽、旋转；远景聚合气泡带数量，拉近展开为城市圆形缩略照片 Pin；
 //    同年城市连柔虚线航线；瓦片失败自动降级为离线 Canvas 地图（TravelMapView 接口保留）。
@@ -39,6 +40,7 @@ import '../widgets/travel_share_card.dart';
 import '../widgets/trip_memories_sheet.dart';
 import '../widgets/travel_album_backfill_sheet.dart';
 import '../widgets/travel_sphere_view.dart';
+import '../widgets/travel_visual_palette.dart';
 import '../widgets/travel_interactive_map.dart';
 import '../widgets/trip_editor_sheet.dart';
 import 'travel_annual_review_page.dart';
@@ -94,6 +96,8 @@ class _TravelPageState extends State<TravelPage> {
   ScrollController? _innerScroll;
   String? _selectedCityKey;
   bool _offlineNoticeShown = false;
+  // v1.9：当前底图图层（默认自绘足迹视图；高德图层才做 GCJ-02 纠偏）。
+  TravelMapStyle _activeStyle = TravelMapStyle.footprint;
   // v2.0：时间轴视图开关（默认年份分组，保持既有布局与断言）。
   bool _timelineMode = false;
   // 入口即球：打开足迹先看到伪 3D 球面，平面地图是点「展开」后才进入的深入层。
@@ -105,6 +109,7 @@ class _TravelPageState extends State<TravelPage> {
   void initState() {
     super.initState();
     _sphereMode = widget.initialSphereMode;
+    _activeStyle = widget.initialStyle ?? TravelMapStyle.footprint;
     widget.state.addListener(_onStateChanged);
   }
 
@@ -450,34 +455,51 @@ class _TravelPageState extends State<TravelPage> {
   }
 
   /// 球面 / 平面切换胶囊：球面时「展开平面地图」，平面时「缩回球面」。
+  /// 球面层为固定夜灯底，胶囊用深色玻璃与页面融合；平面层跟随主题。
   Widget _buildSphereToggle(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final onSphere = _sphereMode;
+    final bg = onSphere
+        ? TravelNightPalette.bubbleBg
+        : cs.surface.withValues(alpha: 0.94);
+    final fg = onSphere ? TravelNightPalette.bubbleText : cs.onSurface;
+    final iconColor = onSphere ? TravelNightPalette.dot : cs.primary;
     return Material(
-      color: cs.surface.withValues(alpha: 0.96),
-      elevation: 3,
+      color: bg,
+      elevation: 2,
+      shadowColor: TravelNightPalette.shadow.withValues(alpha: 0.35),
       borderRadius: BorderRadius.circular(999),
       clipBehavior: Clip.antiAlias,
       child: InkWell(
         key: const ValueKey('travel-sphere-toggle'),
         borderRadius: BorderRadius.circular(999),
         onTap: () => _setSphereMode(!_sphereMode),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(999),
+            border: Border.all(
+              color: onSphere
+                  ? TravelNightPalette.bubbleBorder
+                  : cs.outlineVariant.withValues(alpha: 0.6),
+              width: 0.8,
+            ),
+          ),
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
               Icon(
                 _sphereMode ? Icons.map_outlined : Icons.public_rounded,
-                size: 17,
-                color: cs.primary,
+                size: 15,
+                color: iconColor,
               ),
               const SizedBox(width: 5),
               Text(
                 _sphereMode ? '展开平面地图' : '缩回球面',
                 style: TextStyle(
-                  fontSize: 12.5,
+                  fontSize: 12,
                   fontWeight: FontWeight.w800,
-                  color: cs.onSurface,
+                  color: fg,
                 ),
               ),
             ],
@@ -492,6 +514,7 @@ class _TravelPageState extends State<TravelPage> {
   }
 
   void _handleStyleChanged(TravelMapStyle style) {
+    _activeStyle = style;
     if (style.isOffline && !_offlineNoticeShown && mounted) {
       _offlineNoticeShown = true;
       _toast('已切换到离线矢量地图，不消耗流量');
@@ -511,11 +534,11 @@ class _TravelPageState extends State<TravelPage> {
             children: [
               Text('打开足迹先看到球面：拖动可小幅旋转，点城市气泡看城市故事；点右上角「展开平面地图」或双指放大球面，进入平面地图层，点「缩回球面」返回。', style: TextStyle(fontSize: 13.5, height: 1.5, color: cs.onSurface)),
               const SizedBox(height: 10),
-              Text('球面是伪 3D 呈现：已点亮省份填色、城市光点与弧线、气泡错层排布不重叠；平面层默认是自绘省级足迹视图，点城市光点查看城市故事。相册回填可选原图，本地识别照片定位自动生成行程草稿。', style: TextStyle(fontSize: 13.5, height: 1.5, color: cs.onSurface)),
+              Text('球面是伪 3D 夜灯呈现：已点亮省份暖色发光、城市光点与弧线、气泡错层排布不重叠；平面层与球面同色系并跟随主题，点城市照片钉查看城市故事，省名会按缩放自动避让。相册回填可选原图，本地识别照片定位自动生成行程草稿。', style: TextStyle(fontSize: 13.5, height: 1.5, color: cs.onSurface)),
               const SizedBox(height: 10),
               Text('点击城市图钉，地图会飞入居中并展开底部抽屉到 88%，展示该城市的故事、照片与行程。', style: TextStyle(fontSize: 13.5, height: 1.5, color: cs.onSurface)),
               const SizedBox(height: 10),
-              Text('右上角「图层」可切换：足迹视图（默认）、街道图（OpenFreeMap 矢量，缩放依然清晰）、高德矢量（中文地名兜底）、卫星图、离线地图。高德底图会做 GCJ-02 纠偏，街道图与足迹视图直接使用 WGS-84 原始坐标，落点不会因换底图而偏移。没网时高德瓦片加载失败会自动降级为离线地图，点「重试在线底图」可恢复。', style: TextStyle(fontSize: 13.5, height: 1.5, color: cs.onSurface)),
+              Text('平面层右上角「图层」可切换：足迹平面图（默认）、暗夜发光、街道图（OpenFreeMap 矢量，缩放依然清晰）、高德矢量（中文地名兜底）、卫星图、离线地图。高德底图会做 GCJ-02 纠偏，街道图与足迹视图直接使用 WGS-84 原始坐标，落点不会因换底图而偏移。没网时高德瓦片加载失败会自动降级为离线地图，点「重试在线底图」可恢复。', style: TextStyle(fontSize: 13.5, height: 1.5, color: cs.onSurface)),
             ],
           ),
         ),
@@ -598,9 +621,12 @@ class _TravelPageState extends State<TravelPage> {
       }
     }
     final dark = Theme.of(context).brightness == Brightness.dark;
-    // v1.9：默认自绘足迹视图；initialStyle 仅用于测试 / 强制指定图层。
+    // 默认新平面图；initialStyle 仅用于测试 / 强制指定图层。
     final baseStyle = widget.initialStyle ?? TravelMapStyle.footprint;
-    final scaffoldBg = sphereActive ? Theme.of(context).colorScheme.surface : baseStyle.backgroundColor;
+    // 球面层固定夜空底；平面层背景由平面图自身铺满，脚手架底色只作过渡衬底。
+    final scaffoldBg = sphereActive
+        ? TravelNightPalette.backdropBottom
+        : Theme.of(context).colorScheme.surface;
     final topPad = MediaQuery.paddingOf(context).top + kToolbarHeight;
 
     // 防止在 build 期间直接 sync 触发 setState：移除已不存在的选中城市（筛选切换后）。
@@ -620,7 +646,17 @@ class _TravelPageState extends State<TravelPage> {
         surfaceTintColor: Colors.transparent,
         elevation: 0,
         scrolledUnderElevation: 0,
-        title: const Text('足迹'),
+        iconTheme: IconThemeData(
+          color: sphereActive
+              ? TravelNightPalette.bubbleText
+              : Theme.of(context).colorScheme.onSurface,
+        ),
+        title: Text(
+          '足迹',
+          style: sphereActive
+              ? const TextStyle(color: TravelNightPalette.bubbleText)
+              : null,
+        ),
         actions: [
 IconButton(tooltip:'导入行程',icon:const Icon(Icons.add_road),onPressed:()=>Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>TripImportPage(state:widget.state)))),
 IconButton(tooltip:'家庭相册',icon:const Icon(Icons.photo_library_outlined,size:21),onPressed:()=>Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>FamilyAlbumPage(state:widget.state)))),
@@ -628,13 +664,13 @@ IconButton(tooltip:'家庭相册',icon:const Icon(Icons.photo_library_outlined,s
             key: const ValueKey('travel-city-diary-appbar'),
             tooltip: '城记',
             onPressed: () => _openCityDiary(marks),
-            icon: Icon(Icons.menu_book_rounded, color: dark ? Colors.white : const Color(0xFF0F172A)),
+            icon: Icon(Icons.menu_book_rounded, color: sphereActive ? TravelNightPalette.bubbleText : (dark ? Colors.white : const Color(0xFF0F172A))),
           ),
           IconButton(
             key: const ValueKey('travel-map-help'),
             tooltip: '地图怎么看',
             onPressed: _showMapHelp,
-            icon: Icon(Icons.help_outline_rounded, color: dark ? Colors.white : const Color(0xFF0F172A)),
+            icon: Icon(Icons.help_outline_rounded, color: sphereActive ? TravelNightPalette.bubbleText : (dark ? Colors.white : const Color(0xFF0F172A))),
           ),
         ],
       ),
@@ -650,7 +686,7 @@ IconButton(tooltip:'家庭相册',icon:const Icon(Icons.photo_library_outlined,s
               switchOutCurve: Curves.easeInOutCubic,
               transitionBuilder: (child, animation) {
                 // 球摊平 / 缩回球：只动缩放与透明度，不重绘纹理，保证过渡流畅。
-                final scale = Tween<double>(begin: 0.92, end: 1.0).animate(animation);
+                final scale = Tween<double>(begin: 0.96, end: 1.0).animate(animation);
                 return FadeTransition(
                   opacity: animation,
                   child: ScaleTransition(scale: scale, child: child),
@@ -759,12 +795,17 @@ IconButton(tooltip:'家庭相册',icon:const Icon(Icons.photo_library_outlined,s
                     ],
                   );
                 },
-                child: FloatingActionButton.extended(
+                child: FilledButton.tonalIcon(
                   key: const ValueKey('travel-fab'),
-                  heroTag: 'travel-fab',
                   onPressed: () => _openEditor(),
-                  icon: const Icon(Icons.add_location_alt_outlined),
+                  icon: const Icon(Icons.add_location_alt_outlined, size: 16),
                   label: const Text('点亮城市'),
+                  style: FilledButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                    textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w800),
+                    elevation: 2,
+                  ),
                 ),
               ),
             ),

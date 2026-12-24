@@ -1,24 +1,11 @@
-import 'dart:convert';
-
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_map/flutter_map.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lifeos_app/pages/travel_page.dart';
 import 'package:lifeos_app/services/api_client.dart';
 import 'package:lifeos_app/services/app_state.dart';
 import 'package:lifeos_app/widgets/trip_editor_sheet.dart';
 import 'package:lifeos_app/widgets/trip_memories_sheet.dart';
-
-// 本地内存透明瓦片：v1.8 真地图在测试里绝不联网。
-final Uint8List _kTransparentTile = base64Decode(
-  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
-);
-
-class _FakeTileProvider extends TileProvider {
-  @override
-  ImageProvider getImage(TileCoordinates coordinates, TileLayer options) => MemoryImage(_kTransparentTile);
-}
 
 // 假 API 客户端：记录 upsert，不发任何网络请求。
 class _RecordingClient extends LifeOsApiClient {
@@ -192,7 +179,6 @@ void main() {
         home: TravelPage(
           initialSphereMode: false,
           state: state,
-          tileProvider: _FakeTileProvider(),
           disableMapAnimations: true,
         ),
       );
@@ -301,7 +287,7 @@ void main() {
     // v1.9 默认全屏自绘足迹视图（不再默认挂街道瓦片地图）+ 底部抽屉概览。
     expect(find.byKey(const ValueKey('travel-map-card')), findsOneWidget);
     expect(find.byKey(const ValueKey('travel-footprint-view')), findsOneWidget);
-    expect(find.byKey(const ValueKey('travel-footprint-stats')), findsOneWidget);
+    expect(find.byKey(const ValueKey('travel-footprint-stats')), findsNothing, reason: '平面层不放重复统计条');
     expect(find.byKey(const ValueKey('travel-flutter-map')), findsNothing);
     expect(find.byKey(const ValueKey('travel-sheet')), findsOneWidget);
     expect(find.byKey(const ValueKey('travel-sheet-summary-title')), findsOneWidget);
@@ -351,8 +337,8 @@ void main() {
     expect(find.text('未标记成员'), findsNWidgets(3));
     expect(find.byKey(const ValueKey('travel-memories-t1')), findsOneWidget);
 
-    // 唯一 FAB。
-    expect(find.byType(FloatingActionButton), findsOneWidget);
+    // 点亮城市为次级小按钮（不再用大 FAB 抢主体）。
+    expect(find.byType(FloatingActionButton), findsNothing);
     expect(find.byKey(const ValueKey('travel-fab')), findsOneWidget);
     expect(find.text('点亮城市'), findsOneWidget);
   });
@@ -370,7 +356,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('地图怎么看'), findsOneWidget);
-    expect(find.textContaining('双指缩放、拖动平移'), findsOneWidget);
+    expect(find.textContaining('展开平面地图'), findsOneWidget);
     expect(find.textContaining('点击城市图钉'), findsOneWidget);
 
     await tester.tap(find.text('知道了'));
@@ -516,7 +502,7 @@ void main() {
     expect(find.text('同行：小满'), findsOneWidget);
     expect(find.text('人民公园喝茶'), findsOneWidget);
     expect(find.text('1 段行程'), findsOneWidget);
-    expect(find.byType(FloatingActionButton), findsOneWidget);
+    expect(find.byKey(const ValueKey('travel-fab')), findsOneWidget);
     final stats = find.byKey(const ValueKey('travel-stats'));
     expect(find.descendant(of: stats, matching: find.text('/34')), findsOneWidget);
     expect(find.descendant(of: stats, matching: find.text('3%')), findsOneWidget);

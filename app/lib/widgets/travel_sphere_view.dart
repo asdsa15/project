@@ -1,8 +1,8 @@
 // 足迹球面视图（伪 3D）：平面省界数据正射投影到球面上渲染，
 // 球正对中国、中国占主体；展开后才是平面地图层。
 //
-// 视觉全部由 Theme ColorScheme + HomeTemplateStyle 派生（山水/时间轴/休闲
-// 三模板 × 深浅色自动适配），本文件不新增硬编码色值。
+// 视觉为固定夜灯质感配色（TravelNightPalette，用户定版：球面不做主题
+// 适配，质感优先；主题适配只做平面层）。首页小球共用同一套。
 // 国外无陆地数据：只呈现海洋底色 + 经纬曲面线作暗背景，不画国外标签。
 // 几何纯函数在 utils/sphere_projection.dart（投影/大圆弧/气泡错层布局）。
 
@@ -12,11 +12,10 @@ import 'package:flutter/foundation.dart' show listEquals, setEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart' show Ticker;
 
-import '../theme/template_style.dart';
 import '../utils/china_geo.dart';
-import '../utils/home_template_prefs.dart';
 import '../utils/sphere_projection.dart';
 import 'travel_city_marks.dart';
+import 'travel_visual_palette.dart';
 
 /// 默认球心朝向：中国中部。投影放大倍数见 [_kProjectionZoom]。
 const double _kDefaultCenterLat = 34.0;
@@ -30,7 +29,7 @@ const double _kMaxCenterLng = 126.0;
 
 /// 投影半径 / 球面半径。>1 表示只取球冠放大（伪 3D 平面图渲染成球面），
 /// 让中国占球面主体；球冠之外的省界边缘会被球面轮廓裁剪。
-const double _kProjectionZoom = 2.35;
+const double _kProjectionZoom = 2.1;
 
 /// 气泡 overlay 上限（按优先级取），控制 overlay 数量与排布成本。
 const int _kMaxBubbles = 16;
@@ -44,10 +43,10 @@ const double _kExpandScale = 1.35;
   required bool detailed,
 }) {
   final radius = detailed
-      ? math.min(size.width * 0.46, size.height * 0.44)
+      ? math.min(size.width * 0.44, size.height * 0.34)
       : math.min(size.width, size.height) * 0.46;
   final center = detailed
-      ? Offset(size.width / 2, size.height * 0.52)
+      ? Offset(size.width / 2, size.height * 0.45)
       : Offset(size.width / 2, size.height / 2);
   return (
     center: center,
@@ -56,117 +55,36 @@ const double _kExpandScale = 1.35;
   );
 }
 
-/// 球面配色：全部由 ColorScheme + 模板样式派生，无硬编码色值。
+/// 球面配色：固定夜灯版（TravelNightPalette），不随主题变化。
 class _SpherePalette {
-  const _SpherePalette({
-    required this.oceanLight,
-    required this.ocean,
-    required this.oceanDeep,
-    required this.landLit,
-    required this.landUnlit,
-    required this.border,
-    required this.litBorder,
-    required this.graticule,
-    required this.glow,
-    required this.arc,
-    required this.dot,
-    required this.dotCore,
-    required this.rim,
-    required this.shadow,
-    required this.highlight,
-    required this.leader,
-    required this.leaderSelected,
-  });
+  const _SpherePalette();
 
-  factory _SpherePalette.of(ColorScheme cs, HomeTemplateStyle style) {
-    final dark = cs.brightness == Brightness.dark;
-    final ocean = dark
-        ? Color.lerp(style.blue, cs.surface, 0.72)!
-        : Color.lerp(style.blue, cs.surface, 0.42)!;
-    return _SpherePalette(
-      oceanLight: dark
-          ? Color.lerp(ocean, style.blue, 0.5)!
-          : Color.lerp(ocean, cs.surface, 0.55)!,
-      ocean: ocean,
-      oceanDeep: dark
-          ? Color.lerp(ocean, cs.scrim, 0.45)!
-          : Color.lerp(ocean, style.ink, 0.42)!,
-      landLit: Color.lerp(style.accent, style.sun, dark ? 0.3 : 0.35)!,
-      landUnlit: Color.lerp(style.hill, ocean, dark ? 0.5 : 0.42)!,
-      border: Color.lerp(style.ink, ocean, 0.3)!.withValues(alpha: 0.5),
-      litBorder: style.accent.withValues(alpha: dark ? 0.9 : 0.75),
-      graticule: style.ink.withValues(alpha: dark ? 0.16 : 0.12),
-      glow: style.blue,
-      arc: style.hot,
-      dot: style.hot,
-      dotCore: cs.surface,
-      rim: Color.lerp(style.blue, cs.onSurface, 0.25)!,
-      shadow: cs.shadow,
-      highlight: cs.surface,
-      leader: style.ink.withValues(alpha: 0.45),
-      leaderSelected: style.accent,
-    );
-  }
-
-  final Color oceanLight;
-  final Color ocean;
-  final Color oceanDeep;
-  final Color landLit;
-  final Color landUnlit;
-  final Color border;
-  final Color litBorder;
-  final Color graticule;
-  final Color glow;
-  final Color arc;
-  final Color dot;
-  final Color dotCore;
-  final Color rim;
-  final Color shadow;
-  final Color highlight;
-  final Color leader;
-  final Color leaderSelected;
+  Color get oceanLight => TravelNightPalette.oceanLight;
+  Color get ocean => TravelNightPalette.ocean;
+  Color get oceanDeep => TravelNightPalette.oceanDeep;
+  Color get landLitLight => TravelNightPalette.landLitLight;
+  Color get landLit => TravelNightPalette.landLit;
+  Color get landLitDeep => TravelNightPalette.landLitDeep;
+  Color get landUnlitA => TravelNightPalette.landUnlitA;
+  Color get landUnlitB => TravelNightPalette.landUnlitB;
+  Color get border => TravelNightPalette.border;
+  Color get litBorder => TravelNightPalette.litBorder;
+  Color get graticule => TravelNightPalette.graticule;
+  Color get glow => TravelNightPalette.glow;
+  Color get arc => TravelNightPalette.arc;
+  Color get dot => TravelNightPalette.dot;
+  Color get dotCore => TravelNightPalette.dotCore;
+  Color get rim => TravelNightPalette.rim;
+  Color get shadow => TravelNightPalette.shadow;
+  Color get highlight => TravelNightPalette.highlight;
+  Color get leader => TravelNightPalette.leader;
+  Color get leaderSelected => TravelNightPalette.leaderSelected;
 
   @override
-  bool operator ==(Object other) =>
-      other is _SpherePalette &&
-      other.oceanLight == oceanLight &&
-      other.ocean == ocean &&
-      other.oceanDeep == oceanDeep &&
-      other.landLit == landLit &&
-      other.landUnlit == landUnlit &&
-      other.border == border &&
-      other.litBorder == litBorder &&
-      other.graticule == graticule &&
-      other.glow == glow &&
-      other.arc == arc &&
-      other.dot == dot &&
-      other.dotCore == dotCore &&
-      other.rim == rim &&
-      other.shadow == shadow &&
-      other.highlight == highlight &&
-      other.leader == leader &&
-      other.leaderSelected == leaderSelected;
+  bool operator ==(Object other) => other is _SpherePalette;
 
   @override
-  int get hashCode => Object.hash(
-    oceanLight,
-    ocean,
-    oceanDeep,
-    landLit,
-    landUnlit,
-    border,
-    litBorder,
-    graticule,
-    glow,
-    arc,
-    dot,
-    dotCore,
-    rim,
-    shadow,
-    highlight,
-    leader,
-    leaderSelected,
-  );
+  int get hashCode => 0x5eed;
 }
 
 /// 按旋转角分桶缓存的球面路径（省界/经纬线/弧线），避免每帧重建全部 Path。
@@ -174,7 +92,8 @@ class _SpherePalette {
 class _SphereGeometry {
   const _SphereGeometry({
     required this.litLand,
-    required this.unlitLand,
+    required this.unlitLandA,
+    required this.unlitLandB,
     required this.borders,
     required this.graticule,
     required this.arcs,
@@ -182,7 +101,8 @@ class _SphereGeometry {
   });
 
   final Path litLand;
-  final Path unlitLand;
+  final Path unlitLandA;
+  final Path unlitLandB;
   final Path borders;
   final Path graticule;
   final Path arcs;
@@ -308,14 +228,16 @@ class _SphereGeometry {
     }
 
     final litLand = Path()..fillType = PathFillType.evenOdd;
-    final unlitLand = Path()..fillType = PathFillType.evenOdd;
+    final unlitLandA = Path()..fillType = PathFillType.evenOdd;
+    final unlitLandB = Path()..fillType = PathFillType.evenOdd;
     final borders = Path();
     final nineDash = Path();
     if (geo != null) {
-      for (final province in geo.provinces) {
+      for (var i = 0; i < geo.provinces.length; i++) {
+        final province = geo.provinces[i];
         final fill = litProvinces.contains(province.shortName)
             ? litLand
-            : unlitLand;
+            : (i.isEven ? unlitLandA : unlitLandB);
         for (final poly in province.polys) {
           for (final ring in poly) {
             addRing(fill, ring, close: true);
@@ -325,7 +247,7 @@ class _SphereGeometry {
       }
       // 南海诸岛按未点亮陆地呈现；九段线单独描边。
       for (final ring in geo.southIslands) {
-        addRing(unlitLand, ring, close: true);
+        addRing(unlitLandB, ring, close: true);
         addRing(borders, ring, close: true);
       }
       for (final ring in geo.nineDash) {
@@ -395,7 +317,8 @@ class _SphereGeometry {
 
     return _SphereGeometry(
       litLand: litLand,
-      unlitLand: unlitLand,
+      unlitLandA: unlitLandA,
+      unlitLandB: unlitLandB,
       borders: borders,
       graticule: graticule,
       arcs: arcs,
@@ -488,7 +411,24 @@ class _SpherePainter extends CustomPainter {
       detailed: detailed,
     );
 
-    // 大气边缘辉光：外圈径向渐变光晕（不用高斯模糊）。
+    // 夜空背景（仅大球）：深蓝渐变 + 确定性星点，球不再悬在白板上。
+    if (detailed) {
+      canvas.drawRect(
+        Offset.zero & size,
+        Paint()
+          ..shader = LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: const <Color>[
+              TravelNightPalette.backdropTop,
+              TravelNightPalette.backdropBottom,
+            ],
+          ).createShader(Offset.zero & size),
+      );
+      _paintStars(canvas, size, center, radius);
+    }
+
+    // 大气边缘辉光：克制的外圈光晕（不用高斯模糊）。
     final glowRect = Rect.fromCircle(center: center, radius: radius * 1.16);
     canvas.drawCircle(
       center,
@@ -498,8 +438,8 @@ class _SpherePainter extends CustomPainter {
           colors: <Color>[
             Colors.transparent,
             Colors.transparent,
-            palette.glow.withValues(alpha: 0.30),
-            palette.glow.withValues(alpha: 0.10),
+            palette.glow.withValues(alpha: 0.20),
+            palette.glow.withValues(alpha: 0.06),
             Colors.transparent,
           ],
           stops: const <double>[0.0, 0.80, 0.875, 0.94, 1.0],
@@ -528,31 +468,79 @@ class _SpherePainter extends CustomPainter {
       Paint()
         ..style = PaintingStyle.stroke
         ..strokeWidth = detailed ? 0.7 : 0.5
-        ..color = palette.graticule,
+        ..color = palette.graticule.withValues(alpha: 0.20),
     );
-    // 陆地：未点亮暗色、已点亮高亮填色，省界线叠加。
-    canvas.drawPath(geometry.unlitLand, Paint()..color = palette.landUnlit);
-    canvas.drawPath(geometry.litLand, Paint()..color = palette.landLit);
+    // 陆地：未点亮蓝青两档分层（带纵向明暗），已点亮暖色渐变 + 外发光。
+    canvas.drawPath(
+      geometry.unlitLandA,
+      Paint()
+        ..shader = LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: <Color>[
+            Color.lerp(palette.landUnlitA, palette.highlight, 0.14)!,
+            palette.landUnlitA,
+            Color.lerp(palette.landUnlitA, palette.shadow, 0.30)!,
+          ],
+          stops: const <double>[0.0, 0.55, 1.0],
+        ).createShader(sphereRect),
+    );
+    canvas.drawPath(
+      geometry.unlitLandB,
+      Paint()
+        ..shader = LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: <Color>[
+            Color.lerp(palette.landUnlitB, palette.highlight, 0.10)!,
+            palette.landUnlitB,
+            Color.lerp(palette.landUnlitB, palette.shadow, 0.34)!,
+          ],
+          stops: const <double>[0.0, 0.55, 1.0],
+        ).createShader(sphereRect),
+    );
+    canvas.drawPath(
+      geometry.litLand,
+      Paint()
+        ..shader = LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: <Color>[
+            palette.landLitLight,
+            palette.landLit,
+            palette.landLitDeep,
+          ],
+          stops: const <double>[0.0, 0.55, 1.0],
+        ).createShader(sphereRect),
+    );
+    canvas.drawPath(
+      geometry.litLand,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = detailed ? 5.0 : 3.0
+        ..strokeJoin = StrokeJoin.round
+        ..color = palette.landLit.withValues(alpha: 0.28),
+    );
     canvas.drawPath(
       geometry.borders,
       Paint()
         ..style = PaintingStyle.stroke
         ..strokeWidth = detailed ? 0.7 : 0.45
-        ..color = palette.border,
+        ..color = palette.border.withValues(alpha: 0.42),
     );
     canvas.drawPath(
       geometry.litLand,
       Paint()
         ..style = PaintingStyle.stroke
         ..strokeWidth = detailed ? 0.9 : 0.6
-        ..color = palette.litBorder,
+        ..color = palette.litBorder.withValues(alpha: 0.9),
     );
     canvas.drawPath(
       geometry.nineDash,
       Paint()
         ..style = PaintingStyle.stroke
         ..strokeWidth = detailed ? 0.8 : 0.5
-        ..color = palette.border,
+        ..color = palette.border.withValues(alpha: 0.55),
     );
     // 城市间弧线：宽幅低透明辉光 + 细亮线。
     if (detailed) {
@@ -584,9 +572,9 @@ class _SpherePainter extends CustomPainter {
           colors: <Color>[
             Colors.transparent,
             Colors.transparent,
-            palette.shadow.withValues(alpha: 0.34),
+            palette.shadow.withValues(alpha: 0.48),
           ],
-          stops: const <double>[0.0, 0.52, 1.0],
+          stops: const <double>[0.0, 0.46, 1.0],
         ).createShader(sphereRect),
     );
     // 左上镜面高光。
@@ -601,7 +589,7 @@ class _SpherePainter extends CustomPainter {
       Paint()
         ..shader = RadialGradient(
           colors: <Color>[
-            palette.highlight.withValues(alpha: 0.20),
+            palette.highlight.withValues(alpha: 0.13),
             Colors.transparent,
           ],
         ).createShader(highlightRect),
@@ -615,7 +603,7 @@ class _SpherePainter extends CustomPainter {
           colors: <Color>[
             Colors.transparent,
             Colors.transparent,
-            palette.shadow.withValues(alpha: 0.30),
+            palette.shadow.withValues(alpha: 0.42),
           ],
           stops: const <double>[0.0, 0.68, 1.0],
         ).createShader(sphereRect),
@@ -655,14 +643,38 @@ class _SpherePainter extends CustomPainter {
         foot,
         Paint()
           ..strokeWidth = label.selected ? 1.2 : 0.8
-          ..color = label.selected ? palette.leaderSelected : palette.leader,
+          ..color = label.selected
+              ? palette.leaderSelected
+              : palette.leader.withValues(alpha: 0.55),
       );
       canvas.drawCircle(
         label.anchor,
         1.6,
         Paint()
-          ..color = label.selected ? palette.leaderSelected : palette.leader,
+          ..color = label.selected
+              ? palette.leaderSelected
+              : palette.leader.withValues(alpha: 0.55),
       );
+    }
+  }
+
+  /// 确定性星点（种子 LCG，静止不闪烁、不每帧随机）。
+  void _paintStars(Canvas canvas, Size size, Offset center, double radius) {
+    var seed = 0x2F6E2B1;
+    double next() {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      return seed / 0x7fffffff;
+    }
+
+    final paint = Paint()..color = TravelNightPalette.star;
+    for (var i = 0; i < 90; i++) {
+      final x = next() * size.width;
+      final y = next() * size.height;
+      final r = 0.6 + next() * 1.1;
+      final alpha = 0.10 + next() * 0.38;
+      final pos = Offset(x, y);
+      if ((pos - center).distance < radius * 1.04) continue;
+      canvas.drawCircle(pos, r, paint..color = TravelNightPalette.star.withValues(alpha: alpha));
     }
   }
 
@@ -912,22 +924,14 @@ class _TravelSphereViewState extends State<TravelSphereView>
   }
 
   double _bubbleWidth(TravelCityMark city) {
-    final photoWidth = city.photos.isEmpty ? 0.0 : 24.0;
-    return (18 + photoWidth + city.name.runes.length * 13.0).clamp(46.0, 118.0);
+    final photoWidth = city.photos.isEmpty ? 0.0 : 21.0;
+    return (16 + photoWidth + city.name.runes.length * 12.0).clamp(42.0, 108.0);
   }
 
   @override
   Widget build(BuildContext context) {
-    return ListenableBuilder(
-      listenable: HomeTemplateStore.instance,
-      builder: (context, _) {
-        final cs = Theme.of(context).colorScheme;
-        final style = HomeTemplateStyle.of(
-          HomeTemplateStore.instance.effectiveFor(widget.memberId),
-          dark: cs.brightness == Brightness.dark,
-        );
-        final palette = _SpherePalette.of(cs, style);
-        return LayoutBuilder(
+    const palette = _SpherePalette();
+    return LayoutBuilder(
           builder: (context, constraints) {
             final size = Size(
               constraints.hasBoundedWidth ? constraints.maxWidth : 320,
@@ -965,7 +969,7 @@ class _TravelSphereViewState extends State<TravelSphereView>
             visibleCities.sort(
               (a, b) => _priorityOf(b).compareTo(_priorityOf(a)),
             );
-            const bubbleHeight = 26.0;
+            const bubbleHeight = 24.0;
             for (final city in visibleCities.take(_kMaxBubbles)) {
               final anchor = anchors.firstWhere((e) => e.$1.key == city.key).$2;
               cityById[city.key] = city;
@@ -1038,8 +1042,6 @@ class _TravelSphereViewState extends State<TravelSphereView>
                         child: _CityBubble(
                           city: cityById[placement.id]!,
                           selected: placement.id == widget.selectedCityKey,
-                          cs: cs,
-                          style: style,
                           onTap: () =>
                               widget.onCityTap(cityById[placement.id]!),
                         ),
@@ -1049,8 +1051,6 @@ class _TravelSphereViewState extends State<TravelSphereView>
               ),
             );
           },
-        );
-      },
     );
   }
 }
@@ -1060,15 +1060,11 @@ class _CityBubble extends StatelessWidget {
   const _CityBubble({
     required this.city,
     required this.selected,
-    required this.cs,
-    required this.style,
     required this.onTap,
   });
 
   final TravelCityMark city;
   final bool selected;
-  final ColorScheme cs;
-  final HomeTemplateStyle style;
   final VoidCallback onTap;
 
   @override
@@ -1080,21 +1076,23 @@ class _CityBubble extends StatelessWidget {
         behavior: HitTestBehavior.opaque,
         onTap: onTap,
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 8),
+          padding: const EdgeInsets.symmetric(horizontal: 7),
           decoration: BoxDecoration(
             color: selected
-                ? style.accentSoft.withValues(alpha: 0.96)
-                : cs.surface.withValues(alpha: 0.94),
-            borderRadius: BorderRadius.circular(13),
+                ? TravelNightPalette.bubbleBgSelected
+                : TravelNightPalette.bubbleBg,
+            borderRadius: BorderRadius.circular(12),
             border: Border.all(
-              color: selected ? style.accent : cs.outlineVariant,
-              width: selected ? 1.4 : 0.8,
+              color: selected
+                  ? TravelNightPalette.dot
+                  : TravelNightPalette.bubbleBorder,
+              width: selected ? 1.3 : 0.8,
             ),
-            boxShadow: <BoxShadow>[
+            boxShadow: const <BoxShadow>[
               BoxShadow(
-                color: cs.shadow.withValues(alpha: 0.12),
-                blurRadius: 6,
-                offset: const Offset(0, 2),
+                color: TravelNightPalette.bubbleShadow,
+                blurRadius: 8,
+                offset: Offset(0, 2),
               ),
             ],
           ),
@@ -1105,15 +1103,16 @@ class _CityBubble extends StatelessWidget {
                 ClipOval(
                   child: Image.network(
                     city.photos.first,
-                    width: 18,
-                    height: 18,
+                    width: 16,
+                    height: 16,
                     fit: BoxFit.cover,
                     cacheWidth: 54, // 降采样，避免大图进小缩略图
                     errorBuilder: (context, error, stackTrace) => Container(
-                      width: 18,
-                      height: 18,
-                      color: style.accentSoft,
-                      child: Icon(Icons.place, size: 12, color: style.accent),
+                      width: 16,
+                      height: 16,
+                      color: TravelNightPalette.ocean,
+                      child: const Icon(Icons.place,
+                          size: 11, color: TravelNightPalette.dot),
                     ),
                   ),
                 ),
@@ -1124,10 +1123,10 @@ class _CityBubble extends StatelessWidget {
                   city.name,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: style.ink,
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700,
+                    color: TravelNightPalette.bubbleText,
                     height: 1.1,
                   ),
                 ),
@@ -1157,36 +1156,27 @@ class TravelSphereMini extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return ListenableBuilder(
-      listenable: HomeTemplateStore.instance,
-      builder: (context, _) {
-        final cs = Theme.of(context).colorScheme;
-        final style = HomeTemplateStyle.of(
-          HomeTemplateStore.instance.effectiveFor(memberId),
-          dark: cs.brightness == Brightness.dark,
-        );
-        return IgnorePointer(
-          child: RepaintBoundary(
-            child: FutureBuilder<ChinaGeoData>(
-              future: _miniGeoFuture,
-              builder: (context, snapshot) => CustomPaint(
-                size: Size.square(size),
-                painter: _SpherePainter(
-                  geo: snapshot.data,
-                  marks: marks,
-                  litProvinces: litProvinces,
-                  centerLat: _kDefaultCenterLat,
-                  centerLng: _kDefaultCenterLng,
-                  selectedCityKey: null,
-                  palette: _SpherePalette.of(cs, style),
-                  labels: const <_LabelDraw>[],
-                  detailed: false,
-                ),
-              ),
+    // 与球面同固定夜灯配色（memberId 保留兼容旧调用，不再影响颜色）。
+    return IgnorePointer(
+      child: RepaintBoundary(
+        child: FutureBuilder<ChinaGeoData>(
+          future: _miniGeoFuture,
+          builder: (context, snapshot) => CustomPaint(
+            size: Size.square(size),
+            painter: _SpherePainter(
+              geo: snapshot.data,
+              marks: marks,
+              litProvinces: litProvinces,
+              centerLat: _kDefaultCenterLat,
+              centerLng: _kDefaultCenterLng,
+              selectedCityKey: null,
+              palette: const _SpherePalette(),
+              labels: const <_LabelDraw>[],
+              detailed: false,
             ),
           ),
-        );
-      },
+        ),
+      ),
     );
   }
 }
