@@ -9,12 +9,14 @@ import 'dart:io';
 
 import 'package:charset/charset.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../services/app_state.dart';
 import '../../utils/bill_import_preview.dart';
 import '../../utils/bill_pdf_parser.dart';
+import '../../utils/bill_xlsx_parser.dart';
 import 'planner_common.dart';
 
 /// v2.2 P1：导入查重/冲突口径（与 server `import-csv.ts` 一致，仅展示解释，不改服务端）。
@@ -78,9 +80,15 @@ class BillImportPage extends StatefulWidget {
 }
 
 class _BillImportPageState extends State<BillImportPage> {
+  static const int _largeTextThresholdBytes = 32 * 1024;
+  static const int _importBatchSize = 800;
+
   final TextEditingController _ctrl = TextEditingController();
   String _text = '';
+  BillImportPreview? _preview;
+  bool _largeFileLoaded = false;
   bool _importing = false;
+  String? _importProgressText;
   bool _pickingFile = false;
   String? _pickedFileName;
   Map<String, dynamic>? _result;
@@ -92,19 +100,47 @@ class _BillImportPageState extends State<BillImportPage> {
     super.dispose();
   }
 
-  Future<String?> _askPdfPassword({required bool wrongPassword}) async {
+  void _applyLoadedCsv(
+    String csvText, {
+    String? fileName,
+    bool syncController = true,
+  }) {
+    final isLarge = csvText.length > _largeTextThresholdBytes;
+    final preview =
+        csvText.trim().isEmpty ? null : buildBillImportPreview(csvText);
+    if (syncController) {
+      if (isLarge) {
+        _ctrl.clear();
+      } else {
+        _ctrl.text = csvText;
+      }
+    }
+    setState(() {
+      if (fileName != null) _pickedFileName = fileName;
+      _text = csvText;
+      _preview = preview;
+      _largeFileLoaded = isLarge;
+      _result = null;
+      _importError = null;
+    });
+  }
+
+  Future<String?> _askArchivePassword({
+    required String title,
+    required String hint,
+  }) async {
     final pwdCtrl = TextEditingController();
     final res = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text(wrongPassword ? 'PDF 密码错误，请重试' : '输入微信/支付宝 PDF 密码'),
+        title: Text(title),
         content: TextField(
           controller: pwdCtrl,
           autofocus: true,
           obscureText: true,
-          decoration: const InputDecoration(
-            labelText: '打开密码（常见为微信发来的 6 位数字）',
-            border: OutlineInputBorder(),
+          decoration: InputDecoration(
+            labelText: hint,
+            border: const OutlineInputBorder(),
           ),
         ),
         actions: [
@@ -120,6 +156,93 @@ class _BillImportPageState extends State<BillImportPage> {
     return res;
   }
 
+  Future<void> _processBillBytes({
+    required String fileName,
+    required Uint8List bytes,
+  }) async {
+    final lower = fileName.toLowerCase();
+    if (lower.endsWith('.zip')) {
+      String? password;
+      ExtractedZipBill? extracted;
+      for (var attempt = 0; attempt < 4; attempt++) {
+        try {
+          extracted = extractBillFromZipBytes(bytes, password: password);
+          break;
+        } on ZipPasswordRequiredException catch (e) {
+          if (!mounted) return;
+          final nextPwd = await _askArchivePassword(
+            title: e.wrongPassword ? '压缩包密码错误，请重试' : '输入微信/支付宝压缩包密码',
+            hint: '解压密码（常见为微信发来的 6 位数字）',
+          );
+          if (nextPwd == null || nextPwd.isEmpty) return;
+          password = nextPwd;
+        }
+      }
+      if (extracted == null || !mounted) return;
+      await _processBillBytes(
+        fileName: extracted.fileName,
+        bytes: extracted.bytes,
+      );
+      return;
+    }
+
+    if (lower.endsWith('.xlsx')) {
+      final parsed = await compute(parseBillXlsxBytes, bytes);
+      if (!mounted) return;
+      _applyLoadedCsv(parsed.csv, fileName: fileName);
+      plannerSnack(
+        context,
+        '已解析 Excel（${parsed.sheetName}），共 ${parsed.rowCount} 条记录，请核对后导入',
+      );
+      return;
+    }
+
+    if (lower.endsWith('.pdf')) {
+      String? password;
+      ParsedPdfBill? parsed;
+      for (var attempt = 0; attempt < 4; attempt++) {
+        try {
+          parsed = parseBillPdfBytes(bytes, password: password);
+          break;
+        } on PdfPasswordRequiredException catch (e) {
+          if (!mounted) return;
+          final nextPwd = await _askArchivePassword(
+            title: e.wrongPassword ? 'PDF 密码错误，请重试' : '输入微信/支付宝 PDF 密码',
+            hint: '打开密码（常见为微信发来的 6 位数字）',
+          );
+          if (nextPwd == null || nextPwd.isEmpty) return;
+          password = nextPwd;
+        }
+      }
+      if (parsed == null || !mounted) return;
+      if (parsed.rowCount == 0) {
+        plannerSnack(
+          context,
+          '已打开 PDF 但未识别到标准交易流水行，请确认是否为微信/支付宝交易明细证明',
+          error: true,
+        );
+        return;
+      }
+      _applyLoadedCsv(parsed.csv, fileName: fileName);
+      plannerSnack(
+        context,
+        '已从 ${parsed.sourceLabel} 解析出 ${parsed.rowCount} 条交易，请核对后导入',
+      );
+      return;
+    }
+
+    // CSV / TXT：优先 UTF-8，非法 UTF-8 自动回退 GBK（解决微信/支付宝导出 CSV 中文乱码）
+    String decoded;
+    try {
+      decoded = utf8.decode(bytes);
+    } catch (_) {
+      decoded = gbk.decode(bytes);
+    }
+    if (!mounted) return;
+    _applyLoadedCsv(decoded, fileName: fileName);
+    plannerSnack(context, '已读取账单文件：$fileName');
+  }
+
   Future<void> _pickBillFile() async {
     if (_pickingFile) return;
     setState(() {
@@ -129,7 +252,7 @@ class _BillImportPageState extends State<BillImportPage> {
     try {
       final result = await FilePicker.pickFiles(
         type: FileType.custom,
-        allowedExtensions: const ['pdf', 'csv', 'txt'],
+        allowedExtensions: const ['xlsx', 'zip', 'pdf', 'csv', 'txt'],
       );
       if (result.isEmpty) return;
       final file = result.first;
@@ -143,53 +266,7 @@ class _BillImportPageState extends State<BillImportPage> {
         if (mounted) plannerSnack(context, '所选文件内容为空', error: true);
         return;
       }
-      final name = file.name;
-      final lower = name.toLowerCase();
-      if (lower.endsWith('.pdf')) {
-        String? password;
-        ParsedPdfBill? parsed;
-        for (var attempt = 0; attempt < 4; attempt++) {
-          try {
-            parsed = parseBillPdfBytes(bytes, password: password);
-            break;
-          } on PdfPasswordRequiredException catch (e) {
-            if (!mounted) return;
-            final nextPwd = await _askPdfPassword(wrongPassword: e.wrongPassword);
-            if (nextPwd == null || nextPwd.isEmpty) return;
-            password = nextPwd;
-          }
-        }
-        if (parsed == null || !mounted) return;
-        if (parsed.rowCount == 0) {
-          plannerSnack(context, '已打开 PDF 但未识别到标准交易流水行，请确认是否为微信/支付宝交易明细证明', error: true);
-          return;
-        }
-        _ctrl.text = parsed.csv;
-        setState(() {
-          _pickedFileName = name;
-          _text = parsed!.csv;
-          _result = null;
-          _importError = null;
-        });
-        plannerSnack(context, '已从 ${parsed.sourceLabel} 解析出 ${parsed.rowCount} 条交易，请核对后导入');
-      } else {
-        // CSV / TXT：优先 UTF-8，非法 UTF-8 自动回退 GBK（解决微信/支付宝导出 CSV 中文乱码）
-        String decoded;
-        try {
-          decoded = utf8.decode(bytes);
-        } catch (_) {
-          decoded = gbk.decode(bytes);
-        }
-        if (!mounted) return;
-        _ctrl.text = decoded;
-        setState(() {
-          _pickedFileName = name;
-          _text = decoded;
-          _result = null;
-          _importError = null;
-        });
-        plannerSnack(context, '已读取账单文件：$name');
-      }
+      await _processBillBytes(fileName: file.name, bytes: bytes);
     } catch (e) {
       if (mounted) {
         plannerSnack(context, '读取文件失败：${plannerErrorText(e)}', error: true);
@@ -210,28 +287,65 @@ class _BillImportPageState extends State<BillImportPage> {
       plannerSnack(context, '剪贴板里没有内容', error: true);
       return;
     }
-    _ctrl.text = text;
-    setState(() {
-      _text = text;
-      _result = null;
-      _importError = null;
-    });
+    _pickedFileName = null;
+    _applyLoadedCsv(text);
   }
 
   Future<void> _confirmImport(BillImportPreview preview) async {
     if (_importing || !preview.canImport) return;
+    final batches = splitImportCsvBatches(
+      preview.importCsv,
+      batchSize: _importBatchSize,
+    );
     setState(() {
       _importing = true;
+      _importProgressText = batches.length > 1
+          ? '正在导入第 1/${batches.length} 批…'
+          : '正在导入…';
       _result = null;
       _importError = null;
     });
     try {
-      final res = await widget.state.importTransactionsCsv(preview.importCsv);
-      Map<String, dynamic>? pe;
-      final rawPe = res['payment_events'];
-      if (rawPe is Map) pe = Map<String, dynamic>.from(rawPe);
-      final peCreated = (pe?['created'] as num?)?.toInt() ?? 0;
-      if (peCreated > 0) {
+      var totalImported = 0;
+      var totalSkipped = 0;
+      var totalPeCreated = 0;
+      var totalPeSkipped = 0;
+      var hasPaymentEvents = false;
+      final mergedErrors = <Map<String, dynamic>>[];
+
+      for (var i = 0; i < batches.length; i++) {
+        if (batches.length > 1 && mounted) {
+          setState(() {
+            _importProgressText =
+                '正在导入第 ${i + 1}/${batches.length} 批（已导入 $totalImported 条）…';
+          });
+        }
+        final batch = batches[i];
+        final res = await widget.state.importTransactionsCsv(batch.csv);
+        totalImported += _resultInt(res['imported']);
+        totalSkipped += _resultInt(res['skipped']);
+        final rawPe = res['payment_events'];
+        if (rawPe is Map) {
+          hasPaymentEvents = true;
+          totalPeCreated += _resultInt(rawPe['created']);
+          totalPeSkipped += _resultInt(rawPe['skipped']);
+        }
+        final rawErrors = res['errors'];
+        if (rawErrors is List) {
+          for (final item in rawErrors) {
+            if (item is Map) {
+              final m = Map<String, dynamic>.from(item);
+              final rowNum = _resultInt(m['row']);
+              if (rowNum > 1 && batch.startRowOffset > 0) {
+                m['row'] = rowNum + batch.startRowOffset;
+              }
+              mergedErrors.add(m);
+            }
+          }
+        }
+      }
+
+      if (totalImported > 0 || totalPeCreated > 0) {
         try {
           await widget.state.syncAll();
         } catch (_) {}
@@ -239,15 +353,23 @@ class _BillImportPageState extends State<BillImportPage> {
       if (!mounted) return;
       setState(() {
         _importing = false;
+        _importProgressText = null;
         _result = <String, dynamic>{
-          ...res,
-          if (pe != null) 'payment_events': pe,
+          'imported': totalImported,
+          'skipped': totalSkipped,
+          'errors': mergedErrors,
+          if (hasPaymentEvents)
+            'payment_events': <String, dynamic>{
+              'created': totalPeCreated,
+              'skipped': totalPeSkipped,
+            },
         };
       });
     } catch (e) {
       if (!mounted) return;
       setState(() {
         _importing = false;
+        _importProgressText = null;
         _importError = plannerErrorText(e);
       });
     }
@@ -256,7 +378,7 @@ class _BillImportPageState extends State<BillImportPage> {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final preview = _text.trim().isEmpty ? null : buildBillImportPreview(_text);
+    final preview = _preview;
     return Scaffold(
       key: const ValueKey('bill-import-page'),
       appBar: AppBar(title: const Text('账单导入向导')),
@@ -264,7 +386,7 @@ class _BillImportPageState extends State<BillImportPage> {
         padding: const EdgeInsets.fromLTRB(12, 10, 12, 32),
         children: [
           const PlannerNote(
-            '支持直接选择微信/支付宝导出的 PDF 账单（含 6 位密码解密）、CSV/TXT（自动兼容 GBK/UTF-8 编码）或粘贴内容；全部在本机解析预览，确认后才提交导入。',
+            '支持直接选择微信/支付宝导出的 Excel（.xlsx）、加密压缩包（.zip）、PDF（含 6 位密码解密）、CSV/TXT（自动兼容 GBK/UTF-8）；大账单（全年数千至数万条）自动分批提交，全部在本机解析预览，确认后才导入。',
             icon: Icons.receipt_long_outlined,
           ),
           const SizedBox(height: 10),
@@ -282,29 +404,44 @@ class _BillImportPageState extends State<BillImportPage> {
                   : const Icon(Icons.upload_file_rounded, size: 19),
               label: Text(
                 _pickedFileName != null
-                    ? '已选文件：$_pickedFileName（点此重选 PDF/CSV）'
-                    : '选择账单文件（微信/支付宝 PDF · CSV · TXT）',
+                    ? '已选文件：$_pickedFileName（点此重选）'
+                    : '选择账单文件（Excel .xlsx · ZIP · PDF · CSV）',
               ),
             ),
           ),
           const SizedBox(height: 10),
-          TextField(
-            key: const ValueKey('bill-import-input'),
-            controller: _ctrl,
-            minLines: 5,
-            maxLines: 10,
-            onChanged: (v) => setState(() {
-              _text = v;
-              _result = null;
-              _importError = null;
-            }),
-            decoration: const InputDecoration(
-              labelText: '粘贴 CSV 账单内容',
-              hintText: '例：\n交易时间,交易分类,交易对方,商品说明,收/支,金额(元)\n2026-12-01 12:00:00,餐饮,某餐厅,午餐,支出,25.00',
-              alignLabelWithHint: true,
-              border: OutlineInputBorder(),
+          if (_largeFileLoaded)
+            Card(
+              key: const ValueKey('bill-import-large-file-card'),
+              child: ListTile(
+                leading: Icon(Icons.table_chart_outlined, color: cs.primary),
+                title: Text(
+                  _pickedFileName ?? '已载入大体积账单',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                subtitle: Text(
+                  '共 ${preview?.dataRows ?? 0} 行数据（大文件已隐藏原始文本编辑框以保持流畅，导入时将自动分批提交）',
+                ),
+              ),
+            )
+          else
+            TextField(
+              key: const ValueKey('bill-import-input'),
+              controller: _ctrl,
+              minLines: 5,
+              maxLines: 10,
+              onChanged: (v) {
+                _pickedFileName = null;
+                _applyLoadedCsv(v, syncController: false);
+              },
+              decoration: const InputDecoration(
+                labelText: '粘贴 CSV 账单内容',
+                hintText: '例：\n交易时间,交易分类,交易对方,商品说明,收/支,金额(元)\n2026-12-01 12:00:00,餐饮,某餐厅,午餐,支出,25.00',
+                alignLabelWithHint: true,
+                border: OutlineInputBorder(),
+              ),
             ),
-          ),
           const SizedBox(height: 8),
           Row(
             children: [
@@ -325,6 +462,9 @@ class _BillImportPageState extends State<BillImportPage> {
                         _ctrl.clear();
                         setState(() {
                           _text = '';
+                          _preview = null;
+                          _largeFileLoaded = false;
+                          _pickedFileName = null;
                           _result = null;
                           _importError = null;
                         });
@@ -485,7 +625,11 @@ class _BillImportPageState extends State<BillImportPage> {
               icon: _importing
                   ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
                   : const Icon(Icons.cloud_upload_outlined, size: 18),
-              label: Text(_importing ? '正在导入…' : '确认导入（${preview.validRows} 条）'),
+              label: Text(
+                _importing
+                    ? (_importProgressText ?? '正在导入…')
+                    : '确认导入（${preview.validRows} 条）',
+              ),
             ),
           ],
           if (_importError != null)

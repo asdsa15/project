@@ -44,6 +44,8 @@ services:
       EXPRESS_API_APPCODE: ${EXPRESS_API_APPCODE:-}
       EXPRESS_API_URL: ${EXPRESS_API_URL:-https://jmexpresv2.market.alicloudapi.com/express/query-v2}
       EXPRESS_API_TIMEOUT_MS: ${EXPRESS_API_TIMEOUT_MS:-8000}
+      # 可选酷狗旁挂音源地址（启用 --profile kugou 时填 http://kugou-api:3000）
+      KUGOU_API_URL: ${KUGOU_API_URL:-}
     volumes:
       # 数据目录挂独立卷：DB(/data/lifeos.db)、附件(/data/uploads)、备份(/data/backups) 都在此持久卷内
       - lifeos-data:/data

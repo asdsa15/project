@@ -1,7 +1,8 @@
-# LifeOS v2.5.3 酷狗音乐旁挂服务（从 MakcRe/KuGouMusicApi 官方 Dockerfile 本地构建，仅内网访问）
+# LifeOS 酷狗音乐旁挂服务（仅 Docker 内网访问，不暴露宿主机公网端口）
+# 开箱即用：默认直接从 MakcRe/KuGouMusicApi 仓库构建；若服务器离线，可把源码放至 ./kugou-src 并设 KUGOU_BUILD_CONTEXT=./kugou-src
 services:
   kugou-api:
-    build: ./kugou-src
+    build: ${KUGOU_BUILD_CONTEXT:-https://github.com/MakcRe/KuGouMusicApi.git#main}
     image: lifeos-kugou-api:local
     container_name: lifeos-kugou-api
     restart: unless-stopped

@@ -800,9 +800,16 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> {
                 parsed = list;
                 selected
                   ..clear()
-                  ..addAll(List.generate(list.length, (i) => i));
+                  ..addAll([
+                    for (var i = 0; i < list.length; i++)
+                      if (list[i].matched != null && list[i].matched!.streamUrl.isNotEmpty) i,
+                  ]);
                 busy = false;
-                if (list.isEmpty) err = '未在截图中识别到歌曲，请换一张清晰的歌单截图';
+                if (list.isEmpty) {
+                  err = '未在截图中识别到歌曲，请换一张清晰的歌单截图';
+                } else if (selected.isEmpty) {
+                  err = '已识别 ${list.length} 首，但均未匹配到可播音源（请先登录酷狗或检查在线音源配置）';
+                }
               });
             } catch (e) {
               if (!ctx.mounted) return;
@@ -829,23 +836,28 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> {
                 parsed = list;
                 selected
                   ..clear()
-                  ..addAll(List.generate(list.length, (i) => i));
+                  ..addAll([
+                    for (var i = 0; i < list.length; i++)
+                      if (list[i].matched != null && list[i].matched!.streamUrl.isNotEmpty) i,
+                  ]);
                 busy = false;
-                if (list.isEmpty) err = '未解析到有效歌名，请按每行「歌名 - 歌手」粘贴';
+                if (list.isEmpty) {
+                  err = '未解析到有效歌名，请按每行「歌名 - 歌手」粘贴';
+                } else if (selected.isEmpty) {
+                  err = '已解析 ${list.length} 首，但均未匹配到可播音源（请先登录酷狗或检查在线音源配置）';
+                }
               });
             } catch (e) {
-              // 网络异常回退本地解析
+              // 网络异常回退本地解析（仅展示未匹配列表，不生成无法播放的假收藏）
               final fallback = parseLocalLines(raw);
               if (!ctx.mounted) return;
               setModalState(() {
                 parsed = fallback;
-                selected
-                  ..clear()
-                  ..addAll(List.generate(fallback.length, (i) => i));
+                selected.clear();
                 busy = false;
-                if (fallback.isEmpty) {
-                  err = e.toString().replaceFirst('Exception: ', '');
-                }
+                err = fallback.isEmpty
+                    ? e.toString().replaceFirst('Exception: ', '')
+                    : '服务端音源匹配失败，无法加入可播放曲库：${e.toString().replaceFirst('Exception: ', '')}';
               });
             }
           }
@@ -858,13 +870,12 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> {
               if (idx < 0 || idx >= parsed.length) continue;
               final entry = parsed[idx];
               final m = entry.matched;
+              if (m == null || m.streamUrl.isEmpty) continue;
               final display = entry.artist.isEmpty
                   ? entry.title
                   : '${entry.title} · ${entry.artist}';
-              final uri = m != null && m.streamUrl.isNotEmpty
-                  ? remote.resolveStreamUrl(m.streamUrl)
-                  : 'playlist://${Uri.encodeComponent(display)}';
-              final itemId = m != null && m.id.isNotEmpty
+              final uri = remote.resolveStreamUrl(m.streamUrl);
+              final itemId = m.id.isNotEmpty
                   ? 'remote-${m.provider}-${m.id}'
                   : 'fav-${display.hashCode.abs()}';
               final item = LeisureMediaItem(
@@ -874,7 +885,7 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> {
                 uri: uri,
                 displayName: display,
                 fingerprint: uri,
-                durationMs: (m?.durationSec ?? 0) * 1000,
+                durationMs: m.durationSec * 1000,
                 favorite: true,
                 updatedAt: nowMs + added,
               );
@@ -974,29 +985,36 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> {
                             itemCount: parsed.length,
                             itemBuilder: (_, i) {
                               final item = parsed[i];
-                              final checked = selected.contains(i);
+                              final playable =
+                                  item.matched != null && item.matched!.streamUrl.isNotEmpty;
+                              final checked = playable && selected.contains(i);
                               return CheckboxListTile(
                                 dense: true,
                                 value: checked,
-                                onChanged: (v) => setModalState(() {
-                                  if (v == true) {
-                                    selected.add(i);
-                                  } else {
-                                    selected.remove(i);
-                                  }
-                                }),
+                                onChanged: !playable
+                                    ? null
+                                    : (v) => setModalState(() {
+                                        if (v == true) {
+                                          selected.add(i);
+                                        } else {
+                                          selected.remove(i);
+                                        }
+                                      }),
                                 title: Text(
                                   item.title,
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                 ),
                                 subtitle: Text(
-                                  item.matched != null
+                                  playable
                                       ? '${item.artist.isEmpty ? '已匹配音源' : item.artist} · 可在线播放'
-                                      : (item.artist.isEmpty ? '已识别，加入我喜欢清单' : item.artist),
+                                      : '${item.artist.isEmpty ? '' : '${item.artist} · '}未匹配到可播音源（已跳过，不生成假收藏）',
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(fontSize: 12),
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: playable ? cs.primary : cs.error,
+                                  ),
                                 ),
                               );
                             },

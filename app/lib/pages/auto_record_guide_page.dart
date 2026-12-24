@@ -544,6 +544,10 @@ if(_state!=null)IconButton(tooltip:'待核对',icon:const Icon(Icons.fact_check_
           _buildBatteryStep(context, health),
           _buildAutostartStep(context, health),
           _buildCaptureStep(context, health, now),
+          if (health.available) ...[
+            const SizedBox(height: 8),
+            _buildRecentDiagCard(context, health),
+          ],
           const SizedBox(height: 4),
           _buildFooter(context),
         ],
@@ -1061,6 +1065,92 @@ if(_state!=null)IconButton(tooltip:'待核对',icon:const Icon(Icons.fact_check_
       actionLabel: '重新检测',
       actionIcon: Icons.refresh,
       onAction: () => unawaited(_load()),
+    );
+  }
+
+  Widget _buildRecentDiagCard(BuildContext context, CaptureHealth health) {
+    final cs = Theme.of(context).colorScheme;
+    final items = health.recentDiag.reversed.toList(growable: false);
+    String fmtTs(dynamic raw) {
+      final ms = raw is num ? raw.toInt() : int.tryParse(raw?.toString() ?? '') ?? 0;
+      if (ms <= 0) return '--:--';
+      final dt = DateTime.fromMillisecondsSinceEpoch(ms).toLocal();
+      String p2(int n) => n.toString().padLeft(2, '0');
+      return '${dt.month}/${dt.day} ${p2(dt.hour)}:${p2(dt.minute)}';
+    }
+
+    String outcomeLabel(String raw) => switch (raw) {
+      'captured' => '已入待确认',
+      'event' => '已入支付事件',
+      'review' => '转人工核对',
+      'dedup' => '重复跳过',
+      'ignored' => '非支付忽略',
+      'empty' => '内容为空',
+      _ => raw.isEmpty ? '已记录' : raw,
+    };
+
+    return AppCard(
+      key: const ValueKey('guide_recent_diag'),
+      padding: EdgeInsets.zero,
+      child: ExpansionTile(
+        tilePadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
+        childrenPadding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
+        leading: Icon(Icons.bug_report_outlined, size: 19, color: cs.primary),
+        title: const Text(
+          '最近捕获诊断日志（脱敏）',
+          style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700),
+        ),
+        subtitle: Text(
+          items.isEmpty ? '暂无记录' : '最近 ${items.length} 条微信/支付宝/银行通道通知处理结果',
+          style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
+        ),
+        children: items.isEmpty
+            ? [
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    '收到支付通道通知后，这里会记录每条通知是被捕获、去重、转核对还是被忽略，方便排查漏记原因。',
+                    style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                  ),
+                ),
+              ]
+            : [
+                for (final item in items)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        SizedBox(
+                          width: 72,
+                          child: Text(
+                            fmtTs(item['ts']),
+                            style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+                          ),
+                        ),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '${item['channel'] ?? ''} · ${outcomeLabel((item['outcome'] ?? '').toString())}',
+                                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                              ),
+                              if ((item['summary'] ?? '').toString().trim().isNotEmpty)
+                                Text(
+                                  item['summary'].toString(),
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+              ],
+      ),
     );
   }
 

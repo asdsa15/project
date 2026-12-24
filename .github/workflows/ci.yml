@@ -30,6 +30,23 @@ jobs:
         working-directory: .
         run: python3 deploy/versions.py --check
 
+  flutter-test:
+    name: Flutter Analyze & Test
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Install Flutter dependencies
+        run: flutter pub get
+      - name: Run Flutter unit & widget tests
+        run: flutter test
+
   architecture-health:
     name: Architecture Health Signals (Warning Only)
     runs-on: ubuntu-latest

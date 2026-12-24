@@ -228,12 +228,15 @@ class PaymentNotificationListener : NotificationListenerService() {
             }
         }
 
-        fun updateHeartbeat(context: Context, connected: Boolean) {
+        fun updateHeartbeat(context: Context, connected: Boolean, isReconnect: Boolean = false) {
             val now = System.currentTimeMillis()
             try {
                 val prefs = context.applicationContext.getSharedPreferences(HEALTH_PREFS_NAME, Context.MODE_PRIVATE)
+                val wasConnected = prefs.getBoolean(HEALTH_KEY_LISTENER_CONNECTED, false)
                 val prevBeat = prefs.getLong(HEALTH_KEY_LAST_HEARTBEAT_AT, 0L)
-                if (connected && prevBeat > 0L) {
+                // 仅在真实断连恢复或服务重建重连（onListenerConnected）时判定中断，
+                // 避免服务一直存活但 2 小时内未收到通知导致误报中断。
+                if (connected && prevBeat > 0L && (!wasConnected || isReconnect)) {
                     recordOutageIfNeeded(context, prevBeat, now)
                 }
                 prefs.edit()
@@ -253,10 +256,14 @@ class PaymentNotificationListener : NotificationListenerService() {
             }
         }
 
-        /** 看门狗：已授权但未连接或心跳超时时主动触发 requestRebind 拉起监听服务。 */
+        /** 看门狗：已授权但未连接或心跳超时时主动触发 requestRebind 拉起监听服务；若服务仍存活则续期心跳。 */
         fun ensureBound(context: Context, force: Boolean = false): Boolean {
             val app = context.applicationContext
             if (!hasNotificationAccess(app)) return false
+            if (!force && activeInstance != null) {
+                updateHeartbeat(app, connected = true, isReconnect = false)
+                return true
+            }
             val prefs = app.getSharedPreferences(HEALTH_PREFS_NAME, Context.MODE_PRIVATE)
             val connected = prefs.getBoolean(HEALTH_KEY_LISTENER_CONNECTED, false)
             val lastBeat = prefs.getLong(HEALTH_KEY_LAST_HEARTBEAT_AT, 0L)
@@ -368,7 +375,7 @@ class PaymentNotificationListener : NotificationListenerService() {
         super.onListenerConnected()
         activeInstance = this
         startSilentForegroundKeepAlive()
-        updateHeartbeat(applicationContext, connected = true)
+        updateHeartbeat(applicationContext, connected = true, isReconnect = true)
         scheduleWatchdog(applicationContext)
         // 服务恢复连上后，立刻补扫通知栏里现存未划掉的支付通知
         scanActiveNotificationsInternal()
@@ -405,7 +412,7 @@ class PaymentNotificationListener : NotificationListenerService() {
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
-        updateHeartbeat(applicationContext, connected = true)
+        updateHeartbeat(applicationContext, connected = true, isReconnect = false)
         if (sbn == null) return
         try {
             handle(sbn)

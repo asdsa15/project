@@ -269,9 +269,17 @@ export async function registerLeisureRoutes(app: FastifyInstance): Promise<void>
       if (unique.length >= 40) break;
     }
 
-    // 若服务端已配置在线音源，尝试为前 20 首匹配可播流
-    const status = getMusicSourceStatus();
-    const canMatch = status.provider === 'subsonic' || status.provider === 'custom_api';
+    // 若服务端已配置在线音源（含酷狗），尝试为前 20 首匹配真实可播流
+    const useKugou = isKugouConfigured();
+    const status = useKugou
+      ? {
+          provider: 'kugou',
+          configured: true,
+          label: '酷狗音乐（直连优先）',
+          hint: '自动匹配酷狗音源',
+        }
+      : getMusicSourceStatus();
+    const canMatch = useKugou || status.provider === 'subsonic' || status.provider === 'custom_api';
     const results = await Promise.all(
       unique.map(async (t, idx) => {
         if (!canMatch || idx >= 20) {
@@ -279,6 +287,10 @@ export async function registerLeisureRoutes(app: FastifyInstance): Promise<void>
         }
         try {
           const q = t.artist ? `${t.title} ${t.artist}` : t.title;
+          if (useKugou) {
+            const found = await kugouSearch(q, req.member.id, 1, 1);
+            return { ...t, matched: found.items[0] ?? null };
+          }
           const found = await searchMusic(q, { limit: 1 });
           return { ...t, matched: found.items[0] ?? null };
         } catch {

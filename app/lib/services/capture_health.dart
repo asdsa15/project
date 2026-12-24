@@ -412,6 +412,10 @@ class CaptureHealthService {
           lastEventAt: txLatest,
           pendingPaymentCount: native.pendingPaymentCount,
           pendingReviewCount: native.pendingReviewCount,
+          outageStartAt: native.outageStartAt,
+          outageEndAt: native.outageEndAt,
+          outageAcked: native.outageAcked,
+          recentDiag: native.recentDiag,
         );
       }
       return native;
