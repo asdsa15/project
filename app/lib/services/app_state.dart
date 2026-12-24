@@ -5594,6 +5594,8 @@ class AppState extends ChangeNotifier {
   }
 
   Future<int> syncPendingPaymentNotifications() async {
+    // v2.5.9：打开/回到前台时先主动补扫通知栏里现存未划掉的支付通知，再拉取队列。
+    await NativeBridge.scanActivePaymentNotifications();
     // v1.9：本机待核对通知独立于服务器配置，先同步（离线也可见）。
     await syncPendingPaymentReviews();
     if (!isConfigured) return 0;

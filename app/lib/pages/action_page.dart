@@ -3086,8 +3086,15 @@ class _ActionPageState extends State<ActionPage> {
         _buildLedgerShortcuts(s),
         // v1.9 O7 / P1：待核对横幅置顶，点击滚动到待确认分区。
         if (pendingTotal > 0) _buildPendingBanner(pendingTotal),
-        // 自动记账异常提醒（正常状态自动隐藏，不占用首屏空间）
-        AutoRecordHealthBanner(service: widget.healthBannerService),
+        // 自动记账异常与中断漏记补录卡片（检测到中断 >=2h 直接提示并给出手动补录/导入账单入口）
+        AutoRecordHealthBanner(
+          service: widget.healthBannerService,
+          onManualAdd: s.isConfigured ? _addTransactionDialog : null,
+          onImportBills: () => Navigator.push(
+            context,
+            MaterialPageRoute<void>(builder: (_) => BillImportPage(state: s)),
+          ),
+        ),
         _buildLedgerFilterBar(confirmed),
         // v1.9 O7：待确认分区上移并加锚点，横幅点击可定位；待核对条目首屏可见。
         if (pendingMine.isNotEmpty) ...[

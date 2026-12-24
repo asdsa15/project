@@ -129,4 +129,22 @@ class NativeBridge {
 
   /// 取消专注计时结束闹钟。
   static Future<void> cancelFocusAlarm() => _channel.invokeMethod<void>('cancelFocusAlarm');
+
+  /// v2.5.9：主动扫描通知栏中尚未划掉的支付通知（补救漏记）。
+  static Future<int> scanActivePaymentNotifications() async {
+    try {
+      return await _channel.invokeMethod<int>('scanActivePaymentNotifications') ?? 0;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  /// v2.5.9：标记最近一次自动记账中断提示已核对。
+  static Future<bool> ackCaptureOutage() async {
+    try {
+      return await _channel.invokeMethod<bool>('ackCaptureOutage') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
 }

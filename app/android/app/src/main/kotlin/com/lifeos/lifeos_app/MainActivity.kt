@@ -241,7 +241,16 @@ class MainActivity : AudioServiceActivity() {
                     "rebindCaptureService" -> {
                         val ok = PaymentNotificationListener.ensureBound(this, force = true)
                         PaymentNotificationListener.scheduleWatchdog(this)
-                        result.success(ok)
+                        val scanned = PaymentNotificationListener.scanActiveNotificationsNow()
+                        result.success(ok || scanned > 0)
+                    }
+                    "scanActivePaymentNotifications" -> {
+                        PaymentNotificationListener.ensureBound(this)
+                        result.success(PaymentNotificationListener.scanActiveNotificationsNow())
+                    }
+                    "ackCaptureOutage" -> {
+                        PaymentNotificationListener.ackCaptureOutage(this)
+                        result.success(true)
                     }
                     "ackPayment" -> {
                         ackPaymentItem(call.arguments as? String)
@@ -815,6 +824,16 @@ class MainActivity : AudioServiceActivity() {
                 if (lastEventAtMs > 0L) put("last_event_at", lastEventAtMs) else put("last_event_at", JSONObject.NULL)
                 put("pending_payment_count", queueCount)
                 put("pending_review_count", reviewCount)
+                val hp = getSharedPreferences(CAPTURE_HEALTH_PREFS_NAME, Context.MODE_PRIVATE)
+                val outageStart = hp.getLong(PaymentNotificationListener.HEALTH_KEY_OUTAGE_START_MS, 0L)
+                val outageEnd = hp.getLong(PaymentNotificationListener.HEALTH_KEY_OUTAGE_END_MS, 0L)
+                val outageAcked = hp.getBoolean(PaymentNotificationListener.HEALTH_KEY_OUTAGE_ACKED, true)
+                if (outageStart > 0L && outageEnd > outageStart) {
+                    put("outage_start_at", outageStart)
+                    put("outage_end_at", outageEnd)
+                    put("outage_acked", outageAcked)
+                }
+                put("recent_diag", hp.getString(PaymentNotificationListener.HEALTH_KEY_RECENT_DIAG, "[]") ?: "[]")
             }.toString()
         } catch (_: Exception) {
             "{}"

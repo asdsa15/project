@@ -15,6 +15,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../services/app_state.dart';
 import '../services/capture_health.dart';
+import '../services/native_bridge.dart';
 import '../services/payment_inbox_service.dart' show maskPaymentSummary, paymentReviewIdOf;
 import '../theme/tokens.dart';
 import '../widgets/common/app_card.dart';
@@ -60,6 +61,8 @@ class AutoRecordHealthBanner extends StatefulWidget {
     this.now,
     this.store,
     this.onOpenGuide,
+    this.onManualAdd,
+    this.onImportBills,
   });
 
   /// 健康检查服务；缺省使用真实 MethodChannel。
@@ -73,6 +76,12 @@ class AutoRecordHealthBanner extends StatefulWidget {
 
   /// 覆盖点击后的导航行为（默认打开引导页）；测试可注入。
   final void Function(BuildContext context)? onOpenGuide;
+
+  /// v2.5.9：中断补录卡片「手动补一笔」动作。
+  final VoidCallback? onManualAdd;
+
+  /// v2.5.9：中断补录卡片「导入账单对账」动作。
+  final VoidCallback? onImportBills;
 
   @override
   State<AutoRecordHealthBanner> createState() => _AutoRecordHealthBannerState();
@@ -155,16 +164,97 @@ class _AutoRecordHealthBannerState extends State<AutoRecordHealthBanner>
     unawaited(_store.writeDismissed(signature));
   }
 
+  bool _outageDismissedLocal = false;
+
+  Future<void> _ackOutage() async {
+    setState(() => _outageDismissedLocal = true);
+    await NativeBridge.ackCaptureOutage();
+  }
+
   @override
   Widget build(BuildContext context) {
     final health = _health;
     if (health == null) return const SizedBox.shrink();
+    final cs = Theme.of(context).colorScheme;
+
+    // v2.5.9：检测到服务中断（过夜被杀 / 断连 >= 2h），优先展示醒目漏记补录卡片，绝不装没事！
+    if (health.hasUnackedOutage && !_outageDismissedLocal) {
+      return Container(
+        key: const ValueKey('auto_record_outage_card'),
+        margin: const EdgeInsets.only(bottom: kGapCard),
+        padding: const EdgeInsets.fromLTRB(14, 12, 12, 10),
+        decoration: BoxDecoration(
+          color: cs.errorContainer.withValues(alpha: 0.9),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: cs.error.withValues(alpha: 0.35)),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.warning_amber_rounded, color: cs.error, size: 20),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    '自动记账曾中断，可能存在漏记',
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w800,
+                      color: cs.onErrorContainer,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              health.outageSummaryText,
+              style: TextStyle(
+                fontSize: 12,
+                height: 1.4,
+                color: cs.onErrorContainer.withValues(alpha: 0.9),
+              ),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                if (widget.onManualAdd != null)
+                  FilledButton.tonalIcon(
+                    key: const ValueKey('outage_manual_add_btn'),
+                    onPressed: widget.onManualAdd,
+                    icon: const Icon(Icons.edit_note_rounded, size: 16),
+                    label: const Text('手动补一笔', style: TextStyle(fontSize: 12)),
+                    style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
+                  ),
+                if (widget.onImportBills != null)
+                  OutlinedButton.icon(
+                    key: const ValueKey('outage_import_bill_btn'),
+                    onPressed: widget.onImportBills,
+                    icon: const Icon(Icons.picture_as_pdf_outlined, size: 16),
+                    label: const Text('导入账单对账', style: TextStyle(fontSize: 12)),
+                    style: OutlinedButton.styleFrom(visualDensity: VisualDensity.compact),
+                  ),
+                TextButton(
+                  key: const ValueKey('outage_ack_btn'),
+                  onPressed: _ackOutage,
+                  style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+                  child: const Text('已核对', style: TextStyle(fontSize: 12)),
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+    }
+
     final now = widget.now?.call() ?? DateTime.now();
     final reason = autoRecordBannerReason(health, now: now);
     if (reason == AutoRecordBannerReason.none) return const SizedBox.shrink();
     if (_dismissed == reason.name) return const SizedBox.shrink();
 
-    final cs = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
     final copy = _bannerCopy(reason);
     final fg = cs.onPrimaryContainer;

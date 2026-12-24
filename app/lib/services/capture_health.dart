@@ -88,6 +88,10 @@ class CaptureHealth {
     this.lastEventAt,
     this.pendingPaymentCount = 0,
     this.pendingReviewCount = 0,
+    this.outageStartAt,
+    this.outageEndAt,
+    this.outageAcked = true,
+    this.recentDiag = const <Map<String, dynamic>>[],
   });
 
   /// 原生端是否成功返回并解析了健康数据；false 表示非 Android / 通道异常 / 数据不可解析。
@@ -122,6 +126,33 @@ class CaptureHealth {
 
   /// 待人工核对的支付条数（金额/方向不明确，不会自动入账）。
   final int pendingReviewCount;
+
+  /// v2.5.9：最近一次检测到的服务中断时段（过夜被杀/断连 >= 2h）与是否已核对。
+  final DateTime? outageStartAt;
+  final DateTime? outageEndAt;
+  final bool outageAcked;
+
+  /// v2.5.9：最近 20 条支付通道通知的脱敏诊断摘要（排查漏记原因）。
+  final List<Map<String, dynamic>> recentDiag;
+
+  bool get hasUnackedOutage =>
+      !outageAcked &&
+      outageStartAt != null &&
+      outageEndAt != null &&
+      outageEndAt!.isAfter(outageStartAt!);
+
+  String get outageSummaryText {
+    if (!hasUnackedOutage) return '';
+    final s = outageStartAt!;
+    final e = outageEndAt!;
+    final diff = e.difference(s);
+    final hours = diff.inMinutes >= 90
+        ? '${(diff.inMinutes / 60).toStringAsFixed(1)} 小时'
+        : '${diff.inMinutes} 分钟';
+    String hm(DateTime d) =>
+        '${d.month}/${d.day} ${d.hour.toString().padLeft(2, '0')}:${d.minute.toString().padLeft(2, '0')}';
+    return '监听服务曾中断约 $hours（${hm(s)} ~ ${hm(e)}），期间支付可能漏记，请核对补录';
+  }
 
   /// 安全默认值：非 Android、旧版原生未实现或通道异常时使用。
   factory CaptureHealth.unavailable() => const CaptureHealth(
@@ -164,6 +195,22 @@ class CaptureHealth {
         lastEventAt: _asDateTime(data['last_event_at']),
         pendingPaymentCount: _asNonNegativeInt(data['pending_payment_count']),
         pendingReviewCount: _asNonNegativeInt(data['pending_review_count']),
+        outageStartAt: _asDateTime(data['outage_start_at']),
+        outageEndAt: _asDateTime(data['outage_end_at']),
+        outageAcked: data.containsKey('outage_acked') ? _asBool(data['outage_acked']) : true,
+        recentDiag: (() {
+          try {
+            final rawDiag = data['recent_diag'];
+            final decoded = rawDiag is String ? jsonDecode(rawDiag) : rawDiag;
+            if (decoded is List) {
+              return decoded
+                  .whereType<Map>()
+                  .map((e) => Map<String, dynamic>.from(e))
+                  .toList(growable: false);
+            }
+          } catch (_) {}
+          return const <Map<String, dynamic>>[];
+        })(),
       );
     } catch (_) {
       return CaptureHealth.unavailable();

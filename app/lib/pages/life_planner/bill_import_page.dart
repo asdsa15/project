@@ -4,11 +4,17 @@
 // 异常清单/去重说明）→ 从剪贴板粘贴 → 确认后调用现有 state.importTransactionsCsv(csv)
 // 展示 imported/skipped/errors/payment_events 结果，并按需 state.syncAll()。
 
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:charset/charset.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../services/app_state.dart';
 import '../../utils/bill_import_preview.dart';
+import '../../utils/bill_pdf_parser.dart';
 import 'planner_common.dart';
 
 /// v2.2 P1：导入查重/冲突口径（与 server `import-csv.ts` 一致，仅展示解释，不改服务端）。
@@ -75,6 +81,8 @@ class _BillImportPageState extends State<BillImportPage> {
   final TextEditingController _ctrl = TextEditingController();
   String _text = '';
   bool _importing = false;
+  bool _pickingFile = false;
+  String? _pickedFileName;
   Map<String, dynamic>? _result;
   String? _importError;
 
@@ -82,6 +90,113 @@ class _BillImportPageState extends State<BillImportPage> {
   void dispose() {
     _ctrl.dispose();
     super.dispose();
+  }
+
+  Future<String?> _askPdfPassword({required bool wrongPassword}) async {
+    final pwdCtrl = TextEditingController();
+    final res = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(wrongPassword ? 'PDF 密码错误，请重试' : '输入微信/支付宝 PDF 密码'),
+        content: TextField(
+          controller: pwdCtrl,
+          autofocus: true,
+          obscureText: true,
+          decoration: const InputDecoration(
+            labelText: '打开密码（常见为微信发来的 6 位数字）',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, pwdCtrl.text.trim()),
+            child: const Text('解密解析'),
+          ),
+        ],
+      ),
+    );
+    pwdCtrl.dispose();
+    return res;
+  }
+
+  Future<void> _pickBillFile() async {
+    if (_pickingFile) return;
+    setState(() {
+      _pickingFile = true;
+      _importError = null;
+    });
+    try {
+      final result = await FilePicker.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: const ['pdf', 'csv', 'txt'],
+      );
+      if (result.isEmpty) return;
+      final file = result.first;
+      final filePath = file.path;
+      if (filePath == null || filePath.isEmpty) {
+        if (mounted) plannerSnack(context, '无法获取所选文件路径', error: true);
+        return;
+      }
+      final bytes = await File(filePath).readAsBytes();
+      if (bytes.isEmpty) {
+        if (mounted) plannerSnack(context, '所选文件内容为空', error: true);
+        return;
+      }
+      final name = file.name;
+      final lower = name.toLowerCase();
+      if (lower.endsWith('.pdf')) {
+        String? password;
+        ParsedPdfBill? parsed;
+        for (var attempt = 0; attempt < 4; attempt++) {
+          try {
+            parsed = parseBillPdfBytes(bytes, password: password);
+            break;
+          } on PdfPasswordRequiredException catch (e) {
+            if (!mounted) return;
+            final nextPwd = await _askPdfPassword(wrongPassword: e.wrongPassword);
+            if (nextPwd == null || nextPwd.isEmpty) return;
+            password = nextPwd;
+          }
+        }
+        if (parsed == null || !mounted) return;
+        if (parsed.rowCount == 0) {
+          plannerSnack(context, '已打开 PDF 但未识别到标准交易流水行，请确认是否为微信/支付宝交易明细证明', error: true);
+          return;
+        }
+        _ctrl.text = parsed.csv;
+        setState(() {
+          _pickedFileName = name;
+          _text = parsed!.csv;
+          _result = null;
+          _importError = null;
+        });
+        plannerSnack(context, '已从 ${parsed.sourceLabel} 解析出 ${parsed.rowCount} 条交易，请核对后导入');
+      } else {
+        // CSV / TXT：优先 UTF-8，非法 UTF-8 自动回退 GBK（解决微信/支付宝导出 CSV 中文乱码）
+        String decoded;
+        try {
+          decoded = utf8.decode(bytes);
+        } catch (_) {
+          decoded = gbk.decode(bytes);
+        }
+        if (!mounted) return;
+        _ctrl.text = decoded;
+        setState(() {
+          _pickedFileName = name;
+          _text = decoded;
+          _result = null;
+          _importError = null;
+        });
+        plannerSnack(context, '已读取账单文件：$name');
+      }
+    } catch (e) {
+      if (mounted) {
+        plannerSnack(context, '读取文件失败：${plannerErrorText(e)}', error: true);
+      }
+    } finally {
+      if (mounted) setState(() => _pickingFile = false);
+    }
   }
 
   Future<void> _pasteFromClipboard() async {
@@ -149,10 +264,30 @@ class _BillImportPageState extends State<BillImportPage> {
         padding: const EdgeInsets.fromLTRB(12, 10, 12, 32),
         children: [
           const PlannerNote(
-            '支持微信支付、支付宝、银行流水与通用 CSV 导出文件（自动跳过导出文件开头的说明行）；只做本地预览，确认后才提交服务端导入。',
+            '支持直接选择微信/支付宝导出的 PDF 账单（含 6 位密码解密）、CSV/TXT（自动兼容 GBK/UTF-8 编码）或粘贴内容；全部在本机解析预览，确认后才提交导入。',
             icon: Icons.receipt_long_outlined,
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 10),
+          SizedBox(
+            width: double.infinity,
+            child: FilledButton.icon(
+              key: const ValueKey('bill-import-pick-file'),
+              onPressed: _pickingFile ? null : _pickBillFile,
+              icon: _pickingFile
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.upload_file_rounded, size: 19),
+              label: Text(
+                _pickedFileName != null
+                    ? '已选文件：$_pickedFileName（点此重选 PDF/CSV）'
+                    : '选择账单文件（微信/支付宝 PDF · CSV · TXT）',
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
           TextField(
             key: const ValueKey('bill-import-input'),
             controller: _ctrl,

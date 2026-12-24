@@ -81,6 +81,7 @@ class PaymentNotificationListener : NotificationListenerService() {
             "com.tencent.mm",
             "com.eg.android.AlipayGphone",
             "com.alipay.android.app",
+            "hk.alipay.wallet",
         )
 
         /** 系统短信：沿用银行短信规则，且必须含银行特征词+明确收支方向+唯一金额才入账。 */
@@ -140,9 +141,78 @@ class PaymentNotificationListener : NotificationListenerService() {
         const val HEALTH_KEY_LAST_EVENT_AT = "last_event_at_ms"
         const val HEALTH_KEY_LISTENER_CONNECTED = "listener_connected"
         const val HEALTH_KEY_LAST_HEARTBEAT_AT = "last_heartbeat_at_ms"
+        const val HEALTH_KEY_RECENT_DIAG = "recent_diag_json"
+        /** v2.5.9：记录服务中断时段（过夜被杀/断连 >= 2 小时），打开 App 时明确提示用户核对补录 */
+        const val HEALTH_KEY_OUTAGE_START_MS = "outage_start_ms"
+        const val HEALTH_KEY_OUTAGE_END_MS = "outage_end_ms"
+        const val HEALTH_KEY_OUTAGE_ACKED = "outage_acked"
+        private const val OUTAGE_MIN_GAP_MS = 2L * 3600L * 1000L
+        private const val MAX_DIAG_ITEMS = 20
+
+        @Volatile
+        private var activeInstance: PaymentNotificationListener? = null
+
+        /** 主动扫描通知栏中尚未划掉的现存支付通知（防止漏记，自带 dedup 去重）。 */
+        fun scanActiveNotificationsNow(): Int {
+            val svc = activeInstance ?: return 0
+            return svc.scanActiveNotificationsInternal()
+        }
+
+        /** 标记最近一次中断提示已核对，关闭记账页补录横幅。 */
+        fun ackCaptureOutage(context: Context) {
+            try {
+                context.applicationContext
+                    .getSharedPreferences(HEALTH_PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(HEALTH_KEY_OUTAGE_ACKED, true)
+                    .commit()
+            } catch (_: Exception) {
+            }
+        }
+
+        /** 用于测试或系统检测到异常中断时写入中断时段。 */
+        fun recordOutageIfNeeded(context: Context, prevHeartbeatMs: Long, nowMs: Long) {
+            if (prevHeartbeatMs <= 0L) return
+            val gap = nowMs - prevHeartbeatMs
+            if (gap < OUTAGE_MIN_GAP_MS) return
+            try {
+                val prefs = context.applicationContext.getSharedPreferences(HEALTH_PREFS_NAME, Context.MODE_PRIVATE)
+                prefs.edit()
+                    .putLong(HEALTH_KEY_OUTAGE_START_MS, prevHeartbeatMs)
+                    .putLong(HEALTH_KEY_OUTAGE_END_MS, nowMs)
+                    .putBoolean(HEALTH_KEY_OUTAGE_ACKED, false)
+                    .commit()
+            } catch (_: Exception) {
+            }
+        }
+
+        /** 记录最近 20 条支付通道通知的脱敏诊断摘要（绝不存敏感原文，便于排查漏记原因）。 */
+        fun recordCaptureDiag(context: Context, pkg: String, channel: String, outcome: String, summary: String) {
+            try {
+                val prefs = context.applicationContext.getSharedPreferences(HEALTH_PREFS_NAME, Context.MODE_PRIVATE)
+                val arr = try {
+                    JSONArray(prefs.getString(HEALTH_KEY_RECENT_DIAG, "[]") ?: "[]")
+                } catch (_: Exception) {
+                    JSONArray()
+                }
+                val item = JSONObject().apply {
+                    put("ts", System.currentTimeMillis())
+                    put("pkg", pkg)
+                    put("channel", channel)
+                    put("outcome", outcome)
+                    put("summary", PaymentReviewQueue.sanitizeSummary(summary).take(60))
+                }
+                arr.put(item)
+                while (arr.length() > MAX_DIAG_ITEMS) arr.remove(0)
+                prefs.edit().putString(HEALTH_KEY_RECENT_DIAG, arr.toString()).apply()
+            } catch (_: Exception) {
+            }
+        }
         private const val WATCHDOG_INTERVAL_MS = 30 * 60 * 1000L
         private const val WATCHDOG_STALE_MS = 45 * 60 * 1000L
         private const val WATCHDOG_REQ_CODE = 417
+        private const val KEEP_ALIVE_CHANNEL = "lifeos_capture_keepalive"
+        private const val KEEP_ALIVE_NOTIFICATION_ID = 41901
 
         fun recordCaptureEvent(context: Context, eventMs: Long) {
             val now = System.currentTimeMillis()
@@ -162,6 +232,10 @@ class PaymentNotificationListener : NotificationListenerService() {
             val now = System.currentTimeMillis()
             try {
                 val prefs = context.applicationContext.getSharedPreferences(HEALTH_PREFS_NAME, Context.MODE_PRIVATE)
+                val prevBeat = prefs.getLong(HEALTH_KEY_LAST_HEARTBEAT_AT, 0L)
+                if (connected && prevBeat > 0L) {
+                    recordOutageIfNeeded(context, prevBeat, now)
+                }
                 prefs.edit()
                     .putBoolean(HEALTH_KEY_LISTENER_CONNECTED, connected)
                     .putLong(HEALTH_KEY_LAST_HEARTBEAT_AT, now)
@@ -239,16 +313,95 @@ class PaymentNotificationListener : NotificationListenerService() {
         }
     }
 
+    private fun startSilentForegroundKeepAlive() {
+        try {
+            val mgr = getSystemService(android.app.NotificationManager::class.java) ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val ch = android.app.NotificationChannel(
+                    KEEP_ALIVE_CHANNEL,
+                    "自动记账后台保活",
+                    android.app.NotificationManager.IMPORTANCE_MIN,
+                ).apply {
+                    description = "保持支付通知监听在线，防止系统过夜杀进程导致漏记"
+                    setShowBadge(false)
+                    enableLights(false)
+                    enableVibration(false)
+                    setSound(null, null)
+                }
+                mgr.createNotificationChannel(ch)
+            }
+            val open = PendingIntent.getActivity(
+                this,
+                419,
+                Intent(this, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Notification.Builder(this, KEEP_ALIVE_CHANNEL)
+            } else {
+                @Suppress("DEPRECATION")
+                Notification.Builder(this)
+            }
+            val noti = builder
+                .setSmallIcon(android.R.drawable.ic_menu_agenda)
+                .setContentTitle("LifeOS 自动记账守护中")
+                .setContentText("静默监听支付通知，防止过夜被系统回收")
+                .setOngoing(true)
+                .setContentIntent(open)
+                .build()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    KEEP_ALIVE_NOTIFICATION_ID,
+                    noti,
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                )
+            } else {
+                startForeground(KEEP_ALIVE_NOTIFICATION_ID, noti)
+            }
+        } catch (_: Exception) {
+            // Android 14+ 若未授予通知权限等原因无法提升前台，不阻塞正常 NotificationListener 运行
+        }
+    }
+
     override fun onListenerConnected() {
         super.onListenerConnected()
+        activeInstance = this
+        startSilentForegroundKeepAlive()
         updateHeartbeat(applicationContext, connected = true)
         scheduleWatchdog(applicationContext)
+        // 服务恢复连上后，立刻补扫通知栏里现存未划掉的支付通知
+        scanActiveNotificationsInternal()
     }
 
     override fun onListenerDisconnected() {
+        if (activeInstance === this) activeInstance = null
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Exception) {
+        }
         updateHeartbeat(applicationContext, connected = false)
         super.onListenerDisconnected()
         ensureBound(applicationContext, force = true)
+    }
+
+    internal fun scanActiveNotificationsInternal(): Int {
+        var scanned = 0
+        try {
+            val list = activeNotifications ?: return 0
+            for (sbn in list) {
+                if (sbn == null) continue
+                val pkg = sbn.packageName ?: continue
+                if (!isSupportedPackage(pkg)) continue
+                try {
+                    handle(sbn)
+                    scanned++
+                } catch (_: Exception) {
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return scanned
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
@@ -271,6 +424,7 @@ class PaymentNotificationListener : NotificationListenerService() {
         val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString().orEmpty()
         val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString().orEmpty()
         val summaryText = extras.getCharSequence(Notification.EXTRA_SUMMARY_TEXT)?.toString().orEmpty()
+        val tickerText = sbn.notification?.tickerText?.toString().orEmpty()
         val lines: List<String> = try {
             extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
                 ?.mapNotNull { it?.toString() }
@@ -278,17 +432,37 @@ class PaymentNotificationListener : NotificationListenerService() {
         } catch (_: Exception) {
             emptyList()
         }
-        if (title.isBlank() && text.isBlank() && bigText.isBlank() && lines.all { it.isBlank() }) return
+        // 兼容 Android MessagingStyle（微信/银行/短信新版本常把真实文本放在 EXTRA_MESSAGES 中）
+        val msgLines: List<String> = try {
+            @Suppress("DEPRECATION")
+            val rawMsgs = extras.getParcelableArray(Notification.EXTRA_MESSAGES)
+            rawMsgs?.mapNotNull { p ->
+                val b = p as? android.os.Bundle ?: return@mapNotNull null
+                val sender = b.getCharSequence("sender")?.toString().orEmpty().trim()
+                val msgText = b.getCharSequence("text")?.toString().orEmpty().trim()
+                when {
+                    sender.isNotEmpty() && msgText.isNotEmpty() -> "$sender: $msgText"
+                    msgText.isNotEmpty() -> msgText
+                    else -> null
+                }
+            } ?: emptyList()
+        } catch (_: Exception) {
+            emptyList()
+        }
+        val allParts = listOf(title, text, subText, bigText, summaryText, tickerText) + lines + msgLines
+        if (allParts.all { it.isBlank() }) return
 
         val channel = channelOf(pkg)
         val channelName = channelLabel(channel)
 
         val postTime = if (sbn.postTime > 0) sbn.postTime else System.currentTimeMillis()
+        val seenParts = LinkedHashSet<String>()
         val body = buildString {
-            for (part in listOf(title, text, subText, bigText, summaryText) + lines) {
-                if (part.isNotBlank()) {
+            for (part in allParts) {
+                val t = part.trim()
+                if (t.isNotEmpty() && seenParts.add(t)) {
                     if (isNotEmpty()) append('\n')
-                    append(part.trim())
+                    append(t)
                 }
             }
         }
@@ -329,6 +503,9 @@ class PaymentNotificationListener : NotificationListenerService() {
                     textHash = textHash,
                 )
                 enqueueByDedup(applicationContext, KEY_REVIEW, JSONObject(item.toJson()), cap = MAX_REVIEW_ITEMS)
+                recordCaptureDiag(applicationContext, pkg, channel, "review_unparsed", body)
+            } else {
+                recordCaptureDiag(applicationContext, pkg, channel, "ignored_non_payment", body)
             }
             return
         }
@@ -347,6 +524,7 @@ class PaymentNotificationListener : NotificationListenerService() {
                 textHash = textHash,
             )
             enqueueByDedup(applicationContext, KEY_REVIEW, JSONObject(item.toJson()), cap = MAX_REVIEW_ITEMS)
+            recordCaptureDiag(applicationContext, pkg, channel, "review_ambiguous", body)
             return
         }
 
@@ -437,10 +615,12 @@ class PaymentNotificationListener : NotificationListenerService() {
             }
             // 金额确定且可入账：走旧待确认队列（旧版 Dart 自动入账；v1.6 字段随条目携带，供新版 Dart 透传 kind/counterparty）。
             enqueueByDedup(applicationContext, KEY_QUEUE, event, cap = 0)
+            recordCaptureDiag(applicationContext, pkg, channel, "queued_tx:${parsed.amountCents}", body)
         } else {
             // 红包待补金额 / 内部划转：只入 v1.6 事件队列，绝不写旧 transactions 队列（不计收支、不重复记）。
             enqueueByDedup(applicationContext, KEY_EVENTS, event, cap = MAX_EVENT_ITEMS)
             triggerUpload(applicationContext)
+            recordCaptureDiag(applicationContext, pkg, channel, "event:${parsed.kind}", body)
         }
     }
 
