@@ -1457,6 +1457,36 @@ class LifeOsApiClient {
     body: const <String, dynamic>{},
   );
 
+  /// v2.5.15：一次性批量入账已积压的导入 pending 支付事件（`POST /api/payment-events/batch-resolve`）。
+  Future<Map<String, dynamic>> batchResolvePaymentEvents({
+    String source = 'csv',
+  }) => _request(
+    'POST',
+    '/api/payment-events/batch-resolve',
+    body: <String, dynamic>{'source': source},
+  );
+
+  /// v2.5.15：读取服务端已持久化的疑似重复账单忽略指纹列表。
+  Future<List<String>> getDuplicateIgnores() async {
+    final res = await _request('GET', '/api/reconcile/duplicate-ignores');
+    final raw = res['fingerprints'];
+    if (raw is! List) return const <String>[];
+    return raw.map((e) => e.toString()).where((e) => e.isNotEmpty).toList(growable: false);
+  }
+
+  /// v2.5.15：写入疑似重复账单忽略指纹到服务端（幂等批量）。
+  Future<List<String>> addDuplicateIgnores(List<String> fingerprints) async {
+    if (fingerprints.isEmpty) return const <String>[];
+    final res = await _request(
+      'POST',
+      '/api/reconcile/duplicate-ignores',
+      body: <String, dynamic>{'fingerprints': fingerprints},
+    );
+    final raw = res['fingerprints'];
+    if (raw is! List) return fingerprints;
+    return raw.map((e) => e.toString()).where((e) => e.isNotEmpty).toList(growable: false);
+  }
+
   /// 确认一笔「待确认账单」（自动记账生成的 `confirm_status='pending'` 流水）。
   ///
   /// 仅更新 `confirm_status='confirmed'`（`PUT /api/transactions`），不改金额与方向。

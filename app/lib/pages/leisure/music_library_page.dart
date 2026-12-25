@@ -14,6 +14,7 @@ import 'package:flutter/material.dart';
 
 import '../../services/app_state.dart';
 import '../../services/leisure_store.dart';
+import '../../services/music_background_service.dart';
 import '../../utils/txt_reader_engine.dart';
 import 'music_player_page.dart';
 import 'music_search_page.dart';
@@ -109,6 +110,7 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> {
     super.initState();
     _lastScope = _scope;
     _audio.addListener(_changed);
+    MusicCoverCache.instance.addListener(_changed);
     _repeatOne = _audio.player?.loopMode == LoopMode.one;
     _shuffle = _audio.player?.shuffleModeEnabled ?? false;
     widget.state.addListener(_onMemberCheck);
@@ -139,6 +141,7 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> {
   @override
   void dispose() {
     _audio.removeListener(_changed);
+    MusicCoverCache.instance.removeListener(_changed);
     widget.state.removeListener(_onMemberCheck);
     super.dispose();
   }
@@ -1903,6 +1906,7 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> {
                               final track = visible[i];
                               final selected = track.id == _audio.current?.id;
                               final parts = _splitTrackDisplay(track);
+                              final coverUrl = MusicCoverCache.instance.getCover(track.id);
                               return InkWell(
                                 onTap: () => selected
                                     ? _audio.toggle()
@@ -1912,29 +1916,59 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> {
                                   child: Row(
                                     children: <Widget>[
                                       Container(
-                                        width: 42,
-                                        height: 42,
+                                        width: 44,
+                                        height: 44,
                                         decoration: BoxDecoration(
                                           color: selected
                                               ? cs.primary.withValues(alpha: 0.16)
-                                              : cs.surfaceContainerHighest.withValues(alpha: 0.7),
+                                              : cs.surfaceContainerHighest.withValues(alpha: 0.72),
                                           borderRadius: BorderRadius.circular(11),
                                         ),
+                                        clipBehavior: Clip.antiAlias,
                                         alignment: Alignment.center,
-                                        child: selected
-                                            ? Icon(
-                                                Icons.graphic_eq_rounded,
-                                                color: cs.primary,
-                                                size: 20,
+                                        child: coverUrl != null
+                                            ? Stack(
+                                                fit: StackFit.expand,
+                                                children: [
+                                                  Image.network(
+                                                    coverUrl,
+                                                    fit: BoxFit.cover,
+                                                    errorBuilder: (_, _, _) => Center(
+                                                      child: Text(
+                                                        '${i + 1}',
+                                                        style: TextStyle(
+                                                          fontSize: 12,
+                                                          fontWeight: FontWeight.w600,
+                                                          color: cs.onSurfaceVariant,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ),
+                                                  if (selected)
+                                                    ColoredBox(
+                                                      color: Colors.black.withValues(alpha: 0.42),
+                                                      child: const Icon(
+                                                        Icons.graphic_eq_rounded,
+                                                        color: Colors.white,
+                                                        size: 20,
+                                                      ),
+                                                    ),
+                                                ],
                                               )
-                                            : Text(
-                                                '${i + 1}',
-                                                style: TextStyle(
-                                                  fontSize: 12,
-                                                  fontWeight: FontWeight.w600,
-                                                  color: cs.onSurfaceVariant,
-                                                ),
-                                              ),
+                                            : (selected
+                                                ? Icon(
+                                                    Icons.graphic_eq_rounded,
+                                                    color: cs.primary,
+                                                    size: 20,
+                                                  )
+                                                : Text(
+                                                    '${i + 1}',
+                                                    style: TextStyle(
+                                                      fontSize: 12,
+                                                      fontWeight: FontWeight.w600,
+                                                      color: cs.onSurfaceVariant,
+                                                    ),
+                                                  )),
                                       ),
                                       const SizedBox(width: 12),
                                       Expanded(

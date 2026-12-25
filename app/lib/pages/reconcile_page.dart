@@ -1,13 +1,13 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 import 'auto_record_guide_page.dart';
 
 import '../services/api_client.dart';
 import '../services/app_state.dart';
 import '../services/payment_inbox_service.dart';
 import '../theme/tokens.dart';
+import '../utils/duplicate_fingerprint.dart';
 import '../utils/payment_review_ui.dart';
 import '../utils/reconcile_cards.dart';
 import '../utils/reconcile_merge.dart';
@@ -45,48 +45,14 @@ class _ReconcilePageState extends State<ReconcilePage> {
   /// 正在处理中的条目（防重复点击）。
   final Set<String> _busy = <String>{};
 
-  /// 「稍后处理」：本机本次会话内不再提示；疑似重复忽略则持久化到本机指纹表。
+  /// 「稍后处理」：本机本次会话内不再提示。
   final Set<String> _snoozed = <String>{};
-
-  /// 已持久化的忽略重复账单指纹集合（重启/同步/下一周期永不再提示）。
-  final Set<String> _ignoredDupFingerprints = <String>{};
 
   /// 已通过服务端接口处理成功、正在等待列表刷新的条目（立即从列表隐藏）。
   final Set<String> _handled = <String>{};
 
-  String get _ignoredDupPrefsKey {
-    final scope = _state?.accountScopeId ?? 'default';
-    return 'lifeos_ignored_dup_fp_v1_$scope';
-  }
-
-  String _dupFingerprint(ReconcileItem item) {
-    final sid = item.sourceId?.trim() ?? '';
-    final amt = item.amount?.toStringAsFixed(2) ?? '';
-    return '${item.reason}|${item.id}|$sid|${item.title.trim()}|$amt';
-  }
-
-  Future<void> _loadIgnoredDupFingerprints() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final saved = prefs.getStringList(_ignoredDupPrefsKey) ?? const <String>[];
-      if (!mounted || saved.isEmpty) return;
-      setState(() => _ignoredDupFingerprints.addAll(saved));
-    } catch (_) {
-      // 测试环境或存储不可用时降级为会话内缓存。
-    }
-  }
-
-  Future<void> _persistIgnoredDupFingerprint(String fp) async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final list = _ignoredDupFingerprints.toList(growable: false);
-      // 上限 500 条防止无限增长。
-      final trimmed = list.length > 500 ? list.sublist(list.length - 500) : list;
-      await prefs.setStringList(_ignoredDupPrefsKey, trimmed);
-    } catch (_) {
-      // 忽略存储异常。
-    }
-  }
+  /// 历史导入积压批量入账防重复点击。
+  bool _batchResolving = false;
 
   @override
   void initState() {
@@ -100,8 +66,8 @@ class _ReconcilePageState extends State<ReconcilePage> {
     if (s != null) {
       // 同时监听 AppState（服务端数据）与本机发件箱（入队/重试/失败）。
       _listenable = Listenable.merge(<Listenable>[s, s.outbox]);
+      unawaited(s.syncDuplicateIgnores());
     }
-    unawaited(_loadIgnoredDupFingerprints());
     _fetch(initial: true);
   }
 
@@ -208,11 +174,16 @@ class _ReconcilePageState extends State<ReconcilePage> {
     );
   }
 
-  bool _hiddenItem(ReconcileItem item) =>
-      _snoozed.contains(item.id) ||
-      _handled.contains(item.id) ||
-      _ignoredDupFingerprints.contains(item.id) ||
-      _ignoredDupFingerprints.contains(_dupFingerprint(item));
+  bool _hiddenItem(ReconcileItem item) {
+    if (_snoozed.contains(item.id) || _handled.contains(item.id)) return true;
+    final fp = item.fingerprint;
+    if (fp != null &&
+        fp.isNotEmpty &&
+        (_state?.ignoredDuplicateFingerprints.contains(fp) ?? false)) {
+      return true;
+    }
+    return false;
+  }
 
   Widget _buildScaffold(BuildContext context, ReconcileMergeResult result) {
     final cs = Theme.of(context).colorScheme;
@@ -373,6 +344,33 @@ class _ReconcilePageState extends State<ReconcilePage> {
                 color: cs.primary,
                 subtitle: '核对并补全后，这些条目会自动消失',
               ),
+              if (needsMe.any((e) => e.reason == 'payment_pending' && e.hasAmount))
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Card(
+                    color: cs.secondaryContainer.withValues(alpha: 0.45),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                      child: Row(
+                        children: [
+                          Icon(Icons.bolt_rounded, size: 18, color: cs.onSecondaryContainer),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              '历史导入的明确金额支付事件可一键批量入账',
+                              style: tt.bodySmall?.copyWith(color: cs.onSecondaryContainer),
+                            ),
+                          ),
+                          FilledButton.tonal(
+                            key: const Key('reconcile_batch_resolve_btn'),
+                            onPressed: _batchResolving ? null : _onBatchResolveImportEvents,
+                            child: Text(_batchResolving ? '入账中…' : '一键批量入账'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
               for (final item in needsMe) _itemCard(context, item),
             ],
             if (retrying.isNotEmpty) ...[
@@ -1445,17 +1443,63 @@ if(_state!=null)IconButton(tooltip:'自动记账健康',icon:const Icon(Icons.he
     );
   }
 
-  /// 持久化忽略疑似重复账单指纹：重启、同步、下一周期均不再重复提示。
-  void _onKeepBoth(BuildContext context, ReconcileItem item) {
+  String? _resolveDuplicateFingerprint(ReconcileItem item) {
+    final direct = item.fingerprint?.trim();
+    if (direct != null && direct.isNotEmpty) return direct;
+    final state = _state;
+    final sid = item.sourceId?.trim() ?? '';
+    if (state != null && sid.isNotEmpty) {
+      final ownerId = state.currentMember?['id']?.toString() ?? '';
+      for (final raw in state.transactions) {
+        if (raw is Map<String, dynamic> && raw['id']?.toString() == sid) {
+          return duplicateContentFingerprintOfTx(raw, fallbackOwnerId: ownerId);
+        }
+      }
+    }
+    return null;
+  }
+
+  /// v2.5.15：持久化忽略疑似重复账单内容指纹到服务端（所有入口/换设备共享）。
+  Future<void> _onKeepBoth(BuildContext context, ReconcileItem item) async {
     if (_busy.contains(item.id)) return;
-    final fp = _dupFingerprint(item);
+    final fp = _resolveDuplicateFingerprint(item);
     setState(() {
       _snoozed.add(item.id);
-      _ignoredDupFingerprints.add(item.id);
-      _ignoredDupFingerprints.add(fp);
     });
-    unawaited(_persistIgnoredDupFingerprint(fp));
-    _snack('已标记保留两笔并永久忽略此重复提醒');
+    if (fp != null && fp.isNotEmpty) {
+      if (_state != null) {
+        await _state!.ignoreDuplicateFingerprints(<String>[fp]);
+      } else {
+        try {
+          await _client.addDuplicateIgnores(<String>[fp]);
+        } catch (_) {}
+      }
+    }
+    _snack('已标记保留两笔，服务端已同步永久忽略此重复提醒');
+  }
+
+  Future<void> _onBatchResolveImportEvents() async {
+    if (_batchResolving) return;
+    setState(() => _batchResolving = true);
+    try {
+      final res = _state != null
+          ? await _state!.batchResolveImportPaymentEvents(source: 'csv')
+          : await _client.batchResolvePaymentEvents(source: 'csv');
+      final resolved = (res['resolved'] as num?)?.toInt() ?? 0;
+      final remaining = (res['remaining_pending'] as num?)?.toInt() ?? 0;
+      await _fetch(silent: true, tolerant: true);
+      if (mounted) {
+        _snack(
+          resolved > 0
+              ? '已批量入账 $resolved 条历史导入事件${remaining > 0 ? '，剩余 $remaining 条需手动核对' : ''}'
+              : '没有可批量入账的历史导入事件',
+        );
+      }
+    } catch (e) {
+      if (mounted) _snack('批量入账失败：$e');
+    } finally {
+      if (mounted) setState(() => _batchResolving = false);
+    }
   }
 
   Future<void> _onRetryOutbox(

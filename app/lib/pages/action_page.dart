@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
-import 'package:shared_preferences/shared_preferences.dart';
+import '../utils/duplicate_fingerprint.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../services/app_state.dart';
 import '../services/capture_health.dart';
@@ -88,7 +88,6 @@ class _ActionPageState extends State<ActionPage> {
   final _picker = ImagePicker();
   bool _recognizing = false;
   bool _importing = false;
-  final Set<String> _ignoredDuplicateGroups = <String>{};
   // v1.7：待办过滤 / 已完成折叠 / 完成按钮防重复，记账筛选，收集箱操作防重复。
   DateTime? _todoDate;
 
@@ -136,30 +135,6 @@ class _ActionPageState extends State<ActionPage> {
         .subtract(const Duration(days: 6)),
     end: DateTime(DateTime.now().year, DateTime.now().month, DateTime.now().day),
   );
-
-  String get _ignoredDupPrefKey =>
-      'lifeos_ledger_ignored_dup_groups_v1_${widget.state.accountScopeKey}';
-
-  Future<void> _loadIgnoredDuplicateGroups() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final list = prefs.getStringList(_ignoredDupPrefKey);
-      if (list != null && mounted) {
-        setState(() {
-          _ignoredDuplicateGroups
-            ..clear()
-            ..addAll(list);
-        });
-      }
-    } catch (_) {}
-  }
-
-  Future<void> _persistIgnoredDuplicateGroups() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setStringList(_ignoredDupPrefKey, _ignoredDuplicateGroups.toList());
-    } catch (_) {}
-  }
 
   Future<void> _showCustomRangeSheet() async {
     final now = DateTime.now();
@@ -330,7 +305,7 @@ class _ActionPageState extends State<ActionPage> {
     _tab = widget.initialTab.clamp(0, 3);
     if (widget.addTransactionSignal > 0) _scheduleAddTransactionDialog();
     widget.state.addListener(_onStateChanged);
-    unawaited(_loadIgnoredDuplicateGroups());
+    unawaited(widget.state.syncDuplicateIgnores());
   }
 
   @override
@@ -1230,8 +1205,9 @@ class _ActionPageState extends State<ActionPage> {
                   key: ValueKey('duplicate-keep-$key'),
                   style: OutlinedButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 4), visualDensity: VisualDensity.compact),
                   onPressed: () {
-                    _ignoredDuplicateGroups.add(key);
-                    unawaited(_persistIgnoredDuplicateGroups());
+                    final ownerId = widget.state.currentMember?['id']?.toString() ?? '';
+                    final fps = duplicateGroupFingerprints(group, fallbackOwnerId: ownerId);
+                    unawaited(widget.state.ignoreDuplicateFingerprints(fps));
                     setState(() {});
                     setSheet(() => remaining.remove(group));
                   },
@@ -1261,15 +1237,12 @@ class _ActionPageState extends State<ActionPage> {
     List<List<Map<String, dynamic>>> remaining,
     StateSetter setSheet,
   ) async {
-    final key = _duplicateGroupKey(group);
     try {
       for (final tx in group.skip(1)) {
         final id = tx['id']?.toString() ?? '';
         if (id.isEmpty) continue;
         await widget.state.deleteItem('transactions', id);
       }
-      _ignoredDuplicateGroups.add(key);
-      unawaited(_persistIgnoredDuplicateGroups());
       remaining.remove(group);
       setSheet(() {});
       if (mounted) {
@@ -2605,8 +2578,13 @@ class _ActionPageState extends State<ActionPage> {
           );
         }(),
     ];
+    final currentOwnerId = s.currentMember?['id']?.toString() ?? '';
     final dupGroups = findDuplicateGroups(s.transactions)
-        .where((g) => !_ignoredDuplicateGroups.contains(_duplicateGroupKey(g)))
+        .where((g) => !isDuplicateGroupIgnored(
+              g,
+              s.ignoredDuplicateFingerprints,
+              fallbackOwnerId: currentOwnerId,
+            ))
         .toList();
 
     // 金融风总览数据：今日支出 + 选中7日柱 + 预算汇总

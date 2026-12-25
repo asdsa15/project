@@ -31,6 +31,8 @@ import 'sync_toggles.dart';
 import 'txn_rules_service.dart';
 import '../utils/app_version.dart';
 import '../utils/bill_import_preview.dart';
+import '../utils/duplicate_fingerprint.dart';
+import 'music_background_service.dart';
 import '../utils/bill_xlsx_parser.dart';
 import '../utils/course_time.dart' as ct;
 import '../utils/home_prefs.dart';
@@ -2769,6 +2771,10 @@ class AppState extends ChangeNotifier {
         nextForce = false;
         if (genBefore == _sessionGen) {
           await _reconcilePermVersions();
+          if (syncErrors.isEmpty && isConfigured) {
+            await _flushPendingOfflineBillImportsSilently();
+            await syncDuplicateIgnores();
+          }
         }
         // 单资源请求（syncResource）在当前轮结束后执行并完成各自的 Future（不静默丢弃）。
         await _drainQueuedResourceRequests();
@@ -8722,6 +8728,173 @@ class AppState extends ChangeNotifier {
           'skipped': totalPeSkipped,
         },
     };
+  }
+
+  /// v2.5.15：成员级音乐播放器背景配置（来自服务端 member_settings.music_bg_json，换设备同步）。
+  MusicBackgroundConfig get musicBackgroundConfig {
+    final raw = memberSettings?['music_bg_json']?.toString();
+    if (raw != null && raw.trim().isNotEmpty) {
+      return MusicBackgroundConfig.fromJsonString(raw);
+    }
+    return const MusicBackgroundConfig();
+  }
+
+  /// 保存成员音乐背景配置并同步至服务端 member_settings（旧服务端自动忽略未知列不报错）。
+  Future<void> saveMusicBackgroundConfig(MusicBackgroundConfig config) async {
+    final encoded = jsonEncode(config.toJson());
+    memberSettings = <String, dynamic>{
+      ...?memberSettings,
+      'music_bg_json': encoded,
+    };
+    notifyListeners();
+    if (!isConfigured) return;
+    try {
+      await client.upsertResource('member-settings', <String, dynamic>{
+        'music_bg_json': encoded,
+      });
+    } catch (e) {
+      debugPrint('同步音乐背景设置失败：$e');
+    }
+  }
+
+  /// 上传相册自定义音乐背景图到服务端附件通道，返回持久化路径。
+  Future<String> uploadMusicBackgroundImage(
+    Uint8List bytes, {
+    String mime = 'image/jpeg',
+  }) async {
+    final res = await client.uploadImage(base64Encode(bytes), mime: mime);
+    final url = (res['url'] ?? res['path'] ?? '').toString().trim();
+    if (url.isEmpty) {
+      throw StateError('服务端未返回图片地址');
+    }
+    return url;
+  }
+
+  /// v2.5.15：服务端疑似重复忽略指纹集合（唯一真源，所有入口共享）。
+  final Set<String> ignoredDuplicateFingerprints = <String>{};
+  bool _migratedLegacyDupIgnores = false;
+
+  /// v2.5.15：同步服务端疑似重复忽略指纹，并一次性迁移/删除旧本机两套 SharedPreferences 忽略存储。
+  Future<void> syncDuplicateIgnores() async {
+    if (!isConfigured) return;
+    try {
+      await _migrateLegacyLocalDuplicateIgnoresOnce();
+      final serverFps = await client.getDuplicateIgnores();
+      ignoredDuplicateFingerprints
+        ..clear()
+        ..addAll(serverFps);
+      notifyListeners();
+    } catch (_) {
+      // 忽略拉取失败不影响主同步
+    }
+  }
+
+  Future<void> _migrateLegacyLocalDuplicateIgnoresOnce() async {
+    if (_migratedLegacyDupIgnores) return;
+    _migratedLegacyDupIgnores = true;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final legacyKeys = prefs
+          .getKeys()
+          .where((k) =>
+              k.startsWith('lifeos_ledger_ignored_dup_groups_v1_') ||
+              k.startsWith('lifeos_ignored_dup_fp_v1_'))
+          .toList(growable: false);
+      if (legacyKeys.isEmpty) return;
+
+      final ownerId = currentMember?['id']?.toString() ?? '';
+      final txById = <String, Map<String, dynamic>>{};
+      for (final raw in transactions) {
+        if (raw is Map<String, dynamic>) {
+          final id = raw['id']?.toString() ?? '';
+          if (id.isNotEmpty) txById[id] = raw;
+        }
+      }
+
+      final toUpload = <String>{};
+      for (final key in legacyKeys) {
+        final saved = prefs.getStringList(key) ?? const <String>[];
+        for (final entry in saved) {
+          if (entry.startsWith('v1|')) {
+            toUpload.add(entry);
+            continue;
+          }
+          // 旧记账页组 key：id1|id2|...
+          final parts = entry.split('|').map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
+          if (parts.length >= 2) {
+            for (final id in parts.skip(1)) {
+              final tx = txById[id];
+              if (tx != null) {
+                toUpload.add(duplicateContentFingerprintOfTx(tx, fallbackOwnerId: ownerId));
+              }
+            }
+            continue;
+          }
+          // 旧对账页格式：reason|transaction:id|sourceId|title|amt 或 transaction:id
+          for (final token in parts) {
+            final cleanId = token.startsWith('transaction:')
+                ? token.substring('transaction:'.length)
+                : token;
+            final tx = txById[cleanId];
+            if (tx != null) {
+              toUpload.add(duplicateContentFingerprintOfTx(tx, fallbackOwnerId: ownerId));
+            }
+          }
+        }
+      }
+
+      if (toUpload.isNotEmpty) {
+        await client.addDuplicateIgnores(toUpload.toList(growable: false));
+      }
+      // 迁移完成后彻底删除旧本机存储，不留双真源
+      for (final key in legacyKeys) {
+        await prefs.remove(key);
+      }
+    } catch (_) {
+      _migratedLegacyDupIgnores = false;
+    }
+  }
+
+  /// v2.5.15：将疑似重复内容指纹持久化写入服务端，并同步更新内存真源。
+  Future<void> ignoreDuplicateFingerprints(Iterable<String> fingerprints) async {
+    final cleaned = fingerprints.map((e) => e.trim()).where((e) => e.isNotEmpty).toSet().toList(growable: false);
+    if (cleaned.isEmpty) return;
+    ignoredDuplicateFingerprints.addAll(cleaned);
+    notifyListeners();
+    if (!isConfigured) return;
+    try {
+      final serverFps = await client.addDuplicateIgnores(cleaned);
+      ignoredDuplicateFingerprints.addAll(serverFps);
+      notifyListeners();
+    } catch (_) {
+      // 弱网下先保持会话内已忽略，下次同步时仍由用户重试
+    }
+  }
+
+  /// v2.5.15：一次性批量入账历史导入积压的 pending 支付事件（仅金额与方向明确项）。
+  Future<Map<String, dynamic>> batchResolveImportPaymentEvents({
+    String source = 'csv',
+  }) async {
+    final res = await client.batchResolvePaymentEvents(source: source);
+    await syncResource('transactions');
+    return res;
+  }
+
+  bool _flushingOfflineBills = false;
+
+  /// v2.5.15：syncAll 恢复连通后自动静默上传离线暂存账单（沿用服务端 dedup 幂等，失败不打断主同步）。
+  Future<void> _flushPendingOfflineBillImportsSilently() async {
+    if (_flushingOfflineBills || !isConfigured) return;
+    _flushingOfflineBills = true;
+    try {
+      final pending = await loadOfflineBillImportCount();
+      if (pending <= 0) return;
+      await uploadPendingOfflineBillImports();
+    } catch (_) {
+      // 网络波动或服务端暂不可用时静默保留队列，下次同步自动重试
+    } finally {
+      _flushingOfflineBills = false;
+    }
   }
 
   /// 清空本机暂存的离线待上传账单队列（保留或一并移除本地离线占位记录）。

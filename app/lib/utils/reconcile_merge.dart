@@ -85,6 +85,9 @@ class ReconcileItem {
   /// 服务端原始来源 ID（可空）。
   final String? sourceId;
 
+  /// v2.5.15：服务端为 duplicate_suspect 生成的内容指纹（不依赖交易 ID）。
+  final String? fingerprint;
+
   const ReconcileItem({
     required this.id,
     required this.source,
@@ -95,6 +98,7 @@ class ReconcileItem {
     required this.status,
     this.detail,
     this.sourceId,
+    this.fingerprint,
   });
 
   bool get isNeedsMe => status == kReconcileNeedsMe;
@@ -198,6 +202,7 @@ ReconcileItem? _serverItem(dynamic raw, {required String fallbackStatus}) {
   if (id.isEmpty) {
     id = 'server:$kind:${date ?? ''}:${amount ?? ''}:$title';
   }
+  final fingerprint = _str(m['fingerprint']);
   return ReconcileItem(
     id: id,
     source: 'server',
@@ -208,6 +213,7 @@ ReconcileItem? _serverItem(dynamic raw, {required String fallbackStatus}) {
     status: status,
     detail: detail.isEmpty ? null : detail,
     sourceId: sourceId.isEmpty ? null : sourceId,
+    fingerprint: fingerprint.isEmpty ? null : fingerprint,
   );
 }
 

@@ -256,6 +256,7 @@ export function parseImportKind(raw: string): PaymentKind {
 }
 
 const NEUTRAL_TYPE_TOKENS = new Set(['不计收支', '中性交易', '/', 'neutral', 'none']);
+const UNKNOWN_TYPE_TOKENS = new Set(['未知', '待确认', 'unknown', '?', '？']);
 
 /**
  * 解析并逐行校验 CSV（纯函数，不访问数据库）。
@@ -343,7 +344,11 @@ export function parseImportCsv(csv: string): ParsedImportCsv {
       }
     }
     let type: 'expense' | 'income';
-    if (rawType === '' || neutralType) {
+    let unknownDirection = false;
+    if (UNKNOWN_TYPE_TOKENS.has(rawTypeNorm)) {
+      unknownDirection = true;
+      type = amount !== null && amount.sign < 0 ? 'expense' : 'income';
+    } else if (rawType === '' || neutralType) {
       // 缺省方向：金额为负 → 支出，正 → 收入
       // 红包缺金额且未写方向：按「收红包」默认收入；发出红包请写「支出」或负数金额
       if (amount === null) type = kind === 'red_packet' ? 'income' : 'expense';
@@ -357,7 +362,7 @@ export function parseImportCsv(csv: string): ParsedImportCsv {
       type = parsed;
     }
     const serial = rawSerial === '' ? null : rawSerial;
-    if (kind === 'payment') {
+    if (kind === 'payment' && !unknownDirection) {
       // 普通支付流水：保持 v1.5 的 7 字段形状（供既有导入/断言兼容）
       rows.push({
         row,
@@ -370,10 +375,10 @@ export function parseImportCsv(csv: string): ParsedImportCsv {
       });
       continue;
     }
-    // 非 payment 场景：写 payment_event（不进 transactions）；内部划转不计收支
+    // 非 payment 场景或方向不明行：附带场景/方向/对方/相关单号等元数据
     const amountCents = amount === null ? null : Math.round(amount.abs * 100);
     const direction: 'expense' | 'income' | 'refund' | 'unknown' =
-      kind === 'refund' ? 'refund' : neutralType ? 'unknown' : type;
+      unknownDirection || neutralType ? 'unknown' : kind === 'refund' ? 'refund' : type;
     const counterparty = rawNote === '' ? null : rawNote;
     rows.push({
       row,
@@ -383,7 +388,7 @@ export function parseImportCsv(csv: string): ParsedImportCsv {
       category: rawCategory === '' ? null : rawCategory,
       note: rawNote === '' ? null : rawNote,
       serial,
-      kind: kind as Exclude<PaymentKind, 'payment'>,
+      kind: (kind === 'payment' ? 'transfer' : kind) as Exclude<PaymentKind, 'payment'>,
       direction,
       amountCents,
       needsAmount: amountCents === null,
@@ -424,12 +429,22 @@ export function paymentEventImportDedupHash(
 
 export type PaymentEventImportStats = { created: number; skipped: number };
 
+export type PendingReviewStats = {
+  count: number;
+  needs_amount: number;
+  unknown_direction: number;
+};
+
 export type ImportTransactionsResult = {
   imported: number;
   skipped: number;
   errors: ImportError[];
-  /** v1.6 A：仅当 CSV 含非 payment 支付事件行时出现（保持旧返回形状兼容） */
+  /** v1.6 A：仅当 CSV 含非入账支付事件行时出现（保持旧返回形状兼容） */
   payment_events?: PaymentEventImportStats;
+  /** v2.5.15：进入待核对的数量及原因明细（仅缺金额或方向不明） */
+  pending_review?: PendingReviewStats;
+  /** v2.5.15：内部划转已记录条数（不计收支） */
+  recorded_internal?: number;
 };
 
 /** CSV 写入 payment_events 时记录的规则版本 */
@@ -460,8 +475,9 @@ export function importTransactions(
   const exists = db.prepare(`SELECT 1 AS ok FROM transactions WHERE dedup_hash = ? AND deleted_at IS NULL LIMIT 1`);
   const insert = db.prepare(
     `INSERT OR IGNORE INTO transactions
-       (id, owner_id, amount, type, category, note, source, dedup_hash, confirm_status, occurred_at, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, 'import', ?, 'confirmed', ?, ?, ?)`,
+       (id, owner_id, amount, type, category, note, source, dedup_hash, confirm_status,
+        occurred_at, created_at, updated_at, kind, counterparty, related_txn_no)
+     VALUES (?, ?, ?, ?, ?, ?, 'import', ?, 'confirmed', ?, ?, ?, ?, ?, ?)`,
   );
   const eventExists = db.prepare(
     `SELECT 1 AS ok FROM payment_events WHERE owner_id = ? AND dedup_hash = ? AND deleted_at IS NULL LIMIT 1`,
@@ -479,26 +495,33 @@ export function importTransactions(
   let eventsCreated = 0;
   let eventsSkipped = 0;
   let hasEventRows = false;
+  let recordedInternal = 0;
+  let pendingNeedsAmount = 0;
+  let pendingUnknownDirection = 0;
   const run = db.transaction(() => {
     for (const row of parsed.rows) {
-      if (row.kind) {
+      const isInternalMove = row.kind === 'internal_move';
+      const missingAmount = Boolean(row.needsAmount) || (row.kind !== undefined && (row.amountCents === null || row.amountCents === undefined || row.amount <= 0));
+      const unknownDir = row.direction === 'unknown' && !isInternalMove;
+
+      if (isInternalMove || missingAmount || unknownDir) {
         hasEventRows = true;
         const eventDedup = paymentEventImportDedupHash(ownerId, row);
         if (eventExists.get(ownerId, eventDedup)) {
           eventsSkipped += 1;
           continue;
         }
-        // 内部划转只记录不计收支 → recorded；其余（红包待补金额/转账/退款/自动扣款）进收件箱待处理 → pending
-        const status = row.kind === 'internal_move' ? 'recorded' : 'pending';
+        // 内部划转保持 recorded 不计收支；只有缺金额或方向不明的行进待核对（pending）
+        const status = isInternalMove ? 'recorded' : 'pending';
         const info = insertEvent.run(
           randomUUID(),
           ownerId,
-          row.kind,
+          row.kind ?? 'transfer',
           row.direction ?? 'unknown',
           status,
           row.amountCents ?? null,
-          row.needsAmount ? 1 : 0,
-          row.excludeFromLedger ? 1 : 0,
+          missingAmount ? 1 : 0,
+          isInternalMove ? 1 : 0,
           row.counterparty ?? null,
           row.note ?? null,
           row.serial ?? null,
@@ -509,11 +532,34 @@ export function importTransactions(
           ts,
           ts,
         );
-        if (info.changes > 0) eventsCreated += 1;
-        else eventsSkipped += 1;
+        if (info.changes > 0) {
+          eventsCreated += 1;
+          if (isInternalMove) recordedInternal += 1;
+          else if (missingAmount) pendingNeedsAmount += 1;
+          else pendingUnknownDirection += 1;
+        } else {
+          eventsSkipped += 1;
+        }
         continue;
       }
-      const dedup = importDedupHash(ownerId, row);
+
+      // 金额与方向明确的导入行（普通消费/退款/转账/自动扣款/红包）一律直接 confirmed 入账
+      const txnKind: Exclude<PaymentKind, 'internal_move'> = (row.kind as Exclude<PaymentKind, 'internal_move'> | undefined) ?? 'payment';
+      const txnType: 'expense' | 'income' = txnKind === 'refund' ? 'income' : row.type;
+      let txnCategory = row.category;
+      if (!txnCategory) {
+        if (txnKind === 'refund') txnCategory = '退款';
+        else if (txnKind === 'transfer') txnCategory = '转账';
+        else if (txnKind === 'red_packet') txnCategory = '红包';
+      }
+      const dedup = importDedupHash(ownerId, {
+        serial: row.serial,
+        occurred_at: row.occurred_at,
+        amount: row.amount,
+        type: txnType,
+        category: row.category,
+        note: row.note,
+      });
       // 唯一索引是 partial（WHERE dedup_hash IS NOT NULL AND deleted_at IS NULL）：已软删的旧行不阻止重新导入
       if (exists.get(dedup)) {
         skipped += 1;
@@ -524,18 +570,23 @@ export function importTransactions(
         insertedId,
         ownerId,
         row.amount,
-        row.type,
-        row.category,
+        txnType,
+        txnCategory,
         row.note,
         dedup,
         row.occurred_at,
         ts,
         ts,
+        txnKind,
+        row.counterparty ?? null,
+        row.relatedTxnNo ?? null,
       );
       if (info.changes > 0) {
         imported += 1;
-        // v16 0.8：导入入账后未分类的 payment 自动套用轻量规则
-        autoCategorizeTransactionRow(insertedId, db);
+        // 导入入账后未分类的流水自动套用轻量规则
+        if (!txnCategory) {
+          autoCategorizeTransactionRow(insertedId, db);
+        }
       } else skipped += 1;
     }
   });
@@ -543,5 +594,14 @@ export function importTransactions(
 
   const result: ImportTransactionsResult = { imported, skipped, errors: parsed.errors };
   if (hasEventRows) result.payment_events = { created: eventsCreated, skipped: eventsSkipped };
+  const pendingCount = pendingNeedsAmount + pendingUnknownDirection;
+  if (pendingCount > 0) {
+    result.pending_review = {
+      count: pendingCount,
+      needs_amount: pendingNeedsAmount,
+      unknown_direction: pendingUnknownDirection,
+    };
+  }
+  if (recordedInternal > 0) result.recorded_internal = recordedInternal;
   return result;
 }

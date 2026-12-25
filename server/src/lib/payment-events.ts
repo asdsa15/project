@@ -826,6 +826,82 @@ export function resolvePaymentEvent(
 
 export type IgnorePaymentEventResult = { event: PaymentEventView; idempotent: boolean };
 
+export type BatchResolvePaymentEventsResult = {
+  resolved: number;
+  skipped: number;
+  remaining_pending: number;
+};
+
+/**
+ * v2.5.15：一次性批量入账已积压的 pending 支付事件（默认仅 source='csv' 导入积压，也可传 'all'）。
+ * 仅处理金额明确（amount_cents > 0 且 needs_amount = 0）且方向明确（expense/income/refund）的事件；
+ * 缺金额或方向不明的事件保留在待核对中，绝不盲目入账。
+ */
+export function batchResolvePendingPaymentEvents(
+  db: Database.Database,
+  member: { id: string },
+  opts?: { source?: 'csv' | 'all' },
+): BatchResolvePaymentEventsResult {
+  const ownerId = member.id;
+  const sourceFilter = opts?.source === 'all' ? '' : ` AND source = 'csv'`;
+  const rows = db
+    .prepare(
+      `SELECT id, kind, direction, amount_cents, needs_amount, note, counterparty
+         FROM payment_events
+        WHERE owner_id = ? AND deleted_at IS NULL AND status = 'pending'${sourceFilter}
+        ORDER BY occurred_at ASC, id ASC`,
+    )
+    .all(ownerId) as Array<{
+    id: string;
+    kind: PaymentEventKind;
+    direction: PaymentEventDirection;
+    amount_cents: number | null;
+    needs_amount: number;
+    note: string | null;
+    counterparty: string | null;
+  }>;
+
+  let resolved = 0;
+  let skipped = 0;
+  const run = db.transaction(() => {
+    for (const row of rows) {
+      if (row.kind === 'internal_move') {
+        resolvePaymentEvent(db, member, row.id, {});
+        resolved += 1;
+        continue;
+      }
+      const hasAmount = row.needs_amount === 0 && row.amount_cents !== null && row.amount_cents > 0;
+      const hasDirection = row.direction === 'expense' || row.direction === 'income' || row.direction === 'refund';
+      if (!hasAmount || !hasDirection) {
+        skipped += 1;
+        continue;
+      }
+      const finalInput: Record<string, unknown> = {};
+      if (row.kind === 'refund') finalInput.category = '退款';
+      else if (row.kind === 'transfer') finalInput.category = '转账';
+      else if (row.kind === 'red_packet') finalInput.category = '红包';
+      if (row.note && row.note.trim() !== '') finalInput.note = row.note.trim();
+      else if (row.counterparty && row.counterparty.trim() !== '') finalInput.note = row.counterparty.trim();
+      resolvePaymentEvent(db, member, row.id, finalInput);
+      resolved += 1;
+    }
+  });
+  run();
+
+  const remainingRow = db
+    .prepare(
+      `SELECT COUNT(1) AS cnt FROM payment_events
+        WHERE owner_id = ? AND deleted_at IS NULL AND status = 'pending'`,
+    )
+    .get(ownerId) as { cnt: number } | undefined;
+
+  return {
+    resolved,
+    skipped,
+    remaining_pending: Number(remainingRow?.cnt ?? 0),
+  };
+}
+
 /** 忽略事件：pending/recorded → ignored（幂等）；已 resolved 不可忽略（409，需先处理关联交易/删除事件） */
 export function ignorePaymentEvent(db: Database.Database, member: { id: string }, id: string): IgnorePaymentEventResult {
   const ownerId = member.id;

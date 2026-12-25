@@ -33,6 +33,10 @@ class BillImportResultView {
     required this.eventCreated,
     required this.eventSkipped,
     required this.hasPaymentEvents,
+    this.pendingReviewCount = 0,
+    this.pendingNeedsAmount = 0,
+    this.pendingUnknownDirection = 0,
+    this.recordedInternal = 0,
   });
 
   final int imported;
@@ -41,15 +45,28 @@ class BillImportResultView {
   final int eventCreated;
   final int eventSkipped;
   final bool hasPaymentEvents;
+  final int pendingReviewCount;
+  final int pendingNeedsAmount;
+  final int pendingUnknownDirection;
+  final int recordedInternal;
 
   bool get hasSkipped => skipped > 0;
   bool get hasErrors => errorCount > 0;
   bool get hasEventSkipped => hasPaymentEvents && eventSkipped > 0;
+  bool get hasPendingReview => pendingReviewCount > 0;
+  bool get hasRecordedInternal => recordedInternal > 0;
 
   String get skippedHint =>
       '跳过 $skipped 条：判定为重复/已存在（同单号，或同「时间+金额+收支+分类+备注」），$kBillImportConflictExplain';
   String get errorHint => '服务端未导入 $errorCount 行，以下为行级原因；修正后可重新导入。';
   String get eventSkippedHint => '已有相同支付事件，跳过 $eventSkipped 条，不会重复进入支付收件箱。';
+  String get pendingReviewHint {
+    final reasons = <String>[];
+    if (pendingNeedsAmount > 0) reasons.add('缺金额 $pendingNeedsAmount 条');
+    if (pendingUnknownDirection > 0) reasons.add('方向不明 $pendingUnknownDirection 条');
+    final detail = reasons.isEmpty ? '' : '（${reasons.join('、')}）';
+    return '进入待核对 $pendingReviewCount 条$detail，其余金额与方向明确的记录均已直接入账。';
+  }
 }
 
 int _resultInt(dynamic v) =>
@@ -60,6 +77,8 @@ BillImportResultView parseBillImportResultView(Map<String, dynamic>? result) {
   final errorCount = errors is List ? errors.length : 0;
   final rawPe = result?['payment_events'];
   final pe = rawPe is Map ? rawPe : null;
+  final rawPr = result?['pending_review'];
+  final pr = rawPr is Map ? rawPr : null;
   return BillImportResultView(
     imported: _resultInt(result?['imported']),
     skipped: _resultInt(result?['skipped']),
@@ -67,6 +86,10 @@ BillImportResultView parseBillImportResultView(Map<String, dynamic>? result) {
     eventCreated: _resultInt(pe?['created']),
     eventSkipped: _resultInt(pe?['skipped']),
     hasPaymentEvents: pe != null,
+    pendingReviewCount: _resultInt(pr?['count']),
+    pendingNeedsAmount: _resultInt(pr?['needs_amount']),
+    pendingUnknownDirection: _resultInt(pr?['unknown_direction']),
+    recordedInternal: _resultInt(result?['recorded_internal']),
   );
 }
 
@@ -370,6 +393,10 @@ class _BillImportPageState extends State<BillImportPage> {
       var totalPeCreated = 0;
       var totalPeSkipped = 0;
       var hasPaymentEvents = false;
+      var totalPendingReview = 0;
+      var totalPendingNeedsAmount = 0;
+      var totalPendingUnknownDir = 0;
+      var totalRecordedInternal = 0;
       final mergedErrors = <Map<String, dynamic>>[];
 
       for (var i = 0; i < batches.length; i++) {
@@ -389,6 +416,13 @@ class _BillImportPageState extends State<BillImportPage> {
           totalPeCreated += _resultInt(rawPe['created']);
           totalPeSkipped += _resultInt(rawPe['skipped']);
         }
+        final rawPr = res['pending_review'];
+        if (rawPr is Map) {
+          totalPendingReview += _resultInt(rawPr['count']);
+          totalPendingNeedsAmount += _resultInt(rawPr['needs_amount']);
+          totalPendingUnknownDir += _resultInt(rawPr['unknown_direction']);
+        }
+        totalRecordedInternal += _resultInt(res['recorded_internal']);
         final rawErrors = res['errors'];
         if (rawErrors is List) {
           for (final item in rawErrors) {
@@ -422,6 +456,14 @@ class _BillImportPageState extends State<BillImportPage> {
               'created': totalPeCreated,
               'skipped': totalPeSkipped,
             },
+          if (totalPendingReview > 0)
+            'pending_review': <String, dynamic>{
+              'count': totalPendingReview,
+              'needs_amount': totalPendingNeedsAmount,
+              'unknown_direction': totalPendingUnknownDir,
+            },
+          if (totalRecordedInternal > 0)
+            'recorded_internal': totalRecordedInternal,
         };
       });
     } catch (e) {
@@ -440,7 +482,7 @@ class _BillImportPageState extends State<BillImportPage> {
           _offlineSavedNotice =
               '服务器当前不可达，已自动走本机离线兜底：本地入账 ${saved.addedLocal} 条'
               '${saved.skippedLocal > 0 ? '（去重跳过 ${saved.skippedLocal} 条）' : ''}，'
-              '现在即可在记账页查看统计。等服务器恢复后，回到本页手动点「上传到服务器」即可（不会在刚连上网时自动拉取）。';
+              '现在即可在记账页查看统计。恢复连接并同步时会自动上传去重，也可回到本页点击「立即上传」手动触发。';
         });
         return;
       }
@@ -463,7 +505,7 @@ class _BillImportPageState extends State<BillImportPage> {
         padding: const EdgeInsets.fromLTRB(12, 10, 12, 32),
         children: [
           const PlannerNote(
-            '支持直接选择微信/支付宝导出的 Excel（.xlsx）、加密压缩包（.zip）、PDF（含 6 位密码解密）、CSV/TXT（自动兼容 GBK/UTF-8）或直接从 Excel 复制粘贴；服务器断连时自动走本机离线兜底，等服务器恢复后由你手动上传。',
+            '支持直接选择微信/支付宝导出的 Excel（.xlsx）、加密压缩包（.zip）、PDF（含 6 位密码解密）、CSV/TXT（自动兼容 GBK/UTF-8）或直接从 Excel 复制粘贴；金额与方向明确的消费/转账/退款/自动扣款均直接入账，离线暂存恢复连接同步时自动上传。',
             icon: Icons.receipt_long_outlined,
           ),
           if (widget.state.pendingOfflineBillImportCount > 0) ...[
@@ -494,7 +536,7 @@ class _BillImportPageState extends State<BillImportPage> {
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      '离线账单已在本机记账中生效，不会在刚连上网络时自动拉取；确认服务器恢复后点下方按钮手动上传同步。',
+                      '离线账单已在本机记账中生效，网络恢复且同步成功时会自动上传去重；也可点下方按钮立即手动上传。',
                       style: TextStyle(fontSize: 12, color: cs.onSecondaryContainer),
                     ),
                     const SizedBox(height: 8),
@@ -818,6 +860,24 @@ class _BillImportPageState extends State<BillImportPage> {
                               view.errorHint,
                               key: const ValueKey('bill-import-result-error-hint'),
                               style: TextStyle(fontSize: 12.5, color: cs.error),
+                            ),
+                          ),
+                        if (view.hasPendingReview)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 4),
+                            child: Text(
+                              view.pendingReviewHint,
+                              key: const ValueKey('bill-import-result-pending-hint'),
+                              style: TextStyle(fontSize: 12.5, color: cs.tertiary),
+                            ),
+                          ),
+                        if (view.hasRecordedInternal)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 4),
+                            child: Text(
+                              '内部划转已记录 ${view.recordedInternal} 条（不计入收支）',
+                              key: const ValueKey('bill-import-result-internal-hint'),
+                              style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
                             ),
                           ),
                         if (view.hasPaymentEvents)

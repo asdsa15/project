@@ -20,6 +20,7 @@ import { getDb } from '../db/index.js';
 import { extractJsonObject, isLlmConfigured, type LlmResult } from '../lib/llm.js';
 import { meteredCompletion } from '../lib/quota.js';
 import {
+  batchResolvePendingPaymentEvents,
   buildPaymentEventRecognizeMessages,
   createPaymentEvent,
   createPaymentEventFromRecognition,
@@ -193,6 +194,13 @@ export function registerPaymentEventRoutes(app: FastifyInstance): void {
       candidate_categories: outcome.candidate_categories,
       requires_confirmation: true,
     };
+  });
+
+  // v2.5.15：一次性批量入账已积压的导入 pending 支付事件（仅金额与方向明确项）
+  app.post('/api/payment-events/batch-resolve', async (req) => {
+    const raw = (req.body ?? {}) as Record<string, unknown>;
+    const source = raw.source === 'all' ? 'all' : 'csv';
+    return batchResolvePendingPaymentEvents(getDb(), req.member, { source });
   });
 
   // 补金额 / 确认入账（幂等）

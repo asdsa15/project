@@ -16,7 +16,7 @@
  *     所有金额统一为元（payment_events.amount_cents ÷ 100）、两位小数精度；事件 amount_cents 为空（待补金额）时不输出 amount。
  */
 import type { FastifyInstance } from 'fastify';
-import { getDb } from '../../db/index.js';
+import { getDb, nowIso } from '../../db/index.js';
 import { shanghaiToday } from '../../lib/recurring.js';
 import { shanghaiMonthRangeUtc } from '../../lib/period.js';
 import {
@@ -35,6 +35,8 @@ type ReconcileItem = {
   status: ReconcileStatus;
   source_id?: string;
   detail?: string;
+  /** v2.5.15：duplicate_suspect 携带内容指纹，供「保留两笔」持久化忽略使用 */
+  fingerprint?: string;
 };
 
 type PaymentEventRow = {
@@ -97,6 +99,67 @@ function centsOf(amount: unknown): number | null {
   const n = Number(amount);
   if (!Number.isFinite(n)) return null;
   return Math.round(n * 100);
+}
+
+/**
+ * v2.5.15 疑似重复账单内容指纹（跨端统一算法，不依赖交易 ID）：
+ * `v1|<ownerId>|<type>|<amountCents>|<occurredMinuteUtc>|<normalizedCounterpartyOrNote>`
+ */
+export function duplicateContentFingerprint(
+  ownerId: string,
+  tx: {
+    type?: string | null;
+    amount?: unknown;
+    occurred_at?: string | null;
+    counterparty?: string | null;
+    note?: string | null;
+  },
+): string {
+  const typeNorm = (tx.type ?? 'expense').trim().toLowerCase();
+  const cents = centsOf(tx.amount) ?? 0;
+  const ts = parseTs(tx.occurred_at);
+  const minuteBucket = ts !== null ? String(Math.floor(ts / 60_000)) : (tx.occurred_at ?? '').trim();
+  const rawLabel = firstNonEmpty(tx.counterparty, tx.note) ?? '';
+  const labelNorm = rawLabel.toLowerCase().replace(/\s+/g, ' ');
+  return `v1|${ownerId}|${typeNorm}|${cents}|${minuteBucket}|${labelNorm}`;
+}
+
+export function loadIgnoredDuplicateFingerprints(
+  db: ReturnType<typeof getDb>,
+  ownerId: string,
+): Set<string> {
+  try {
+    const rows = db
+      .prepare(`SELECT fingerprint FROM duplicate_ignore WHERE owner_id = ?`)
+      .all(ownerId) as Array<{ fingerprint: string }>;
+    return new Set(rows.map((r) => r.fingerprint));
+  } catch {
+    return new Set<string>();
+  }
+}
+
+export function addIgnoredDuplicateFingerprints(
+  db: ReturnType<typeof getDb>,
+  ownerId: string,
+  fingerprints: readonly string[],
+): number {
+  const cleaned = fingerprints
+    .map((f) => (typeof f === 'string' ? f.trim() : ''))
+    .filter((f) => f.length > 0 && f.length <= 400);
+  if (cleaned.length === 0) return 0;
+  const ts = nowIso();
+  const stmt = db.prepare(
+    `INSERT OR IGNORE INTO duplicate_ignore (owner_id, fingerprint, created_at) VALUES (?, ?, ?)`,
+  );
+  let added = 0;
+  const run = db.transaction(() => {
+    for (const fp of cleaned) {
+      const info = stmt.run(ownerId, fp, ts);
+      if (info.changes > 0) added += 1;
+    }
+  });
+  run();
+  return added;
 }
 
 /**
@@ -225,13 +288,16 @@ export function collectReconcileItems(db: ReturnType<typeof getDb>, ownerId: str
       }
     }
 
+    const ignoredFingerprints = loadIgnoredDuplicateFingerprints(db, ownerId);
+
     for (const t of txns) {
       // 已挂到待处理支付事件上的交易由事件条目代表，不重复列出
       if (linkedByEvent.has(t.id)) continue;
       const reasons = dupReasons.get(t.id);
       const cents = centsOf(t.amount);
       const baseTitle = firstNonEmpty(t.counterparty, t.note, t.category);
-      if (reasons && reasons.length > 0) {
+      const fp = duplicateContentFingerprint(ownerId, t);
+      if (reasons && reasons.length > 0 && !ignoredFingerprints.has(fp)) {
         const item: ReconcileItem = {
           key: `transaction:${t.id}`,
           kind: 'duplicate_suspect',
@@ -240,6 +306,7 @@ export function collectReconcileItems(db: ReturnType<typeof getDb>, ownerId: str
           status: 'needs_me',
           source_id: t.id,
           detail: `疑似重复：${reasons.join('；')}`,
+          fingerprint: fp,
         };
         if (cents !== null) item.amount = cents / 100;
         items.push(item);
@@ -271,6 +338,28 @@ export function collectReconcileItems(db: ReturnType<typeof getDb>, ownerId: str
 }
 
 export function registerReconcileRoutes(app: FastifyInstance): void {
+  // v2.5.15：服务端疑似重复忽略指纹查询与批量写入（所有入口共享唯一真源）
+  app.get('/api/reconcile/duplicate-ignores', async (req) => {
+    const fps = Array.from(loadIgnoredDuplicateFingerprints(getDb(), req.member.id));
+    return { fingerprints: fps };
+  });
+
+  app.post('/api/reconcile/duplicate-ignores', async (req) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawList = Array.isArray(body.fingerprints)
+      ? body.fingerprints
+      : typeof body.fingerprint === 'string'
+        ? [body.fingerprint]
+        : [];
+    const fps = rawList.filter((v): v is string => typeof v === 'string');
+    const db = getDb();
+    const added = addIgnoredDuplicateFingerprints(db, req.member.id, fps);
+    return {
+      added,
+      fingerprints: Array.from(loadIgnoredDuplicateFingerprints(db, req.member.id)),
+    };
+  });
+
   app.get('/api/reconcile/today', async (req) => {
     const member = req.member;
     const db = getDb();

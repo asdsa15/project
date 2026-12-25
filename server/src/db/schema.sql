@@ -387,6 +387,7 @@ CREATE TABLE IF NOT EXISTS member_settings (
   human_json         TEXT,                -- 1.6 A.6：用户画像与临时约束（JSON；constraints 带可选 expires_on）
   ai_caps_json       TEXT,                -- 1.6 A.6.6：成员级 AI 能力开关（web_search / personal_data，缺省均开启）
   home_json          TEXT DEFAULT NULL,   -- v1.7 个人首页偏好 JSON（服务端只存不解释）
+  music_bg_json      TEXT DEFAULT NULL,   -- v2.5.15 音乐播放器背景偏好 JSON（cover/builtin/custom + 裁剪定位 + 遮罩强度）
   created_at         TEXT NOT NULL,
   updated_at         TEXT NOT NULL,
   deleted_at         TEXT,
@@ -1434,3 +1435,12 @@ CREATE TABLE IF NOT EXISTS feature_experiments (
   updated_by      TEXT,
   updated_at      TEXT NOT NULL
 );
+
+-- v2.5.15 疑似重复账单忽略持久化表（服务端唯一真源，内容指纹不依赖交易 ID）
+CREATE TABLE IF NOT EXISTS duplicate_ignore (
+  owner_id    TEXT NOT NULL REFERENCES members(id),
+  fingerprint TEXT NOT NULL,
+  created_at  TEXT NOT NULL,
+  PRIMARY KEY (owner_id, fingerprint)
+);
+CREATE INDEX IF NOT EXISTS ix_duplicate_ignore_owner ON duplicate_ignore(owner_id);

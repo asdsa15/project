@@ -1454,7 +1454,21 @@ export function migrateAdminOps(db: Database.Database): void {
       updated_by      TEXT,
       updated_at      TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS duplicate_ignore (
+      owner_id    TEXT NOT NULL REFERENCES members(id),
+      fingerprint TEXT NOT NULL,
+      created_at  TEXT NOT NULL,
+      PRIMARY KEY (owner_id, fingerprint)
+    );
+    CREATE INDEX IF NOT EXISTS ix_duplicate_ignore_owner ON duplicate_ignore(owner_id);
   `);
+
+  // v2.5.15：老库自动补齐 member_settings.music_bg_json（幂等）
+  const msCols = (db.prepare(`PRAGMA table_info(member_settings)`).all() as Array<{ name: string }>).map((c) => c.name);
+  if (!msCols.includes('music_bg_json')) {
+    db.exec(`ALTER TABLE member_settings ADD COLUMN music_bg_json TEXT DEFAULT NULL`);
+  }
 }
 
 export function closeDb(): void {

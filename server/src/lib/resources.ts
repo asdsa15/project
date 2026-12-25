@@ -259,7 +259,7 @@ export const RESOURCES: readonly ResourceDef[] = [
     fields: [
       'owner_id', 'theme', 'font_scale', 'tab_order_json', 'notify_prefs_json',
       'quiet_hours', 'weather_city', 'weather_province', 'weather_district', 'interest_tags_json', 'scene_mode', 'term_start_date',
-      'persona_json', 'human_json', 'ai_caps_json', 'home_json',
+      'persona_json', 'human_json', 'ai_caps_json', 'home_json', 'music_bg_json',
     ],
     pk: ['owner_id'],
     orderBy: 'updated_at DESC',

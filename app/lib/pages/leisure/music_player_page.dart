@@ -1,43 +1,17 @@
 import 'dart:async';
+import 'dart:typed_data';
+import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:just_audio/just_audio.dart';
 
 import '../../services/app_state.dart';
 import '../../services/leisure_remote_service.dart';
 import '../../services/leisure_store.dart';
 import '../../services/local_playback.dart';
-
-/// 解析后的单行 LRC 同步歌词。
-class _LrcLine {
-  const _LrcLine(this.time, this.text);
-  final Duration time;
-  final String text;
-}
-
-List<_LrcLine> _parseLrc(String raw) {
-  final out = <_LrcLine>[];
-  final tagRe = RegExp(r'\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]');
-  for (final line in raw.split(RegExp(r'\r?\n'))) {
-    final matches = tagRe.allMatches(line).toList();
-    if (matches.isEmpty) continue;
-    final text = line.replaceAll(tagRe, '').trim();
-    if (text.isEmpty) continue;
-    for (final m in matches) {
-      final min = int.tryParse(m.group(1) ?? '0') ?? 0;
-      final sec = int.tryParse(m.group(2) ?? '0') ?? 0;
-      final fracStr = m.group(3) ?? '0';
-      final ms = fracStr.length == 1
-          ? (int.tryParse(fracStr) ?? 0) * 100
-          : fracStr.length == 2
-              ? (int.tryParse(fracStr) ?? 0) * 10
-              : int.tryParse(fracStr.substring(0, 3)) ?? 0;
-      out.add(_LrcLine(Duration(minutes: min, seconds: sec, milliseconds: ms), text));
-    }
-  }
-  out.sort((a, b) => a.time.compareTo(b.time));
-  return out;
-}
+import '../../services/music_background_service.dart';
+import '../../widgets/leisure/synced_lyrics_view.dart';
 
 String _formatDuration(Duration d) {
   final totalSec = d.inSeconds < 0 ? 0 : d.inSeconds;
@@ -72,7 +46,10 @@ String? _kugouHashOf(LeisureMediaItem track) {
   return m?.group(1);
 }
 
-/// 全屏正在播放页：支持可拖动进度条、实时滚动歌词、点击歌词跳转、播放模式与播放队列。
+/// 全屏沉浸式音乐播放页（v2.5.15 重做）：
+/// - 真实封面为中心（点击可与沉浸歌词视图切换），无封面采用克制纯色唱片排版兜底；
+/// - 歌名与歌手仅呈现一处；歌词去边框融于背景，手滑不拉回并带「回到当前歌词」按钮；
+/// - 三档背景系统：跟随封面（默认）/ 内置图库 / 相册自定义（可裁剪定位，按成员存服务端同步）。
 class MusicPlayerPage extends StatefulWidget {
   const MusicPlayerPage({
     super.key,
@@ -92,28 +69,36 @@ class MusicPlayerPage extends StatefulWidget {
 
 class _MusicPlayerPageState extends State<MusicPlayerPage> {
   final _audio = LocalPlayback.instance;
-  final _lyricScroll = ScrollController();
+  final _picker = ImagePicker();
 
   String? _loadedTrackId;
   bool _loadingLyrics = false;
   String _lyricSource = 'none';
-  List<_LrcLine> _lrcLines = const [];
+  String _coverUrl = '';
+  List<LrcLine> _lrcLines = const <LrcLine>[];
   String _plainLyrics = '';
   double? _draggingMs;
-  int _lastActiveLine = -1;
+  bool _lyricsExpanded = false;
+  List<MusicBackgroundPreset> _builtinPresets = const <MusicBackgroundPreset>[];
 
   @override
   void initState() {
     super.initState();
     _audio.addListener(_onAudioChanged);
+    widget.state.addListener(_onStateChanged);
+    _loadBuiltinCatalog();
     _fetchLyricsForCurrent();
   }
 
   @override
   void dispose() {
     _audio.removeListener(_onAudioChanged);
-    _lyricScroll.dispose();
+    widget.state.removeListener(_onStateChanged);
     super.dispose();
+  }
+
+  void _onStateChanged() {
+    if (mounted) setState(() {});
   }
 
   void _onAudioChanged() {
@@ -125,19 +110,27 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
     setState(() {});
   }
 
+  Future<void> _loadBuiltinCatalog() async {
+    final presets = await MusicBackgroundCatalog.loadPresets();
+    if (mounted) {
+      setState(() => _builtinPresets = presets);
+    }
+  }
+
   Future<void> _fetchLyricsForCurrent({bool force = false}) async {
     final track = _audio.current;
     if (track == null) return;
     if (!force && _loadedTrackId == track.id) return;
     _loadedTrackId = track.id;
-    _lastActiveLine = -1;
 
+    final cachedCover = MusicCoverCache.instance.getCover(track.id) ?? '';
     if (!widget.state.isConfigured) {
       if (mounted) {
         setState(() {
           _loadingLyrics = false;
           _lyricSource = 'none';
-          _lrcLines = const [];
+          _coverUrl = cachedCover;
+          _lrcLines = const <LrcLine>[];
           _plainLyrics = '';
         });
       }
@@ -147,7 +140,8 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
     if (mounted) {
       setState(() {
         _loadingLyrics = true;
-        _lrcLines = const [];
+        _coverUrl = cachedCover;
+        _lrcLines = const <LrcLine>[];
         _plainLyrics = '';
       });
     }
@@ -161,10 +155,15 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
         durationMs: _audio.player?.duration?.inMilliseconds ?? track.durationMs,
       );
       if (!mounted || _audio.current?.id != track.id) return;
-      final parsed = res.lrc.isNotEmpty ? _parseLrc(res.lrc) : const <_LrcLine>[];
+      final parsed = res.lrc.isNotEmpty ? parseLrcLines(res.lrc) : const <LrcLine>[];
+      final resolvedCover = res.coverUrl.trim().isNotEmpty ? res.coverUrl.trim() : cachedCover;
+      if (resolvedCover.isNotEmpty) {
+        MusicCoverCache.instance.putCover(track.id, resolvedCover);
+      }
       setState(() {
         _loadingLyrics = false;
         _lyricSource = res.source;
+        _coverUrl = resolvedCover;
         _lrcLines = parsed;
         _plainLyrics = res.plain;
       });
@@ -173,41 +172,648 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
       setState(() {
         _loadingLyrics = false;
         _lyricSource = 'none';
-        _lrcLines = const [];
+        _lrcLines = const <LrcLine>[];
         _plainLyrics = '';
       });
     }
   }
 
-  int _findActiveLine(Duration pos) {
-    if (_lrcLines.isEmpty) return -1;
-    var lo = 0;
-    var hi = _lrcLines.length - 1;
-    var ans = -1;
-    while (lo <= hi) {
-      final mid = (lo + hi) >> 1;
-      if (_lrcLines[mid].time <= pos) {
-        ans = mid;
-        lo = mid + 1;
-      } else {
-        hi = mid - 1;
-      }
-    }
-    return ans;
+  String _resolveServerUrl(String rawUrl) {
+    final u = rawUrl.trim();
+    if (u.isEmpty) return '';
+    if (u.startsWith('http://') || u.startsWith('https://')) return u;
+    final base = widget.state.client.baseUrl.replaceAll(RegExp(r'/+$'), '');
+    if (base.isEmpty) return u;
+    return u.startsWith('/') ? '$base$u' : '$base/$u';
   }
 
-  void _scrollToLine(int idx) {
-    if (idx < 0 || idx == _lastActiveLine || !_lyricScroll.hasClients) return;
-    _lastActiveLine = idx;
-    const itemHeight = 40.0;
-    final target = (idx * itemHeight - 96).clamp(
-      0.0,
-      _lyricScroll.position.maxScrollExtent,
+  Map<String, String>? _serverHeadersFor(String url) {
+    final base = widget.state.client.baseUrl.replaceAll(RegExp(r'/+$'), '');
+    if (base.isEmpty || !url.startsWith(base)) return null;
+    final key = widget.state.client.apiKey.trim();
+    if (key.isEmpty) return null;
+    return <String, String>{'X-API-Key': key};
+  }
+
+  MusicBackgroundPreset? _activePreset(MusicBackgroundConfig cfg) {
+    if (_builtinPresets.isEmpty) return null;
+    for (final p in _builtinPresets) {
+      if (p.id == cfg.presetId) return p;
+    }
+    return _builtinPresets.first;
+  }
+
+  /// 计算当前实际生效的背景明暗倾向：决定歌词与图标采用深底白字还是浅底深字。
+  bool _isDarkSurface(BuildContext context, MusicBackgroundConfig cfg) {
+    switch (cfg.mode) {
+      case MusicBackgroundMode.cover:
+        if (_coverUrl.isNotEmpty) return true;
+        return Theme.of(context).brightness == Brightness.dark;
+      case MusicBackgroundMode.builtin:
+        final preset = _activePreset(cfg);
+        if (preset != null) return preset.isDark;
+        return Theme.of(context).brightness == Brightness.dark;
+      case MusicBackgroundMode.custom:
+        if (cfg.customUrl.isNotEmpty) {
+          return cfg.customTone == MusicBackgroundTone.dark;
+        }
+        return Theme.of(context).brightness == Brightness.dark;
+    }
+  }
+
+  Widget _buildBackgroundLayer(
+    BuildContext context,
+    MusicBackgroundConfig cfg,
+    bool isDarkBg,
+  ) {
+    final fallbackDark = const Color(0xFF14181F);
+    final fallbackLight = const Color(0xFFF3F2EE);
+    final baseColor = isDarkBg ? fallbackDark : fallbackLight;
+
+    Widget? imageLayer;
+    if (cfg.mode == MusicBackgroundMode.cover && _coverUrl.isNotEmpty) {
+      imageLayer = ImageFiltered(
+        imageFilter: ImageFilter.blur(sigmaX: 28, sigmaY: 28),
+        child: Transform.scale(
+          scale: 1.18,
+          child: Image.network(
+            _coverUrl,
+            fit: BoxFit.cover,
+            errorBuilder: (_, _, _) => ColoredBox(color: baseColor),
+          ),
+        ),
+      );
+    } else if (cfg.mode == MusicBackgroundMode.builtin) {
+      final preset = _activePreset(cfg);
+      if (preset != null) {
+        imageLayer = Image.asset(
+          preset.assetPath,
+          fit: BoxFit.cover,
+          errorBuilder: (_, _, _) => ColoredBox(color: baseColor),
+        );
+      }
+    } else if (cfg.mode == MusicBackgroundMode.custom && cfg.customUrl.isNotEmpty) {
+      final fullUrl = _resolveServerUrl(cfg.customUrl);
+      imageLayer = Image.network(
+        fullUrl,
+        headers: _serverHeadersFor(fullUrl),
+        fit: BoxFit.cover,
+        alignment: Alignment(cfg.alignX, cfg.alignY),
+        errorBuilder: (_, _, _) => ColoredBox(color: baseColor),
+      );
+    }
+
+    if (imageLayer == null) {
+      // 无封面 / 无图时克制纯色兜底，禁止渐变色块假图
+      return ColoredBox(color: baseColor);
+    }
+
+    final scrimBase = isDarkBg ? Colors.black : Colors.white;
+    final topAlpha = (cfg.scrim * 0.72).clamp(0.10, 0.78);
+    final midAlpha = (cfg.scrim * 0.88).clamp(0.14, 0.84);
+    final bottomAlpha = (cfg.scrim * 1.05).clamp(0.20, 0.88);
+
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        ColoredBox(color: baseColor),
+        imageLayer,
+        DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: <Color>[
+                scrimBase.withValues(alpha: topAlpha),
+                scrimBase.withValues(alpha: midAlpha),
+                scrimBase.withValues(alpha: bottomAlpha),
+              ],
+              stops: const <double>[0.0, 0.48, 1.0],
+            ),
+          ),
+        ),
+      ],
     );
-    _lyricScroll.animateTo(
-      target,
-      duration: const Duration(milliseconds: 280),
-      curve: Curves.easeOutCubic,
+  }
+
+  /// 封面视觉中心：真实封面大图；无封面时克制纯色唱片排版兜底（无渐变假图）。
+  Widget _buildCoverVisual({
+    required String title,
+    required String artist,
+    required bool isDarkBg,
+    required double size,
+  }) {
+    final borderCol = isDarkBg
+        ? Colors.white.withValues(alpha: 0.14)
+        : Colors.black.withValues(alpha: 0.10);
+    final surfaceCol = isDarkBg
+        ? const Color(0xFF1F242D)
+        : const Color(0xFFE7E5DF);
+    final textCol = isDarkBg ? Colors.white : const Color(0xFF1D222B);
+
+    return GestureDetector(
+      key: const ValueKey('music_player_cover_card'),
+      onTap: () => setState(() => _lyricsExpanded = !_lyricsExpanded),
+      child: Container(
+        width: size,
+        height: size,
+        decoration: BoxDecoration(
+          color: surfaceCol,
+          borderRadius: BorderRadius.circular(22),
+          border: Border.all(color: borderCol, width: 1),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: isDarkBg ? 0.36 : 0.12),
+              blurRadius: 28,
+              offset: const Offset(0, 14),
+            ),
+          ],
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: _coverUrl.isNotEmpty
+            ? Image.network(
+                _coverUrl,
+                fit: BoxFit.cover,
+                errorBuilder: (_, _, _) => _coverTypographicFallback(
+                  title: title,
+                  artist: artist,
+                  textCol: textCol,
+                  surfaceCol: surfaceCol,
+                ),
+              )
+            : _coverTypographicFallback(
+                title: title,
+                artist: artist,
+                textCol: textCol,
+                surfaceCol: surfaceCol,
+              ),
+      ),
+    );
+  }
+
+  Widget _coverTypographicFallback({
+    required String title,
+    required String artist,
+    required Color textCol,
+    required Color surfaceCol,
+  }) {
+    return ColoredBox(
+      color: surfaceCol,
+      child: Padding(
+        padding: const EdgeInsets.all(20),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Icon(
+                  Icons.music_note_rounded,
+                  size: 22,
+                  color: textCol.withValues(alpha: 0.55),
+                ),
+                Text(
+                  'LOCAL',
+                  style: TextStyle(
+                    fontSize: 10,
+                    letterSpacing: 1.8,
+                    fontWeight: FontWeight.w600,
+                    color: textCol.withValues(alpha: 0.40),
+                  ),
+                ),
+              ],
+            ),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 17,
+                    height: 1.28,
+                    fontWeight: FontWeight.w700,
+                    color: textCol,
+                  ),
+                ),
+                if (artist.isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    artist,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: textCol.withValues(alpha: 0.60),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _pickAndCropCustomBackground(MusicBackgroundConfig current) async {
+    final picked = await _picker.pickImage(
+      source: ImageSource.gallery,
+      maxWidth: 1600,
+      imageQuality: 85,
+    );
+    if (picked == null || !mounted) return;
+    final bytes = await picked.readAsBytes();
+    if (bytes.isEmpty || !mounted) return;
+    final mime = picked.name.toLowerCase().endsWith('.png')
+        ? 'image/png'
+        : (picked.name.toLowerCase().endsWith('.webp') ? 'image/webp' : 'image/jpeg');
+
+    final cropped = await _showCropPositionDialog(
+      bytes: bytes,
+      initialAlignX: current.alignX,
+      initialAlignY: current.alignY,
+      initialTone: current.customTone,
+    );
+    if (cropped == null || !mounted) return;
+
+    if (!widget.state.isConfigured) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('请先连接服务器后再上传自定义背景（支持换设备同步）')),
+      );
+      return;
+    }
+
+    try {
+      final url = await widget.state.uploadMusicBackgroundImage(bytes, mime: mime);
+      final next = current.copyWith(
+        mode: MusicBackgroundMode.custom,
+        customUrl: url,
+        customTone: cropped.tone,
+        alignX: cropped.alignX,
+        alignY: cropped.alignY,
+      );
+      await widget.state.saveMusicBackgroundConfig(next);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('已应用自定义背景并同步到账号')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('上传自定义背景失败：$e')),
+        );
+      }
+    }
+  }
+
+  Future<({double alignX, double alignY, MusicBackgroundTone tone})?>
+      _showCropPositionDialog({
+    required Uint8List bytes,
+    required double initialAlignX,
+    required double initialAlignY,
+    required MusicBackgroundTone initialTone,
+  }) async {
+    var ax = initialAlignX;
+    var ay = initialAlignY;
+    var tone = initialTone;
+    return showDialog<({double alignX, double alignY, MusicBackgroundTone tone})>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          title: const Text('调整背景构图与字色'),
+          content: SizedBox(
+            width: 280,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  '拖动画面微调居中构图',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                GestureDetector(
+                  onPanUpdate: (d) {
+                    setDlg(() {
+                      ax = (ax - d.delta.dx / 120).clamp(-1.0, 1.0);
+                      ay = (ay - d.delta.dy / 160).clamp(-1.0, 1.0);
+                    });
+                  },
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(14),
+                    child: SizedBox(
+                      width: 190,
+                      height: 290,
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          Image.memory(
+                            bytes,
+                            fit: BoxFit.cover,
+                            alignment: Alignment(ax, ay),
+                          ),
+                          ColoredBox(
+                            color: (tone == MusicBackgroundTone.dark
+                                    ? Colors.black
+                                    : Colors.white)
+                                .withValues(alpha: 0.35),
+                          ),
+                          Center(
+                            child: Text(
+                              '歌词预览效果\n清晰可读',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w700,
+                                color: tone == MusicBackgroundTone.dark
+                                    ? Colors.white
+                                    : const Color(0xFF1A1E24),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                SegmentedButton<MusicBackgroundTone>(
+                  segments: const [
+                    ButtonSegment(
+                      value: MusicBackgroundTone.dark,
+                      label: Text('深底白字'),
+                    ),
+                    ButtonSegment(
+                      value: MusicBackgroundTone.light,
+                      label: Text('浅底深字'),
+                    ),
+                  ],
+                  selected: {tone},
+                  onSelectionChanged: (s) => setDlg(() => tone = s.first),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, (alignX: ax, alignY: ay, tone: tone)),
+              child: const Text('确认使用'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _showBackgroundSheet() {
+    var cfg = widget.state.musicBackgroundConfig;
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheet) {
+          final cs = Theme.of(ctx).colorScheme;
+          Future<void> apply(MusicBackgroundConfig next) async {
+            cfg = next;
+            setSheet(() {});
+            await widget.state.saveMusicBackgroundConfig(next);
+          }
+
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(18, 4, 18, 22),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    '播放器背景',
+                    style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+                  ),
+                  const SizedBox(height: 12),
+                  SegmentedButton<MusicBackgroundMode>(
+                    key: const ValueKey('music_bg_mode_selector'),
+                    segments: const [
+                      ButtonSegment(
+                        value: MusicBackgroundMode.cover,
+                        label: Text('跟随封面'),
+                      ),
+                      ButtonSegment(
+                        value: MusicBackgroundMode.builtin,
+                        label: Text('内置图库'),
+                      ),
+                      ButtonSegment(
+                        value: MusicBackgroundMode.custom,
+                        label: Text('自定义'),
+                      ),
+                    ],
+                    selected: {cfg.mode},
+                    onSelectionChanged: (sel) {
+                      final nextMode = sel.first;
+                      if (nextMode == MusicBackgroundMode.builtin &&
+                          _builtinPresets.isNotEmpty &&
+                          cfg.presetId.isEmpty) {
+                        unawaited(apply(cfg.copyWith(
+                          mode: nextMode,
+                          presetId: _builtinPresets.first.id,
+                        )));
+                      } else {
+                        unawaited(apply(cfg.copyWith(mode: nextMode)));
+                      }
+                    },
+                  ),
+                  const SizedBox(height: 14),
+                  if (cfg.mode == MusicBackgroundMode.cover)
+                    Text(
+                      '自动提取当前曲目真实封面并做柔和模糊氛围，换歌自动切换；无封面时采用克制纯色兜底。',
+                      style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
+                    ),
+                  if (cfg.mode == MusicBackgroundMode.builtin) ...[
+                    if (_builtinPresets.isEmpty)
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          color: cs.surfaceContainerLow,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Text(
+                          '内置背景图包（music-backgrounds.zip）尚未导入工程资源目录，导入后将自动显示全部 9 张暗/浅内置场景图。',
+                          style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
+                        ),
+                      )
+                    else
+                      SizedBox(
+                        height: 124,
+                        child: ListView.separated(
+                          scrollDirection: Axis.horizontal,
+                          itemCount: _builtinPresets.length,
+                          separatorBuilder: (_, _) => const SizedBox(width: 10),
+                          itemBuilder: (_, i) {
+                            final preset = _builtinPresets[i];
+                            final selected = cfg.presetId == preset.id ||
+                                (cfg.presetId.isEmpty && i == 0);
+                            return GestureDetector(
+                              onTap: () => unawaited(apply(cfg.copyWith(
+                                mode: MusicBackgroundMode.builtin,
+                                presetId: preset.id,
+                              ))),
+                              child: SizedBox(
+                                width: 82,
+                                child: Column(
+                                  children: [
+                                    Expanded(
+                                      child: Container(
+                                        decoration: BoxDecoration(
+                                          borderRadius: BorderRadius.circular(12),
+                                          border: Border.all(
+                                            color: selected ? cs.primary : cs.outlineVariant,
+                                            width: selected ? 2.2 : 1,
+                                          ),
+                                        ),
+                                        clipBehavior: Clip.antiAlias,
+                                        child: Stack(
+                                          fit: StackFit.expand,
+                                          children: [
+                                            Image.asset(preset.assetPath, fit: BoxFit.cover),
+                                            Positioned(
+                                              right: 4,
+                                              top: 4,
+                                              child: Container(
+                                                padding: const EdgeInsets.symmetric(
+                                                  horizontal: 5,
+                                                  vertical: 2,
+                                                ),
+                                                decoration: BoxDecoration(
+                                                  color: preset.isDark
+                                                      ? Colors.black.withValues(alpha: 0.65)
+                                                      : Colors.white.withValues(alpha: 0.80),
+                                                  borderRadius: BorderRadius.circular(6),
+                                                ),
+                                                child: Text(
+                                                  preset.isDark ? '暗' : '浅',
+                                                  style: TextStyle(
+                                                    fontSize: 10,
+                                                    fontWeight: FontWeight.w600,
+                                                    color: preset.isDark
+                                                        ? Colors.white
+                                                        : Colors.black87,
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(height: 4),
+                                    Text(
+                                      preset.name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight:
+                                            selected ? FontWeight.w700 : FontWeight.w500,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                  ],
+                  if (cfg.mode == MusicBackgroundMode.custom) ...[
+                    Row(
+                      children: [
+                        Expanded(
+                          child: FilledButton.icon(
+                            onPressed: () {
+                              Navigator.pop(ctx);
+                              unawaited(_pickAndCropCustomBackground(cfg));
+                            },
+                            icon: const Icon(Icons.photo_library_outlined, size: 18),
+                            label: Text(cfg.customUrl.isEmpty ? '从相册选图并裁剪' : '重新选图'),
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (cfg.customUrl.isNotEmpty) ...[
+                      const SizedBox(height: 10),
+                      Row(
+                        children: [
+                          Text(
+                            '文字明暗',
+                            style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
+                          ),
+                          const Spacer(),
+                          ChoiceChip(
+                            label: const Text('深底白字'),
+                            selected: cfg.customTone == MusicBackgroundTone.dark,
+                            onSelected: (_) => unawaited(
+                              apply(cfg.copyWith(customTone: MusicBackgroundTone.dark)),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          ChoiceChip(
+                            label: const Text('浅底深字'),
+                            selected: cfg.customTone == MusicBackgroundTone.light,
+                            onSelected: (_) => unawaited(
+                              apply(cfg.copyWith(customTone: MusicBackgroundTone.light)),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ],
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Text(
+                        '遮罩浓度',
+                        style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
+                      ),
+                      Expanded(
+                        child: Slider(
+                          value: cfg.scrim,
+                          min: 0.15,
+                          max: 0.75,
+                          onChanged: (v) {
+                            cfg = cfg.copyWith(scrim: v);
+                            setSheet(() {});
+                          },
+                          onChangeEnd: (v) => unawaited(apply(cfg.copyWith(scrim: v))),
+                        ),
+                      ),
+                      SizedBox(
+                        width: 38,
+                        child: Text(
+                          '${(cfg.scrim * 100).round()}%',
+                          textAlign: TextAlign.end,
+                          style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
     );
   }
 
@@ -328,7 +934,6 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
 
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
     final track = _audio.current;
     final player = _audio.player;
     if (track == null || player == null) {
@@ -337,381 +942,369 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
         body: const Center(child: Text('当前没有正在播放的曲目')),
       );
     }
+
+    final cfg = widget.state.musicBackgroundConfig;
+    final isDarkBg = _isDarkSurface(context, cfg);
+    final fg = isDarkBg ? Colors.white : const Color(0xFF1A1E24);
+    final fgMuted = fg.withValues(alpha: 0.62);
     final parts = _splitTitleArtist(track.displayName);
     final isRepeatOne = player.loopMode == LoopMode.one;
     final isShuffle = player.shuffleModeEnabled;
+    final screenH = MediaQuery.sizeOf(context).height;
+    final coverSize = (screenH * 0.25).clamp(156.0, 224.0);
 
     return Scaffold(
-      appBar: AppBar(
-        leading: IconButton(
-          icon: const Icon(Icons.keyboard_arrow_down_rounded, size: 28),
-          onPressed: () => Navigator.pop(context),
-        ),
-        title: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              parts.title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
-            ),
-            if (parts.artist.isNotEmpty)
-              Text(
-                parts.artist,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
-              ),
-          ],
-        ),
-        actions: [
-          IconButton(
-            tooltip: '定时关闭',
-            icon: Icon(
-              _audio.timerActive ? Icons.bedtime_rounded : Icons.bedtime_outlined,
-              color: _audio.timerActive ? cs.primary : null,
-            ),
-            onPressed: _showSleepSheet,
-          ),
-          if (widget.onToggleFavorite != null)
-            IconButton(
-              tooltip: '喜欢',
-              icon: Icon(
-                track.favorite
-                    ? Icons.favorite_rounded
-                    : Icons.favorite_border_rounded,
-                color: track.favorite ? cs.error : null,
-              ),
-              onPressed: () async {
-                await widget.onToggleFavorite!(track);
-                if (mounted) setState(() {});
-              },
-            ),
-        ],
-      ),
-      body: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 8, 20, 20),
-          child: Column(
-            children: [
-              // 顶部唱片头饰 + 歌词来源标签
-              Row(
-                children: [
-                  Container(
-                    width: 52,
-                    height: 52,
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        colors: [
-                          cs.primary.withValues(alpha: 0.85),
-                          cs.primaryContainer,
-                        ],
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
+      extendBodyBehindAppBar: true,
+      backgroundColor: isDarkBg ? const Color(0xFF14181F) : const Color(0xFFF3F2EE),
+      body: Stack(
+        fit: StackFit.expand,
+        children: [
+          _buildBackgroundLayer(context, cfg, isDarkBg),
+          SafeArea(
+            child: Column(
+              children: [
+                // 极简沉浸顶栏（不重复显示歌名）
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(8, 4, 8, 0),
+                  child: Row(
+                    children: [
+                      IconButton(
+                        tooltip: '收起',
+                        icon: Icon(
+                          Icons.keyboard_arrow_down_rounded,
+                          size: 30,
+                          color: fg,
+                        ),
+                        onPressed: () => Navigator.pop(context),
                       ),
-                      borderRadius: BorderRadius.circular(14),
-                    ),
-                    child: Icon(Icons.album_rounded, color: cs.onPrimary, size: 28),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          parts.title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 15,
-                            fontWeight: FontWeight.w700,
+                      Expanded(
+                        child: Center(
+                          child: Text(
+                            _lyricSource == 'kugou'
+                                ? '酷狗歌词'
+                                : _lyricSource == 'lrclib'
+                                    ? 'LRCLIB 歌词'
+                                    : (cfg.mode == MusicBackgroundMode.cover
+                                        ? '正在播放'
+                                        : cfg.mode.label),
+                            style: TextStyle(
+                              fontSize: 12,
+                              letterSpacing: 0.6,
+                              color: fgMuted,
+                            ),
                           ),
                         ),
-                        const SizedBox(height: 2),
-                        Text(
-                          _lyricSource == 'kugou'
-                              ? '同步歌词 · 酷狗音乐'
-                              : _lyricSource == 'lrclib'
-                                  ? '同步歌词 · LRCLIB 自动匹配'
-                                  : (_loadingLyrics ? '正在匹配歌词…' : '暂无同步歌词'),
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: cs.onSurfaceVariant,
-                          ),
+                      ),
+                      IconButton(
+                        key: const ValueKey('music_player_bg_btn'),
+                        tooltip: '播放器背景',
+                        icon: Icon(Icons.wallpaper_rounded, size: 21, color: fg),
+                        onPressed: _showBackgroundSheet,
+                      ),
+                      IconButton(
+                        tooltip: '定时关闭',
+                        icon: Icon(
+                          _audio.timerActive
+                              ? Icons.bedtime_rounded
+                              : Icons.bedtime_outlined,
+                          size: 21,
+                          color: _audio.timerActive ? fg : fgMuted,
                         ),
-                      ],
+                        onPressed: _showSleepSheet,
+                      ),
+                      IconButton(
+                        tooltip: '重新匹配歌词',
+                        icon: Icon(Icons.lyrics_outlined, size: 21, color: fgMuted),
+                        onPressed: _loadingLyrics
+                            ? null
+                            : () => _fetchLyricsForCurrent(force: true),
+                      ),
+                    ],
+                  ),
+                ),
+
+                // 视觉中心：封面（点击可展开沉浸全屏歌词）
+                AnimatedCrossFade(
+                  duration: const Duration(milliseconds: 240),
+                  crossFadeState: _lyricsExpanded
+                      ? CrossFadeState.showSecond
+                      : CrossFadeState.showFirst,
+                  firstChild: Padding(
+                    padding: const EdgeInsets.only(top: 10, bottom: 14),
+                    child: Center(
+                      child: _buildCoverVisual(
+                        title: parts.title,
+                        artist: parts.artist,
+                        isDarkBg: isDarkBg,
+                        size: coverSize,
+                      ),
                     ),
                   ),
-                  TextButton.icon(
-                    onPressed: _loadingLyrics
-                        ? null
-                        : () => _fetchLyricsForCurrent(force: true),
-                    icon: const Icon(Icons.refresh_rounded, size: 16),
-                    label: const Text('匹配歌词', style: TextStyle(fontSize: 12)),
+                  secondChild: const SizedBox(height: 6),
+                ),
+
+                // 歌名 / 歌手（全页唯一一处）+ 喜欢按钮 + 切换封面/歌词按钮
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(24, 0, 16, 6),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              parts.title,
+                              key: const ValueKey('music_player_title'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 20,
+                                fontWeight: FontWeight.w700,
+                                color: fg,
+                              ),
+                            ),
+                            if (parts.artist.isNotEmpty) ...[
+                              const SizedBox(height: 2),
+                              Text(
+                                parts.artist,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(fontSize: 13.5, color: fgMuted),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: _lyricsExpanded ? '显示封面' : '全屏歌词',
+                        icon: Icon(
+                          _lyricsExpanded
+                              ? Icons.album_outlined
+                              : Icons.fullscreen_rounded,
+                          size: 22,
+                          color: fgMuted,
+                        ),
+                        onPressed: () =>
+                            setState(() => _lyricsExpanded = !_lyricsExpanded),
+                      ),
+                      if (widget.onToggleFavorite != null)
+                        IconButton(
+                          tooltip: '喜欢',
+                          icon: Icon(
+                            track.favorite
+                                ? Icons.favorite_rounded
+                                : Icons.favorite_border_rounded,
+                            color: track.favorite ? const Color(0xFFFF5A6E) : fgMuted,
+                          ),
+                          onPressed: () async {
+                            await widget.onToggleFavorite!(track);
+                            if (mounted) setState(() {});
+                          },
+                        ),
+                    ],
                   ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              // 中央歌词展示区（支持同步滚动 + 点击任意行跳转进度）
-              Expanded(
-                child: Container(
-                  width: double.infinity,
-                  decoration: BoxDecoration(
-                    color: cs.surfaceContainerLow,
-                    borderRadius: BorderRadius.circular(20),
-                    border: Border.all(
-                      color: cs.outlineVariant.withValues(alpha: 0.3),
-                    ),
-                  ),
+                ),
+
+                // 无边框沉浸歌词区（手滑不拉回 + 真实行高不漂移 + 上下渐隐）
+                Expanded(
                   child: StreamBuilder<Duration>(
                     stream: player.positionStream,
                     builder: (context, posSnap) {
                       final pos = posSnap.data ?? player.position;
-                      if (_loadingLyrics) {
-                        return const Center(child: CircularProgressIndicator());
-                      }
-                      if (_lrcLines.isNotEmpty) {
-                        final activeIdx = _findActiveLine(pos);
-                        if (activeIdx >= 0 && activeIdx != _lastActiveLine) {
-                          WidgetsBinding.instance.addPostFrameCallback((_) {
-                            if (mounted) _scrollToLine(activeIdx);
-                          });
-                        }
-                        return ListView.builder(
-                          controller: _lyricScroll,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 18,
-                            vertical: 48,
-                          ),
-                          itemCount: _lrcLines.length,
-                          itemBuilder: (_, i) {
-                            final line = _lrcLines[i];
-                            final active = i == activeIdx;
-                            return InkWell(
-                              borderRadius: BorderRadius.circular(10),
-                              onTap: () => _audio.seek(line.time),
-                              child: Container(
-                                constraints: const BoxConstraints(minHeight: 40),
-                                alignment: Alignment.center,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 8,
-                                  vertical: 6,
-                                ),
-                                child: Text(
-                                  line.text,
-                                  textAlign: TextAlign.center,
-                                  style: TextStyle(
-                                    fontSize: active ? 16.5 : 14,
-                                    fontWeight:
-                                        active ? FontWeight.w700 : FontWeight.w400,
-                                    color: active
-                                        ? cs.primary
-                                        : cs.onSurfaceVariant.withValues(alpha: 0.78),
-                                    height: 1.45,
-                                  ),
-                                ),
-                              ),
-                            );
-                          },
-                        );
-                      }
-                      if (_plainLyrics.isNotEmpty) {
-                        return SingleChildScrollView(
-                          padding: const EdgeInsets.all(20),
-                          child: Text(
-                            _plainLyrics,
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                              fontSize: 14.5,
-                              height: 1.75,
-                              color: cs.onSurface,
-                            ),
-                          ),
-                        );
-                      }
-                      return Center(
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              Icons.lyrics_outlined,
-                              size: 44,
-                              color: cs.onSurfaceVariant.withValues(alpha: 0.5),
-                            ),
-                            const SizedBox(height: 10),
-                            Text(
-                              '暂未匹配到歌词',
-                              style: TextStyle(
-                                fontSize: 14,
-                                color: cs.onSurfaceVariant,
-                              ),
-                            ),
-                            const SizedBox(height: 4),
-                            Text(
-                              '支持点击上方「匹配歌词」重试',
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: cs.onSurfaceVariant.withValues(alpha: 0.7),
-                              ),
-                            ),
-                          ],
-                        ),
+                      return SyncedLyricsView(
+                        lines: _lrcLines,
+                        position: pos,
+                        isDarkBackground: isDarkBg,
+                        plainLyrics: _plainLyrics,
+                        loading: _loadingLyrics,
+                        onSeek: (d) => _audio.seek(d),
+                        onRetryMatch: () => _fetchLyricsForCurrent(force: true),
                       );
                     },
                   ),
                 ),
-              ),
-              const SizedBox(height: 16),
-              // 可拖动进度条（彻底支持任意拖动 seek）
-              StreamBuilder<Duration?>(
-                stream: player.durationStream,
-                builder: (context, durSnap) {
-                  final total = durSnap.data ??
-                      player.duration ??
-                      Duration(milliseconds: track.durationMs > 0 ? track.durationMs : 0);
-                  final maxMs = total.inMilliseconds > 0
-                      ? total.inMilliseconds.toDouble()
-                      : 1.0;
-                  return StreamBuilder<Duration>(
-                    stream: player.positionStream,
-                    builder: (context, posSnap) {
-                      final rawPos = posSnap.data ?? player.position;
-                      final currentMs = (_draggingMs ?? rawPos.inMilliseconds.toDouble())
-                          .clamp(0.0, maxMs);
-                      return Column(
+
+                // 底部进度条与控制栏
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 4, 20, 18),
+                  child: Column(
+                    children: [
+                      StreamBuilder<Duration?>(
+                        stream: player.durationStream,
+                        builder: (context, durSnap) {
+                          final total = durSnap.data ??
+                              player.duration ??
+                              Duration(
+                                milliseconds:
+                                    track.durationMs > 0 ? track.durationMs : 0,
+                              );
+                          final maxMs = total.inMilliseconds > 0
+                              ? total.inMilliseconds.toDouble()
+                              : 1.0;
+                          return StreamBuilder<Duration>(
+                            stream: player.positionStream,
+                            builder: (context, posSnap) {
+                              final rawPos = posSnap.data ?? player.position;
+                              final currentMs = (_draggingMs ??
+                                      rawPos.inMilliseconds.toDouble())
+                                  .clamp(0.0, maxMs);
+                              return Column(
+                                children: [
+                                  SliderTheme(
+                                    data: SliderTheme.of(context).copyWith(
+                                      trackHeight: 3.2,
+                                      activeTrackColor: fg,
+                                      inactiveTrackColor:
+                                          fg.withValues(alpha: 0.22),
+                                      thumbColor: fg,
+                                      thumbShape: const RoundSliderThumbShape(
+                                        enabledThumbRadius: 6,
+                                      ),
+                                      overlayShape: const RoundSliderOverlayShape(
+                                        overlayRadius: 14,
+                                      ),
+                                    ),
+                                    child: Slider(
+                                      key: const ValueKey(
+                                        'music_player_seek_slider',
+                                      ),
+                                      value: currentMs,
+                                      min: 0,
+                                      max: maxMs,
+                                      onChanged: total.inMilliseconds > 0
+                                          ? (v) => setState(() => _draggingMs = v)
+                                          : null,
+                                      onChangeEnd: total.inMilliseconds > 0
+                                          ? (v) async {
+                                              setState(() => _draggingMs = null);
+                                              await _audio.seek(
+                                                Duration(milliseconds: v.round()),
+                                              );
+                                            }
+                                          : null,
+                                    ),
+                                  ),
+                                  Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                    ),
+                                    child: Row(
+                                      mainAxisAlignment:
+                                          MainAxisAlignment.spaceBetween,
+                                      children: [
+                                        Text(
+                                          _formatDuration(
+                                            Duration(
+                                              milliseconds: currentMs.round(),
+                                            ),
+                                          ),
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            color: fgMuted,
+                                            fontFeatures: const [
+                                              FontFeature.tabularFigures(),
+                                            ],
+                                          ),
+                                        ),
+                                        Text(
+                                          _formatDuration(total),
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            color: fgMuted,
+                                            fontFeatures: const [
+                                              FontFeature.tabularFigures(),
+                                            ],
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              );
+                            },
+                          );
+                        },
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                         children: [
-                          SliderTheme(
-                            data: SliderTheme.of(context).copyWith(
-                              trackHeight: 4,
-                              thumbShape: const RoundSliderThumbShape(
-                                enabledThumbRadius: 7,
-                              ),
-                              overlayShape: const RoundSliderOverlayShape(
-                                overlayRadius: 16,
-                              ),
+                          IconButton(
+                            tooltip: isShuffle
+                                ? '随机播放'
+                                : (isRepeatOne ? '单曲循环' : '列表循环'),
+                            icon: Icon(
+                              isShuffle
+                                  ? Icons.shuffle_rounded
+                                  : (isRepeatOne
+                                      ? Icons.repeat_one_rounded
+                                      : Icons.repeat_rounded),
+                              color: (isShuffle || isRepeatOne) ? fg : fgMuted,
                             ),
-                            child: Slider(
-                              key: const ValueKey('music_player_seek_slider'),
-                              value: currentMs,
-                              min: 0,
-                              max: maxMs,
-                              onChanged: total.inMilliseconds > 0
-                                  ? (v) => setState(() => _draggingMs = v)
-                                  : null,
-                              onChangeEnd: total.inMilliseconds > 0
-                                  ? (v) async {
-                                      setState(() => _draggingMs = null);
-                                      await _audio.seek(
-                                        Duration(milliseconds: v.round()),
-                                      );
-                                    }
-                                  : null,
+                            onPressed: () async {
+                              if (!isRepeatOne && !isShuffle) {
+                                await player.setLoopMode(LoopMode.one);
+                              } else if (isRepeatOne) {
+                                await player.setLoopMode(LoopMode.all);
+                                await player.setShuffleModeEnabled(true);
+                              } else {
+                                await player.setShuffleModeEnabled(false);
+                                await player.setLoopMode(LoopMode.all);
+                              }
+                              if (mounted) setState(() {});
+                            },
+                          ),
+                          IconButton(
+                            tooltip: '上一首',
+                            iconSize: 32,
+                            color: fg,
+                            disabledColor: fg.withValues(alpha: 0.28),
+                            onPressed:
+                                player.hasPrevious ? player.seekToPrevious : null,
+                            icon: const Icon(Icons.skip_previous_rounded),
+                          ),
+                          Material(
+                            color: fg,
+                            shape: const CircleBorder(),
+                            child: InkWell(
+                              customBorder: const CircleBorder(),
+                              onTap: _audio.toggle,
+                              child: Padding(
+                                padding: const EdgeInsets.all(16),
+                                child: Icon(
+                                  player.playing
+                                      ? Icons.pause_rounded
+                                      : Icons.play_arrow_rounded,
+                                  size: 32,
+                                  color: isDarkBg
+                                      ? const Color(0xFF14181F)
+                                      : Colors.white,
+                                ),
+                              ),
                             ),
                           ),
-                          Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 10),
-                            child: Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                Text(
-                                  _formatDuration(
-                                    Duration(milliseconds: currentMs.round()),
-                                  ),
-                                  style: TextStyle(
-                                    fontSize: 11.5,
-                                    color: cs.onSurfaceVariant,
-                                    fontFeatures: const [
-                                      FontFeature.tabularFigures(),
-                                    ],
-                                  ),
-                                ),
-                                Text(
-                                  _formatDuration(total),
-                                  style: TextStyle(
-                                    fontSize: 11.5,
-                                    color: cs.onSurfaceVariant,
-                                    fontFeatures: const [
-                                      FontFeature.tabularFigures(),
-                                    ],
-                                  ),
-                                ),
-                              ],
-                            ),
+                          IconButton(
+                            tooltip: '下一首',
+                            iconSize: 32,
+                            color: fg,
+                            disabledColor: fg.withValues(alpha: 0.28),
+                            onPressed: player.hasNext ? player.seekToNext : null,
+                            icon: const Icon(Icons.skip_next_rounded),
+                          ),
+                          IconButton(
+                            tooltip: '播放列表',
+                            icon: Icon(Icons.queue_music_rounded, color: fg),
+                            onPressed: _showQueueSheet,
                           ),
                         ],
-                      );
-                    },
-                  );
-                },
-              ),
-              const SizedBox(height: 8),
-              // 底部核心控制栏
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                children: [
-                  IconButton(
-                    tooltip: isShuffle
-                        ? '随机播放'
-                        : (isRepeatOne ? '单曲循环' : '列表循环'),
-                    icon: Icon(
-                      isShuffle
-                          ? Icons.shuffle_rounded
-                          : (isRepeatOne
-                              ? Icons.repeat_one_rounded
-                              : Icons.repeat_rounded),
-                      color: (isShuffle || isRepeatOne)
-                          ? cs.primary
-                          : cs.onSurfaceVariant,
-                    ),
-                    onPressed: () async {
-                      if (!isRepeatOne && !isShuffle) {
-                        await player.setLoopMode(LoopMode.one);
-                      } else if (isRepeatOne) {
-                        await player.setLoopMode(LoopMode.all);
-                        await player.setShuffleModeEnabled(true);
-                      } else {
-                        await player.setShuffleModeEnabled(false);
-                        await player.setLoopMode(LoopMode.all);
-                      }
-                      if (mounted) setState(() {});
-                    },
+                      ),
+                    ],
                   ),
-                  IconButton(
-                    tooltip: '上一首',
-                    iconSize: 30,
-                    onPressed: player.hasPrevious ? player.seekToPrevious : null,
-                    icon: const Icon(Icons.skip_previous_rounded),
-                  ),
-                  FilledButton(
-                    onPressed: _audio.toggle,
-                    style: FilledButton.styleFrom(
-                      shape: const CircleBorder(),
-                      padding: const EdgeInsets.all(16),
-                    ),
-                    child: Icon(
-                      player.playing
-                          ? Icons.pause_rounded
-                          : Icons.play_arrow_rounded,
-                      size: 32,
-                    ),
-                  ),
-                  IconButton(
-                    tooltip: '下一首',
-                    iconSize: 30,
-                    onPressed: player.hasNext ? player.seekToNext : null,
-                    icon: const Icon(Icons.skip_next_rounded),
-                  ),
-                  IconButton(
-                    tooltip: '播放列表',
-                    icon: const Icon(Icons.queue_music_rounded),
-                    onPressed: _showQueueSheet,
-                  ),
-                ],
-              ),
-            ],
+                ),
+              ],
+            ),
           ),
-        ),
+        ],
       ),
     );
   }
