@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lifeos_app/services/music_background_service.dart';
@@ -158,6 +160,21 @@ void main() {
       expect(presets[0].isDark, isTrue);
       expect(presets[1].isDark, isFalse);
       expect(presets[1].assetPath, 'assets/music_backgrounds/竹林晨光.jpg');
+    });
+
+    test('真实内置图库 MANIFEST.txt 完整解析 9 张图（暗 5 / 浅 4）且文件均存在', () {
+      final manifestFile = File('assets/music_backgrounds/MANIFEST.txt');
+      expect(manifestFile.existsSync(), isTrue);
+      final presets = MusicBackgroundCatalog.parseManifest(
+        manifestFile.readAsStringSync(),
+      );
+      expect(presets.length, 9);
+      expect(presets.where((p) => p.isDark).length, 5);
+      expect(presets.where((p) => !p.isDark).length, 4);
+      for (final p in presets) {
+        expect(File(p.assetPath).existsSync(), isTrue, reason: '缺少资源 ${p.assetPath}');
+        expect(p.name, isNot(contains('1080x1920')));
+      }
     });
   });
 }

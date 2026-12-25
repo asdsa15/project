@@ -1,10 +1,10 @@
 /// 本地 App 版本与「检查更新」比较逻辑（纯 Dart，可单测）。
 ///
 /// [kAppVersion] 需与 `pubspec.yaml` 的 `version:` 保持一致（发布时一起改）。
-const String kAppVersion = '2.5.15';
+const String kAppVersion = '2.5.16';
 
 /// 构建号（与 `pubspec.yaml` 的 `version: x.y.z+构建号` 保持一致）。
-const int kAppBuildNumber = 44;
+const int kAppBuildNumber = 45;
 
 /// 展示/诊断用完整构建标识：`2.2.0+23`。
 const String kAppBuildTag = '$kAppVersion+$kAppBuildNumber';

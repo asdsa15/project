@@ -134,9 +134,22 @@ class MusicBackgroundCatalog {
   static const String _manifestPath = 'assets/music_backgrounds/MANIFEST.txt';
   static List<MusicBackgroundPreset>? _cached;
 
-  /// 解析 MANIFEST.txt 文本（支持 `filename|tone|displayName` / `filename tone` / CSV 等格式）。
+  static const Map<String, String> _knownDisplayNames = <String, String>{
+    'bg-dark-jiangnan-night': '江南夜',
+    'bg-dark-snow-cabin': '雪山小屋',
+    'bg-dark-sea-sailboat': '海面孤帆',
+    'bg-dark-lighthouse': '海岸灯塔',
+    'bg-dark-lantern-street': '古城灯笼街',
+    'bg-light-bamboo-morning': '竹林晨光',
+    'bg-light-wheat-tree': '麦田孤树',
+    'bg-light-plum-wall': '梅枝粉墙',
+    'bg-light-bamboo-mist': '竹林晨雾',
+  };
+
+  /// 解析 MANIFEST.txt 文本（支持 `filename\ttone\t1080x1920\t115KB` 与 `filename|tone|displayName` 等格式）。
   static List<MusicBackgroundPreset> parseManifest(String raw) {
     final out = <MusicBackgroundPreset>[];
+    final dimRe = RegExp(r'^\d+x\d+$', caseSensitive: false);
     for (final rawLine in raw.split(RegExp(r'\r?\n'))) {
       final line = rawLine.trim();
       if (line.isEmpty || line.startsWith('#')) continue;
@@ -157,7 +170,10 @@ class MusicBackgroundCatalog {
           ? MusicBackgroundTone.light
           : MusicBackgroundTone.dark;
       final baseName = file.replaceAll(RegExp(r'\.[^.]+$'), '');
-      final name = parts.length >= 3 && parts[2].isNotEmpty ? parts[2] : baseName;
+      final rawThird = parts.length >= 3 ? parts[2] : '';
+      final name = (rawThird.isNotEmpty && !dimRe.hasMatch(rawThird))
+          ? rawThird
+          : (_knownDisplayNames[baseName] ?? baseName);
       out.add(
         MusicBackgroundPreset(
           id: baseName,

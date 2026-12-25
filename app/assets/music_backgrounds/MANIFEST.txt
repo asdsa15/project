@@ -1,0 +1,14 @@
+LifeOS 音乐内置背景图（用户 2026-12-25 选定 9 张）
+放入 app assets，文件名即资源名；tone 决定歌词字色：dark=白字，light=深字。
+
+bg-dark-jiangnan-night.jpg	dark	1080x1920	115KB
+bg-dark-snow-cabin.jpg	dark	1080x1920	103KB
+bg-dark-sea-sailboat.jpg	dark	1080x1920	85KB
+bg-light-bamboo-morning.jpg	light	1080x1920	252KB
+bg-light-wheat-tree.jpg	light	1080x1920	213KB
+bg-dark-lighthouse.jpg	dark	1080x1920	114KB
+bg-light-plum-wall.jpg	light	1080x1920	191KB
+bg-dark-lantern-street.jpg	dark	1080x1920	202KB
+bg-light-bamboo-mist.jpg	light	1080x1920	164KB
+
+合计 1439KB
