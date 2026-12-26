@@ -2,7 +2,7 @@
 
 面向**本人与家人（≤6 人）**的自托管生活数字看板：**Flutter Android 客户端** + **Fastify / TypeScript / SQLite (WAL) 私有服务端**。
 
-- **当前候选版本**：**v2.5.17**（Android 客户端 `2.5.17+46` · 服务端 `2.5.17` · 本地构建日期 `2026-12-27`；自动测试通过，真机与线上待验收）
+- **当前候选版本**：**v2.5.17**（Android 客户端 `2.5.17+46` · 服务端 `2.5.17` · 本地构建日期 `2026-12-27`；自动测试通过，客户端已在 PHK110 覆盖安装并冷启动到首页，服务端已上线且健康/版本核对通过；业务流程与双机验收待完成）
 - **本地发布产物**：`release/2.5.17/LifeOS-2.5.17-arm64.apk`、`release/2.5.17/LifeOS-server-2.5.17-offline.tar.gz`、`release/2.5.17/SHA256SUMS.txt`；源码推送后可在 [GitHub Releases](https://github.com/asdsa15/project/releases) 查看远端版本。
 
 ---
