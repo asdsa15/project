@@ -16,7 +16,43 @@ import type {
 export type EnvRecord = Record<string, string | undefined>;
 
 export const DEFAULT_MAX_CONTEXT = 128_000;
+/** §4.1：无实测探针结果时的保守短档安全上限（注册表估值不能自动打开长档） */
+export const UNVERIFIED_SAFE_CONTEXT_LIMIT = 32_000;
+export const DEFAULT_OUTPUT_RESERVE = 4_096;
 export const RESERVED_PROFILE_IDS = ['member-byok', 'custom-credentials'] as const;
+
+export type RuntimeContextLimitInput = {
+  businessLimit: number;
+  verifiedSafeCapacity?: number | null;
+  accountLimit?: number | null;
+  outputReserve?: number;
+};
+
+/**
+ * §4.1 运行时有效上下文上限：
+ * 取 业务上限、已验证安全容量扣除输出预留、账户限制 三者中的最小可用值。
+ * 无实测（verifiedSafeCapacity 为空或 ≤0）时，固定回落到经回归的短档安全上限，关闭长档。
+ */
+export function resolveSafeRuntimeContextLimit(input: RuntimeContextLimitInput): {
+  effectiveLimit: number;
+  verified: boolean;
+  longTierAllowed: boolean;
+} {
+  const reserve = Math.max(512, Math.floor(input.outputReserve ?? DEFAULT_OUTPUT_RESERVE));
+  const biz = Math.max(1024, Math.floor(input.businessLimit));
+  const hasVerified = typeof input.verifiedSafeCapacity === 'number' && Number.isFinite(input.verifiedSafeCapacity) && input.verifiedSafeCapacity > reserve;
+  const verifiedUsable = hasVerified ? Math.floor(input.verifiedSafeCapacity! - reserve) : UNVERIFIED_SAFE_CONTEXT_LIMIT;
+  const candidates = [biz, verifiedUsable];
+  if (typeof input.accountLimit === 'number' && Number.isFinite(input.accountLimit) && input.accountLimit > 0) {
+    candidates.push(Math.floor(input.accountLimit));
+  }
+  const effectiveLimit = Math.max(1024, Math.min(...candidates));
+  return {
+    effectiveLimit,
+    verified: hasVerified,
+    longTierAllowed: hasVerified && effectiveLimit > UNVERIFIED_SAFE_CONTEXT_LIMIT,
+  };
+}
 
 /** 按已知模型名推断默认上下文上限与最大输出（未显式配置 MAX_CONTEXT 时生效）。 */
 export function inferModelMaxContext(model: string): number {

@@ -12,6 +12,8 @@ import { getDb } from '../db/index.js';
 import type { FtsSearchHit } from '../db/fts.js';
 import { FTS_ENTITY_LABELS, FTS_ENTITY_TYPES, searchFts } from '../db/fts.js';
 import { PERIOD_END_TIMES, PERIOD_START_TIMES, DEFAULT_TERM_START } from './ics.js';
+import { tripVisibilityWhere } from './trip-visibility.js';
+import { sanitizeFreeTextForAi } from './ai-boundary.js';
 
 type Db = ReturnType<typeof getDb>;
 
@@ -21,6 +23,9 @@ export const READ_TOOLS = [
   'check_family_freebusy',
   'query_pantry_and_prices',
   'query_fixed_costs_and_reconcile',
+  'query_todos_and_schedule',
+  'query_packages',
+  'query_trips',
 ] as const;
 export type ReadToolName = (typeof READ_TOOLS)[number];
 
@@ -35,9 +40,29 @@ export const READ_TOOL_STAGES: Readonly<Record<ReadToolName, string>> = {
   check_family_freebusy: 'read_freebusy',
   query_pantry_and_prices: 'read_pantry_prices',
   query_fixed_costs_and_reconcile: 'read_fixed_costs',
+  query_todos_and_schedule: 'read_todos_schedule',
+  query_packages: 'read_packages',
+  query_trips: 'read_trips',
 };
 
-export type ReadToolResult = { ok: boolean; content: string; tool: ReadToolName };
+export type StructuredReadToolData = {
+  scope: string;
+  currency?: string;
+  unit?: string;
+  timezone: string;
+  totals: Record<string, number>;
+  matched_count: number;
+  items: Array<Record<string, unknown>>;
+  source_ids: Array<{ entity_type: string; entity_id: string }>;
+  pagination: { offset: number; limit: number; has_more: boolean };
+};
+
+export type ReadToolResult = {
+  ok: boolean;
+  content: string;
+  tool: ReadToolName;
+  data?: StructuredReadToolData;
+};
 
 export const READ_TOOL_OUTPUT_LIMIT = 1500;
 
@@ -60,7 +85,9 @@ export const READ_TOOL_SPECS: Record<ReadToolName, { description: string; parame
         category: { type: 'string', maxLength: 30, description: '分类精确匹配，如 餐饮/交通/购物' },
         keyword: { type: 'string', maxLength: 50, description: '在备注、分类、交易对方中模糊匹配的关键词' },
         tx_type: { type: 'string', enum: ['expense', 'income'], description: 'expense 只看支出 / income 只看收入；省略为全部' },
-        limit: { type: 'integer', minimum: 1, maximum: 50, description: '明细条数上限（默认 20）' },
+        include_shared: { type: 'boolean', description: '是否包含家人共享账单（仅已共享记录；默认 false 仅查本人）' },
+        offset: { type: 'integer', minimum: 0, maximum: 500, description: '分页偏移量（默认 0）；不影响全量合计' },
+        limit: { type: 'integer', minimum: 1, maximum: 50, description: '明细条数上限（默认 20）；不影响全量合计' },
       },
       additionalProperties: false,
     },
@@ -120,6 +147,49 @@ export const READ_TOOL_SPECS: Record<ReadToolName, { description: string; parame
       type: 'object',
       properties: {
         days: { type: 'integer', minimum: 1, maximum: 90, description: '查看未来多少天的固定支出（默认 14）' },
+      },
+      additionalProperties: false,
+    },
+  },
+  query_todos_and_schedule: {
+    description:
+      '只读精确查询当前成员有权查看的待办（本人 + 家庭未指派），支持按未完成/已完成/已逾期、截止日期范围、关键词过滤与分页。',
+    parameters: {
+      type: 'object',
+      properties: {
+        status: { type: 'string', enum: ['pending', 'completed', 'overdue', 'all'], description: '过滤状态，默认 pending' },
+        date_from: { type: 'string', description: '截止日期起始 YYYY-MM-DD（含）' },
+        date_to: { type: 'string', description: '截止日期截止 YYYY-MM-DD（含）' },
+        keyword: { type: 'string', maxLength: 40, description: '标题模糊匹配关键词' },
+        offset: { type: 'integer', minimum: 0, maximum: 200, description: '分页偏移量（默认 0）' },
+        limit: { type: 'integer', minimum: 1, maximum: 50, description: '每页条数（默认 15）' },
+      },
+      additionalProperties: false,
+    },
+  },
+  query_packages: {
+    description:
+      '只读查询当前成员有权查看的快递包裹状态（待取/运输中/已签收），不返回取件码等敏感取件凭证。',
+    parameters: {
+      type: 'object',
+      properties: {
+        status: { type: 'string', enum: ['pending_pickup', 'in_transit', 'delivered', 'all'], description: '包裹状态过滤，默认 all' },
+        keyword: { type: 'string', maxLength: 40, description: '快递公司或物品名关键词' },
+        limit: { type: 'integer', minimum: 1, maximum: 30, description: '返回条数上限（默认 15）' },
+      },
+      additionalProperties: false,
+    },
+  },
+  query_trips: {
+    description:
+      '只读查询当前成员有权查看的旅行/行程记录（按可见性权限过滤，仅本人或家庭共享行程）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        date_from: { type: 'string', description: '开始日期过滤 YYYY-MM-DD' },
+        date_to: { type: 'string', description: '结束日期过滤 YYYY-MM-DD' },
+        keyword: { type: 'string', maxLength: 40, description: '城市或备注关键词' },
+        limit: { type: 'integer', minimum: 1, maximum: 30, description: '返回条数上限（默认 15）' },
       },
       additionalProperties: false,
     },
@@ -223,103 +293,186 @@ function clampInt(v: unknown, min: number, max: number, dflt: number): number {
 /* 1. query_transactions                                                      */
 /* ------------------------------------------------------------------------- */
 
-function runQueryTransactions(db: Db, memberId: string, args: Args, nowMs: number): string {
+function isRefundRow(r: { type: string; kind: string | null; category: string | null; note: string | null }): boolean {
+  if (r.kind === 'refund') return true;
+  if (r.type === 'income') {
+    const cat = String(r.category ?? '');
+    const note = String(r.note ?? '');
+    if (cat.includes('退款') || note.includes('退款') || note.includes('退货')) return true;
+  }
+  return false;
+}
+
+function runQueryTransactions(
+  db: Db,
+  memberId: string,
+  args: Args,
+  nowMs: number,
+): { text: string; data?: StructuredReadToolData } {
   const today = beijingToday(nowMs);
   const toArg = validYmd(args.date_to);
   const fromArg = validYmd(args.date_from);
   let to = toArg ?? (fromArg && fromArg > today ? fromArg : today);
   let from = fromArg ?? addDays(to, -29);
-  if (from > to) return '日期范围无效：date_from 不能晚于 date_to。';
+  if (from > to) return { text: '日期范围无效：date_from 不能晚于 date_to。' };
   if (daysBetween(from, to) > 365) {
     from = addDays(to, -365);
   }
   const txType = args.tx_type === 'income' || args.tx_type === 'expense' ? args.tx_type : null;
+  const includeShared = args.include_shared === true;
   const category = clip(args.category, 30);
   const keyword = clip(args.keyword, 50);
+  const offset = clampInt(args.offset, 0, 500, 0);
   const limit = clampInt(args.limit, 1, 50, 20);
 
   const fromUtc = new Date(dayStartMs(from)).toISOString();
   const toUtc = new Date(dayStartMs(addDays(to, 1))).toISOString();
-  // 内部划转/还信用卡（kind='transfer'，以及历史数据可能存在的 internal_move）不是真实收支，不计入合计也不列出。
-  let where = `owner_id = ? AND deleted_at IS NULL AND confirm_status = 'confirmed'
-    AND COALESCE(kind, 'payment') NOT IN ('transfer', 'internal_move') AND occurred_at >= ? AND occurred_at < ?`;
-  const params: Array<string | number> = [memberId, fromUtc, toUtc];
-  if (txType) {
-    where += ' AND type = ?';
-    params.push(txType);
-  }
+  const ownerClause = includeShared ? '(owner_id = ? OR is_shared = 1)' : 'owner_id = ?';
+  let baseWhere = `${ownerClause} AND deleted_at IS NULL AND occurred_at >= ? AND occurred_at < ?`;
+  const baseParams: Array<string | number> = [memberId, fromUtc, toUtc];
   if (category) {
-    where += ' AND category = ?';
-    params.push(category);
+    baseWhere += ' AND category = ?';
+    baseParams.push(category);
   }
   if (keyword) {
     const like = `%${escapeLike(keyword)}%`;
-    where += " AND (note LIKE ? ESCAPE '\\' OR category LIKE ? ESCAPE '\\' OR IFNULL(counterparty,'') LIKE ? ESCAPE '\\')";
-    params.push(like, like, like);
+    baseWhere += " AND (note LIKE ? ESCAPE '\\' OR category LIKE ? ESCAPE '\\' OR IFNULL(counterparty,'') LIKE ? ESCAPE '\\')";
+    baseParams.push(like, like, like);
   }
 
-  const totals = db
-    .prepare(`SELECT type, COALESCE(SUM(amount), 0) AS total, COUNT(*) AS cnt FROM transactions WHERE ${where} GROUP BY type`)
-    .all(...params) as Array<{ type: string; total: number; cnt: number }>;
-  let expense = 0;
-  let expenseCnt = 0;
-  let income = 0;
-  let incomeCnt = 0;
-  for (const t of totals) {
-    if (t.type === 'income') {
-      income += Number(t.total) || 0;
-      incomeCnt += Number(t.cnt) || 0;
-    } else if (t.type === 'expense') {
-      expense += Number(t.total) || 0;
-      expenseCnt += Number(t.cnt) || 0;
-    }
-  }
-  const lines: string[] = [];
-  lines.push(`【账单查询】${from} ~ ${to}（北京时间，仅本人已确认账单）`);
-  if (category) lines.push(`筛选：分类=${category}`);
-  if (keyword) lines.push(`筛选：关键词「${keyword}」`);
-  if (txType) lines.push(`筛选：${txType === 'income' ? '仅收入' : '仅支出'}`);
-  lines.push(`支出合计 ${yuan(expense)} 元（${expenseCnt} 笔）；收入合计 ${yuan(income)} 元（${incomeCnt} 笔）。金额单位：元。`);
-  if (expenseCnt + incomeCnt === 0) {
-    lines.push('该条件下没有已确认的账单记录。');
-    return lines.join('\n');
-  }
-  if (!txType || txType === 'expense') {
-    const cats = db
-      .prepare(
-        `SELECT COALESCE(category, '未分类') AS c, COALESCE(SUM(amount), 0) AS total, COUNT(*) AS cnt
-           FROM transactions WHERE ${where} AND type = 'expense'
-          GROUP BY c ORDER BY total DESC, c ASC LIMIT 8`,
-      )
-      .all(...params) as Array<{ c: string; total: number; cnt: number }>;
-    if (cats.length > 0) {
-      lines.push('支出分类：' + cats.map((c) => `${c.c} ${yuan(c.total)} 元(${c.cnt}笔)`).join('；'));
-    }
-  }
-  const rows = db
+  // 先全量拉取范围内符合筛选的记录，由程序按最小货币单位（分）精确聚合，再做分页（§5.2）
+  const allRows = db
     .prepare(
-      `SELECT occurred_at, type, amount, COALESCE(category, '未分类') AS category, note, counterparty
-         FROM transactions WHERE ${where}
-        ORDER BY occurred_at DESC, created_at DESC, id DESC LIMIT ?`,
+      `SELECT id, owner_id, occurred_at, type, amount, COALESCE(category, '未分类') AS category,
+              note, counterparty, COALESCE(kind, 'payment') AS kind, COALESCE(confirm_status, 'confirmed') AS confirm_status
+         FROM transactions WHERE ${baseWhere}
+        ORDER BY occurred_at DESC, created_at DESC, id DESC`,
     )
-    .all(...params, limit) as Array<{
+    .all(...baseParams) as Array<{
+    id: string;
+    owner_id: string;
     occurred_at: string;
     type: string;
     amount: number;
     category: string;
     note: string | null;
     counterparty: string | null;
+    kind: string | null;
+    confirm_status: string | null;
   }>;
-  lines.push(`明细（最近 ${rows.length} 笔，最多 ${limit} 笔）：`);
-  for (const r of rows) {
+
+  let expenseCents = 0;
+  let expenseCount = 0;
+  let refundCents = 0;
+  let refundCount = 0;
+  let incomeCents = 0;
+  let incomeCount = 0;
+  let excludedTransferCount = 0;
+  let excludedPendingCount = 0;
+  const catMap = new Map<string, { cents: number; count: number }>();
+  const matched: typeof allRows = [];
+
+  for (const r of allRows) {
+    if (r.kind === 'transfer' || r.kind === 'internal_move') {
+      excludedTransferCount += 1;
+      continue;
+    }
+    if (r.confirm_status !== 'confirmed') {
+      excludedPendingCount += 1;
+      continue;
+    }
+    const cents = Math.round((Number(r.amount) || 0) * 100);
+    const refund = isRefundRow(r);
+    if (txType === 'expense') {
+      // 查支出时同时纳入关联退款以给出净支出（§5.2 买菜验收例）
+      if (r.type !== 'expense' && !refund) continue;
+    } else if (txType === 'income') {
+      if (r.type !== 'income' || refund) continue;
+    }
+    matched.push(r);
+    if (refund) {
+      refundCents += cents;
+      refundCount += 1;
+    } else if (r.type === 'expense') {
+      expenseCents += cents;
+      expenseCount += 1;
+      const cur = catMap.get(r.category) ?? { cents: 0, count: 0 };
+      cur.cents += cents;
+      cur.count += 1;
+      catMap.set(r.category, cur);
+    } else if (r.type === 'income') {
+      incomeCents += cents;
+      incomeCount += 1;
+    }
+  }
+
+  const netExpenseCents = expenseCents - refundCents;
+  const pageRows = matched.slice(offset, offset + limit);
+  const hasMore = offset + pageRows.length < matched.length;
+  const scopeLabel = `${from} ~ ${to}（北京时间，${includeShared ? '本人及已共享' : '仅本人'}已确认收支净额口径，已排除转账 ${excludedTransferCount} 笔与待核对 ${excludedPendingCount} 笔）`;
+
+  const data: StructuredReadToolData = {
+    scope: scopeLabel,
+    currency: 'CNY',
+    timezone: 'Asia/Shanghai',
+    totals: {
+      expense_cents: expenseCents,
+      expense_yuan: expenseCents / 100,
+      expense_count: expenseCount,
+      refund_cents: refundCents,
+      refund_yuan: refundCents / 100,
+      refund_count: refundCount,
+      net_expense_cents: netExpenseCents,
+      net_expense_yuan: netExpenseCents / 100,
+      income_cents: incomeCents,
+      income_yuan: incomeCents / 100,
+      income_count: incomeCount,
+      excluded_transfer_count: excludedTransferCount,
+      excluded_pending_count: excludedPendingCount,
+    },
+    matched_count: matched.length,
+    items: pageRows.map((r) => ({
+      id: r.id,
+      occurred_at: String(r.occurred_at ?? '').slice(0, 10),
+      type: isRefundRow(r) ? 'refund' : r.type,
+      category: clip(r.category, 16),
+      amount_cents: Math.round((Number(r.amount) || 0) * 100),
+      amount_yuan: Number((Number(r.amount) || 0).toFixed(2)),
+      note: sanitizeFreeTextForAi(clip(r.note, 36)),
+      counterparty: sanitizeFreeTextForAi(clip(r.counterparty, 16)),
+    })),
+    source_ids: pageRows.map((r) => ({ entity_type: 'transactions', entity_id: r.id })),
+    pagination: { offset, limit, has_more: hasMore },
+  };
+
+  const lines: string[] = [];
+  lines.push(`【账单查询】${scopeLabel}`);
+  if (category) lines.push(`筛选：分类=${category}`);
+  if (keyword) lines.push(`筛选：关键词「${keyword}」`);
+  if (txType) lines.push(`筛选：${txType === 'income' ? '仅收入' : '仅支出（含对应退款净额）'}`);
+  lines.push(
+    `净支出 ${yuan(netExpenseCents / 100)} 元（支出 ${yuan(expenseCents / 100)} 元/${expenseCount} 笔，退款 ${yuan(refundCents / 100)} 元/${refundCount} 笔）；收入 ${yuan(incomeCents / 100)} 元（${incomeCount} 笔）。金额单位：元。`,
+  );
+  if (matched.length === 0) {
+    lines.push('该条件下没有已确认的账单记录。');
+    return { text: lines.join('\n'), data };
+  }
+  const cats = [...catMap.entries()].sort((a, b) => b[1].cents - a[1].cents).slice(0, 8);
+  if (cats.length > 0) {
+    lines.push('支出分类：' + cats.map(([c, v]) => `${c} ${yuan(v.cents / 100)} 元(${v.count}笔)`).join('；'));
+  }
+  lines.push(`明细（展示第 ${offset + 1}–${offset + pageRows.length} 笔，共 ${matched.length} 笔，合计已覆盖全部记录）：`);
+  for (const r of pageRows) {
     const day = String(r.occurred_at ?? '').slice(5, 10);
-    const note = clip(r.note, 36);
-    const cp = clip(r.counterparty, 16);
+    const note = sanitizeFreeTextForAi(clip(r.note, 36));
+    const cp = sanitizeFreeTextForAi(clip(r.counterparty, 16));
+    const label = isRefundRow(r) ? '退款' : r.type === 'income' ? '收入' : '支出';
     lines.push(
-      `${day} ${r.type === 'income' ? '收入' : '支出'} ${clip(r.category, 12)} ${yuan(r.amount)} 元${note ? ' ' + note : ''}${cp ? ' @' + cp : ''}`,
+      `${day} ${label} ${clip(r.category, 12)} ${yuan(r.amount)} 元${note ? ' ' + note : ''}${cp ? ' @' + cp : ''} [id:${r.id}]`,
     );
   }
-  return lines.join('\n');
+  if (hasMore) lines.push(`（还有 ${matched.length - offset - pageRows.length} 笔未展开，传 offset=${offset + limit} 可翻页，不影响上方全量合计）`);
+  return { text: lines.join('\n'), data };
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1001,6 +1154,316 @@ function advanceCycle(occ: string, anchor: string, cycle: string): string | null
 }
 
 /* ------------------------------------------------------------------------- */
+/* 6. query_todos_and_schedule                                                */
+/* ------------------------------------------------------------------------- */
+
+function runQueryTodosAndSchedule(
+  db: Db,
+  memberId: string,
+  args: Args,
+  nowMs: number,
+): { text: string; data: StructuredReadToolData } {
+  const today = beijingToday(nowMs);
+  const status = typeof args.status === 'string' && ['pending', 'completed', 'overdue', 'all'].includes(args.status)
+    ? args.status
+    : 'pending';
+  const fromArg = validYmd(args.date_from);
+  const toArg = validYmd(args.date_to);
+  const keyword = clip(args.keyword, 40);
+  const offset = clampInt(args.offset, 0, 200, 0);
+  const limit = clampInt(args.limit, 1, 50, 15);
+
+  let where = `(owner_id = ? OR owner_id IS NULL) AND deleted_at IS NULL`;
+  const params: Array<string | number> = [memberId];
+  if (status === 'pending') {
+    where += ` AND is_completed = 0`;
+  } else if (status === 'completed') {
+    where += ` AND is_completed = 1`;
+  } else if (status === 'overdue') {
+    where += ` AND is_completed = 0 AND due_date IS NOT NULL AND due_date < ?`;
+    params.push(today);
+  }
+  if (fromArg) {
+    where += ` AND due_date IS NOT NULL AND due_date >= ?`;
+    params.push(fromArg);
+  }
+  if (toArg) {
+    where += ` AND due_date IS NOT NULL AND due_date <= ?`;
+    params.push(toArg);
+  }
+  if (keyword) {
+    where += ` AND title LIKE ? ESCAPE '\\'`;
+    params.push(`%${escapeLike(keyword)}%`);
+  }
+
+  const allRows = tableExists(db, 'todos')
+    ? (db
+        .prepare(
+          `SELECT id, title, due_date, is_completed, owner_id FROM todos WHERE ${where}
+            ORDER BY CASE WHEN due_date IS NULL THEN 1 ELSE 0 END, due_date ASC, updated_at DESC`,
+        )
+        .all(...params) as Array<{ id: string; title: string; due_date: string | null; is_completed: number; owner_id: string | null }>)
+    : [];
+
+  let overdueCount = 0;
+  let pendingCount = 0;
+  let completedCount = 0;
+  for (const r of allRows) {
+    if (r.is_completed) completedCount += 1;
+    else {
+      pendingCount += 1;
+      if (r.due_date && r.due_date < today) overdueCount += 1;
+    }
+  }
+  const page = allRows.slice(offset, offset + limit);
+  const hasMore = offset + page.length < allRows.length;
+  const data: StructuredReadToolData = {
+    scope: `待办查询（状态=${status}，基准日=${today}${fromArg ? `，起始=${fromArg}` : ''}${toArg ? `，截止=${toArg}` : ''}）`,
+    unit: '条',
+    timezone: 'Asia/Shanghai',
+    totals: {
+      total_count: allRows.length,
+      pending_count: pendingCount,
+      overdue_count: overdueCount,
+      completed_count: completedCount,
+    },
+    matched_count: allRows.length,
+    items: page.map((r) => ({
+      id: r.id,
+      title: sanitizeFreeTextForAi(clip(r.title, 60)),
+      due_date: r.due_date,
+      is_completed: Boolean(r.is_completed),
+      is_overdue: !r.is_completed && Boolean(r.due_date && r.due_date < today),
+    })),
+    source_ids: page.map((r) => ({ entity_type: 'todos', entity_id: r.id })),
+    pagination: { offset, limit, has_more: hasMore },
+  };
+  const lines = [
+    `【待办查询】共匹配 ${allRows.length} 条（未完成 ${pendingCount} 条，其中已逾期 ${overdueCount} 条；已完成 ${completedCount} 条）。`,
+  ];
+  if (page.length === 0) lines.push('该条件下没有符合的待办记录。');
+  for (const r of page) {
+    const tag = r.is_completed ? '已完成' : r.due_date && r.due_date < today ? '已逾期' : '待办';
+    lines.push(`· [${tag}] ${sanitizeFreeTextForAi(clip(r.title, 50))}${r.due_date ? `（截止 ${r.due_date}）` : ''} [id:${r.id}]`);
+  }
+  return { text: lines.join('\n'), data };
+}
+
+/* ------------------------------------------------------------------------- */
+/* 7. query_packages（不返回取件码/取件凭证，遵守 §7）                         */
+/* ------------------------------------------------------------------------- */
+
+function runQueryPackages(
+  db: Db,
+  memberId: string,
+  args: Args,
+): { text: string; data: StructuredReadToolData } {
+  const status = typeof args.status === 'string' && ['pending_pickup', 'in_transit', 'delivered', 'all'].includes(args.status)
+    ? args.status
+    : 'all';
+  const keyword = clip(args.keyword, 40);
+  const limit = clampInt(args.limit, 1, 30, 15);
+  if (!tableExists(db, 'packages')) {
+    return {
+      text: '【快递查询】暂无快递表数据。',
+      data: { scope: '快递查询', unit: '件', timezone: 'Asia/Shanghai', totals: { total_count: 0 }, matched_count: 0, items: [], source_ids: [], pagination: { offset: 0, limit, has_more: false } },
+    };
+  }
+  let where = `(owner_id = ? OR owner_id IS NULL) AND deleted_at IS NULL`;
+  const params: Array<string | number> = [memberId];
+  if (status !== 'all') {
+    where += ` AND status = ?`;
+    params.push(status);
+  }
+  if (keyword) {
+    const like = `%${escapeLike(keyword)}%`;
+    where += ` AND (IFNULL(title,'') LIKE ? ESCAPE '\\' OR IFNULL(carrier,'') LIKE ? ESCAPE '\\')`;
+    params.push(like, like);
+  }
+  const rows = db
+    .prepare(`SELECT id, title, carrier, tracking_no, status, updated_at FROM packages WHERE ${where} ORDER BY updated_at DESC`)
+    .all(...params) as Array<{ id: string; title: string | null; carrier: string | null; tracking_no: string | null; status: string | null; updated_at: string }>;
+  const page = rows.slice(0, limit);
+  const data: StructuredReadToolData = {
+    scope: `快递包裹查询（状态=${status}，已隐藏取件凭证）`,
+    unit: '件',
+    timezone: 'Asia/Shanghai',
+    totals: {
+      total_count: rows.length,
+      pending_pickup_count: rows.filter((r) => r.status === 'pending_pickup').length,
+      in_transit_count: rows.filter((r) => r.status === 'in_transit').length,
+    },
+    matched_count: rows.length,
+    items: page.map((r) => ({
+      id: r.id,
+      title: sanitizeFreeTextForAi(clip(r.title || '未命名包裹', 40)),
+      carrier: clip(r.carrier || '未知快递', 16),
+      tracking_no: r.tracking_no ? `****${String(r.tracking_no).slice(-4)}` : null,
+      status: r.status ?? 'unknown',
+    })),
+    source_ids: page.map((r) => ({ entity_type: 'packages', entity_id: r.id })),
+    pagination: { offset: 0, limit, has_more: rows.length > page.length },
+  };
+  const lines = [`【快递查询】共匹配 ${rows.length} 件包裹（取件凭证已按隐私规则隐藏，请在快递页查看）：`];
+  for (const r of page) {
+    lines.push(`· [${r.status ?? '未知'}] ${clip(r.carrier || '快递', 12)} ${sanitizeFreeTextForAi(clip(r.title || '包裹', 36))} [id:${r.id}]`);
+  }
+  if (page.length === 0) lines.push('· 暂无符合条件的包裹。');
+  return { text: lines.join('\n'), data };
+}
+
+/* ------------------------------------------------------------------------- */
+/* 8. query_trips（按 tripVisibilityWhere 强制校验可见性）                     */
+/* ------------------------------------------------------------------------- */
+
+function runQueryTrips(
+  db: Db,
+  memberId: string,
+  args: Args,
+): { text: string; data: StructuredReadToolData } {
+  const fromArg = validYmd(args.date_from);
+  const toArg = validYmd(args.date_to);
+  const keyword = clip(args.keyword, 40);
+  const limit = clampInt(args.limit, 1, 30, 15);
+  if (!tableExists(db, 'trips')) {
+    return {
+      text: '【行程查询】暂无行程表数据。',
+      data: { scope: '行程查询', unit: '条', timezone: 'Asia/Shanghai', totals: { total_count: 0 }, matched_count: 0, items: [], source_ids: [], pagination: { offset: 0, limit, has_more: false } },
+    };
+  }
+  const vis = tripVisibilityWhere(memberId);
+  let where = `deleted_at IS NULL AND (${vis.sql})`;
+  const params: Array<string | number> = [...vis.params];
+  if (fromArg) {
+    where += ` AND start_date >= ?`;
+    params.push(fromArg);
+  }
+  if (toArg) {
+    where += ` AND start_date <= ?`;
+    params.push(toArg);
+  }
+  if (keyword) {
+    const like = `%${escapeLike(keyword)}%`;
+    where += ` AND (IFNULL(city_name,'') LIKE ? ESCAPE '\\' OR IFNULL(notes,'') LIKE ? ESCAPE '\\')`;
+    params.push(like, like);
+  }
+  const rows = db
+    .prepare(`SELECT id, city_name, start_date, end_date, notes, visibility FROM trips WHERE ${where} ORDER BY start_date DESC`)
+    .all(...params) as Array<{ id: string; city_name: string; start_date: string; end_date: string | null; notes: string | null; visibility: string | null }>;
+  const page = rows.slice(0, limit);
+  const data: StructuredReadToolData = {
+    scope: '行程查询（本人及家庭共享行程）',
+    unit: '条',
+    timezone: 'Asia/Shanghai',
+    totals: { total_count: rows.length },
+    matched_count: rows.length,
+    items: page.map((r) => ({
+      id: r.id,
+      city_name: clip(r.city_name, 30),
+      start_date: r.start_date,
+      end_date: r.end_date,
+      notes: sanitizeFreeTextForAi(clip(r.notes, 60)),
+      visibility: r.visibility ?? 'family',
+    })),
+    source_ids: page.map((r) => ({ entity_type: 'trips', entity_id: r.id })),
+    pagination: { offset: 0, limit, has_more: rows.length > page.length },
+  };
+  const lines = [`【行程查询】共匹配 ${rows.length} 条行程：`];
+  for (const r of page) {
+    lines.push(`· ${r.start_date}${r.end_date ? `~${r.end_date}` : ''} ${clip(r.city_name, 20)} [id:${r.id}]`);
+  }
+  if (page.length === 0) lines.push('· 暂无符合条件的行程记录。');
+  return { text: lines.join('\n'), data };
+}
+
+/**
+ * §5.2 打开引用时按当前成员权限重新校验并读取记录；若已删除或共享已撤回，返回 allowed=false 并隐藏详情。
+ */
+export function verifyAndFetchSource(
+  db: Db,
+  memberId: string,
+  entityType: string,
+  entityId: string,
+): { allowed: boolean; record?: Record<string, unknown>; reason?: string } {
+  if (!memberId || !entityId) return { allowed: false, reason: 'invalid_params' };
+  const t = String(entityType ?? '').trim();
+  if (t === 'transactions') {
+    const row = db
+      .prepare(
+        `SELECT id, owner_id, is_shared, type, amount, category, occurred_at, note, counterparty, confirm_status
+           FROM transactions WHERE id = ? AND deleted_at IS NULL`,
+      )
+      .get(entityId) as { id: string; owner_id: string; is_shared: number; [k: string]: unknown } | undefined;
+    if (!row) return { allowed: false, reason: 'not_found' };
+    if (row.owner_id !== memberId && Number(row.is_shared) !== 1) return { allowed: false, reason: 'permission_revoked' };
+    return { allowed: true, record: { ...row, note: sanitizeFreeTextForAi(String(row.note ?? '')) } };
+  }
+  if (t === 'todos') {
+    const row = db
+      .prepare(`SELECT id, owner_id, title, due_date, is_completed FROM todos WHERE id = ? AND deleted_at IS NULL`)
+      .get(entityId) as { id: string; owner_id: string | null; [k: string]: unknown } | undefined;
+    if (!row) return { allowed: false, reason: 'not_found' };
+    if (row.owner_id !== null && row.owner_id !== memberId) return { allowed: false, reason: 'permission_revoked' };
+    return { allowed: true, record: row };
+  }
+  if (t === 'trips') {
+    const vis = tripVisibilityWhere(memberId);
+    const row = db
+      .prepare(`SELECT id, city_name, start_date, end_date, visibility FROM trips WHERE id = ? AND deleted_at IS NULL AND (${vis.sql})`)
+      .get(entityId, ...vis.params) as Record<string, unknown> | undefined;
+    if (!row) return { allowed: false, reason: 'permission_revoked' };
+    return { allowed: true, record: row };
+  }
+  if (t === 'packages') {
+    const row = db
+      .prepare(`SELECT id, owner_id, title, carrier, status FROM packages WHERE id = ? AND deleted_at IS NULL`)
+      .get(entityId) as { id: string; owner_id: string | null; [k: string]: unknown } | undefined;
+    if (!row) return { allowed: false, reason: 'not_found' };
+    if (row.owner_id !== null && row.owner_id !== memberId) return { allowed: false, reason: 'permission_revoked' };
+    return { allowed: true, record: row };
+  }
+  if (t === 'pantry_items') {
+    const row = db
+      .prepare(`SELECT id, name, qty, category, expiry_date, location FROM pantry_items WHERE id = ? AND deleted_at IS NULL`)
+      .get(entityId) as Record<string, unknown> | undefined;
+    if (!row) return { allowed: false, reason: 'not_found' };
+    return { allowed: true, record: row };
+  }
+  return { allowed: false, reason: 'unsupported_entity_type' };
+}
+
+/**
+ * §5.2 若模型叙述中的关键金额与程序计算值冲突，回退到确定性程序模板。
+ */
+export function reconcileNarrativeWithProgramValues(
+  narrative: string,
+  programData: StructuredReadToolData | undefined,
+): { text: string; fellBackToTemplate: boolean } {
+  if (!programData || typeof programData.totals.net_expense_yuan !== 'number') {
+    return { text: narrative, fellBackToTemplate: false };
+  }
+  const expectedNet = programData.totals.net_expense_yuan;
+  const expectedStr = expectedNet.toFixed(2);
+  const expectedIntStr = Number.isInteger(expectedNet) ? String(expectedNet) : expectedStr;
+  // 提取叙述中出现的“净支出/花了/共/合计 X 元”金额进行核对
+  const m = /(?:净支出|合计|共花了|花了|总共)\s*[¥￥]?\s*(\d+(?:\.\d{1,2})?)\s*元/.exec(narrative);
+  if (m) {
+    const mentioned = Number(m[1]);
+    if (Number.isFinite(mentioned) && Math.abs(mentioned - expectedNet) > 0.01) {
+      const exp = Number(programData.totals.expense_yuan ?? 0).toFixed(2);
+      const expCnt = Number(programData.totals.expense_count ?? 0);
+      const ref = Number(programData.totals.refund_yuan ?? 0).toFixed(2);
+      const refCnt = Number(programData.totals.refund_count ?? 0);
+      return {
+        text: `按程序精确统计（${programData.scope}）：净支出 ${expectedIntStr} 元（含 ${expCnt} 笔支出共 ${exp} 元，扣除 ${refCnt} 笔已确认退款共 ${ref} 元）。`,
+        fellBackToTemplate: true,
+      };
+    }
+  }
+  return { text: narrative, fellBackToTemplate: false };
+}
+
+/* ------------------------------------------------------------------------- */
 /* 执行入口 + 阶段文案                                                         */
 /* ------------------------------------------------------------------------- */
 
@@ -1032,10 +1495,14 @@ export function executeReadTool(
   }
   try {
     let text = '';
+    let data: StructuredReadToolData | undefined;
     switch (tool) {
-      case 'query_transactions':
-        text = runQueryTransactions(db, ctx.memberId, args, ctx.nowMs);
+      case 'query_transactions': {
+        const res = runQueryTransactions(db, ctx.memberId, args, ctx.nowMs);
+        text = res.text;
+        data = res.data;
         break;
+      }
       case 'search_life_records':
         text = runSearchLifeRecords(db, ctx.memberId, args);
         break;
@@ -1048,10 +1515,28 @@ export function executeReadTool(
       case 'query_fixed_costs_and_reconcile':
         text = runFixedCostsAndReconcile(db, ctx.memberId, args, ctx.nowMs);
         break;
+      case 'query_todos_and_schedule': {
+        const res = runQueryTodosAndSchedule(db, ctx.memberId, args, ctx.nowMs);
+        text = res.text;
+        data = res.data;
+        break;
+      }
+      case 'query_packages': {
+        const res = runQueryPackages(db, ctx.memberId, args);
+        text = res.text;
+        data = res.data;
+        break;
+      }
+      case 'query_trips': {
+        const res = runQueryTrips(db, ctx.memberId, args);
+        text = res.text;
+        data = res.data;
+        break;
+      }
       default:
         text = '未知的只读工具。';
     }
-    return { ok: true, tool, content: capReadToolOutput(text) };
+    return { ok: true, tool, content: capReadToolOutput(text), ...(data ? { data } : {}) };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     return { ok: false, tool, content: `工具执行失败（${msg.slice(0, 120)}），没有可用结果。` };
@@ -1095,6 +1580,12 @@ export function describeReadToolCall(name: string, rawArgs: unknown): { stage: s
       };
     case 'query_fixed_costs_and_reconcile':
       return { stage: READ_TOOL_STAGES[tool], tool, message: '正在核对固定支出与账目对账…' };
+    case 'query_todos_and_schedule':
+      return { stage: READ_TOOL_STAGES[tool], tool, message: '正在查询待办与日程…' };
+    case 'query_packages':
+      return { stage: READ_TOOL_STAGES[tool], tool, message: '正在查询快递包裹状态…' };
+    case 'query_trips':
+      return { stage: READ_TOOL_STAGES[tool], tool, message: '正在查询行程记录…' };
     default:
       return { stage: 'tool_call', tool, message: '正在调用工具…' };
   }

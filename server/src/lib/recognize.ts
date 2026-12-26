@@ -614,14 +614,12 @@ const RECEIPT_RULES = [
 
 const AUTO_ROUTING_RULES = [
   '识别任务：你同时是识别类型路由器与表单抽取器。先判断图片（或多张同一材料的连续图片）属于下面哪一种 kind，再按该类型的字段规则抽取。',
-  'kind 只能取以下之一：',
-  '- package：快递面单、取件短信、物流截图（有运单号/取件码/快递公司）',
+  'kind 只能取以下之一（药品/处方与证件/保单受数据边界保护，禁止识别与提取）：',
+  '- package：快递面单、取件短信、物流截图（有运单号/快递公司；不要输出取件码/取件凭证）',
   '- wishlist：心愿单/商品详情页/购物车/订单截图（商品名+现价/目标价）',
   '- shopping：购物清单/购买清单/待买物品（只有物品名和数量，没有金额合计/商户）',
-  '- medication：药盒、处方、用药清单（药品名/剂量/服药时间）',
-  '- certificate：身份证、护照、驾照、行驶证、签证、保单等证件或保单（有到期日/证件类型）',
   '- event：请柬、纪念日海报、日历上的事件（事件名+日期+是否每年重复）',
-  '- exam：考试通知、准考证、考场安排截图、课程表/课表（考试名/课程名+日期+时间地点）',
+  '- exam：考试通知、考场安排截图、课程表/课表（考试名/课程名+日期+时间地点）',
   '- grade：成绩单、教务系统成绩截图（课程+分数/学分/学期）',
   '- pantry：冰箱库存照片、食材包装、食材清单（食材名+数量/保质期/存放位置）',
   '- receipt：商超/餐饮小票、外卖订单小票、付款凭证（有商户、合计/实付金额、商品明细行）',
@@ -633,8 +631,10 @@ const AUTO_ROUTING_RULES = [
   'detected_kind 必须填，且只能填上面列出的英文 kind 之一。',
 ].join('\n');
 
+const ALLOWED_AUTO_KINDS = RECOGNIZE_KINDS.filter((k) => k !== 'medication' && k !== 'certificate');
+
 const ALL_KIND_APPENDIX = [
-  ...RECOGNIZE_KINDS.map((k) => `【kind=${k} 的字段规则】\n${KIND_RULES[k]}`),
+  ...ALLOWED_AUTO_KINDS.map((k) => `【kind=${k} 的字段规则】\n${KIND_RULES[k]}`),
   `【kind=receipt 的字段规则】\n${RECEIPT_RULES}`,
 ].join('\n\n');
 

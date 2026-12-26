@@ -296,15 +296,159 @@ export async function withQuota<T>(owner: string, feature: string, run: () => Pr
 /** 带配额与锁的补全调用：成功后写入 model_usage（feature 写原始 feature 名，不写配额组名）。 */
 export async function meteredCompletion(owner: string, feature: string, ...args: Parameters<typeof chatCompletion>) {
   return withQuota(owner, feature, async () => {
+    const t0 = Date.now();
     const res = await chatCompletion(...args);
+    const latencyMs = Date.now() - t0;
     const text = JSON.stringify(args[0]).replace(/data:image\/[^"]+/g, '[image]');
     const images = (text.match(/\[image\]/g) ?? []).length;
+    const hasProviderReceipt = Boolean(res.usage?.prompt_tokens || res.usage?.completion_tokens || res.usage?.total_tokens);
     const prompt = res.usage?.prompt_tokens || Math.ceil(text.length * 1.2) + images * 1500;
     const completion = res.usage?.completion_tokens || Math.ceil(res.content.length * 1.2);
     const total = res.usage?.total_tokens || prompt + completion;
+    const ts = nowIso();
     getDb()
       .prepare('INSERT INTO model_usage(owner_id,feature,prompt,completion,total,created_at) VALUES(?,?,?,?,?,?)')
-      .run(owner, feature, prompt, completion, total, nowIso());
+      .run(owner, feature, prompt, completion, total, ts);
+    recordBillingEvent(getDb(), {
+      billingEventId: `mc_${owner}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      requestId: `req_${Date.now()}`,
+      ownerId: owner,
+      feature,
+      model: res.model ?? 'unknown',
+      promptTokens: prompt,
+      completionTokens: completion,
+      cachedTokens: 0,
+      latencyMs,
+      status: 'ok',
+      costSource: hasProviderReceipt ? 'provider_receipt' : 'estimated',
+    });
     return res;
   });
+}
+
+/* -------------------------------------------------------------------------- */
+/* §4.2 统一计费事件与每日次数/费用上限（幂等入账、不含原文/密钥/图片）           */
+/* -------------------------------------------------------------------------- */
+
+export type BillingCostSource = 'estimated' | 'provider_receipt';
+
+export type BillingEventInput = {
+  billingEventId: string;
+  requestId: string;
+  ownerId: string;
+  feature: string;
+  model: string;
+  promptTokens: number;
+  completionTokens: number;
+  cachedTokens?: number;
+  latencyMs: number;
+  status: 'ok' | 'error' | 'timeout' | 'aborted';
+  costSource: BillingCostSource;
+  costYuan?: number | null;
+  createdAt?: string;
+};
+
+const billingTableReady = new WeakSet<object>();
+
+export function ensureBillingEventsTable(db: ReturnType<typeof getDb> = getDb()): void {
+  if (billingTableReady.has(db)) return;
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS ai_billing_events (
+        billing_event_id  TEXT PRIMARY KEY,
+        request_id        TEXT NOT NULL,
+        owner_id          TEXT NOT NULL,
+        feature           TEXT NOT NULL,
+        model             TEXT NOT NULL,
+        prompt_tokens     INTEGER NOT NULL DEFAULT 0,
+        completion_tokens INTEGER NOT NULL DEFAULT 0,
+        cached_tokens     INTEGER NOT NULL DEFAULT 0,
+        latency_ms        INTEGER NOT NULL DEFAULT 0,
+        status            TEXT NOT NULL DEFAULT 'ok',
+        cost_source       TEXT NOT NULL CHECK (cost_source IN ('estimated','provider_receipt')),
+        cost_yuan         REAL NOT NULL DEFAULT 0,
+        created_at        TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS ix_ai_billing_owner_day ON ai_billing_events(owner_id, created_at);
+      CREATE INDEX IF NOT EXISTS ix_ai_billing_req ON ai_billing_events(request_id);
+    `);
+    billingTableReady.add(db);
+  } catch {
+    /* 只读库忽略 */
+  }
+}
+
+/** 按假设参考价估算费用（每百万输入 1 元、输出 4 元，未含缓存折扣；仅作 cost_source='estimated' 时兜底） */
+export function estimateCostYuan(promptTokens: number, completionTokens: number): number {
+  const inputRate = Number(process.env.AI_EST_INPUT_YUAN_PER_M ?? 1);
+  const outputRate = Number(process.env.AI_EST_OUTPUT_YUAN_PER_M ?? 4);
+  const cost = (Math.max(0, promptTokens) / 1_000_000) * inputRate + (Math.max(0, completionTokens) / 1_000_000) * outputRate;
+  return Math.round(cost * 1_000_000) / 1_000_000;
+}
+
+/** 幂等记账：同一 billing_event_id 重复提交只入账一次，返回 inserted=false */
+export function recordBillingEvent(
+  db: ReturnType<typeof getDb>,
+  event: BillingEventInput,
+): { inserted: boolean; costYuan: number } {
+  ensureBillingEventsTable(db);
+  const costYuan =
+    typeof event.costYuan === 'number' && Number.isFinite(event.costYuan) && event.costYuan >= 0
+      ? event.costYuan
+      : estimateCostYuan(event.promptTokens, event.completionTokens);
+  const res = db
+    .prepare(
+      `INSERT OR IGNORE INTO ai_billing_events (
+        billing_event_id, request_id, owner_id, feature, model,
+        prompt_tokens, completion_tokens, cached_tokens, latency_ms,
+        status, cost_source, cost_yuan, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      event.billingEventId,
+      event.requestId,
+      event.ownerId,
+      event.feature,
+      event.model,
+      Math.max(0, Math.floor(event.promptTokens)),
+      Math.max(0, Math.floor(event.completionTokens)),
+      Math.max(0, Math.floor(event.cachedTokens ?? 0)),
+      Math.max(0, Math.floor(event.latencyMs)),
+      event.status,
+      event.costSource,
+      costYuan,
+      event.createdAt ?? nowIso(),
+    );
+  return { inserted: res.changes > 0, costYuan };
+}
+
+/** 检查成员当日某功能的调用次数与费用是否超过上限（§4.2：超限回退规则查询或明确停止） */
+export function checkDailyMemberFeatureCap(
+  db: ReturnType<typeof getDb>,
+  ownerId: string,
+  feature: string,
+  opts: { maxDailyCalls?: number; maxDailyCostYuan?: number; nowMs?: number } = {},
+): { allowed: boolean; callsToday: number; costTodayYuan: number; reason?: string } {
+  ensureBillingEventsTable(db);
+  const nowMs = opts.nowMs ?? Date.now();
+  const bjDay = new Date(nowMs + 8 * 3_600_000).toISOString().slice(0, 10);
+  const startIso = new Date(Date.parse(`${bjDay}T00:00:00+08:00`)).toISOString();
+  const row = db
+    .prepare(
+      `SELECT COUNT(*) AS calls, COALESCE(SUM(cost_yuan), 0) AS cost
+         FROM ai_billing_events
+        WHERE owner_id = ? AND feature = ? AND created_at >= ?`,
+    )
+    .get(ownerId, feature, startIso) as { calls: number; cost: number } | undefined;
+  const callsToday = Number(row?.calls ?? 0);
+  const costTodayYuan = Number(row?.cost ?? 0);
+  const maxCalls = opts.maxDailyCalls ?? Number(process.env.AI_DAILY_MAX_CALLS_PER_FEATURE ?? 200);
+  const maxCost = opts.maxDailyCostYuan ?? Number(process.env.AI_DAILY_MAX_COST_YUAN_PER_FEATURE ?? 5);
+  if (callsToday >= maxCalls) {
+    return { allowed: false, callsToday, costTodayYuan, reason: `今日 ${feature} 调用次数已达上限（${maxCalls}）` };
+  }
+  if (costTodayYuan >= maxCost) {
+    return { allowed: false, callsToday, costTodayYuan, reason: `今日 ${feature} 费用已达上限（¥${maxCost}）` };
+  }
+  return { allowed: true, callsToday, costTodayYuan };
 }

@@ -12,6 +12,7 @@ import { z } from 'zod';
 import { extractJsonObject, isLlmConfigured, type LlmResult } from '../lib/llm.js';
 import { meteredCompletion } from '../lib/quota.js';
 import { HttpError } from '../lib/sync.js';
+import { checkRecognizeBoundary, FORBIDDEN_RECOGNIZE_KINDS } from '../lib/ai-boundary.js';
 import {
   attachReceiptMatches,
   buildRecognizeMessages,
@@ -58,6 +59,12 @@ export async function registerRecognizeRoutes(app: FastifyInstance): Promise<voi
     }
 
     const { kind, image_base64, images_base64, mime, ocr_hint } = parsedBody.data;
+
+    // §2 发送前数据边界检查：药品、证件与含敏感文本的 OCR 提示在发送给模型前直接拦截
+    const boundary = checkRecognizeBoundary(kind, ocr_hint);
+    if (boundary.blocked) {
+      throw new HttpError(403, boundary.reasonCode ?? 'boundary_blocked', boundary.reason ?? '受限内容禁止上传云端识别');
+    }
 
     // 兼容旧 image_base64；新 images_base64 优先（最多 3 张，按上传顺序）。
     let raws: string[];
@@ -130,6 +137,13 @@ export async function registerRecognizeRoutes(app: FastifyInstance): Promise<voi
     // ------------------------- auto：先路由再抽取 -------------------------
     if (kind === 'auto') {
       const detected = detectKindFromRaw(parsedJson);
+      if (FORBIDDEN_RECOGNIZE_KINDS.has(detected)) {
+        throw new HttpError(
+          403,
+          `boundary_blocked_recognize_${detected}`,
+          '检测到受限类别（药品/证件），按数据边界规则已拦截，请使用本地手动录入',
+        );
+      }
       if (detected === 'receipt') {
         const outcome = normalizeReceipt(parsedJson);
         const receipt = attachReceiptMatches(outcome.receipt, req.member.id);

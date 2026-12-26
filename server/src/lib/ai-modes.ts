@@ -32,8 +32,34 @@ export function normalizeMode(raw: unknown): AiMode | null {
   if (v === 'fast' || v === 'fast_answer') return 'quick';
   if (v === 'deep' || v === 'deep_research') return 'research';
   if (v === 'pure_model') return 'pure';
-  if (v === 'chat') return 'auto';
+  if (v === 'chat' || v === 'smart') return 'auto';
   return null;
+}
+
+/**
+ * §5.1 跨模式历史隔离：
+ *  - 纯聊天（isPure=true）只保留同一纯聊天片段内的历史，绝不带入智能模式历史或工具结果；
+ *  - 智能模式（isPure=false）保留智能模式历史，不混入纯聊天片段。
+ */
+export function filterHistoryForMode<T extends { mode?: string | null; is_pure?: boolean | number | null }>(
+  messages: T[],
+  isPure: boolean,
+): T[] {
+  const isMsgPure = (m: T): boolean => {
+    if (m.is_pure === true || m.is_pure === 1) return true;
+    const mode = String(m.mode ?? '').toLowerCase();
+    return mode === 'pure' || mode === 'direct';
+  };
+  if (isPure) {
+    // 只保留末尾连续的纯聊天片段（切换模式即开启独立上下文）
+    const out: T[] = [];
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (!isMsgPure(messages[i]!)) break;
+      out.push(messages[i]!);
+    }
+    return out.reverse();
+  }
+  return messages.filter((m) => !isMsgPure(m));
 }
 
 export function normalizeConstraintLevel(raw: unknown): ConstraintLevel | null {
@@ -62,9 +88,9 @@ export const ACTION_INTENT_RE =
 export const CURRENT_INFO_RE =
   /(最新|最近有什么|近期|今天|今日|现在|目前|实时|新闻|热点|热搜|发生了什么|大事件|天气|气温|下雨|油价|汇率|股价|行情|赛程|比分|发布会|上线|政策|法规|最新消息|资讯|news|latest|weather|price)/i;
 
-/** 需要读取/操作个人生活数据的任务 */
+/** 需要读取/操作个人生活数据的任务（§2 排除健康/用药/证件） */
 export const LIFE_DATA_RE =
-  /(账单|明细|支出|收入|花了|花费|待办|日程|课表|作业|成绩|冰箱|库存|食材|菜谱|食谱|购物清单|心愿|比价|固定支出|订阅|续费|对账|预算|报销|垫付|待收|班次|排班|行程|快递|包裹|用药|吃药|体检|健康|血压|体重|睡眠|日程|安排|计划)/;
+  /(账单|明细|支出|收入|花了|花费|待办|日程|课表|作业|成绩|冰箱|库存|食材|菜谱|食谱|购物清单|心愿|比价|固定支出|订阅|续费|对账|预算|报销|垫付|待收|班次|排班|行程|快递|包裹|安排|计划)/;
 
 export type AutoModeContext = {
   actionIntent?: boolean;

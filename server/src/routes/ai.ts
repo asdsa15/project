@@ -62,6 +62,8 @@ import { withQuota, getWindowTokensUsed, getQuotaSummary, getEffectiveWindowToke
 import { resolveLlmConfig, resolveMemberLlmOverride } from '../lib/ai-credentials.js';
 import { extractHtmlTitle, extractPdfText, htmlToText } from '../lib/text-extract.js';
 import { getMemberCapabilities } from '../lib/persona.js';
+import { verifyAndFetchSource } from '../lib/ai-read-tools.js';
+import { getAllAiFeatureFlags } from '../lib/ai-boundary.js';
 import {
   PLAN_ALLOWED_ACTIONS,
   PLAN_INSTRUCTIONS,
@@ -1830,4 +1832,27 @@ export function registerAiRoutes(app: FastifyInstance): void {
       saveAssistantMessage,
     });
   }));
+
+  // §5.2 打开引用时按当前成员权限重新校验；共享撤回或删除后返回 404/403 并隐藏详情
+  app.get('/api/ai/source/:entityType/:entityId', async (req) => {
+    const params = z
+      .object({
+        entityType: z.string().trim().min(1).max(40),
+        entityId: z.string().trim().min(1).max(128),
+      })
+      .safeParse(req.params ?? {});
+    if (!params.success) {
+      throw new HttpError(400, 'invalid_params', '来源参数无效');
+    }
+    const res = verifyAndFetchSource(getDb(), req.member.id, params.data.entityType, params.data.entityId);
+    if (!res.allowed) {
+      throw new HttpError(403, res.reason ?? 'permission_revoked', '该引用记录已删除或已撤回共享权限，无法查看详情');
+    }
+    return { entity_type: params.data.entityType, entity_id: params.data.entityId, record: res.record };
+  });
+
+  // §12 查询当前 AI 模块功能开关状态（含降级与回滚信息）
+  app.get('/api/ai/flags', async () => {
+    return { flags: getAllAiFeatureFlags() };
+  });
 }

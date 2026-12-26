@@ -16,6 +16,7 @@ import { registerV17Routes } from './modules/v17/index.js';
 import { registerV20Routes } from './modules/v20/index.js';
 import { registerActions } from './routes/actions.js';
 import { registerAiRoutes } from './routes/ai.js';
+import { registerAiWorkspaceRoutes } from './routes/ai-workspace.js';
 import { registerAiSettings } from './routes/ai-settings.js';
 import { registerPersonaRoutes } from './routes/persona.js';
 import { registerSensitiveDocRoutes } from './routes/sensitive-docs.js';
@@ -1332,6 +1333,7 @@ export async function buildApp(
   registerMedicationV16Routes(app);
   registerAnniversaryRoutes(app);
   registerAiRoutes(app);
+  await registerAiWorkspaceRoutes(app);
   registerLlmAdminRoutes(app);
 registerAiSettings(app);
 registerPersonaRoutes(app);

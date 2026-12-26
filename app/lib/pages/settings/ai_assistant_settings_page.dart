@@ -95,6 +95,35 @@ class AiAssistantSettingsPage extends StatelessWidget {
                 ],
               ),
             ],
+            const SettingsSectionLabel('隐私与数据边界说明'),
+            const SettingsCard(
+              children: [
+                ListTile(
+                  key: ValueKey('ai_privacy_cloud_chat'),
+                  leading: Icon(Icons.cloud_outlined),
+                  title: Text('云端聊天与数据范围'),
+                  subtitle: Text(
+                    '云端处理表示经发送前检查后的最少必要日常字段会离开家庭服务器（实际处理地域以所选模型供应商为准）。健康、证件与敏感保单永远不进入 AI。',
+                  ),
+                ),
+                ListTile(
+                  key: ValueKey('ai_privacy_memory'),
+                  leading: Icon(Icons.memory_outlined),
+                  title: Text('混合记忆提取'),
+                  subtitle: Text(
+                    '仅处理智能模式中本人授权消息；纯聊天不参与提取。低风险偏好可提示并撤销，中风险需批量确认，财务与情绪不自动归纳。关闭后停止新提取，已有记录可在记忆页单独清除。',
+                  ),
+                ),
+                ListTile(
+                  key: ValueKey('ai_privacy_insights_docs'),
+                  leading: Icon(Icons.insights_outlined),
+                  title: Text('数据洞察与日常文档'),
+                  subtitle: Text(
+                    '买菜节奏与续费洞察由家庭服务器本地 SQL 生成并带失效期；日常文档理解仅限允许的普通说明，排除证件、保单、病历与处方。',
+                  ),
+                ),
+              ],
+            ),
             const SizedBox(height: 8),
             const Padding(
               padding: EdgeInsets.symmetric(horizontal: 4),

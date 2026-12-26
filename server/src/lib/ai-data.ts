@@ -31,6 +31,7 @@ import {
   loadOwnerReimbLedger,
   summarizeReceivables,
 } from '../modules/v19/reimburse.js';
+import { FORBIDDEN_AI_DOMAINS, sanitizeFreeTextForAi } from './ai-boundary.js';
 
 type DB = Database.Database;
 
@@ -2127,7 +2128,7 @@ function buildSection(key: LifeDomainKey, ctx: BuildCtx): Section {
     case 'wishlist':
       return buildWishlist(ctx);
     case 'health':
-      return buildHealth(ctx);
+      return { key, label: DOMAIN_LABELS[key], overview: [], details: [], items: 0 }; // §2 health 禁止进入 AI
     case 'focus':
       return buildFocus(ctx);
     case 'pantry':
@@ -2147,7 +2148,7 @@ function buildSection(key: LifeDomainKey, ctx: BuildCtx): Section {
     case 'grades':
       return buildGrades(ctx);
     case 'certificates':
-      return buildCertificates(ctx);
+      return { key, label: DOMAIN_LABELS[key], overview: [], details: [], items: 0 }; // §2 certificates 禁止进入 AI
     case 'messages':
       return buildMessages(ctx);
     default:
@@ -2239,6 +2240,8 @@ export function buildLifeContext(
     nowMs,
     extraCategories,
   });
+  // §2 数据边界：永久排除健康、证件、敏感保单域
+  detected.domains = detected.domains.filter((d) => !FORBIDDEN_AI_DOMAINS.has(d));
   if (detected.domains.length === 0) return empty;
 
   const budget = Math.max(0, Math.floor(params.charBudget ?? DEFAULT_CHAR_BUDGET));

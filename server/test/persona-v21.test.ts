@@ -100,9 +100,14 @@ test('记忆总字数上限 2000（试验值）：API 校验路径（enforceTota
 test('纠正/忘记记忆：updateMemory 修改内容与分类并受总上限约束；撤销后再纠正 404', () => {
   const now = Date.now();
   const mem = addMemory(db, 'm2', { content: '旧偏好：早起', category: 'preference' }, now, { enforceTotalChars: true });
-  const updated = updateMemory(db, 'm2', mem.id, { content: '新偏好：早睡早起', category: 'health' }, now, { enforceTotalChars: true });
+  // §2 数据边界：健康类别禁止写入记忆（即使显式更新也返回 403）
+  assert.throws(
+    () => updateMemory(db, 'm2', mem.id, { content: '新偏好：早睡早起', category: 'health' }, now, { enforceTotalChars: true }),
+    (err: unknown) => err instanceof HttpError && err.statusCode === 403,
+  );
+  const updated = updateMemory(db, 'm2', mem.id, { content: '新偏好：早睡早起', category: 'schedule' }, now, { enforceTotalChars: true });
   assert.equal(updated.content, '新偏好：早睡早起');
-  assert.equal(updated.category, 'health');
+  assert.equal(updated.category, 'schedule');
   // 改成超长导致总量超限 → 409
   const big = '长'.repeat(200);
   for (let i = 0; i < 9; i++) addMemory(db, 'm2', { content: big }, now, { enforceTotalChars: true });

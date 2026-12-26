@@ -5,6 +5,7 @@ import { getDb, nowIso } from '../db/index.js';
 import type { Member } from '../auth/index.js';
 import { findResource } from '../lib/resources.js';
 import { findRow, HttpError, upsertRow, validDay } from '../lib/sync.js';
+import { checkMemoryBoundary } from '../lib/ai-boundary.js';
 
 const day = z.string().refine(validDay);
 const id = z.string().min(1).max(128);
@@ -214,15 +215,32 @@ function softDeleteOwned(
   table: string,
   resultId: string,
   ts: string,
+  opts?: { expectedUpdatedAt?: string | null },
 ): { found: boolean; changed: boolean } {
-  const row = db
-    .prepare(`SELECT deleted_at FROM ${table} WHERE id = ? AND owner_id = ?`)
-    .get(resultId, memberId) as { deleted_at: string | null } | undefined;
+  const hasOwner = tableHasColumn(db, table, 'owner_id');
+  const row = (hasOwner
+    ? db.prepare(`SELECT deleted_at, updated_at FROM ${table} WHERE id = ? AND (owner_id = ? OR owner_id IS NULL)`).get(resultId, memberId)
+    : db.prepare(`SELECT deleted_at, updated_at FROM ${table} WHERE id = ?`).get(resultId)) as
+    | { deleted_at: string | null; updated_at?: string | null }
+    | undefined;
   if (!row) return { found: false, changed: false };
   if (row.deleted_at) return { found: true, changed: false };
+  // §5.3 / §7：撤销前检查记录版本，若提交后已被手动修改则禁止覆盖后续编辑
+  if (opts?.expectedUpdatedAt && row.updated_at && row.updated_at > opts.expectedUpdatedAt) {
+    throw new HttpError(
+      409,
+      'version_conflict',
+      '该记录在提交后已被手动修改，为避免覆盖后续编辑已取消撤销，请前往对应页面人工核对',
+    );
+  }
   const bumpSeq = tableHasColumn(db, table, 'change_seq') ? ', change_seq = change_seq + 1' : '';
-  db.prepare(`UPDATE ${table} SET deleted_at = ?, updated_at = ?${bumpSeq} WHERE id = ? AND owner_id = ? AND deleted_at IS NULL`)
-    .run(ts, ts, resultId, memberId);
+  if (hasOwner) {
+    db.prepare(`UPDATE ${table} SET deleted_at = ?, updated_at = ?${bumpSeq} WHERE id = ? AND (owner_id = ? OR owner_id IS NULL) AND deleted_at IS NULL`)
+      .run(ts, ts, resultId, memberId);
+  } else {
+    db.prepare(`UPDATE ${table} SET deleted_at = ?, updated_at = ?${bumpSeq} WHERE id = ? AND deleted_at IS NULL`)
+      .run(ts, ts, resultId);
+  }
   return { found: true, changed: true };
 }
 
@@ -387,7 +405,11 @@ export function commitActionCore(
         }
         db.prepare(`INSERT INTO reimbursements(${cols.join(', ')}) VALUES(${cols.map(() => '?').join(', ')})`).run(...vals);
       } else if (a.type === 'memory') {
-        // v1.8 memory：用户确认后才写入 member_memories（source='explicit'，生效中）
+        // v1.8 memory：统一校验 §2 数据边界（健康/证件即使显式确认也禁止写入）
+        const memBoundary = checkMemoryBoundary(a.content, a.category);
+        if (memBoundary.blocked) {
+          throw new HttpError(403, memBoundary.reasonCode ?? 'boundary_blocked_memory', memBoundary.reason ?? '受限内容禁止写入记忆');
+        }
         const ts = nowIso();
         db.prepare(
           `INSERT INTO member_memories(id, owner_id, content, category, source, active, created_at, updated_at)
@@ -416,7 +438,23 @@ export function commitActionCore(
         }
         if (row) {
           const ts = nowIso();
-          const receipt = JSON.stringify({ result_id: result, kind: 'ai', type: a.type, at: ts });
+          const targetTable = AI_RESULT_TABLES[a.type];
+          let committedUpdatedAt = ts;
+          if (targetTable) {
+            try {
+              const targetRow = db.prepare(`SELECT updated_at FROM ${targetTable} WHERE id = ?`).get(result) as { updated_at?: string } | undefined;
+              if (targetRow?.updated_at) committedUpdatedAt = targetRow.updated_at;
+            } catch { /* ignore */ }
+          }
+          const undoDeadlineAt = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
+          const receipt = JSON.stringify({
+            result_id: result,
+            kind: 'ai',
+            type: a.type,
+            at: ts,
+            committed_updated_at: committedUpdatedAt,
+            undo_deadline_at: undoDeadlineAt,
+          });
           const sets = ["status='committed'", 'modified_json=?', 'result_id=?', 'receipt_json=?', 'committed_at=?'];
           const args: Array<string | null> = [JSON.stringify(a), result, receipt, ts];
           if (aiActionsHasColumn(db, 'updated_at')) {
@@ -456,13 +494,23 @@ export function undoActionCore(db: Db, memberId: string, resultId: string): { un
       if (aiRow.status !== 'committed') throw new HttpError(404, 'not_found', '该提案尚未保存，无法撤销');
       const table = AI_RESULT_TABLES[aiRow.type];
       if (!table) throw new HttpError(400, 'invalid', '不支持的提案类型');
-      softDeleteOwned(db, memberId, table, resultId, ts);
-      // 回执追加撤销信息（保留原 result/kind/type/at）
+      // 解析回执中的撤销截止时间与提交时版本（§5.3 / §7）
       let receipt: Record<string, unknown> = {};
       try {
         const parsed = JSON.parse(aiRow.receipt_json ?? '{}');
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) receipt = parsed as Record<string, unknown>;
-      } catch { /* 损坏回执按空对象处理，仍保留撤销信息 */ }
+      } catch { /* 损坏回执按空对象处理 */ }
+      if (typeof receipt.undo_deadline_at === 'string' && receipt.undo_deadline_at < ts) {
+        throw new HttpError(409, 'undo_expired', '已超过撤销截止时间，请前往对应页面人工更正');
+      }
+      const expectedUpdatedAt =
+        typeof receipt.committed_updated_at === 'string'
+          ? receipt.committed_updated_at
+          : typeof receipt.at === 'string'
+            ? receipt.at
+            : null;
+      softDeleteOwned(db, memberId, table, resultId, ts, { expectedUpdatedAt });
+      // 回执追加撤销信息（保留原 result/kind/type/at）
       receipt.undo = { at: ts, status: 'undone', by: memberId };
       const sets = ["status='undone'", 'undone_at=?', 'receipt_json=?'];
       const args: string[] = [ts, JSON.stringify(receipt)];

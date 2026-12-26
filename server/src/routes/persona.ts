@@ -42,6 +42,15 @@ import {
   type HumanPatch,
   type PersonaPatch,
 } from '../lib/persona.js';
+import {
+  confirmMemoryCandidate,
+  executeForgetMemory,
+  listPendingMemoryCandidates,
+  previewForgetMemory,
+  rejectMemoryCandidate,
+  revokeAutoMemory,
+} from '../lib/ai-memory-extract.js';
+import { generateTemporaryInsights } from '../lib/ai-insights.js';
 
 /** 原始长度先按上限拒绝（zod 校验），再清洗控制字符/空白；清洗后仍须满足 min。 */
 function textField(max: number, min = 0) {
@@ -337,5 +346,58 @@ export function registerPersonaRoutes(app: FastifyInstance): void {
     const parsed = resetSchema.safeParse(req.body ?? {});
     if (!parsed.success) throw invalidBody(parsed.error);
     return resetPersonaForMember(getDb(), req.member.id, parsed.data.scope ?? 'settings');
+  });
+
+  // §6.2 混合记忆：查看待确认候选列表
+  app.get('/api/persona/memories/candidates', async (req) => {
+    const items = listPendingMemoryCandidates(getDb(), req.member.id);
+    return { items };
+  });
+
+  // §6.2 混合记忆：确认候选（若有冲突旧事实则失效旧版本并启用新版本）
+  app.post('/api/persona/memories/:id/confirm', async (req) => {
+    const parsed = idParamSchema.safeParse(req.params ?? {});
+    if (!parsed.success) throw new HttpError(400, 'invalid_id', '记忆 ID 无效');
+    const ok = confirmMemoryCandidate(getDb(), req.member.id, parsed.data.id);
+    if (!ok) throw new HttpError(404, 'candidate_not_found', '候选记忆不存在、已处理或触碰数据边界');
+    return { confirmed: true, id: parsed.data.id };
+  });
+
+  // §6.2 混合记忆：拒绝候选（同时抑制同一来源重复抽取）
+  app.post('/api/persona/memories/:id/reject', async (req) => {
+    const parsed = idParamSchema.safeParse(req.params ?? {});
+    if (!parsed.success) throw new HttpError(400, 'invalid_id', '记忆 ID 无效');
+    const ok = rejectMemoryCandidate(getDb(), req.member.id, parsed.data.id);
+    if (!ok) throw new HttpError(404, 'candidate_not_found', '候选记忆不存在');
+    return { rejected: true, id: parsed.data.id };
+  });
+
+  // §6.3 撤销自动保存记忆（立即停止召回并抑制重复抽取）
+  app.post('/api/persona/memories/:id/revoke-auto', async (req) => {
+    const parsed = idParamSchema.safeParse(req.params ?? {});
+    if (!parsed.success) throw new HttpError(400, 'invalid_id', '记忆 ID 无效');
+    const ok = revokeAutoMemory(getDb(), req.member.id, parsed.data.id);
+    if (!ok) throw new HttpError(404, 'memory_not_found', '记忆不存在或已撤销');
+    return { revoked: true, id: parsed.data.id };
+  });
+
+  // §6.3 “忘掉 X”：先展示范围预览
+  app.post('/api/persona/memories/forget/preview', async (req) => {
+    const parsed = z.object({ keyword: z.string().trim().min(1).max(80) }).safeParse(req.body ?? {});
+    if (!parsed.success) throw new HttpError(400, 'invalid_body', '请提供要遗忘的关键词');
+    return previewForgetMemory(getDb(), req.member.id, parsed.data.keyword);
+  });
+
+  // §6.3 “忘掉 X”：用户确认后彻底清除记忆、历史版本与未完成任务并记录 tombstone
+  app.post('/api/persona/memories/forget/confirm', async (req) => {
+    const parsed = z.object({ keyword: z.string().trim().min(1).max(80) }).safeParse(req.body ?? {});
+    if (!parsed.success) throw new HttpError(400, 'invalid_body', '请提供要遗忘的关键词');
+    return executeForgetMemory(getDb(), req.member.id, parsed.data.keyword);
+  });
+
+  // §6.3 临时 SQL 衍生洞察（带证据窗口与失效日期，不落库为永久个人标签）
+  app.get('/api/persona/insights', async (req) => {
+    const insights = generateTemporaryInsights(getDb(), req.member.id);
+    return { insights };
   });
 }

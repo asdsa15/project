@@ -16,6 +16,7 @@ import type Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
 import { nowIso } from '../db/index.js';
 import { HttpError } from './sync.js';
+import { checkMemoryBoundary, checkOutboundBoundary, FORBIDDEN_MEMORY_CATEGORIES } from './ai-boundary.js';
 
 export type Db = Database.Database;
 
@@ -1036,9 +1037,11 @@ export function listMemories(db: Db, memberId: string, nowMs: number = Date.now(
   return rows.map((r) => mapMemoryRow(r, now));
 }
 
-/** 可注入 prompt 的有效记忆（只读当前成员；source 恒为 explicit）。 */
+/** 可注入 prompt 的有效记忆（只读当前成员；§2/§6.1 永久排除健康/证件等禁发类别与敏感正文）。 */
 export function getActiveMemories(db: Db, memberId: string, nowMs: number = Date.now()): PersonaMemoryItem[] {
-  return listMemories(db, memberId, nowMs);
+  return listMemories(db, memberId, nowMs).filter(
+    (m) => !FORBIDDEN_MEMORY_CATEGORIES.has(m.category) && checkOutboundBoundary(m.content).allowed,
+  );
 }
 
 export type AddMemoryInput = {
@@ -1073,6 +1076,11 @@ export function addMemory(
   const content = cleanPersonaText(input.content, PERSONA_LIMITS.memoryContentChars);
   if (!content) throw new HttpError(400, 'invalid_memory', '记忆内容不能为空');
   const category = normalizeCategory(input.category);
+  // §2 / §6.1：健康与证件类禁止入库，即使本人明确要求记住也不得覆盖
+  const boundary = checkMemoryBoundary(content, input.category ?? category);
+  if (boundary.blocked) {
+    throw new HttpError(403, boundary.reasonCode ?? 'boundary_blocked_memory', boundary.reason ?? '受限内容禁止写入记忆');
+  }
   const now = isoAt(nowMs);
 
   let expiresAt: string | null = null;
@@ -1145,8 +1153,18 @@ export function updateMemory(
     args.push(content);
   }
   if (patch.category !== undefined) {
+    const nextCat = normalizeCategory(patch.category);
+    const catCheck = checkMemoryBoundary(nextContent, patch.category);
+    if (catCheck.blocked) {
+      throw new HttpError(403, catCheck.reasonCode ?? 'boundary_blocked_memory', catCheck.reason ?? '受限内容禁止写入记忆');
+    }
     sets.push('category = ?');
-    args.push(normalizeCategory(patch.category));
+    args.push(nextCat);
+  } else if (patch.content !== undefined) {
+    const contentCheck = checkMemoryBoundary(nextContent, row.category);
+    if (contentCheck.blocked) {
+      throw new HttpError(403, contentCheck.reasonCode ?? 'boundary_blocked_memory', contentCheck.reason ?? '受限内容禁止写入记忆');
+    }
   }
   if (patch.expires_at !== undefined) {
     if (patch.expires_at === null || String(patch.expires_at).trim() === '') {

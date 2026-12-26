@@ -23,6 +23,16 @@ const List<String> kAiChatPrimaryModes = <String>[
   kAiChatModeDirect,
 ];
 
+/// §5.1 简化双模式（智能 / 纯聊天）：隐藏温度、轮数和预算档位，保持旧请求值兼容。
+const List<String> kAiChatSimpleModes = <String>[
+  kAiChatModeAuto,
+  kAiChatModeDirect,
+];
+
+/// §5.1 业务页进入纯聊天时的上下文舍弃提示文案。
+const String kAiPureModeContextDiscardedNotice =
+    '已切换为纯聊天模式：已舍弃当前页面上下文，不读取账单、待办、库存、画像与记忆，且不会生成记忆候选。当前输入仍会发往远端模型。';
+
 // ---- 约束常量 ----
 const String kAiChatConstraintLoose = 'loose';
 const String kAiChatConstraintStandard = 'standard';
