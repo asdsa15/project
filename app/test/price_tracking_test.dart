@@ -22,6 +22,8 @@ import 'package:lifeos_app/services/weather_service.dart';
 import 'package:lifeos_app/widgets/oil_price_card.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'ai_boundary_test_helpers.dart';
+
 // ---------------------------------------------------------------------------
 // 公共夹具
 // ---------------------------------------------------------------------------
@@ -30,12 +32,12 @@ const _iso1 = '2026-01-05T08:00:00.000Z';
 const _iso2 = '2026-02-10T08:00:00.000Z';
 const _iso3 = '2026-03-15T08:00:00.000Z';
 
-Map<String, dynamic> _pt(String at, num price, {String source = 'manual', String? note}) => {
-      'at': at,
-      'price': price,
-      'source': source,
-      'note': ?note,
-    };
+Map<String, dynamic> _pt(
+  String at,
+  num price, {
+  String source = 'manual',
+  String? note,
+}) => {'at': at, 'price': price, 'source': source, 'note': ?note};
 
 /// 构造与 server PriceItemSummary 一致的心愿摘要（含 stats）。
 Map<String, dynamic> _summary({
@@ -47,7 +49,10 @@ Map<String, dynamic> _summary({
   required List<Map<String, dynamic>> history,
 }) {
   final pts = parsePriceHistoryList(history);
-  final stats = computePriceStats(pts.map((p) => p.toJson()).toList(), targetPrice);
+  final stats = computePriceStats(
+    pts.map((p) => p.toJson()).toList(),
+    targetPrice,
+  );
   return <String, dynamic>{
     'id': id,
     'title': title,
@@ -76,20 +81,23 @@ Map<String, dynamic> _summary({
 }
 
 http.Response _json(Object payload, {int status = 200}) => http.Response(
-      jsonEncode(payload),
-      status,
-      headers: const {'content-type': 'application/json; charset=utf-8'},
-    );
+  jsonEncode(payload),
+  status,
+  headers: const {'content-type': 'application/json; charset=utf-8'},
+);
 
 Widget _wrap(Widget child, {ThemeData? theme}) => MaterialApp(
-      theme: theme ?? ThemeData(useMaterial3: true),
-      home: Scaffold(body: child),
-    );
+  theme: theme ?? ThemeData(useMaterial3: true),
+  home: Scaffold(body: child),
+);
 
 PriceService _service(MockClient client) => PriceService(
-      client: client,
-      configLoader: () async => (baseUrl: 'https://lifeos.test', apiKey: 'test-key-123'),
-    );
+  client: client,
+  configLoader: () async =>
+      (baseUrl: 'https://lifeos.test', apiKey: 'test-key-123'),
+  // 识价会先做本机 OCR 预检：测试注入允许上传的小票识别结果，不依赖真实 ML Kit。
+  visionPreprocess: allowedVisionPreprocess(),
+);
 
 void main() {
   setUp(() {
@@ -144,7 +152,10 @@ void main() {
       final at = DateTime(2026, 3, 5, 12, 7);
       final iso = at.toIso8601String();
       expect(formatPriceTime(iso, now: DateTime(2026, 6, 1)), '03-05 12:07');
-      expect(formatPriceTime(iso, now: DateTime(2027, 1, 1)), '2026-03-05 12:07');
+      expect(
+        formatPriceTime(iso, now: DateTime(2027, 1, 1)),
+        '2026-03-05 12:07',
+      );
       expect(formatPriceTime('not-a-date'), 'not-a-date');
       expect(formatPriceTime(null), '');
     });
@@ -173,23 +184,40 @@ void main() {
       // 裸数字数组：没有时间信息时放在最早（1970），不冒充最新价。
       final numbers = parsePriceHistoryList([9.9, '10.50', 0, -1, 'bad']);
       expect(numbers.map((p) => p.price).toList(), [9.9, 10.5]);
-      expect(numbers.every((p) => p.at == DateTime.utc(1970).toIso8601String()), isTrue);
+      expect(
+        numbers.every((p) => p.at == DateTime.utc(1970).toIso8601String()),
+        isTrue,
+      );
 
       // JSON 字符串（旧库里存的是字符串）。
-      final fromString = parsePriceHistoryList(jsonEncode([
-        _pt(_iso1, 100),
-        _pt(_iso2, 90, source: 'import'),
-      ]));
+      final fromString = parsePriceHistoryList(
+        jsonEncode([_pt(_iso1, 100), _pt(_iso2, 90, source: 'import')]),
+      );
       expect(fromString.map((p) => p.price).toList(), [100, 90]);
       expect(fromString.last.source, 'import');
 
       // 包裹对象。
-      expect(parsePriceHistoryList({'history': [_pt(_iso1, 5)]}).single.price, 5.0);
-      expect(parsePriceHistoryList({'price_history_json': jsonEncode([_pt(_iso1, 6)])}).single.price, 6.0);
-      expect(parsePriceHistoryList({'date': '2026-01-01', 'price': 7}).single.price, 7.0);
+      expect(
+        parsePriceHistoryList({
+          'history': [_pt(_iso1, 5)],
+        }).single.price,
+        5.0,
+      );
+      expect(
+        parsePriceHistoryList({
+          'price_history_json': jsonEncode([_pt(_iso1, 6)]),
+        }).single.price,
+        6.0,
+      );
+      expect(
+        parsePriceHistoryList({'date': '2026-01-01', 'price': 7}).single.price,
+        7.0,
+      );
 
       // 手写文本 `价格@时间; ...`。
-      final handWritten = parsePriceHistoryList('9.9@2026-01-01T00:00:00Z; 10.5@2026-01-02T00:00:00Z');
+      final handWritten = parsePriceHistoryList(
+        '9.9@2026-01-01T00:00:00Z; 10.5@2026-01-02T00:00:00Z',
+      );
       expect(handWritten.map((p) => p.price).toList(), [9.9, 10.5]);
       expect(handWritten.first.at, '2026-01-01T00:00:00.000Z');
 
@@ -197,7 +225,14 @@ void main() {
       expect(parsePriceHistoryList(null), isEmpty);
       expect(parsePriceHistoryList(''), isEmpty);
       expect(parsePriceHistoryList('not json at all'), isEmpty);
-      expect(parsePriceHistoryList([{'price': 0}, {'price': 'x'}, 'bad']), isEmpty);
+      expect(
+        parsePriceHistoryList([
+          {'price': 0},
+          {'price': 'x'},
+          'bad',
+        ]),
+        isEmpty,
+      );
     });
 
     test('当前价 / 历史最低 / 目标价状态（与服务端同口径）', () {
@@ -238,14 +273,20 @@ void main() {
       expect(targetStatusText(exact), '已达到目标价');
 
       // 未设目标价 / 还没记录。
-      expect(targetStatusText(computePriceStats([_pt(_iso1, 10)], null)), '未设目标价');
+      expect(
+        targetStatusText(computePriceStats([_pt(_iso1, 10)], null)),
+        '未设目标价',
+      );
       expect(targetStatusText(computePriceStats([], 199)), '还没有价格记录');
       expect(computePriceStats([], 199).atTarget, isFalse);
       expect(computePriceStats('garbage', 'bad').targetPrice, isNull);
     });
 
     test('从服务端 item 摘要读取统计与字段', () {
-      final item = _summary(history: [_pt(_iso1, 219), _pt(_iso2, 209)], targetPrice: 199);
+      final item = _summary(
+        history: [_pt(_iso1, 219), _pt(_iso2, 209)],
+        targetPrice: 199,
+      );
       final stats = priceStatsFromItem(item);
       expect(stats.current, 209.0);
       expect(stats.lowest, 209.0);
@@ -278,7 +319,9 @@ void main() {
         seen.add(req);
         if (req.method == 'GET' && req.url.path == '/api/prices/items') {
           return _json({
-            'items': [_summary(history: [_pt(_iso1, 219), _pt(_iso2, 209)])],
+            'items': [
+              _summary(history: [_pt(_iso1, 219), _pt(_iso2, 209)]),
+            ],
             'unread_alerts': 1,
             'unread_by_item': {'wish_1': 1},
           });
@@ -286,7 +329,16 @@ void main() {
         if (req.method == 'GET' && req.url.path == '/api/prices/alerts') {
           return _json({
             'alerts': [
-              {'id': 'alert_1', 'item_id': 'wish_1', 'title': '机械键盘', 'message': '已到目标价', 'price': 189, 'target_price': 199, 'created_at': _iso3, 'read_at': null},
+              {
+                'id': 'alert_1',
+                'item_id': 'wish_1',
+                'title': '机械键盘',
+                'message': '已到目标价',
+                'price': 189,
+                'target_price': 199,
+                'created_at': _iso3,
+                'read_at': null,
+              },
             ],
             'unread': 1,
           });
@@ -308,10 +360,16 @@ void main() {
       for (final r in seen) {
         expect(r.headers['X-API-Key'], 'test-key-123');
         expect(r.headers['Accept'], 'application/json');
-        expect(r.url.toString(), isNot(contains('test-key-123')), reason: '密钥只放请求头，不拼进 URL');
+        expect(
+          r.url.toString(),
+          isNot(contains('test-key-123')),
+          reason: '密钥只放请求头，不拼进 URL',
+        );
       }
       expect(seen.last.url.queryParameters['unread'], isNull);
-      final unreadOnly = await svc.listAlerts(unreadOnly: true).then((v) => v.unread);
+      final unreadOnly = await svc
+          .listAlerts(unreadOnly: true)
+          .then((v) => v.unread);
       expect(unreadOnly, 1);
       expect(seen.last.url.queryParameters['unread'], '1');
     });
@@ -330,7 +388,12 @@ void main() {
         }, status: 201);
       });
       final svc = _service(client);
-      final res = await svc.recordPrice(itemId: 'wish_1', price: 189, source: 'image', note: ' 券后价 ');
+      final res = await svc.recordPrice(
+        itemId: 'wish_1',
+        price: 189,
+        source: 'image',
+        note: ' 券后价 ',
+      );
       expect(res['alert_created'], isTrue);
       expect(res['at_target'], isTrue);
       expect(seen.single.method, 'POST');
@@ -344,7 +407,11 @@ void main() {
       expect(body.containsKey('at'), isFalse);
 
       // 按条码记录：带 barcode、不带 item_id。
-      await svc.recordPrice(barcode: '6901234567890', price: 12.5, source: 'scan');
+      await svc.recordPrice(
+        barcode: '6901234567890',
+        price: 12.5,
+        source: 'scan',
+      );
       final body2 = jsonDecode(seen.last.body) as Map<String, dynamic>;
       expect(body2['barcode'], '6901234567890');
       expect(body2['source'], 'scan');
@@ -355,22 +422,52 @@ void main() {
       final seen = <http.Request>[];
       final client = MockClient((req) async {
         seen.add(req);
-        if (req.method == 'PATCH') return _json({'item': _summary(history: [_pt(_iso1, 219)])});
-        if (req.method == 'DELETE') return _json({'ok': true, 'removed': _pt(_iso1, 219), 'item': _summary(history: [])});
+        if (req.method == 'PATCH')
+          return _json({
+            'item': _summary(history: [_pt(_iso1, 219)]),
+          });
+        if (req.method == 'DELETE')
+          return _json({
+            'ok': true,
+            'removed': _pt(_iso1, 219),
+            'item': _summary(history: []),
+          });
         if (req.url.path.startsWith('/api/prices/barcode/')) {
-          return _json({'ok': true, 'barcode': req.url.pathSegments.last, 'items': [], 'history': [], 'current': null, 'lowest': null, 'lowest_at': null, 'count': 0});
+          return _json({
+            'ok': true,
+            'barcode': req.url.pathSegments.last,
+            'items': [],
+            'history': [],
+            'current': null,
+            'lowest': null,
+            'lowest_at': null,
+            'count': 0,
+          });
         }
-        if (req.url.path == '/api/prices/items/wish_1') return _json({'item': _summary(history: [_pt(_iso1, 219)])});
-        if (req.url.path == '/api/prices/alerts/read-all') return _json({'ok': true, 'updated': 3});
+        if (req.url.path == '/api/prices/items/wish_1')
+          return _json({
+            'item': _summary(history: [_pt(_iso1, 219)]),
+          });
+        if (req.url.path == '/api/prices/alerts/read-all')
+          return _json({'ok': true, 'updated': 3});
         return _json({'error': 'not_found'}, status: 404);
       });
       final svc = _service(client);
 
-      await svc.updateItem('wish_1', targetPrice: 199, priceSource: 'import', barcode: '6901234567890');
+      await svc.updateItem(
+        'wish_1',
+        targetPrice: 199,
+        priceSource: 'import',
+        barcode: '6901234567890',
+      );
       expect(seen.last.method, 'PATCH');
       expect(seen.last.url.path, '/api/prices/items/wish_1');
       var body = jsonDecode(seen.last.body) as Map<String, dynamic>;
-      expect(body, {'barcode': '6901234567890', 'target_price': 199, 'price_source': 'import'});
+      expect(body, {
+        'barcode': '6901234567890',
+        'target_price': 199,
+        'price_source': 'import',
+      });
 
       await svc.updateItem('wish_1', clearTarget: true, barcode: '');
       body = jsonDecode(seen.last.body) as Map<String, dynamic>;
@@ -392,10 +489,22 @@ void main() {
       expect(detail!['id'], 'wish_1');
       expect(detail['stats'], isA<Map>());
 
-      await expectLater(svc.historyByBarcode('  '), throwsA(isA<PriceApiException>().having((e) => e.statusCode, 'statusCode', 400)));
+      await expectLater(
+        svc.historyByBarcode('  '),
+        throwsA(
+          isA<PriceApiException>().having(
+            (e) => e.statusCode,
+            'statusCode',
+            400,
+          ),
+        ),
+      );
       final byBarcode = await svc.historyByBarcode('690/123 456');
       expect(byBarcode['ok'], isTrue);
-      expect(seen.last.url.path, '/api/prices/barcode/${Uri.encodeComponent('690/123 456')}');
+      expect(
+        seen.last.url.path,
+        '/api/prices/barcode/${Uri.encodeComponent('690/123 456')}',
+      );
 
       expect(await svc.markAllAlertsRead(), 3);
       expect(seen.last.url.path, '/api/prices/alerts/read-all');
@@ -406,13 +515,24 @@ void main() {
       final client = MockClient((req) async {
         seen.add(req);
         final p = req.url.path;
-        if (p == '/api/prices/alerts/alert_1/read') return _json({'ok': true, 'alert': {'id': 'alert_1', 'read_at': _iso3}});
-        if (p == '/api/prices/alerts/read-all') return _json({'ok': true, 'updated': 2});
-        if (p == '/api/prices/migrate-history') return _json({'ok': true, 'updated': 1, 'scanned': 3});
+        if (p == '/api/prices/alerts/alert_1/read')
+          return _json({
+            'ok': true,
+            'alert': {'id': 'alert_1', 'read_at': _iso3},
+          });
+        if (p == '/api/prices/alerts/read-all')
+          return _json({'ok': true, 'updated': 2});
+        if (p == '/api/prices/migrate-history')
+          return _json({'ok': true, 'updated': 1, 'scanned': 3});
         if (p == '/api/prices/recognize') {
           return _json({
             'ok': true,
-            'fields': {'title': '机械键盘', 'price': 189.0, 'barcode': '6901234567890', 'platform': '京东'},
+            'fields': {
+              'title': '机械键盘',
+              'price': 189.0,
+              'barcode': '6901234567890',
+              'platform': '京东',
+            },
             'local_matches': [],
           });
         }
@@ -428,13 +548,21 @@ void main() {
       expect(await svc.markAllAlertsRead(), 2);
       expect(await svc.migrateHistory(), 1);
 
-      final rec = await svc.recognizePrice(imageBase64: 'data:image/png;base64,AAAA', mime: 'image/png');
+      final rec = await svc.recognizePrice(
+        imageBase64: 'data:image/png;base64,AAAA',
+        mime: 'image/png',
+      );
       expect(rec['fields']['price'], 189.0);
       final recBody = jsonDecode(seen.last.body) as Map<String, dynamic>;
       expect(recBody['image_base64'], 'data:image/png;base64,AAAA');
       expect(recBody['mime'], 'image/png');
 
-      final id = await svc.createWishItem(title: ' 机械键盘 ', platform: '京东', barcode: '6901234567890', targetPrice: 199);
+      final id = await svc.createWishItem(
+        title: ' 机械键盘 ',
+        platform: '京东',
+        barcode: '6901234567890',
+        targetPrice: 199,
+      );
       expect(id, startsWith('wish_'));
       expect(seen.last.method, 'PUT');
       expect(seen.last.url.path, '/api/wishlist');
@@ -446,7 +574,16 @@ void main() {
       expect(body['platform'], '京东');
       expect(body['barcode'], '6901234567890');
       expect(body['target_price'], 199);
-      await expectLater(svc.createWishItem(title: '   '), throwsA(isA<PriceApiException>().having((e) => e.statusCode, 'statusCode', 400)));
+      await expectLater(
+        svc.createWishItem(title: '   '),
+        throwsA(
+          isA<PriceApiException>().having(
+            (e) => e.statusCode,
+            'statusCode',
+            400,
+          ),
+        ),
+      );
     });
 
     test('错误处理：服务端 message 透传 / 非 JSON 5xx 通用文案 / 未配置 / 网络异常（不含密钥）', () async {
@@ -454,7 +591,10 @@ void main() {
       final client = MockClient((req) async {
         calls++;
         if (req.url.path == '/api/prices/items/wish_1') {
-          return _json({'error': 'invalid_target_price', 'message': '目标价必须是大于 0 的有效金额'}, status: 400);
+          return _json({
+            'error': 'invalid_target_price',
+            'message': '目标价必须是大于 0 的有效金额',
+          }, status: 400);
         }
         if (req.url.path == '/api/prices/items') {
           return http.Response('<html>502 Bad Gateway</html>', 502);
@@ -474,33 +614,47 @@ void main() {
 
       await expectLater(
         svc.updateItem('wish_1', targetPrice: 0),
-        throwsA(isA<PriceApiException>()
-            .having((e) => e.statusCode, 'statusCode', 400)
-            .having((e) => e.message, 'message', '目标价必须是大于 0 的有效金额')),
+        throwsA(
+          isA<PriceApiException>()
+              .having((e) => e.statusCode, 'statusCode', 400)
+              .having((e) => e.message, 'message', '目标价必须是大于 0 的有效金额'),
+        ),
       );
       await expectLater(
         svc.listItems(),
-        throwsA(isA<PriceApiException>()
-            .having((e) => e.statusCode, 'statusCode', 502)
-            .having((e) => e.message, 'message', '服务器暂时不可用，请稍后重试')),
+        throwsA(
+          isA<PriceApiException>()
+              .having((e) => e.statusCode, 'statusCode', 502)
+              .having((e) => e.message, 'message', '服务器暂时不可用，请稍后重试'),
+        ),
       );
       await expectLater(
         svc.listAlerts(),
-        throwsA(isA<PriceApiException>()
-            .having((e) => e.statusCode, 'statusCode', 0)
-            .having((e) => e.message, 'message', '网络请求失败，请检查服务器连接后重试')),
+        throwsA(
+          isA<PriceApiException>()
+              .having((e) => e.statusCode, 'statusCode', 0)
+              .having((e) => e.message, 'message', '网络请求失败，请检查服务器连接后重试'),
+        ),
       );
       await expectLater(
         svc.migrateHistory(),
-        throwsA(isA<PriceApiException>()
-            .having((e) => e.statusCode, 'statusCode', 401)
-            .having((e) => e.message, 'message', '未授权：访问密钥缺失或无效，请在设置中重新连接服务器')),
+        throwsA(
+          isA<PriceApiException>()
+              .having((e) => e.statusCode, 'statusCode', 401)
+              .having(
+                (e) => e.message,
+                'message',
+                '未授权：访问密钥缺失或无效，请在设置中重新连接服务器',
+              ),
+        ),
       );
       await expectLater(
         svc.recognizePrice(imageBase64: 'AAAA'),
-        throwsA(isA<PriceApiException>()
-            .having((e) => e.statusCode, 'statusCode', 403)
-            .having((e) => e.message, 'message', '没有权限执行该操作')),
+        throwsA(
+          isA<PriceApiException>()
+              .having((e) => e.statusCode, 'statusCode', 403)
+              .having((e) => e.message, 'message', '没有权限执行该操作'),
+        ),
       );
 
       // 未配置服务器：不发请求，直接提示。
@@ -514,9 +668,15 @@ void main() {
       );
       await expectLater(
         offline.listItems(),
-        throwsA(isA<PriceApiException>()
-            .having((e) => e.statusCode, 'statusCode', 0)
-            .having((e) => e.message, 'message', '尚未连接服务器，请先在设置中填写服务器地址与访问密钥')),
+        throwsA(
+          isA<PriceApiException>()
+              .having((e) => e.statusCode, 'statusCode', 0)
+              .having(
+                (e) => e.message,
+                'message',
+                '尚未连接服务器，请先在设置中填写服务器地址与访问密钥',
+              ),
+        ),
       );
       expect(uncalled, 0);
       expect(calls, greaterThanOrEqualTo(3));
@@ -527,9 +687,11 @@ void main() {
       );
       await expectLater(
         forbidden.listItems(),
-        throwsA(isA<PriceApiException>()
-            .having((e) => e.statusCode, 'statusCode', 403)
-            .having((e) => e.message, 'message', '没有权限执行该操作')),
+        throwsA(
+          isA<PriceApiException>()
+              .having((e) => e.statusCode, 'statusCode', 403)
+              .having((e) => e.message, 'message', '没有权限执行该操作'),
+        ),
       );
     });
   });
@@ -539,23 +701,43 @@ void main() {
   // =========================================================================
   group('价格追踪·组件', () {
     testWidgets('PriceSparkline：少于 2 点显示提示，2 点以上手绘不抛异常', (tester) async {
-      await tester.pumpWidget(_wrap(const PriceSparkline(points: [], width: 104, height: 36)));
+      await tester.pumpWidget(
+        _wrap(const PriceSparkline(points: [], width: 104, height: 36)),
+      );
       expect(find.text('走势：再记 1 次价格后显示'), findsOneWidget);
 
-      await tester.pumpWidget(_wrap(PriceSparkline(
-        points: parsePriceHistoryList([_pt(_iso1, 219), _pt(_iso2, 209)]),
-        targetPrice: 199,
-        width: 104,
-        height: 36,
-      )));
+      await tester.pumpWidget(
+        _wrap(
+          PriceSparkline(
+            points: parsePriceHistoryList([_pt(_iso1, 219), _pt(_iso2, 209)]),
+            targetPrice: 199,
+            width: 104,
+            height: 36,
+          ),
+        ),
+      );
       expect(find.text('走势：再记 1 次价格后显示'), findsNothing);
-      expect(find.descendant(of: find.byType(PriceSparkline), matching: find.byType(CustomPaint)), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(PriceSparkline),
+          matching: find.byType(CustomPaint),
+        ),
+        findsOneWidget,
+      );
       expect(tester.takeException(), isNull);
     });
 
     testWidgets('PriceTrackerTile：当前价/历史最低/目标价/达标徽标/条码/来源', (tester) async {
-      final reached = _summary(history: [_pt(_iso1, 219), _pt(_iso2, 189, source: 'screenshot')], targetPrice: 199);
-      await tester.pumpWidget(_wrap(SingleChildScrollView(child: PriceTrackerTile(item: reached))));
+      final reached = _summary(
+        history: [
+          _pt(_iso1, 219),
+          _pt(_iso2, 189, source: 'screenshot'),
+        ],
+        targetPrice: 199,
+      );
+      await tester.pumpWidget(
+        _wrap(SingleChildScrollView(child: PriceTrackerTile(item: reached))),
+      );
       expect(find.text('机械键盘'), findsOneWidget);
       expect(find.text('京东'), findsOneWidget);
       expect(find.text('¥189.00'), findsOneWidget);
@@ -570,8 +752,17 @@ void main() {
       expect(find.text('加价格记录'), findsOneWidget);
       expect(tester.takeException(), isNull);
 
-      final notYet = _summary(history: [_pt(_iso1, 179), _pt(_iso2, 219)], targetPrice: 199);
-      await tester.pumpWidget(_wrap(SingleChildScrollView(child: PriceTrackerTile(key: const ValueKey('b'), item: notYet))));
+      final notYet = _summary(
+        history: [_pt(_iso1, 179), _pt(_iso2, 219)],
+        targetPrice: 199,
+      );
+      await tester.pumpWidget(
+        _wrap(
+          SingleChildScrollView(
+            child: PriceTrackerTile(key: const ValueKey('b'), item: notYet),
+          ),
+        ),
+      );
       expect(find.text('¥219.00'), findsOneWidget);
       expect(find.text('历史最低 ¥179.00'), findsOneWidget);
       expect(find.text('距目标还差 ¥20.00'), findsOneWidget);
@@ -579,7 +770,9 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('WishlistPage：从服务端加载列表；非法价格被拦截；记录截图来源价达标后提示并刷新', (tester) async {
+    testWidgets('WishlistPage：从服务端加载列表；非法价格被拦截；记录截图来源价达标后提示并刷新', (
+      tester,
+    ) async {
       tester.view.physicalSize = const Size(1080, 2400);
       tester.view.devicePixelRatio = 3.0;
       addTearDown(() {
@@ -594,7 +787,11 @@ void main() {
         seen.add(req);
         final path = req.url.path;
         if (req.method == 'GET' && path == '/api/prices/items') {
-          return _json({'items': [_summary(history: history)], 'unread_alerts': 0, 'unread_by_item': {}});
+          return _json({
+            'items': [_summary(history: history)],
+            'unread_alerts': 0,
+            'unread_by_item': {},
+          });
         }
         if (req.method == 'GET' && path == '/api/prices/alerts') {
           return _json({'alerts': [], 'unread': 0});
@@ -602,10 +799,22 @@ void main() {
         if (req.method == 'POST' && path == '/api/prices/record') {
           final body = jsonDecode(req.body) as Map<String, dynamic>;
           posts.add(body);
-          history = [...history, _pt(_iso3, body['price'] as num, source: body['source'] as String, note: body['note'] as String?)];
+          history = [
+            ...history,
+            _pt(
+              _iso3,
+              body['price'] as num,
+              source: body['source'] as String,
+              note: body['note'] as String?,
+            ),
+          ];
           return _json({
             'ok': true,
-            'record': _pt(_iso3, body['price'] as num, source: body['source'] as String),
+            'record': _pt(
+              _iso3,
+              body['price'] as num,
+              source: body['source'] as String,
+            ),
             'at_target': true,
             'alert_created': true,
             'alert': {'id': 'alert_1', 'read_at': null},
@@ -662,7 +871,14 @@ void main() {
       expect(find.text('历史最低 ¥189.00'), findsOneWidget);
       expect(find.text('已达标 · 低于目标 ¥10.00'), findsOneWidget);
       expect(find.text('已达标'), findsOneWidget);
-      expect(seen.where((r) => r.method == 'GET' && r.url.path == '/api/prices/items').length, greaterThanOrEqualTo(2));
+      expect(
+        seen
+            .where(
+              (r) => r.method == 'GET' && r.url.path == '/api/prices/items',
+            )
+            .length,
+        greaterThanOrEqualTo(2),
+      );
       expect(tester.takeException(), isNull);
     });
 
@@ -674,16 +890,27 @@ void main() {
         tester.view.resetDevicePixelRatio();
       });
 
-      final summary = _summary(history: [_pt(_iso1, 219), _pt(_iso2, 189, source: 'scan')], targetPrice: 199);
+      final summary = _summary(
+        history: [
+          _pt(_iso1, 219),
+          _pt(_iso2, 189, source: 'scan'),
+        ],
+        targetPrice: 199,
+      );
       final client = MockClient((req) async {
         final path = req.url.path;
         if (req.method == 'GET' && path == '/api/prices/items') {
-          return _json({'items': [summary], 'unread_alerts': 0, 'unread_by_item': {}});
+          return _json({
+            'items': [summary],
+            'unread_alerts': 0,
+            'unread_by_item': {},
+          });
         }
         if (req.method == 'GET' && path == '/api/prices/alerts') {
           return _json({'alerts': [], 'unread': 0});
         }
-        if (req.method == 'GET' && path == '/api/prices/barcode/6901234567890') {
+        if (req.method == 'GET' &&
+            path == '/api/prices/barcode/6901234567890') {
           final s = priceStatsFromItem(summary);
           return _json({
             'ok': true,
@@ -707,7 +934,10 @@ void main() {
       await tester.tap(find.byTooltip('按条码查本地价史'));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('barcode-input')), findsOneWidget);
-      await tester.enterText(find.byKey(const Key('barcode-input')), '6901234567890');
+      await tester.enterText(
+        find.byKey(const Key('barcode-input')),
+        '6901234567890',
+      );
       await tester.tap(find.byKey(const Key('barcode-confirm')));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
@@ -755,7 +985,10 @@ void main() {
       expect(oilSourceLine(oil), isNot(contains('可能已过时')));
       String two(int v) => v.toString().padLeft(2, '0');
       final local = t.toLocal();
-      expect(oilUpdatedText(oil), '来源更新：${two(local.month)}-${two(local.day)} ${two(local.hour)}:${two(local.minute)}');
+      expect(
+        oilUpdatedText(oil),
+        '来源更新：${two(local.month)}-${two(local.day)} ${two(local.hour)}:${two(local.minute)}',
+      );
       final hint = oilAdjustHint(oil);
       expect(hint, contains('调价窗口：2026-12-24 起生效（来源页面提示）'));
       expect(hint, contains('还有 4 天'));
@@ -773,17 +1006,30 @@ void main() {
         'oil_stale': true,
         'oil_updated_at': _iso2,
       };
-      expect(isOilStaticFallback(stale), isFalse, reason: 'stale 的 live 缓存不是 static 兜底');
+      expect(
+        isOilStaticFallback(stale),
+        isFalse,
+        reason: 'stale 的 live 缓存不是 static 兜底',
+      );
       expect(oilSourceName(stale), '油价查');
       expect(oilSourceLine(stale), '来源：油价查 · 上次抓取结果，可能已过时');
       expect(oilSourceLine(stale), isNot(contains('实时抓取')));
       expect(oilUpdatedText(stale), contains('来源更新：'));
 
-      final unknown = <String, dynamic>{'oil_source': 'some_new_source', 'oil_source_kind': 'live', 'oil_stale': false};
+      final unknown = <String, dynamic>{
+        'oil_source': 'some_new_source',
+        'oil_source_kind': 'live',
+        'oil_stale': false,
+      };
       expect(oilSourceName(unknown), 'some_new_source');
       expect(oilSourceLine(unknown), '来源：some_new_source · 实时抓取');
 
-      final labelWins = <String, dynamic>{'oil_source': 'youjiacha', 'oil_source_label': '油价查（自定义）', 'oil_source_kind': 'live', 'oil_stale': false};
+      final labelWins = <String, dynamic>{
+        'oil_source': 'youjiacha',
+        'oil_source_label': '油价查（自定义）',
+        'oil_source_kind': 'live',
+        'oil_stale': false,
+      };
       expect(oilSourceName(labelWins), '油价查（自定义）');
     });
 
@@ -823,7 +1069,10 @@ void main() {
       expect(isOilStaticFallback({'source': 'static'}), isTrue);
       expect(isOilStaticFallback({'oil_source_kind': 'static'}), isTrue);
       // 缺少 label 时回退内置静态名。
-      expect(oilSourceName({'oil_source': 'static', 'oil_source_kind': 'static'}), '内置兜底参考价');
+      expect(
+        oilSourceName({'oil_source': 'static', 'oil_source_kind': 'static'}),
+        '内置兜底参考价',
+      );
     });
 
     test('调价窗口：known 已知窗口不标估算；estimated 标 10 工作日规则估算；无线索返回空', () {
@@ -852,7 +1101,14 @@ void main() {
 
       // 没有 adjust_date：不展示调价提示；没有 days 也不报错。
       expect(oilAdjustHint({'adjust_source': 'estimated'}), '');
-      expect(oilAdjustHint({'adjust_date': '2026-12-24', 'adjust_source': 'estimated', 'adjust_estimate': true}), isNot(contains('天')));
+      expect(
+        oilAdjustHint({
+          'adjust_date': '2026-12-24',
+          'adjust_source': 'estimated',
+          'adjust_estimate': true,
+        }),
+        isNot(contains('天')),
+      );
       // 旧数据只有 source/effective_at：全部空，由旧页脚沿用「来源待核实」，不冒充新来源。
       final legacy = <String, dynamic>{
         'region': '四川',
@@ -895,23 +1151,28 @@ void main() {
 
     test('parseServerWeatherResponse：有效响应 → WeatherNow；stale 明示可能过时', () {
       final now = DateTime(2026, 12, 20, 9, 30);
-      final ok = parseServerWeatherResponse({
-        'ok': true,
-        'city': 'chengdu',
-        'key': 'chengdu|成都|四川',
-        'stale': false,
-        'cached': true,
-        'fetched_at': '2026-12-20T01:20:00.000Z',
-        'weather': {
-          'city': '成都',
-          'tempC': '21.4',
-          'feelsLikeC': 22.0,
-          'desc': '多云',
-          'humidity': '65',
-          'windKmph': 9.2,
-          'source': 'open-meteo',
+      final ok = parseServerWeatherResponse(
+        {
+          'ok': true,
+          'city': 'chengdu',
+          'key': 'chengdu|成都|四川',
+          'stale': false,
+          'cached': true,
+          'fetched_at': '2026-12-20T01:20:00.000Z',
+          'weather': {
+            'city': '成都',
+            'tempC': '21.4',
+            'feelsLikeC': 22.0,
+            'desc': '多云',
+            'humidity': '65',
+            'windKmph': 9.2,
+            'source': 'open-meteo',
+          },
         },
-      }, place: '成都', region: '四川', now: now);
+        place: '成都',
+        region: '四川',
+        now: now,
+      );
       expect(ok, isNotNull);
       expect(ok!.tempC, 21.4);
       expect(ok.feelsLikeC, 22.0);
@@ -927,16 +1188,21 @@ void main() {
       expect(ok.fetchedAt, now);
       expect(ok.freshnessNote, '09:30 更新 · 服务端缓存');
 
-      final stale = parseServerWeatherResponse({
-        'ok': true,
-        'stale': true,
-        'weather': {
-          'city': '成都',
-          'tempC': 18,
-          'desc': '小雨',
-          'source': 'wttr.in',
+      final stale = parseServerWeatherResponse(
+        {
+          'ok': true,
+          'stale': true,
+          'weather': {
+            'city': '成都',
+            'tempC': 18,
+            'desc': '小雨',
+            'source': 'wttr.in',
+          },
         },
-      }, place: '成都', region: '四川', now: now);
+        place: '成都',
+        region: '四川',
+        now: now,
+      );
       expect(stale, isNotNull);
       expect(stale!.stale, isTrue);
       expect(stale.category, WeatherCategory.rain);
@@ -961,19 +1227,39 @@ void main() {
       expect(direct.freshnessNote, '09:30 更新');
     });
 
-    test('parseServerWeatherResponse：weather 缺失/温度非法/非 Map → null（交给调用方降级）', () {
-      expect(parseServerWeatherResponse(null), isNull);
-      expect(parseServerWeatherResponse('oops'), isNull);
-      expect(parseServerWeatherResponse({'ok': false, 'weather': null}), isNull);
-      expect(parseServerWeatherResponse({'ok': true}), isNull);
-      expect(parseServerWeatherResponse({'ok': true, 'weather': {'tempC': 'abc', 'desc': '晴'}}), isNull);
-      expect(parseServerWeatherResponse({'ok': true, 'weather': {'desc': '晴'}}), isNull);
-      // 数字与字符串温度都接受，最小字段集即可解析。
-      final minimal = parseServerWeatherResponse({'weather': {'tempC': 12, 'desc': '阴'}});
-      expect(minimal!.tempC, 12.0);
-      expect(minimal.condition, '阴');
-      expect(minimal.place, '');
-    });
+    test(
+      'parseServerWeatherResponse：weather 缺失/温度非法/非 Map → null（交给调用方降级）',
+      () {
+        expect(parseServerWeatherResponse(null), isNull);
+        expect(parseServerWeatherResponse('oops'), isNull);
+        expect(
+          parseServerWeatherResponse({'ok': false, 'weather': null}),
+          isNull,
+        );
+        expect(parseServerWeatherResponse({'ok': true}), isNull);
+        expect(
+          parseServerWeatherResponse({
+            'ok': true,
+            'weather': {'tempC': 'abc', 'desc': '晴'},
+          }),
+          isNull,
+        );
+        expect(
+          parseServerWeatherResponse({
+            'ok': true,
+            'weather': {'desc': '晴'},
+          }),
+          isNull,
+        );
+        // 数字与字符串温度都接受，最小字段集即可解析。
+        final minimal = parseServerWeatherResponse({
+          'weather': {'tempC': 12, 'desc': '阴'},
+        });
+        expect(minimal!.tempC, 12.0);
+        expect(minimal.condition, '阴');
+        expect(minimal.place, '');
+      },
+    );
 
     test('cacheKeyFor / isValidGeo：GPS 坐标与城市 key 隔离', () {
       expect(WeatherService.isValidGeo(30.57, 104.06), isTrue);
@@ -983,88 +1269,144 @@ void main() {
       expect(WeatherService.isValidGeo(double.nan, 104), isFalse);
       expect(WeatherService.isValidGeo(null, 104), isFalse);
       expect(WeatherService.isValidGeo(30, null), isFalse);
-      expect(WeatherService.cacheKeyFor(query: 'Chengdu', label: '成都', region: '四川'), 'Chengdu|成都|四川');
       expect(
-        WeatherService.cacheKeyFor(query: 'Chengdu', label: '成都', region: '四川', lat: 30.5728, lng: 104.0668),
+        WeatherService.cacheKeyFor(query: 'Chengdu', label: '成都', region: '四川'),
+        'Chengdu|成都|四川',
+      );
+      expect(
+        WeatherService.cacheKeyFor(
+          query: 'Chengdu',
+          label: '成都',
+          region: '四川',
+          lat: 30.5728,
+          lng: 104.0668,
+        ),
         'gps:30.573,104.067|成都|四川',
       );
       // 坐标缺失时忽略坐标片段，与旧 key 一致。
       expect(
-        WeatherService.cacheKeyFor(query: 'Chengdu', label: '成都', region: '四川', lat: null, lng: 104),
+        WeatherService.cacheKeyFor(
+          query: 'Chengdu',
+          label: '成都',
+          region: '四川',
+          lat: null,
+          lng: 104,
+        ),
         'Chengdu|成都|四川',
       );
     });
 
-    test('优先请求服务端缓存：带 X-API-Key 头、密钥不进 URL；命中本地缓存不重复请求；force 带 refresh=1', () async {
-      var calls = 0;
-      Uri? lastUri;
-      Map<String, String>? lastHeaders;
-      WeatherService.instance.clearCache();
-      WeatherService.debugConfigLoader = () async => (baseUrl: 'https://lifeos.example.com/', apiKey: 'secret-key-123');
-      WeatherService.debugServerJson = (uri, headers) async {
-        calls++;
-        lastUri = uri;
-        lastHeaders = headers;
-        return {
-          'ok': true,
-          'stale': false,
-          'weather': {'city': '成都', 'tempC': 21, 'desc': '晴', 'source': 'open-meteo'},
+    test(
+      '优先请求服务端缓存：带 X-API-Key 头、密钥不进 URL；命中本地缓存不重复请求；force 带 refresh=1',
+      () async {
+        var calls = 0;
+        Uri? lastUri;
+        Map<String, String>? lastHeaders;
+        WeatherService.instance.clearCache();
+        WeatherService.debugConfigLoader = () async =>
+            (baseUrl: 'https://lifeos.example.com/', apiKey: 'secret-key-123');
+        WeatherService.debugServerJson = (uri, headers) async {
+          calls++;
+          lastUri = uri;
+          lastHeaders = headers;
+          return {
+            'ok': true,
+            'stale': false,
+            'weather': {
+              'city': '成都',
+              'tempC': 21,
+              'desc': '晴',
+              'source': 'open-meteo',
+            },
+          };
         };
-      };
-      WeatherService.debugDirectFetcher = ({required query, required label, required region, lat, lng}) async {
-        fail('服务端缓存成功时不应降级直连');
-      };
+        WeatherService.debugDirectFetcher =
+            ({
+              required query,
+              required label,
+              required region,
+              lat,
+              lng,
+            }) async {
+              fail('服务端缓存成功时不应降级直连');
+            };
 
-      final w = await WeatherService.instance.fetch(query: 'Chengdu', label: '成都', region: '四川');
-      expect(w, isNotNull);
-      expect(w!.tempC, 21.0);
-      expect(w.fromServerCache, isTrue);
-      expect(w.stale, isFalse);
-      expect(w.source, 'open-meteo');
-      expect(calls, 1);
-      expect(lastUri!.path, '/api/weather');
-      expect(lastUri!.queryParameters['city'], '成都');
-      expect(lastUri!.queryParameters['province'], '四川');
-      expect(lastUri!.queryParameters['refresh'], isNull);
-      expect(lastUri.toString(), isNot(contains('secret-key-123')), reason: '密钥不得出现在 URL');
-      final lowerHeaders = {for (final e in lastHeaders!.entries) e.key.toLowerCase(): e.value};
-      expect(lowerHeaders['x-api-key'], 'secret-key-123');
-      expect(lowerHeaders['accept'], 'application/json');
+        final w = await WeatherService.instance.fetch(
+          query: 'Chengdu',
+          label: '成都',
+          region: '四川',
+        );
+        expect(w, isNotNull);
+        expect(w!.tempC, 21.0);
+        expect(w.fromServerCache, isTrue);
+        expect(w.stale, isFalse);
+        expect(w.source, 'open-meteo');
+        expect(calls, 1);
+        expect(lastUri!.path, '/api/weather');
+        expect(lastUri!.queryParameters['city'], '成都');
+        expect(lastUri!.queryParameters['province'], '四川');
+        expect(lastUri!.queryParameters['refresh'], isNull);
+        expect(
+          lastUri.toString(),
+          isNot(contains('secret-key-123')),
+          reason: '密钥不得出现在 URL',
+        );
+        final lowerHeaders = {
+          for (final e in lastHeaders!.entries) e.key.toLowerCase(): e.value,
+        };
+        expect(lowerHeaders['x-api-key'], 'secret-key-123');
+        expect(lowerHeaders['accept'], 'application/json');
 
-      // 10 分钟本地缓存：再次 fetch 不再请求服务端。
-      final again = await WeatherService.instance.fetch(query: 'Chengdu', label: '成都', region: '四川');
-      expect(identical(again, w), isTrue);
-      expect(calls, 1);
-      expect(WeatherService.instance.cachedFor('Chengdu|成都|四川'), isNotNull);
+        // 10 分钟本地缓存：再次 fetch 不再请求服务端。
+        final again = await WeatherService.instance.fetch(
+          query: 'Chengdu',
+          label: '成都',
+          region: '四川',
+        );
+        expect(identical(again, w), isTrue);
+        expect(calls, 1);
+        expect(WeatherService.instance.cachedFor('Chengdu|成都|四川'), isNotNull);
 
-      // 强制刷新：带 refresh=1 重新请求。
-      final refreshed = await WeatherService.instance.fetch(query: 'Chengdu', label: '成都', region: '四川', force: true);
-      expect(refreshed, isNotNull);
-      expect(calls, 2);
-      expect(lastUri!.queryParameters['refresh'], '1');
-      expect(WeatherService.cacheTtl, const Duration(minutes: 10));
-    });
+        // 强制刷新：带 refresh=1 重新请求。
+        final refreshed = await WeatherService.instance.fetch(
+          query: 'Chengdu',
+          label: '成都',
+          region: '四川',
+          force: true,
+        );
+        expect(refreshed, isNotNull);
+        expect(calls, 2);
+        expect(lastUri!.queryParameters['refresh'], '1');
+        expect(WeatherService.cacheTtl, const Duration(minutes: 10));
+      },
+    );
 
     test('服务端失败（返回空/抛错/未配置）时降级旧直连；旧缓存不被失败覆盖；全部失败返回 null', () async {
       WeatherService.instance.clearCache();
-      WeatherService.debugConfigLoader = () async => (baseUrl: 'https://lifeos.example.com', apiKey: 'secret-key-123');
+      WeatherService.debugConfigLoader = () async =>
+          (baseUrl: 'https://lifeos.example.com', apiKey: 'secret-key-123');
       var directCalls = 0;
-      WeatherService.debugDirectFetcher = ({required query, required label, required region, lat, lng}) async {
-        directCalls++;
-        return WeatherNow(
-          place: label,
-          region: region,
-          code: 0,
-          condition: '晴',
-          category: WeatherCategory.sun,
-          tempC: 25,
-          fetchedAt: DateTime.now(),
-        );
-      };
+      WeatherService.debugDirectFetcher =
+          ({required query, required label, required region, lat, lng}) async {
+            directCalls++;
+            return WeatherNow(
+              place: label,
+              region: region,
+              code: 0,
+              condition: '晴',
+              category: WeatherCategory.sun,
+              tempC: 25,
+              fetchedAt: DateTime.now(),
+            );
+          };
 
       // 服务端返回 null → 直连成功。
       WeatherService.debugServerJson = (uri, headers) async => null;
-      final direct = await WeatherService.instance.fetch(query: 'Chengdu', label: '成都', region: '四川');
+      final direct = await WeatherService.instance.fetch(
+        query: 'Chengdu',
+        label: '成都',
+        region: '四川',
+      );
       expect(direct, isNotNull);
       expect(direct!.fromServerCache, isFalse);
       expect(direct.tempC, 25.0);
@@ -1072,33 +1414,63 @@ void main() {
       expect(directCalls, 1);
 
       // 服务端抛异常 → 直连成功（不同 key，避免命中缓存）。
-      WeatherService.debugServerJson = (uri, headers) async => throw Exception('boom');
-      final fallback = await WeatherService.instance.fetch(query: 'Chongqing', label: '重庆', region: '重庆');
+      WeatherService.debugServerJson = (uri, headers) async =>
+          throw Exception('boom');
+      final fallback = await WeatherService.instance.fetch(
+        query: 'Chongqing',
+        label: '重庆',
+        region: '重庆',
+      );
       expect(fallback, isNotNull);
       expect(fallback!.fromServerCache, isFalse);
       expect(directCalls, 2);
 
       // 旧缓存不被失败覆盖：先成功缓存，再强制刷新但服务端与直连都失败 → 返回 null，旧缓存仍在。
       WeatherService.debugServerJson = (uri, headers) async => {
-            'ok': true,
-            'stale': false,
-            'weather': {'city': '成都', 'tempC': 19, 'desc': '多云', 'source': 'wttr.in'},
-          };
-      final good = await WeatherService.instance.fetch(query: 'Chengdu', label: '成都', region: '四川', force: true);
+        'ok': true,
+        'stale': false,
+        'weather': {
+          'city': '成都',
+          'tempC': 19,
+          'desc': '多云',
+          'source': 'wttr.in',
+        },
+      };
+      final good = await WeatherService.instance.fetch(
+        query: 'Chengdu',
+        label: '成都',
+        region: '四川',
+        force: true,
+      );
       expect(good, isNotNull);
       expect(good!.tempC, 19.0);
       final cachedBefore = WeatherService.instance.cachedFor('Chengdu|成都|四川');
       expect(cachedBefore, isNotNull);
 
       WeatherService.debugServerJson = (uri, headers) async => null;
-      WeatherService.debugDirectFetcher = ({required query, required label, required region, lat, lng}) async => null;
-      final failed = await WeatherService.instance.fetch(query: 'Chengdu', label: '成都', region: '四川', force: true);
+      WeatherService.debugDirectFetcher = ({
+        required query,
+        required label,
+        required region,
+        lat,
+        lng,
+      }) async => null;
+      final failed = await WeatherService.instance.fetch(
+        query: 'Chengdu',
+        label: '成都',
+        region: '四川',
+        force: true,
+      );
       expect(failed, isNull);
       final cachedAfter = WeatherService.instance.cachedFor('Chengdu|成都|四川');
       expect(cachedAfter, isNotNull, reason: '失败不应清除/覆盖旧缓存');
       expect(cachedAfter!.tempC, 19.0);
       expect(cachedAfter.fromServerCache, isTrue);
-      final reuse = await WeatherService.instance.fetch(query: 'Chengdu', label: '成都', region: '四川');
+      final reuse = await WeatherService.instance.fetch(
+        query: 'Chengdu',
+        label: '成都',
+        region: '四川',
+      );
       expect(reuse!.tempC, 19.0);
 
       // 未配置服务器：不请求服务端，直接降级直连。
@@ -1108,16 +1480,22 @@ void main() {
         serverCalls++;
         return null;
       };
-      WeatherService.debugDirectFetcher = ({required query, required label, required region, lat, lng}) async => WeatherNow(
-            place: label,
-            region: region,
-            code: 0,
-            condition: '晴',
-            category: WeatherCategory.sun,
-            tempC: 26,
-            fetchedAt: DateTime.now(),
-          );
-      final noServer = await WeatherService.instance.fetch(query: 'Wuhan', label: '武汉', region: '湖北');
+      WeatherService.debugDirectFetcher =
+          ({required query, required label, required region, lat, lng}) async =>
+              WeatherNow(
+                place: label,
+                region: region,
+                code: 0,
+                condition: '晴',
+                category: WeatherCategory.sun,
+                tempC: 26,
+                fetchedAt: DateTime.now(),
+              );
+      final noServer = await WeatherService.instance.fetch(
+        query: 'Wuhan',
+        label: '武汉',
+        region: '湖北',
+      );
       expect(noServer, isNotNull);
       expect(noServer!.fromServerCache, isFalse);
       expect(serverCalls, 0);
@@ -1132,21 +1510,30 @@ void main() {
   // 6. 入口可达：行动页工具条 → 心愿价格追踪页
   // =========================================================================
   group('心愿与追价入口', () {
-    testWidgets('行动页顶部只留筛选行 + 快捷工具菜单，唯一入口「心愿与追价」进入 WishlistPage', (tester) async {
+    testWidgets('行动页顶部只留筛选行 + 快捷工具菜单，唯一入口「心愿与追价」进入 WishlistPage', (
+      tester,
+    ) async {
       SharedPreferences.setMockInitialValues({});
       tester.view.physicalSize = const Size(1080, 2400);
       tester.view.devicePixelRatio = 3.0;
       addTearDown(tester.view.reset);
 
       final state = AppState();
-      await tester.pumpWidget(MaterialApp(home: Scaffold(body: ActionPage(state: state))));
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: ActionPage(state: state)),
+        ),
+      );
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
 
       // 旧的横向 6 个 ActionChip 与重复入口已移除：状态筛选行 + 紧凑快捷工具按钮。
       expect(find.byKey(const ValueKey('todo-filter-all')), findsOneWidget);
       expect(find.byKey(const ValueKey('todo-quick-tools')), findsOneWidget);
-      expect(find.byKey(const ValueKey('wishlist_price_tracking_entry')), findsNothing);
+      expect(
+        find.byKey(const ValueKey('wishlist_price_tracking_entry')),
+        findsNothing,
+      );
       expect(find.textContaining('心愿单 ('), findsNothing);
 
       await tester.tap(find.byKey(const ValueKey('todo-quick-tools')));
@@ -1169,9 +1556,22 @@ void main() {
   // =========================================================================
   group('v1.8.1 链接驱动追价', () {
     test('电商链接检测纯函数：常见平台链接/分享文案命中，普通文本不命中', () {
-      expect(looksLikeEcommerceLinkText('【淘宝】https://item.taobao.com/item.htm?id=1 复制打开'), isTrue);
-      expect(looksLikeEcommerceLinkText('https://item.jd.com/100012043978.html'), isTrue);
-      expect(looksLikeEcommerceLinkText('拼多多 https://mobile.yangkeduo.com/goods.html?goods_id=1'), isTrue);
+      expect(
+        looksLikeEcommerceLinkText(
+          '【淘宝】https://item.taobao.com/item.htm?id=1 复制打开',
+        ),
+        isTrue,
+      );
+      expect(
+        looksLikeEcommerceLinkText('https://item.jd.com/100012043978.html'),
+        isTrue,
+      );
+      expect(
+        looksLikeEcommerceLinkText(
+          '拼多多 https://mobile.yangkeduo.com/goods.html?goods_id=1',
+        ),
+        isTrue,
+      );
       expect(looksLikeEcommerceLinkText('https://m.tb.cn/h.abc123'), isTrue);
       expect(looksLikeEcommerceLinkText('【京东】好物分享，复制本条消息打开京东'), isTrue);
       expect(looksLikeEcommerceLinkText('今天天气不错'), isFalse);
@@ -1184,101 +1584,131 @@ void main() {
       expect(extractFirstUrl('没有链接'), isNull);
     });
 
-    test('parseLink / createWishItem / updateItem：请求体与 product_url/image_url 透传', () async {
-      final seen = <http.Request>[];
-      final client = MockClient((req) async {
-        seen.add(req);
-        if (req.url.path == '/api/prices/parse-link') {
-          final body = jsonDecode(req.body) as Map<String, dynamic>;
-          if (body['text'] == 'bad') {
-            return _json({'error': 'invalid_text', 'message': '没有识别到商品链接'}, status: 400);
+    test(
+      'parseLink / createWishItem / updateItem：请求体与 product_url/image_url 透传',
+      () async {
+        final seen = <http.Request>[];
+        final client = MockClient((req) async {
+          seen.add(req);
+          if (req.url.path == '/api/prices/parse-link') {
+            final body = jsonDecode(req.body) as Map<String, dynamic>;
+            if (body['text'] == 'bad') {
+              return _json({
+                'error': 'invalid_text',
+                'message': '没有识别到商品链接',
+              }, status: 400);
+            }
+            return _json({
+              'ok': true,
+              'url': 'https://item.taobao.com/item.htm?id=123456',
+              'platform': '淘宝',
+              'title': '降噪蓝牙耳机',
+              'price': 199.5,
+              'image_url': 'https://img.example.com/a.jpg',
+              'source': 'meta',
+              'warnings': [],
+            });
           }
-          return _json({
-            'ok': true,
-            'url': 'https://item.taobao.com/item.htm?id=123456',
-            'platform': '淘宝',
-            'title': '降噪蓝牙耳机',
-            'price': 199.5,
-            'image_url': 'https://img.example.com/a.jpg',
-            'source': 'meta',
-            'warnings': [],
-          });
-        }
-        if (req.url.path == '/api/wishlist') return _json({'ok': true, 'id': 'wish_x'});
-        if (req.method == 'PATCH') return _json({'item': _summary(history: [])});
-        return _json({'error': 'not_found'}, status: 404);
-      });
-      final svc = _service(client);
+          if (req.url.path == '/api/wishlist')
+            return _json({'ok': true, 'id': 'wish_x'});
+          if (req.method == 'PATCH')
+            return _json({'item': _summary(history: [])});
+          return _json({'error': 'not_found'}, status: 404);
+        });
+        final svc = _service(client);
 
-      final parsed = await svc.parseLink('  【淘宝】 https://item.taobao.com/item.htm?id=123456  ');
-      expect(parsed['ok'], isTrue);
-      expect(parsed['platform'], '淘宝');
-      expect(parsed['title'], '降噪蓝牙耳机');
-      expect(parsed['price'], 199.5);
-      expect(parsed['url'], 'https://item.taobao.com/item.htm?id=123456');
-      expect(parsed['image_url'], 'https://img.example.com/a.jpg');
-      expect(seen.last.method, 'POST');
-      expect(seen.last.url.path, '/api/prices/parse-link');
-      expect(seen.last.headers['X-API-Key'], 'test-key-123');
-      final parseBody = jsonDecode(seen.last.body) as Map<String, dynamic>;
-      expect(parseBody['text'], contains('item.taobao.com'));
+        final parsed = await svc.parseLink(
+          '  【淘宝】 https://item.taobao.com/item.htm?id=123456  ',
+        );
+        expect(parsed['ok'], isTrue);
+        expect(parsed['platform'], '淘宝');
+        expect(parsed['title'], '降噪蓝牙耳机');
+        expect(parsed['price'], 199.5);
+        expect(parsed['url'], 'https://item.taobao.com/item.htm?id=123456');
+        expect(parsed['image_url'], 'https://img.example.com/a.jpg');
+        expect(seen.last.method, 'POST');
+        expect(seen.last.url.path, '/api/prices/parse-link');
+        expect(seen.last.headers['X-API-Key'], 'test-key-123');
+        final parseBody = jsonDecode(seen.last.body) as Map<String, dynamic>;
+        expect(parseBody['text'], contains('item.taobao.com'));
 
-      await expectLater(
-        svc.parseLink('   '),
-        throwsA(isA<PriceApiException>().having((e) => e.statusCode, 'statusCode', 400)),
-      );
-      await expectLater(
-        svc.parseLink('bad'),
-        throwsA(isA<PriceApiException>()
-            .having((e) => e.statusCode, 'statusCode', 400)
-            .having((e) => e.message, 'message', '没有识别到商品链接')),
-      );
+        await expectLater(
+          svc.parseLink('   '),
+          throwsA(
+            isA<PriceApiException>().having(
+              (e) => e.statusCode,
+              'statusCode',
+              400,
+            ),
+          ),
+        );
+        await expectLater(
+          svc.parseLink('bad'),
+          throwsA(
+            isA<PriceApiException>()
+                .having((e) => e.statusCode, 'statusCode', 400)
+                .having((e) => e.message, 'message', '没有识别到商品链接'),
+          ),
+        );
 
-      final id = await svc.createWishItem(
-        title: '降噪蓝牙耳机',
-        platform: '淘宝',
-        targetPrice: 159,
-        productUrl: ' https://item.taobao.com/item.htm?id=123456 ',
-        imageUrl: 'https://img.example.com/a.jpg',
-      );
-      expect(id, startsWith('wish_'));
-      expect(seen.last.method, 'PUT');
-      expect(seen.last.url.path, '/api/wishlist');
-      final createBody = jsonDecode(seen.last.body) as Map<String, dynamic>;
-      expect(createBody['product_url'], 'https://item.taobao.com/item.htm?id=123456');
-      expect(createBody['image_url'], 'https://img.example.com/a.jpg');
-      expect(createBody['platform'], '淘宝');
-      expect(createBody['target_price'], 159);
+        final id = await svc.createWishItem(
+          title: '降噪蓝牙耳机',
+          platform: '淘宝',
+          targetPrice: 159,
+          productUrl: ' https://item.taobao.com/item.htm?id=123456 ',
+          imageUrl: 'https://img.example.com/a.jpg',
+        );
+        expect(id, startsWith('wish_'));
+        expect(seen.last.method, 'PUT');
+        expect(seen.last.url.path, '/api/wishlist');
+        final createBody = jsonDecode(seen.last.body) as Map<String, dynamic>;
+        expect(
+          createBody['product_url'],
+          'https://item.taobao.com/item.htm?id=123456',
+        );
+        expect(createBody['image_url'], 'https://img.example.com/a.jpg');
+        expect(createBody['platform'], '淘宝');
+        expect(createBody['target_price'], 159);
 
-      await svc.updateItem(
-        'wish_1',
-        productUrl: 'https://item.jd.com/1.html',
-        imageUrl: 'https://img.example.com/b.jpg',
-      );
-      expect(seen.last.method, 'PATCH');
-      expect(seen.last.url.path, '/api/prices/items/wish_1');
-      final patchBody = jsonDecode(seen.last.body) as Map<String, dynamic>;
-      expect(patchBody, {
-        'product_url': 'https://item.jd.com/1.html',
-        'image_url': 'https://img.example.com/b.jpg',
-      });
+        await svc.updateItem(
+          'wish_1',
+          productUrl: 'https://item.jd.com/1.html',
+          imageUrl: 'https://img.example.com/b.jpg',
+        );
+        expect(seen.last.method, 'PATCH');
+        expect(seen.last.url.path, '/api/prices/items/wish_1');
+        final patchBody = jsonDecode(seen.last.body) as Map<String, dynamic>;
+        expect(patchBody, {
+          'product_url': 'https://item.jd.com/1.html',
+          'image_url': 'https://img.example.com/b.jpg',
+        });
 
-      // 传空字符串表示清空（服务端按 null 处理）。
-      await svc.updateItem('wish_1', productUrl: '', imageUrl: '  ');
-      final clearBody = jsonDecode(seen.last.body) as Map<String, dynamic>;
-      expect(clearBody.containsKey('product_url'), isTrue);
-      expect(clearBody['product_url'], isNull);
-      expect(clearBody['image_url'], isNull);
-    });
+        // 传空字符串表示清空（服务端按 null 处理）。
+        await svc.updateItem('wish_1', productUrl: '', imageUrl: '  ');
+        final clearBody = jsonDecode(seen.last.body) as Map<String, dynamic>;
+        expect(clearBody.containsKey('product_url'), isTrue);
+        expect(clearBody['product_url'], isNull);
+        expect(clearBody['image_url'], isNull);
+      },
+    );
 
-    testWidgets('PriceTrackerTile：平台徽标 + 打开商品页按钮（含旧数据地图兼容/点击不崩溃）', (tester) async {
+    testWidgets('PriceTrackerTile：平台徽标 + 打开商品页按钮（含旧数据地图兼容/点击不崩溃）', (
+      tester,
+    ) async {
       final item = <String, dynamic>{
-        ..._summary(history: [_pt(_iso1, 219), _pt(_iso2, 209)], targetPrice: 199),
+        ..._summary(
+          history: [_pt(_iso1, 219), _pt(_iso2, 209)],
+          targetPrice: 199,
+        ),
         'product_url': 'https://item.jd.com/100012043978.html',
       };
-      await tester.pumpWidget(_wrap(SingleChildScrollView(child: PriceTrackerTile(item: item))));
+      await tester.pumpWidget(
+        _wrap(SingleChildScrollView(child: PriceTrackerTile(item: item))),
+      );
       expect(find.text('京东'), findsOneWidget);
-      final openBtn = find.byKey(const ValueKey('wishlist-open-product-wish_1'));
+      final openBtn = find.byKey(
+        const ValueKey('wishlist-open-product-wish_1'),
+      );
       expect(openBtn, findsOneWidget);
       expect(find.text('打开商品页'), findsOneWidget);
       await tester.tap(openBtn);
@@ -1287,25 +1717,36 @@ void main() {
 
       // 无 product_url 的旧条目地图：不显示按钮、不崩溃。
       final legacy = _summary(id: 'wish_old', history: [_pt(_iso1, 99)]);
-      await tester.pumpWidget(_wrap(SingleChildScrollView(child: PriceTrackerTile(key: const ValueKey('legacy'), item: legacy))));
+      await tester.pumpWidget(
+        _wrap(
+          SingleChildScrollView(
+            child: PriceTrackerTile(
+              key: const ValueKey('legacy'),
+              item: legacy,
+            ),
+          ),
+        ),
+      );
       expect(find.text('打开商品页'), findsNothing);
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('WishlistPage：剪贴板提示 → 一键解析填充 → 创建携带 product_url → 卡片平台徽标/打开商品页',
-        (tester) async {
+    testWidgets('WishlistPage：剪贴板提示 → 一键解析填充 → 创建携带 product_url → 卡片平台徽标/打开商品页', (
+      tester,
+    ) async {
       tester.view.physicalSize = const Size(1080, 2400);
       tester.view.devicePixelRatio = 3.0;
       addTearDown(tester.view.reset);
 
-      const shareText = '【淘宝】7\$3kX 降噪蓝牙耳机 https://item.taobao.com/item.htm?id=123456 复制打开淘宝';
+      const shareText =
+          '【淘宝】7\$3kX 降噪蓝牙耳机 https://item.taobao.com/item.htm?id=123456 复制打开淘宝';
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(SystemChannels.platform, (call) async {
-        if (call.method == 'Clipboard.getData') {
-          return <String, dynamic>{'text': shareText};
-        }
-        return null;
-      });
+            if (call.method == 'Clipboard.getData') {
+              return <String, dynamic>{'text': shareText};
+            }
+            return null;
+          });
       addTearDown(() {
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
             .setMockMethodCallHandler(SystemChannels.platform, null);
@@ -1318,7 +1759,11 @@ void main() {
       final client = MockClient((req) async {
         final path = req.url.path;
         if (req.method == 'GET' && path == '/api/prices/items') {
-          return _json({'items': items, 'unread_alerts': 0, 'unread_by_item': {}});
+          return _json({
+            'items': items,
+            'unread_alerts': 0,
+            'unread_by_item': {},
+          });
         }
         if (req.method == 'GET' && path == '/api/prices/alerts') {
           return _json({'alerts': [], 'unread': 0});
@@ -1327,7 +1772,10 @@ void main() {
           final body = jsonDecode(req.body) as Map<String, dynamic>;
           parseBodies.add(body);
           if ((body['text'] ?? '').toString().contains('bad')) {
-            return _json({'error': 'invalid_text', 'message': '没有识别到商品链接'}, status: 400);
+            return _json({
+              'error': 'invalid_text',
+              'message': '没有识别到商品链接',
+            }, status: 400);
           }
           return _json({
             'ok': true,
@@ -1373,7 +1821,12 @@ void main() {
           recordBodies.add(body);
           final created = items.single;
           final hist = [
-            _pt(_iso3, body['price'] as num, source: (body['source'] ?? 'manual').toString(), note: body['note'] as String?),
+            _pt(
+              _iso3,
+              body['price'] as num,
+              source: (body['source'] ?? 'manual').toString(),
+              note: body['note'] as String?,
+            ),
           ];
           items = [
             <String, dynamic>{
@@ -1391,7 +1844,12 @@ void main() {
               },
             },
           ];
-          return _json({'ok': true, 'at_target': false, 'alert_created': false, 'history': hist}, status: 201);
+          return _json({
+            'ok': true,
+            'at_target': false,
+            'alert_created': false,
+            'history': hist,
+          }, status: 201);
         }
         return _json({'error': 'not_found'}, status: 404);
       });
@@ -1428,8 +1886,20 @@ void main() {
       // 一键解析：填充标题/平台/当前价/商品链接，并展示警告。
       await tester.tap(find.byKey(const ValueKey('wishlist-parse-link')));
       await tester.pumpAndSettle();
-      expect(tester.widget<TextField>(find.byKey(const Key('new-wish-title'))).controller!.text, '降噪蓝牙耳机');
-      expect(tester.widget<TextField>(find.byKey(const Key('new-wish-current'))).controller!.text, '199.50');
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const Key('new-wish-title')))
+            .controller!
+            .text,
+        '降噪蓝牙耳机',
+      );
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const Key('new-wish-current')))
+            .controller!
+            .text,
+        '199.50',
+      );
       expect(find.text('解析价格 ¥199.50'), findsOneWidget);
       expect(find.textContaining('页面反爬'), findsOneWidget);
       expect(
@@ -1451,8 +1921,15 @@ void main() {
       final created = wishlistBodies.single;
       expect(created['title'], '降噪蓝牙耳机');
       expect(created['platform'], '淘宝');
-      expect(created['product_url'], 'https://item.taobao.com/item.htm?id=123456');
-      expect(created.containsKey('image_url'), isFalse, reason: '解析未返回封面图时不发送 image_url');
+      expect(
+        created['product_url'],
+        'https://item.taobao.com/item.htm?id=123456',
+      );
+      expect(
+        created.containsKey('image_url'),
+        isFalse,
+        reason: '解析未返回封面图时不发送 image_url',
+      );
       expect(created['target_price'], 159);
       expect(recordBodies, hasLength(1));
       expect(recordBodies.single['price'], 199.5);
@@ -1462,7 +1939,9 @@ void main() {
       expect(find.text('降噪蓝牙耳机'), findsOneWidget);
       expect(find.text('淘宝'), findsOneWidget);
       expect(find.text('¥199.50'), findsOneWidget);
-      final openBtn = find.byKey(ValueKey('wishlist-open-product-${created['id']}'));
+      final openBtn = find.byKey(
+        ValueKey('wishlist-open-product-${created['id']}'),
+      );
       expect(openBtn, findsOneWidget);
       await tester.tap(openBtn);
       await tester.pumpAndSettle();

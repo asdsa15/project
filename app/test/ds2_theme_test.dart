@@ -134,7 +134,8 @@ void main() {
       expect(nav.backgroundColor, kCardLight);
       expect(nav.elevation, 0);
       expect(nav.surfaceTintColor, Colors.transparent);
-      expect(nav.indicatorColor, cs.primary.withValues(alpha: 0.14));
+      // v2.5.5 起浅色指示器不透明度由 0.14 调为 0.16（深色 0.24），提升可见度。
+      expect(nav.indicatorColor, cs.primary.withValues(alpha: 0.16));
       expect(nav.indicatorShape, isA<RoundedRectangleBorder>());
       expect(
         (nav.indicatorShape! as RoundedRectangleBorder).borderRadius,

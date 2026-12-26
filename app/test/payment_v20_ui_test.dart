@@ -165,6 +165,7 @@ void main() {
     final state = _UiFakeState();
     state.apiKey = 'test-key';
     state.currentMember = {'id': 'm1', 'name': '甲'};
+    final now = DateTime.now().toUtc().toIso8601String();
     state.transactions = [
       {
         'id': 'tx1',
@@ -176,8 +177,8 @@ void main() {
         'counterparty': '海底捞',
         'note': '聚餐',
         'confirm_status': 'confirmed',
-        'occurred_at': '2026-12-21T02:00:00.000Z',
-        'created_at': '2026-12-21T02:00:00.000Z',
+        'occurred_at': now,
+        'created_at': now,
       },
     ];
     await _pumpAction(tester, state);

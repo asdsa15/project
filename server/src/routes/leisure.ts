@@ -36,6 +36,7 @@ import {
   searchMusic,
 } from '../lib/leisure-sources.js';
 import { HttpError } from '../lib/sync.js';
+import { checkRecognizeBoundary } from '../lib/ai-boundary.js';
 
 export async function registerLeisureRoutes(app: FastifyInstance): Promise<void> {
   app.get('/api/leisure/status', async (req) => ({
@@ -193,12 +194,20 @@ export async function registerLeisureRoutes(app: FastifyInstance): Promise<void>
         text: z.string().max(40_000).optional(),
         image_base64: z.string().max(4_000_000).optional(),
         image_mime: z.string().max(40).optional(),
+        /** 端侧 OCR 预提取文本（仅作为不可信提示参与发送前边界检查，不进入提示词） */
+        ocr_hint: z.string().max(20000).optional(),
       })
       .safeParse(req.body ?? {});
     if (!body.success) {
       throw new HttpError(400, 'invalid_body', body.error.issues[0]?.message ?? body.error.message);
     }
-    const { text, image_base64: imageB64, image_mime: imageMime } = body.data;
+    const { text, image_base64: imageB64, image_mime: imageMime, ocr_hint: ocrHint } = body.data;
+    // §2 发送前数据边界：歌单截图为允许型固定 kind=playlist，仅对可选 OCR 提示做敏感文本拦截，
+    // 命中时在调用视觉模型前直接 403（服务端无法独立 OCR 验证图片像素内容）。
+    const boundary = checkRecognizeBoundary('playlist', ocrHint);
+    if (boundary.blocked) {
+      throw new HttpError(403, boundary.reasonCode ?? 'boundary_blocked', boundary.reason ?? '受限内容禁止上传云端识别');
+    }
     if (!text?.trim() && !imageB64?.trim()) {
       throw new HttpError(400, 'missing_input', '请提供歌单文本/链接或歌单截图');
     }

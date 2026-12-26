@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 import 'package:flutter/material.dart';
@@ -10,10 +11,12 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../services/ai_actions.dart';
+import '../services/ai_boundary_guard.dart';
 import '../services/ai_chat_draft_guard.dart';
 import '../services/ai_modes.dart';
 import '../services/ai_sources.dart';
 import '../services/app_state.dart';
+import '../services/vision_preprocess_service.dart';
 import '../utils/chat_format.dart';
 import '../widgets/chat/chat_composer.dart';
 import '../widgets/chat/chat_empty_state.dart';
@@ -43,11 +46,13 @@ const String kAiChatPersonalDataPrefsKey = 'ai_use_personal_data';
 // 自动 auto / 快速 quick / 纯模型 direct|pure / 管家 agent / 深度研究 research / 联网旧别名 web。
 const String kAiChatModePrefsKey = 'ai_chat_mode';
 const String kAiChatProfilePrefsKey = 'ai_chat_profile_id';
+
 /// v1.8.1 会话参数：温度（精准 0.2 / 平衡 0.7 / 创意 1.0）与上下文轮数（5 / 10 / 20）。
 const String kAiChatTemperaturePrefsKey = 'ai_chat_temperature';
 const String kAiChatHistoryRoundsPrefsKey = 'ai_chat_history_rounds';
 const double kAiChatDefaultTemperature = 0.7;
 const int kAiChatDefaultHistoryRounds = 10;
+
 /// 单轮最多附加 3 份文档（服务端契约：最多 3 份，每份裁剪约 4000 字）。
 const int kAiChatMaxDocuments = 3;
 const String kAiChatDocumentOnlyMessage = '请阅读我附上的文档并回答';
@@ -110,7 +115,10 @@ List<String> aiChatMessageDocuments(dynamic raw) {
 }
 
 /// 思考过程耗时文案：`用时 X.X 秒`；流式中尚未结束返回 `思考中…`。
-String aiChatReasoningDurationLabel(Map<String, dynamic> message, {bool streaming = false}) {
+String aiChatReasoningDurationLabel(
+  Map<String, dynamic> message, {
+  bool streaming = false,
+}) {
   final raw = message['reasoning_ms'];
   final ms = raw is num ? raw.toInt() : int.tryParse('${raw ?? ''}');
   if (ms != null && ms >= 0) return '用时 ${(ms / 1000).toStringAsFixed(1)} 秒';
@@ -121,10 +129,13 @@ String aiChatReasoningDurationLabel(Map<String, dynamic> message, {bool streamin
 // ---- v1.8 滚动定位参数 ----
 /// 贴底锁定期间，连续多少帧位置不再移动就认为布局已稳定（图片/Markdown 排版完成）。
 const int kAiChatBottomStableFrames = 3;
+
 /// 列表尚未挂载时，贴底循环最多重试的帧数。
 const int kAiChatBottomAttachRetryFrames = 6;
+
 /// 目录定位时，目标消息尚未构建（懒加载）情况下最多重试的轮数。
 const int kAiChatJumpAttempts = 10;
+
 /// 用户距底部多少像素内松手/点击才恢复自动跟随。
 const double kAiChatFollowResumeThreshold = 16;
 
@@ -139,9 +150,7 @@ bool aiChatCanSend(
   if (sending || uploading) {
     return false;
   }
-  return text.trim().isNotEmpty ||
-      pendingImages.isNotEmpty ||
-      hasDocuments;
+  return text.trim().isNotEmpty || pendingImages.isNotEmpty || hasDocuments;
 }
 
 /// 实际发送给服务端的文字：无字有图时使用对用户更友好的提示语。
@@ -285,9 +294,7 @@ AiChatProposal _aiChatProposalFromAction(
 /// `:::actions [{...},{...}]:::`，按在正文中出现的顺序返回。
 List<Map<String, dynamic>> aiChatExtractActions(String raw) {
   final found = <(int, Map<String, dynamic>)>[];
-  for (final m in RegExp(
-    r':::action\s*(\{[\s\S]*?\})\s*:::',
-  ).allMatches(raw)) {
+  for (final m in RegExp(r':::action\s*(\{[\s\S]*?\})\s*:::').allMatches(raw)) {
     try {
       final decoded = jsonDecode(m.group(1)!);
       if (decoded is Map) {
@@ -316,8 +323,9 @@ List<Map<String, dynamic>> aiChatExtractActions(String raw) {
 }
 
 /// 去掉正文中的 `:::action ...:::` / `:::actions [...]:::` 块，得到展示给用户的文本。
-String aiChatStripActionBlocks(String raw) =>
-    raw.replaceAll(RegExp(r':::actions?\s*[\[{][\s\S]*?[\]}]\s*:::'), '').trim();
+String aiChatStripActionBlocks(String raw) => raw
+    .replaceAll(RegExp(r':::actions?\s*[\[{][\s\S]*?[\]}]\s*:::'), '')
+    .trim();
 
 /// 从一条助手消息还原全部提案与服务端回执。
 /// 数据来源优先级：
@@ -358,7 +366,9 @@ List<AiChatProposal> aiChatMessageProposals(Map<String, dynamic> message) {
       final pid = action['proposal_id']?.toString();
       final matched = byId(pid);
       if (matched != null) {
-        action['type'] = matched.type.isNotEmpty ? matched.type : action['type'];
+        action['type'] = matched.type.isNotEmpty
+            ? matched.type
+            : action['type'];
         out.add(
           _aiChatProposalFromAction(
             action,
@@ -452,12 +462,17 @@ class AiChatPage extends StatefulWidget {
   /// 上下文报告 id（可选）：发送消息时随请求体透传 `context_report_id`，
   /// 服务端校验归属后把该报告的事实注入上下文。不传时行为与旧版完全一致。
   final String? contextReportId;
+
+  /// 端侧图片 OCR 预处理（§6.2 隐私边界）；测试或嵌入方可注入替身，
+  /// 默认使用 [VisionPreprocessService] 的本机 ML Kit 识别。
+  final VisionPreprocessService? visionPreprocessService;
   const AiChatPage({
     super.key,
     required this.state,
     this.initialQuery,
     this.freshQuery = false,
     this.contextReportId,
+    this.visionPreprocessService,
   });
 
   @override
@@ -492,12 +507,16 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
   bool _stopped = false;
   bool _loading = false;
   bool _batching = false;
+
   /// 服务端是否已配置大模型（会话列表 llm_configured）；旧服务端无该字段时按已配置处理。
   bool _llmConfigured = true;
   String? _error;
+
   /// 当前错误是否可重试，以及重试动作（加载失败重拉 / 失败回复重发）。
   VoidCallback? _errorRetry;
   final ImagePicker _imagePicker = ImagePicker();
+  late final VisionPreprocessService _visionPreprocess =
+      widget.visionPreprocessService ?? VisionPreprocessService();
   final List<String> _pendingImages = [];
   // ---- A2：附件异步任务令牌（草稿代际 + 成员 + 会话 + 任务序号）----
   /// 新建 / 切换会话 / 切换成员 / 退出时递增；旧任务据此完全失效。
@@ -506,9 +525,11 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
   int _activeDocTaskId = 0;
   int _imageTaskSeq = 0;
   int _activeImageTaskId = 0;
+
   /// 当前页已确认的成员 id（观察 AppState.currentMember 变化；切成员即作废旧附件任务）。
   String _draftMemberId = '';
   bool get _uploadingImage => _activeImageTaskId != 0;
+
   /// 会话代际：切换/新建会话、退出、切成员时递增。在途的「读取会话 / 手动刷新」
   /// 回包只有在代际仍一致时才允许落到界面，防止旧会话（或旧成员）的数据覆盖新会话。
   int _conversationEpoch = 0;
@@ -516,22 +537,29 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
   // ---- v1.8.1：模型选择 / 工作模式 / 待发送文档 / 思考过程与工具步骤展开态 ----
   /// 工作模式：direct / agent / web（默认 agent，保持旧行为）。
   String _mode = kAiChatModeAgent;
+
   /// 服务端可用模型 Profile（`GET /api/ai/models`）；为空时回退「默认模型」。
   List<Map<String, dynamic>> _models = [];
   String? _profileId;
   bool _memberByok = false;
+
   /// 本地持久化的上次选择（模型列表加载后校验仍然存在才采用）。
   String? _savedProfileId;
+
   /// 待发送文档：[{name, text}]（最多 3 份）。
   final List<Map<String, String>> _pendingDocs = [];
   bool get _extractingDoc => _activeDocTaskId != 0;
+
   /// A1：由模板/示例挂到草稿上的「AI 规划」场景；只产生草稿，点发送才随目标一起发出。
   String? _draftPlanScene;
   String? _draftPlanLabel;
+
   /// 展开「思考过程」的助手消息下标。
   final Set<int> _expandedReasoning = {};
+
   /// 展开「工具调用步骤」的助手消息下标。
   final Set<int> _expandedToolSteps = {};
+
   /// v1.8.1 会话参数（随请求透传给服务端）。
   double _temperature = kAiChatDefaultTemperature;
   int _historyRounds = kAiChatDefaultHistoryRounds;
@@ -539,16 +567,22 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
   // ---- §10.3：三档约束 / 上下文档位 / 复合任务批次状态 ----
   /// 本轮约束档位（loose/standard/strict，默认 standard；纯模型强制 strict）。
   String _constraintLevel = kAiChatDefaultConstraint;
+
   /// 用户显式选择的上下文档位（short/medium/long/max）；null = 未显式选择（旧默认预算）。
   String? _contextTier;
+
   /// 是否展开复合任务「逐项选择」面板（按消息下标）。
   final Set<int> _batchSelectExpanded = <int>{};
+
   /// 复合任务中被取消勾选的提案（键：消息下标|提案键）。
   final Set<String> _batchDeselected = <String>{};
+
   /// 最近一次批量确认的批次信息（按消息下标）：{batch_id, status, failed_indexes, ...}。
-  final Map<int, Map<String, dynamic>> _batchInfo = <int, Map<String, dynamic>>{};
+  final Map<int, Map<String, dynamic>> _batchInfo =
+      <int, Map<String, dynamic>>{};
 
   final Set<String> _handledActionKeys = {};
+
   /// 展开的来源列表（键为消息在 _messages 中的下标）
   final Set<int> _expandedSources = {};
   static const _handledActionsPrefsKey = 'ai_handled_actions';
@@ -556,17 +590,23 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
   // ---- v1.6 纯前端增强（后端暂无对应接口的能力只做本地实现，见 docs/v16/chat-ui.md）----
   /// 本地会话标题覆盖：conversation_id → 标题。
   Map<String, String> _localTitles = {};
+
   /// 本地置顶顺序（靠前的排在最上面）。
   List<String> _pinnedConvs = [];
+
   /// 消息级赞/踩（键见 aiChatFeedbackKey），本地 SharedPreferences 持久化。
   Map<String, String> _feedback = {};
+
   /// 流式阶段状态（thinking / searching / generating / planning）。
   ChatPhase _phase = ChatPhase.thinking;
+
   /// 阶段状态条展开后的过程明细（状态文案、已参考的数据域、来源条数等）。
   final List<String> _stageDetails = [];
+
   /// 智能滚动：用户位于底部附近时跟随新内容；上滑后不抢滚动。
   bool _followAutoScroll = true;
   bool _showJumpToBottom = false;
+
   /// 回复样式：true = 文档模式（默认，AI 回复无气泡）；false = 气泡模式。
   bool _docMode = true;
 
@@ -749,10 +789,15 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
       _webSearch = savedWebSearch;
       _docMode = savedDocMode;
       _mode = savedMode;
-      _temperature = (savedTemperature != null && savedTemperature.isFinite && savedTemperature >= 0 && savedTemperature <= 2)
+      _temperature =
+          (savedTemperature != null &&
+              savedTemperature.isFinite &&
+              savedTemperature >= 0 &&
+              savedTemperature <= 2)
           ? savedTemperature
           : kAiChatDefaultTemperature;
-      _historyRounds = (savedRounds != null && savedRounds >= 1 && savedRounds <= 50)
+      _historyRounds =
+          (savedRounds != null && savedRounds >= 1 && savedRounds <= 50)
           ? savedRounds
           : kAiChatDefaultHistoryRounds;
       _constraintLevel = savedConstraint;
@@ -987,8 +1032,7 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
   // ---- A2：草稿附件代际 / 成员 / 会话隔离 ----
 
   /// 当前成员 + 模型 Profile 标识；切成员或切模型后旧任务令牌都不再匹配。
-  String get _draftMemberKey =>
-      '$_draftMemberId|${(_profileId ?? '').trim()}';
+  String get _draftMemberKey => '$_draftMemberId|${(_profileId ?? '').trim()}';
 
   AiChatDraftToken _mintDraftToken(int taskId) => AiChatDraftToken(
     epoch: _draftEpoch,
@@ -1431,8 +1475,7 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
     _followAutoScroll = true;
     _bottomLockFrames = 0;
     _bottomLockEpoch++;
-    if (_scrollCtrl.hasClients &&
-        _scrollCtrl.position.hasContentDimensions) {
+    if (_scrollCtrl.hasClients && _scrollCtrl.position.hasContentDimensions) {
       _scrollCtrl
           .animateTo(
             _scrollCtrl.position.maxScrollExtent,
@@ -1534,7 +1577,8 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
 
   /// 打开右侧「提问目录」（仅用户消息 > 3 条时存在）。
   void _openOutline() {
-    if (aiChatOutlineEntries(_messages).length < kAiChatOutlineMinUserMessages) {
+    if (aiChatOutlineEntries(_messages).length <
+        kAiChatOutlineMinUserMessages) {
       return;
     }
     final sc = _scaffoldKey.currentState;
@@ -1571,7 +1615,9 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
   }
 
   /// 解析 SSE 事件中追加的 sources 列表（研究进度/来源事件）；非法或空返回 match=false。
-  ({bool match, List<Map<String, dynamic>> sources}) _progressSources(dynamic raw) {
+  ({bool match, List<Map<String, dynamic>> sources}) _progressSources(
+    dynamic raw,
+  ) {
     if (raw is! List) {
       return (match: false, sources: const <Map<String, dynamic>>[]);
     }
@@ -1627,10 +1673,12 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
     final docs = planning
         ? const <Map<String, dynamic>>[]
         : _pendingDocs
-              .map((e) => <String, dynamic>{
-                'name': e['name'] ?? '文档',
-                'text': e['text'] ?? '',
-              })
+              .map(
+                (e) => <String, dynamic>{
+                  'name': e['name'] ?? '文档',
+                  'text': e['text'] ?? '',
+                },
+              )
               .toList();
     // v1.8.1 / §10.3：工作模式决定联网/个人数据开关与约束（服务端也会强制校验）。
     final mode = aiChatNormalizeMode(_mode);
@@ -1656,13 +1704,31 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
       );
       effectiveTier = null;
     }
-    final int? requestHistoryRounds =
-        effectiveTier != null
-            ? (aiChatContextTierRounds(effectiveTier) ?? _historyRounds)
-            : _historyRounds;
+    final int? requestHistoryRounds = effectiveTier != null
+        ? (aiChatContextTierRounds(effectiveTier) ?? _historyRounds)
+        : _historyRounds;
     var content = aiChatMessageText(typed, imgs);
     if (content.isEmpty && docs.isNotEmpty) {
       content = kAiChatDocumentOnlyMessage;
+    }
+
+    // §6.2：发送前在设备端做最后一次文本边界检查（聊天文字、文档直读、AI 规划目标）。
+    // 命中健康/用药、证件、敏感保单或证件号时直接拦截，不进入发送态、不打开 HTTP 请求。
+    final boundaryText = planning
+        ? content
+        : <String>[
+            content,
+            ...docs.map((d) => '${d['name'] ?? ''}\n${d['text'] ?? ''}'),
+          ].join('\n');
+    final boundaryCheck = checkClientOutboundBoundary(boundaryText);
+    if (boundaryCheck.blocked) {
+      final reason = boundaryCheck.reason ?? '检测到受限内容，已在设备端拦截，不会发往云端模型。';
+      setState(() {
+        _error = reason;
+        _errorRetry = null;
+      });
+      _showSnack(reason);
+      return;
     }
 
     if (text == null) _inputCtrl.clear();
@@ -1753,7 +1819,8 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
               if (metaDomains != null) {
                 _messages.last['data_domains'] = metaDomains;
                 final labels = aiChatDomainLabels(metaDomains);
-                if (labels.isNotEmpty) _addStageDetail('已参考：${labels.join(' · ')}');
+                if (labels.isNotEmpty)
+                  _addStageDetail('已参考：${labels.join(' · ')}');
               }
               if (metaPatch.isNotEmpty) {
                 _messages.last['turn_meta'] = aiMergeTurnMeta(
@@ -1814,8 +1881,8 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
             setState(() {
               _statusHint = null;
               _phase = ChatPhase.generating;
-              final prev =
-                  (_messages.last['reasoning_content'] ?? '').toString();
+              final prev = (_messages.last['reasoning_content'] ?? '')
+                  .toString();
               _messages.last['reasoning_content'] = '$prev$delta';
             });
             _maybeAutoScroll();
@@ -1905,8 +1972,9 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
           final doneReasoningMs = rawReasoningMs is num
               ? rawReasoningMs.toInt()
               : int.tryParse('${rawReasoningMs ?? ''}');
-          final hasReasoning =
-              (_messages.last['reasoning_content'] ?? '').toString().isNotEmpty;
+          final hasReasoning = (_messages.last['reasoning_content'] ?? '')
+              .toString()
+              .isNotEmpty;
           if (doneReasoningMs == null &&
               measuredReasoningMs == null &&
               reasoningStartedAt != null &&
@@ -2058,9 +2126,8 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
     if (!mounted) {
       return;
     }
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(SnackBar(content: Text(message)));
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
   }
 
   Future<void> _savePersonalDataPref(bool enabled) async {
@@ -2148,7 +2215,9 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
     final next = aiChatNormalizeContextTier(tier);
     if (next != null &&
         !aiChatContextTierSupported(next, _currentModelMaxContext)) {
-      _showSnack(aiChatContextTierUnsupportedHint(next, _currentModelMaxContext));
+      _showSnack(
+        aiChatContextTierUnsupportedHint(next, _currentModelMaxContext),
+      );
       return;
     }
     setState(() {
@@ -2231,7 +2300,10 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
                           title: const Text('默认模型'),
                           subtitle: const Text('跟随服务端配置（未获取到可用模型列表）'),
                           trailing: _profileId == null
-                              ? Icon(Icons.check_rounded, color: sheetCs.primary)
+                              ? Icon(
+                                  Icons.check_rounded,
+                                  color: sheetCs.primary,
+                                )
                               : null,
                           onTap: () => Navigator.pop(ctx, ''),
                         ),
@@ -2282,7 +2354,9 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
                                         ),
                                         decoration: BoxDecoration(
                                           color: sheetCs.primaryContainer,
-                                          borderRadius: BorderRadius.circular(6),
+                                          borderRadius: BorderRadius.circular(
+                                            6,
+                                          ),
                                         ),
                                         child: Text(
                                           '默认',
@@ -2564,7 +2638,9 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
                   leading: const Icon(Icons.photo_camera_outlined),
                   title: const Text('拍照'),
                   enabled: canAddImage,
-                  onTap: canAddImage ? () => Navigator.pop(ctx, 'camera') : null,
+                  onTap: canAddImage
+                      ? () => Navigator.pop(ctx, 'camera')
+                      : null,
                 ),
                 ListTile(
                   key: const ValueKey('ai-attach-gallery'),
@@ -2572,7 +2648,9 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
                   leading: const Icon(Icons.photo_library_outlined),
                   title: const Text('相册'),
                   enabled: canAddImage,
-                  onTap: canAddImage ? () => Navigator.pop(ctx, 'gallery') : null,
+                  onTap: canAddImage
+                      ? () => Navigator.pop(ctx, 'gallery')
+                      : null,
                 ),
                 ListTile(
                   key: const ValueKey('ai-attach-doc'),
@@ -2605,7 +2683,8 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
                             style: const TextStyle(fontSize: 12.5),
                           ),
                           visualDensity: VisualDensity.compact,
-                          materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          materialTapTargetSize:
+                              MaterialTapTargetSize.shrinkWrap,
                           onPressed: () => Navigator.pop(ctx, 'scene:$i'),
                         ),
                     ],
@@ -2697,7 +2776,7 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
         _showSnack('最多添加 $kAiChatMaxImages 张图片');
         return;
       }
-      List<int> bytes;
+      Uint8List bytes;
       try {
         bytes = await file.readAsBytes();
       } catch (e) {
@@ -2717,9 +2796,35 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
       }
       final name = file.name.isNotEmpty ? file.name : file.path;
       final mime = aiChatImageMime(name);
+      // §6.2：聊天图片先在本机 OCR 判定；OCR 不可用 / 未识别到文字 / 命中敏感内容时
+      // 一律不上传云端（fail-closed），提示用户移除图片后手动描述。
+      VisionPreprocessResult pre;
+      try {
+        pre = await _visionPreprocess.processBytes(
+          bytes,
+          name: name,
+          mimeType: mime,
+          filePath: file.path,
+          ocr: true,
+        );
+      } on VisionPreprocessException catch (e) {
+        if (live()) _showSnack('读取图片失败：${e.message}');
+        return;
+      }
+      if (!live()) {
+        return;
+      }
+      final boundary = checkClientImageForCloud(
+        ocrText: pre.ocrHint,
+        localOcrError: pre.ocrError,
+      );
+      if (boundary.blocked) {
+        _showSnack(boundary.reason ?? '图片未通过本机隐私检查，不会上传云端模型。');
+        return;
+      }
       final res = await widget.state.client.uploadImage(
-        base64Encode(bytes),
-        mime: mime,
+        base64Encode(pre.bytes),
+        mime: pre.mimeType,
       );
       if (!live()) {
         return;
@@ -2732,6 +2837,9 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
         _showSnack('最多添加 $kAiChatMaxImages 张图片');
         return;
       }
+      // 只有通过本机 OCR 边界判定的图片地址才登记为可发送；未登记地址会被
+      // streamAiChat 拒绝，防止任何绕过上传前门禁的图片进入模型请求。
+      widget.state.client.markChatImageLocallyVerified(url);
       setState(() {
         _pendingImages.add(url);
         // 规划流不接收附件：加入图片后回到普通对话草稿。
@@ -2799,10 +2907,7 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
                       size: 48,
                     ),
                     SizedBox(height: 8),
-                    Text(
-                      '图片加载失败',
-                      style: TextStyle(color: Colors.white70),
-                    ),
+                    Text('图片加载失败', style: TextStyle(color: Colors.white70)),
                   ],
                 ),
               ),
@@ -3044,10 +3149,7 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
   Future<void> _saveFeedbackPref() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(
-        kAiChatFeedbackPrefsKey,
-        jsonEncode(_feedback),
-      );
+      await prefs.setString(kAiChatFeedbackPrefsKey, jsonEncode(_feedback));
     } catch (_) {}
   }
 
@@ -3099,23 +3201,20 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
   Future<void> _openSourceUrl(String raw) async {
     final uri = Uri.tryParse(raw);
     if (uri == null || !(uri.scheme == 'http' || uri.scheme == 'https')) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('来源链接无效')));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('来源链接无效')));
       return;
     }
     try {
       final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
       if (!ok && mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('无法打开来源链接')));
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('无法打开来源链接')));
       }
     } catch (_) {
       if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('无法打开来源链接')));
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('无法打开来源链接')));
       }
     }
   }
@@ -3123,7 +3222,10 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
   /// 助手消息下方的证据来源列表：默认折叠，展开后显示「来源 [n] 标题 · 日期」，点击打开原文
   Widget _buildSourcesSection(int msgIdx) {
     final m = _messages[msgIdx];
-    final cards = aiParseSourceCards(m['sources'], rawCitations: m['citations']);
+    final cards = aiParseSourceCards(
+      m['sources'],
+      rawCitations: m['citations'],
+    );
     final query = _previousUserQuery(msgIdx) ?? '';
     final guidance = aiResolveVerificationGuidance(
       query: query,
@@ -3358,7 +3460,8 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
     final rawMeta = m['turn_meta'];
     final meta = AiTurnMeta.fromPatch(rawMeta);
     final usageRaw = rawMeta is Map ? rawMeta['context_usage'] : null;
-    final usage = aiParseContextUsage(usageRaw) ??
+    final usage =
+        aiParseContextUsage(usageRaw) ??
         aiEstimateContextUsage(
           _messages.take(i + 1).toList(),
           rounds: aiChatContextTierRounds(_contextTier) ?? _historyRounds,
@@ -3386,7 +3489,10 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
               children: [
                 if (summary.isNotEmpty)
                   Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 0),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 0,
+                    ),
                     decoration: BoxDecoration(
                       color: cs.surfaceContainerHighest.withValues(alpha: 0.5),
                       borderRadius: BorderRadius.circular(6),
@@ -3482,11 +3588,7 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
             Flexible(
               child: Text(
                 text,
-                style: TextStyle(
-                  fontSize: 11,
-                  color: cs.primary,
-                  height: 1.35,
-                ),
+                style: TextStyle(fontSize: 11, color: cs.primary, height: 1.35),
               ),
             ),
           ],
@@ -3589,9 +3691,7 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
                   shape: const CircleBorder(),
                   child: InkWell(
                     customBorder: const CircleBorder(),
-                    onTap: canRemove
-                        ? () => _removePendingImage(index)
-                        : null,
+                    onTap: canRemove ? () => _removePendingImage(index) : null,
                     child: const Padding(
                       padding: EdgeInsets.all(4),
                       child: Icon(Icons.close, size: 14, color: Colors.white),
@@ -3712,14 +3812,24 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
                 borderRadius: BorderRadius.circular(8),
                 onTap: _cancelDocExtraction,
                 child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 4,
+                  ),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Icon(Icons.close_rounded, size: 14, color: cs.onSurfaceVariant),
+                      Icon(
+                        Icons.close_rounded,
+                        size: 14,
+                        color: cs.onSurfaceVariant,
+                      ),
                       Text(
                         '取消',
-                        style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: cs.onSurfaceVariant,
+                        ),
                       ),
                     ],
                   ),
@@ -3915,7 +4025,11 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
                         key: const ValueKey('ai-mode-advanced'),
                         tilePadding: const EdgeInsets.symmetric(horizontal: 20),
                         childrenPadding: const EdgeInsets.only(bottom: 8),
-                        leading: Icon(Icons.tune_rounded, size: 20, color: cs.primary),
+                        leading: Icon(
+                          Icons.tune_rounded,
+                          size: 20,
+                          color: cs.primary,
+                        ),
                         title: const Text(
                           '高级设置',
                           style: TextStyle(fontWeight: FontWeight.w600),
@@ -3969,7 +4083,10 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
                           ListTile(
                             key: const ValueKey('ai-context-tier-chip'),
                             dense: true,
-                            leading: const Icon(Icons.layers_outlined, size: 20),
+                            leading: const Icon(
+                              Icons.layers_outlined,
+                              size: 20,
+                            ),
                             title: const Text('上下文'),
                             subtitle: Text(
                               '当前：$tierLabel',
@@ -4000,10 +4117,13 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
   /// 更多菜单：目录（无内容时隐藏）、对话设置、手动刷新。刷新失败在消息区就地重试。
   Future<void> _showMoreMenu() async {
     final outlineEntries = aiChatOutlineEntries(_messages);
-    final hasOutline =
-        outlineEntries.length >= kAiChatOutlineMinUserMessages;
+    final hasOutline = outlineEntries.length >= kAiChatOutlineMinUserMessages;
     final refreshEnabled =
-        !(_loading || _sending || _batching || _uploadingImage || _extractingDoc);
+        !(_loading ||
+            _sending ||
+            _batching ||
+            _uploadingImage ||
+            _extractingDoc);
     final action = await showModalBottomSheet<String>(
       context: context,
       showDragHandle: true,
@@ -4036,7 +4156,9 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
               subtitle: Text(
                 refreshEnabled ? '重新拉取会话内容，不清空草稿与附件' : '发送、加载或附件处理中，暂不可刷新',
               ),
-              onTap: refreshEnabled ? () => Navigator.pop(ctx, 'refresh') : null,
+              onTap: refreshEnabled
+                  ? () => Navigator.pop(ctx, 'refresh')
+                  : null,
             ),
             const SizedBox(height: 8),
           ],
@@ -4087,9 +4209,8 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
               padding: const EdgeInsets.fromLTRB(20, 0, 20, 4),
               child: Text(
                 '本轮约束档位',
-                style: Theme.of(ctx).textTheme.titleMedium?.copyWith(
-                  fontWeight: FontWeight.w700,
-                ),
+                style: Theme.of(ctx).textTheme.titleMedium
+                    ?.copyWith(fontWeight: FontWeight.w700),
               ),
             ),
             Padding(
@@ -4149,9 +4270,8 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
                 padding: const EdgeInsets.fromLTRB(20, 0, 20, 4),
                 child: Text(
                   '上下文档位',
-                  style: Theme.of(ctx).textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.w700,
-                  ),
+                  style: Theme.of(ctx).textTheme.titleMedium
+                      ?.copyWith(fontWeight: FontWeight.w700),
                 ),
               ),
               Padding(
@@ -4598,10 +4718,12 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
     // - 旧本地 handled 键（无服务端回执的历史消息）：按已提交只读回执展示。
     if (type == 'transaction' || type == 'todo') {
       final receiptStatus =
-          (handled && (proposal.status == null || proposal.status == 'proposed'))
-              ? 'committed'
-              : proposal.status;
-      final canUndo = proposal.status == 'committed' &&
+          (handled &&
+              (proposal.status == null || proposal.status == 'proposed'))
+          ? 'committed'
+          : proposal.status;
+      final canUndo =
+          proposal.status == 'committed' &&
           (proposal.resultId ?? '').isNotEmpty;
       final pending = receiptStatus == null || receiptStatus == 'proposed';
       return Padding(
@@ -4613,12 +4735,12 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
           resultId: proposal.resultId,
           onSubmit: pending
               ? (edited) => _commitEditedProposal(
-                    msgIdx,
-                    id,
-                    type,
-                    edited,
-                    proposalId: proposalId,
-                  )
+                  msgIdx,
+                  id,
+                  type,
+                  edited,
+                  proposalId: proposalId,
+                )
               : null,
           onUndo: canUndo
               ? () async {
@@ -4737,9 +4859,7 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
                         ? '已加入购物清单（可随时撤销）'
                         : (type == 'pantry'
                               ? '已加入冰箱库存（可随时撤销）'
-                              : (type == 'recipe'
-                                    ? '已保存到菜谱（可随时撤销）'
-                                    : '已处理'))),
+                              : (type == 'recipe' ? '已保存到菜谱（可随时撤销）' : '已处理'))),
               style: TextStyle(
                 fontSize: 12,
                 color: undone ? Colors.orange : Colors.green,
@@ -5004,7 +5124,10 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
         .where((p) => !_proposalHandled(msgIdx, p))
         .length;
     final selectedCount = proposals
-        .where((p) => !_proposalHandled(msgIdx, p) && !_isProposalDeselected(msgIdx, p))
+        .where(
+          (p) =>
+              !_proposalHandled(msgIdx, p) && !_isProposalDeselected(msgIdx, p),
+        )
         .length;
     return Padding(
       padding: const EdgeInsets.only(top: 8, bottom: 2),
@@ -5051,10 +5174,9 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
   }) {
     final info = _batchInfo[msgIdx];
     if (info == null) return const SizedBox.shrink();
-    final failedKeys =
-        ((info['failed_keys'] as List?) ?? const <dynamic>[])
-            .map((e) => e.toString())
-            .toSet();
+    final failedKeys = ((info['failed_keys'] as List?) ?? const <dynamic>[])
+        .map((e) => e.toString())
+        .toSet();
     if (failedKeys.isEmpty) return const SizedBox.shrink();
     final failed = proposals
         .where((p) => failedKeys.contains(_proposalKey(msgIdx, p)))
@@ -5074,7 +5196,10 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
     );
   }
 
-  Future<void> _retryFailedBatch(int msgIdx, List<AiChatProposal> failed) async {
+  Future<void> _retryFailedBatch(
+    int msgIdx,
+    List<AiChatProposal> failed,
+  ) async {
     setState(() => _batchInfo.remove(msgIdx));
     await _confirmAllProposals(msgIdx, failed);
   }
@@ -5207,8 +5332,7 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
             content: Text('已确认 $succeeded 项'),
             action: SnackBarAction(
               label: '撤销',
-              onPressed: () =>
-                  _undoBatch(msgIdx, messenger, succeededReceipts),
+              onPressed: () => _undoBatch(msgIdx, messenger, succeededReceipts),
             ),
           ),
         );
@@ -5232,9 +5356,7 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
         });
         await _saveHandledActions();
       }
-      messenger.showSnackBar(
-        SnackBar(content: Text('批量确认失败，请重试：$e')),
-      );
+      messenger.showSnackBar(SnackBar(content: Text('批量确认失败，请重试：$e')));
     } finally {
       if (mounted) setState(() => _batching = false);
     }
@@ -5292,8 +5414,7 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
     final cs = Theme.of(context).colorScheme;
     // v1.8：右侧提问目录只在本会话用户消息 > 3 条时提供入口与 endDrawer。
     final outlineEntries = aiChatOutlineEntries(_messages);
-    final showOutline =
-        outlineEntries.length >= kAiChatOutlineMinUserMessages;
+    final showOutline = outlineEntries.length >= kAiChatOutlineMinUserMessages;
 
     return Scaffold(
       key: _scaffoldKey,
@@ -5333,7 +5454,12 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
         ),
         title: _buildModeTitle(Theme.of(context).colorScheme),
         actions: [
-          if(MediaQuery.sizeOf(context).width>=340)IconButton(tooltip:'上下文范围',icon:const Icon(Icons.layers_outlined),onPressed:_sending?null:_showContextTierPicker),
+          if (MediaQuery.sizeOf(context).width >= 340)
+            IconButton(
+              tooltip: '上下文范围',
+              icon: const Icon(Icons.layers_outlined),
+              onPressed: _sending ? null : _showContextTierPicker,
+            ),
           IconButton(
             key: const ValueKey('ai-chat-new'),
             tooltip: '新对话',
@@ -5366,10 +5492,17 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
                 onTap: _openSettings,
                 child: Container(
                   width: double.infinity,
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 8,
+                  ),
                   child: Row(
                     children: [
-                      Icon(Icons.smart_toy_outlined, size: 16, color: cs.onPrimaryContainer),
+                      Icon(
+                        Icons.smart_toy_outlined,
+                        size: 16,
+                        color: cs.onPrimaryContainer,
+                      ),
                       const SizedBox(width: 6),
                       Expanded(
                         child: Text(
@@ -5381,7 +5514,11 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
                           ),
                         ),
                       ),
-                      Icon(Icons.chevron_right_rounded, size: 16, color: cs.onPrimaryContainer),
+                      Icon(
+                        Icons.chevron_right_rounded,
+                        size: 16,
+                        color: cs.onPrimaryContainer,
+                      ),
                     ],
                   ),
                 ),
@@ -5432,7 +5569,12 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
                                 key: const ValueKey('ai-chat-message-list'),
                                 controller: _scrollCtrl,
                                 // v1.9 O6：顶部留出缓冲间距，长回复首行不再贴住标题栏被裁。
-                                padding: const EdgeInsets.fromLTRB(14, 16, 14, 24),
+                                padding: const EdgeInsets.fromLTRB(
+                                  14,
+                                  16,
+                                  14,
+                                  24,
+                                ),
                                 itemCount: _messages.length,
                                 itemBuilder: (_, i) => _buildMessageItem(i),
                               ),
@@ -5495,7 +5637,9 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
                 minimumSize: const Size(0, 30),
                 tapTargetSize: MaterialTapTargetSize.shrinkWrap,
               ),
-              onPressed: (_sending || _batching || _loading) ? null : _errorRetry,
+              onPressed: (_sending || _batching || _loading)
+                  ? null
+                  : _errorRetry,
               child: const Text('重试'),
             ),
           ],
@@ -5520,7 +5664,11 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(Icons.arrow_downward_rounded, size: 15, color: cs.onSecondaryContainer),
+              Icon(
+                Icons.arrow_downward_rounded,
+                size: 15,
+                color: cs.onSecondaryContainer,
+              ),
               const SizedBox(width: 4),
               Text(
                 '有新内容 · 回到底部',
@@ -5680,9 +5828,12 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
                 Wrap(
                   spacing: 6,
                   runSpacing: 6,
-                  children: [for (final url in userImages) _buildMessageImage(url)],
+                  children: [
+                    for (final url in userImages) _buildMessageImage(url),
+                  ],
                 ),
-              if (userImages.isNotEmpty && content.isNotEmpty) const SizedBox(height: 6),
+              if (userImages.isNotEmpty && content.isNotEmpty)
+                const SizedBox(height: 6),
               if (userDocs.isNotEmpty)
                 Wrap(
                   alignment: WrapAlignment.end,
@@ -5725,7 +5876,8 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
                       ),
                   ],
                 ),
-              if (userDocs.isNotEmpty && content.isNotEmpty) const SizedBox(height: 6),
+              if (userDocs.isNotEmpty && content.isNotEmpty)
+                const SizedBox(height: 6),
               if (content.isNotEmpty)
                 Text(
                   content,
@@ -5742,11 +5894,16 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
     final cs = Theme.of(context).colorScheme;
     final content = (m['content'] ?? '').toString();
     final proposals = aiChatMessageProposals(m);
-    final rawVisible = proposals.isNotEmpty ? _stripActionBlock(content) : content;
+    final rawVisible = proposals.isNotEmpty
+        ? _stripActionBlock(content)
+        : content;
     final serverFollowups = m['followups'] is List
         ? (m['followups'] as List).map((e) => e.toString()).toList()
         : null;
-    final split = aiChatSplitFollowups(rawVisible, serverFollowups: serverFollowups);
+    final split = aiChatSplitFollowups(
+      rawVisible,
+      serverFollowups: serverFollowups,
+    );
     final visible = split.visible;
     final followups = split.followups;
     final streamingThis = _sending && i == _messages.length - 1;
@@ -5769,7 +5926,11 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
               color: cs.primaryContainer,
               borderRadius: BorderRadius.circular(10),
             ),
-            child: Icon(Icons.auto_awesome_rounded, size: 15, color: cs.onPrimaryContainer),
+            child: Icon(
+              Icons.auto_awesome_rounded,
+              size: 15,
+              color: cs.onPrimaryContainer,
+            ),
           ),
           const SizedBox(width: 9),
           Expanded(
@@ -5805,7 +5966,9 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
                       key: ValueKey('ai-msg-bubble-$i'),
                       constraints: _docMode
                           ? null
-                          : BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * 0.82),
+                          : BoxConstraints(
+                              maxWidth: MediaQuery.sizeOf(context).width * 0.82,
+                            ),
                       padding: _docMode
                           ? EdgeInsets.zero
                           : const EdgeInsets.fromLTRB(12, 7, 12, 7),
@@ -5860,7 +6023,9 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
                             key: ValueKey('ai-msg-retry-$i'),
                             style: TextButton.styleFrom(
                               visualDensity: VisualDensity.compact,
-                              padding: const EdgeInsets.symmetric(horizontal: 6),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                              ),
                               minimumSize: const Size(0, 32),
                               tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                             ),
@@ -5874,7 +6039,13 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
                       ),
                     ),
                   _buildDataDomainsSection(m),
-                  _buildTurnMetaRow(i, m, streaming: streamingThis, hasPrevQuery: hasPrevQuery, busy: busy),
+                  _buildTurnMetaRow(
+                    i,
+                    m,
+                    streaming: streamingThis,
+                    hasPrevQuery: hasPrevQuery,
+                    busy: busy,
+                  ),
                   if (showActions)
                     ChatMessageActions(
                       index: i,
@@ -5909,7 +6080,12 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
                 ],
                 _buildBatchControls(i, proposals, busy: busy),
                 for (final proposal in proposals)
-                  _buildProposalRowWithSelection(context, i, proposal, proposals),
+                  _buildProposalRowWithSelection(
+                    context,
+                    i,
+                    proposal,
+                    proposals,
+                  ),
                 if (pendingCount >= 2)
                   Padding(
                     padding: const EdgeInsets.only(top: 8),
@@ -5917,12 +6093,16 @@ class _AiChatPageState extends State<AiChatPage> with WidgetsBindingObserver {
                       width: double.infinity,
                       child: FilledButton.tonalIcon(
                         key: ValueKey('ai-batch-confirm-$i'),
-                        onPressed: busy ? null : () => _confirmAllProposals(i, proposals),
+                        onPressed: busy
+                            ? null
+                            : () => _confirmAllProposals(i, proposals),
                         icon: _batching
                             ? const SizedBox(
                                 width: 16,
                                 height: 16,
-                                child: CircularProgressIndicator(strokeWidth: 2),
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
                               )
                             : const Icon(Icons.done_all, size: 18),
                         label: Text('全部确认（$pendingCount）'),
@@ -6009,10 +6189,7 @@ class _AiDocumentInputDialogState extends State<_AiDocumentInputDialog> {
       final name = _nameCtrl.text.trim();
       Navigator.pop(
         context,
-        _AiDocumentInput(
-          text: text,
-          filename: name.isEmpty ? '粘贴文本' : name,
-        ),
+        _AiDocumentInput(text: text, filename: name.isEmpty ? '粘贴文本' : name),
       );
     }
   }
@@ -6042,9 +6219,7 @@ class _AiDocumentInputDialogState extends State<_AiDocumentInputDialog> {
               controller: _bodyCtrl,
               minLines: 1,
               maxLines: isUrl ? 2 : 8,
-              keyboardType: isUrl
-                  ? TextInputType.url
-                  : TextInputType.multiline,
+              keyboardType: isUrl ? TextInputType.url : TextInputType.multiline,
               decoration: InputDecoration(
                 labelText: isUrl ? 'https://...' : '文档文本内容',
                 errorText: _error,

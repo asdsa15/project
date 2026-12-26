@@ -12,9 +12,13 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show SocketException;
+import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
+
+import 'ai_boundary_guard.dart';
+import 'vision_preprocess_service.dart';
 
 /// 价格来源枚举（与 server/src/lib/price-tracker.ts PRICE_SOURCES 对齐）。
 const List<String> kPriceSources = ['manual', 'screenshot', 'scan', 'import'];
@@ -96,7 +100,12 @@ String formatPriceTime(dynamic iso, {DateTime? now}) {
 
 /// 单条价格记录（规范化后）。
 class PricePoint {
-  const PricePoint({required this.at, required this.price, this.source = 'manual', this.note});
+  const PricePoint({
+    required this.at,
+    required this.price,
+    this.source = 'manual',
+    this.note,
+  });
 
   final String at;
   final double price;
@@ -106,11 +115,11 @@ class PricePoint {
   DateTime? get atTime => DateTime.tryParse(at);
 
   Map<String, dynamic> toJson() => {
-        'at': at,
-        'price': price,
-        'source': normalizePriceSourceValue(source),
-        if (note != null && note!.trim().isNotEmpty) 'note': note,
-      };
+    'at': at,
+    'price': price,
+    'source': normalizePriceSourceValue(source),
+    if (note != null && note!.trim().isNotEmpty) 'note': note,
+  };
 }
 
 PricePoint? _pointFromEntry(dynamic raw) {
@@ -127,7 +136,13 @@ PricePoint? _pointFromEntry(dynamic raw) {
     m['price'] ?? m['current_price'] ?? m['amount'] ?? m['p'] ?? m['value'],
   );
   if (price == null) return null;
-  var atRaw = m['at'] ?? m['date'] ?? m['time'] ?? m['recorded_at'] ?? m['updated_at'] ?? m['ts'];
+  var atRaw =
+      m['at'] ??
+      m['date'] ??
+      m['time'] ??
+      m['recorded_at'] ??
+      m['updated_at'] ??
+      m['ts'];
   String at;
   final parsed = atRaw == null ? null : DateTime.tryParse(atRaw.toString());
   if (parsed != null) {
@@ -138,7 +153,9 @@ PricePoint? _pointFromEntry(dynamic raw) {
   }
   final source = normalizePriceSourceValue(m['source']);
   final noteRaw = m['note'] ?? m['memo'];
-  final note = noteRaw is String && noteRaw.trim().isNotEmpty ? noteRaw.trim() : null;
+  final note = noteRaw is String && noteRaw.trim().isNotEmpty
+      ? noteRaw.trim()
+      : null;
   return PricePoint(at: at, price: price, source: source, note: note);
 }
 
@@ -159,7 +176,14 @@ List<PricePoint> parsePriceHistoryList(dynamic raw, {int depth = 0}) {
     return parsePriceHistoryList(decoded, depth: depth + 1);
   }
   if (raw is Map) {
-    for (final k in const ['history', 'price_history', 'price_history_json', 'items', 'records', 'prices']) {
+    for (final k in const [
+      'history',
+      'price_history',
+      'price_history_json',
+      'items',
+      'records',
+      'prices',
+    ]) {
       if (raw.containsKey(k)) {
         final inner = parsePriceHistoryList(raw[k], depth: depth + 1);
         if (inner.isNotEmpty) return inner;
@@ -189,11 +213,15 @@ List<PricePoint> _parseLoosePriceText(String s) {
   for (final part in s.split(RegExp(r'[;；\n]+'))) {
     final seg = part.trim();
     if (seg.isEmpty) continue;
-    final m = RegExp(r'^([¥￥]?\s*\d+(?:\.\d+)?)\s*(?:@\s*(\S+))?').firstMatch(seg);
+    final m = RegExp(r'^([¥￥]?\s*\d+(?:\.\d+)?)\s*(?:@\s*(\S+))?')
+        .firstMatch(seg);
     if (m == null) continue;
     final price = parsePositivePriceValue(m.group(1));
     if (price == null) continue;
-    final at = m.group(2) == null ? DateTime.now().toUtc().toIso8601String() : (DateTime.tryParse(m.group(2)!)?.toUtc().toIso8601String() ?? DateTime.now().toUtc().toIso8601String());
+    final at = m.group(2) == null
+        ? DateTime.now().toUtc().toIso8601String()
+        : (DateTime.tryParse(m.group(2)!)?.toUtc().toIso8601String() ??
+              DateTime.now().toUtc().toIso8601String());
     out.add(PricePoint(at: at, price: price));
   }
   return out;
@@ -225,7 +253,8 @@ class PriceStats {
 
   int get count => history.length;
   bool get hasHistory => history.isNotEmpty;
-  bool get atTarget => current != null && targetPrice != null && current! <= targetPrice!;
+  bool get atTarget =>
+      current != null && targetPrice != null && current! <= targetPrice!;
   bool get hasTarget => targetPrice != null;
 
   String get latestSourceLabel => priceSourceLabel(latestSource);
@@ -243,7 +272,9 @@ PriceStats computePriceStats(dynamic rawHistory, dynamic rawTarget) {
   for (final p in history) {
     if (p.price < lowest.price) lowest = p;
   }
-  final gap = target == null ? null : ((current.price - target) * 100).round() / 100;
+  final gap = target == null
+      ? null
+      : ((current.price - target) * 100).round() / 100;
   return PriceStats(
     history: history,
     current: current.price,
@@ -262,7 +293,9 @@ String targetStatusText(PriceStats s) {
   if (s.current == null) return '还没有价格记录';
   if (s.atTarget) {
     final diff = ((s.targetPrice! - s.current!) * 100).round() / 100;
-    return diff.abs() < 0.005 ? '已达到目标价' : '已达标 · 低于目标 ${formatPriceAmount(diff)}';
+    return diff.abs() < 0.005
+        ? '已达到目标价'
+        : '已达标 · 低于目标 ${formatPriceAmount(diff)}';
   }
   return '距目标还差 ${formatPriceAmount(s.gapToTarget)}';
 }
@@ -278,7 +311,9 @@ PriceStats priceStatsFromItem(Map<String, dynamic> item) {
 }
 
 /// 从服务端 item map 读取关键字段。
-String priceItemTitle(dynamic item) => (item is Map ? (item['title'] ?? item['name'] ?? '未命名心愿') : '未命名心愿').toString();
+String priceItemTitle(dynamic item) =>
+    (item is Map ? (item['title'] ?? item['name'] ?? '未命名心愿') : '未命名心愿')
+        .toString();
 String? priceItemBarcode(dynamic item) {
   if (item is! Map) return null;
   final b = item['barcode']?.toString().trim();
@@ -326,7 +361,8 @@ const List<String> kEcommerceLinkKeywords = <String>[
 
 /// 从文本中提取第一个 http(s) URL；没有返回 null。
 String? extractFirstUrl(String text) {
-  final m = RegExp(r'https?://[^\s\u4e00-\u9fa5，。；、！!（）()【】]+').firstMatch(text);
+  final m = RegExp(r'https?://[^\s\u4e00-\u9fa5，。；、！!（）()【】]+')
+      .firstMatch(text);
   if (m == null) return null;
   return m.group(0)?.replaceAll(RegExp(r'[，。；、！!）)\]】]+$'), '');
 }
@@ -339,8 +375,16 @@ bool looksLikeEcommerceLinkText(String text) {
   for (final k in kEcommerceLinkKeywords) {
     if (lower.contains(k)) return true;
   }
-  final hasPlatformName = const ['淘宝', '天猫', '京东', '拼多多', '抖音', '闲鱼', '盒马', '山姆']
-      .any(t.contains);
+  final hasPlatformName = const [
+    '淘宝',
+    '天猫',
+    '京东',
+    '拼多多',
+    '抖音',
+    '闲鱼',
+    '盒马',
+    '山姆',
+  ].any(t.contains);
   if (!hasPlatformName) return false;
   return lower.contains('http') ||
       t.contains('￥') ||
@@ -365,7 +409,10 @@ typedef PriceConfigLoader = Future<PriceConfig?> Function();
 Future<PriceConfig?> _loadConfigFromPrefs() async {
   try {
     final prefs = await SharedPreferences.getInstance();
-    final url = (prefs.getString('server_url') ?? '').trim().replaceAll(RegExp(r'/+$'), '');
+    final url = (prefs.getString('server_url') ?? '').trim().replaceAll(
+      RegExp(r'/+$'),
+      '',
+    );
     final key = (prefs.getString('api_key') ?? '').trim();
     if (url.isEmpty) return null;
     return (baseUrl: url, apiKey: key);
@@ -376,14 +423,20 @@ Future<PriceConfig?> _loadConfigFromPrefs() async {
 
 /// 价格追踪 API 客户端。
 class PriceService {
-  PriceService({http.Client? client, PriceConfigLoader? configLoader, this.timeout = const Duration(seconds: 15)})
-      : _client = client ?? http.Client(),
-        _configLoader = configLoader ?? _loadConfigFromPrefs;
+  PriceService({
+    http.Client? client,
+    PriceConfigLoader? configLoader,
+    VisionPreprocessService? visionPreprocess,
+    this.timeout = const Duration(seconds: 15),
+  }) : _client = client ?? http.Client(),
+       _configLoader = configLoader ?? _loadConfigFromPrefs,
+       _preprocess = visionPreprocess ?? VisionPreprocessService();
 
   static final PriceService instance = PriceService();
 
   final http.Client _client;
   final PriceConfigLoader _configLoader;
+  final VisionPreprocessService _preprocess;
   final Duration timeout;
 
   Future<Map<String, dynamic>> _request(
@@ -411,25 +464,41 @@ class PriceService {
     try {
       switch (method) {
         case 'GET':
-          res = await _client.get(uri, headers: headers).timeout(effectiveTimeout);
+          res = await _client
+              .get(uri, headers: headers)
+              .timeout(effectiveTimeout);
           break;
         case 'POST':
           res = await _client
-              .post(uri, headers: headers, body: jsonEncode(body ?? const <String, dynamic>{}))
+              .post(
+                uri,
+                headers: headers,
+                body: jsonEncode(body ?? const <String, dynamic>{}),
+              )
               .timeout(effectiveTimeout);
           break;
         case 'PATCH':
           res = await _client
-              .patch(uri, headers: headers, body: jsonEncode(body ?? const <String, dynamic>{}))
+              .patch(
+                uri,
+                headers: headers,
+                body: jsonEncode(body ?? const <String, dynamic>{}),
+              )
               .timeout(effectiveTimeout);
           break;
         case 'PUT':
           res = await _client
-              .put(uri, headers: headers, body: jsonEncode(body ?? const <String, dynamic>{}))
+              .put(
+                uri,
+                headers: headers,
+                body: jsonEncode(body ?? const <String, dynamic>{}),
+              )
               .timeout(effectiveTimeout);
           break;
         case 'DELETE':
-          res = await _client.delete(uri, headers: headers).timeout(effectiveTimeout);
+          res = await _client
+              .delete(uri, headers: headers)
+              .timeout(effectiveTimeout);
           break;
         default:
           throw PriceApiException(0, '不支持的请求方式');
@@ -451,8 +520,13 @@ class PriceService {
       }
     }
     if (res.statusCode < 200 || res.statusCode >= 300) {
-      final msg = (decoded['message'] ?? decoded['error'] ?? '').toString().trim();
-      throw PriceApiException(res.statusCode, msg.isNotEmpty ? msg : _defaultErrorForStatus(res.statusCode));
+      final msg = (decoded['message'] ?? decoded['error'] ?? '')
+          .toString()
+          .trim();
+      throw PriceApiException(
+        res.statusCode,
+        msg.isNotEmpty ? msg : _defaultErrorForStatus(res.statusCode),
+      );
     }
     return decoded;
   }
@@ -471,7 +545,10 @@ class PriceService {
     final res = await _request('GET', '/api/prices/items');
     final raw = res['items'];
     if (raw is! List) return const [];
-    return raw.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+    return raw
+        .whereType<Map>()
+        .map((e) => Map<String, dynamic>.from(e))
+        .toList();
   }
 
   /// 新建心愿条目（走通用资源接口 PUT /api/wishlist，仅使用 v1.6/v1.8.1 白名单字段）。
@@ -489,17 +566,23 @@ class PriceService {
     final id = 'wish_${DateTime.now().microsecondsSinceEpoch}';
     final cleanProductUrl = productUrl?.trim() ?? '';
     final cleanImageUrl = imageUrl?.trim() ?? '';
-    await _request('PUT', '/api/wishlist', body: {
-      'id': id,
-      'title': cleanTitle,
-      'status': 'watching',
-      'price_source': 'manual',
-      if (platform != null && platform.trim().isNotEmpty) 'platform': platform.trim(),
-      if (barcode != null && barcode.trim().isNotEmpty) 'barcode': barcode.trim(),
-      if (cleanProductUrl.isNotEmpty) 'product_url': cleanProductUrl,
-      if (cleanImageUrl.isNotEmpty) 'image_url': cleanImageUrl,
-      'target_price': ?targetPrice,
-    });
+    await _request(
+      'PUT',
+      '/api/wishlist',
+      body: {
+        'id': id,
+        'title': cleanTitle,
+        'status': 'watching',
+        'price_source': 'manual',
+        if (platform != null && platform.trim().isNotEmpty)
+          'platform': platform.trim(),
+        if (barcode != null && barcode.trim().isNotEmpty)
+          'barcode': barcode.trim(),
+        if (cleanProductUrl.isNotEmpty) 'product_url': cleanProductUrl,
+        if (cleanImageUrl.isNotEmpty) 'image_url': cleanImageUrl,
+        'target_price': ?targetPrice,
+      },
+    );
     return id;
   }
 
@@ -529,7 +612,8 @@ class PriceService {
       'price': price,
       'source': normalizePriceSourceValue(source),
       if (itemId != null && itemId.trim().isNotEmpty) 'item_id': itemId.trim(),
-      if (barcode != null && barcode.trim().isNotEmpty) 'barcode': barcode.trim(),
+      if (barcode != null && barcode.trim().isNotEmpty)
+        'barcode': barcode.trim(),
       if (note != null && note.trim().isNotEmpty) 'note': note.trim(),
       if (at != null && at.trim().isNotEmpty) 'at': at.trim(),
     };
@@ -538,7 +622,10 @@ class PriceService {
 
   /// 单个条目的详情（含 stats）。
   Future<Map<String, dynamic>?> itemDetail(String id) async {
-    final res = await _request('GET', '/api/prices/items/${Uri.encodeComponent(id)}');
+    final res = await _request(
+      'GET',
+      '/api/prices/items/${Uri.encodeComponent(id)}',
+    );
     final item = res['item'];
     return item is Map ? Map<String, dynamic>.from(item) : null;
   }
@@ -560,23 +647,37 @@ class PriceService {
       'barcode': ?barcode,
       'target_price': ?targetPrice,
       if (clearTarget) 'clear_target': true,
-      if (priceSource != null) 'price_source': normalizePriceSourceValue(priceSource),
+      if (priceSource != null)
+        'price_source': normalizePriceSourceValue(priceSource),
       if (productUrl != null)
         'product_url': productUrl.trim().isEmpty ? null : productUrl.trim(),
       if (imageUrl != null)
         'image_url': imageUrl.trim().isEmpty ? null : imageUrl.trim(),
     };
-    return _request('PATCH', '/api/prices/items/${Uri.encodeComponent(id)}', body: body);
+    return _request(
+      'PATCH',
+      '/api/prices/items/${Uri.encodeComponent(id)}',
+      body: body,
+    );
   }
 
   /// 删除一条价格记录（index / at / price 三选一）；返回 {item, removed, history}。
-  Future<Map<String, dynamic>> deleteRecord(String itemId, {int? index, String? at, num? price}) async {
+  Future<Map<String, dynamic>> deleteRecord(
+    String itemId, {
+    int? index,
+    String? at,
+    num? price,
+  }) async {
     final q = <String, String>{
       if (index != null) 'index': '$index',
       if (at != null && at.trim().isNotEmpty) 'at': at.trim(),
       if (price != null) 'price': price.toString(),
     };
-    return _request('DELETE', '/api/prices/items/${Uri.encodeComponent(itemId)}/history', query: q);
+    return _request(
+      'DELETE',
+      '/api/prices/items/${Uri.encodeComponent(itemId)}/history',
+      query: q,
+    );
   }
 
   /// 按条码查当前成员的本地价史（只返回自己的条目；查不到时 items 为空、不报错）。
@@ -587,16 +688,29 @@ class PriceService {
   }
 
   /// 目标价提醒列表与未读数。
-  Future<({List<Map<String, dynamic>> alerts, int unread})> listAlerts({bool unreadOnly = false}) async {
-    final res = await _request('GET', '/api/prices/alerts', query: unreadOnly ? const {'unread': '1'} : null);
+  Future<({List<Map<String, dynamic>> alerts, int unread})> listAlerts({
+    bool unreadOnly = false,
+  }) async {
+    final res = await _request(
+      'GET',
+      '/api/prices/alerts',
+      query: unreadOnly ? const {'unread': '1'} : null,
+    );
     final raw = res['alerts'];
-    final list = raw is List ? raw.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList() : <Map<String, dynamic>>[];
-    final unread = res['unread'] is num ? (res['unread'] as num).toInt() : list.where((a) => a['read_at'] == null).length;
+    final list = raw is List
+        ? raw.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList()
+        : <Map<String, dynamic>>[];
+    final unread = res['unread'] is num
+        ? (res['unread'] as num).toInt()
+        : list.where((a) => a['read_at'] == null).length;
     return (alerts: list, unread: unread);
   }
 
   Future<void> markAlertRead(String alertId) async {
-    await _request('POST', '/api/prices/alerts/${Uri.encodeComponent(alertId)}/read');
+    await _request(
+      'POST',
+      '/api/prices/alerts/${Uri.encodeComponent(alertId)}/read',
+    );
   }
 
   Future<int> markAllAlertsRead() async {
@@ -612,7 +726,41 @@ class PriceService {
 
   /// 截图识价：只识别字段、不落库；客户端确认后再调 [recordPrice]。
   /// [imageBase64] 可带 data URL 前缀；[mime] 默认 image/jpeg。
-  Future<Map<String, dynamic>> recognizePrice({required String imageBase64, String mime = 'image/jpeg'}) {
-    return _request('POST', '/api/prices/recognize', body: {'image_base64': imageBase64, 'mime': mime});
+  /// 上传前先在本机 OCR 判定内容；失败/无法判定/命中敏感内容都不上传云端。
+  Future<Map<String, dynamic>> recognizePrice({
+    required String imageBase64,
+    String mime = 'image/jpeg',
+  }) async {
+    final raw = imageBase64.trim();
+    final comma = raw.indexOf(',');
+    final b64 = raw.startsWith('data:') && comma >= 0
+        ? raw.substring(comma + 1)
+        : raw;
+    final Uint8List bytes;
+    try {
+      bytes = base64Decode(b64.trim());
+    } on FormatException {
+      throw PriceApiException(400, '图片内容无法解析，请重新选择图片或手动录入价格');
+    }
+    if (bytes.isEmpty) {
+      throw PriceApiException(400, '未读取到图片内容，请重新选择图片或手动录入价格');
+    }
+    final precheck = await precheckClientImageForCloud(
+      _preprocess,
+      bytes,
+      name: 'price',
+      mimeType: mime,
+    );
+    if (!precheck.allowed) {
+      throw PriceApiException(
+        422,
+        precheck.reason ?? '图片未通过本机安全预检，不会上传云端模型。请手动录入价格。',
+      );
+    }
+    return _request(
+      'POST',
+      '/api/prices/recognize',
+      body: {'image_base64': imageBase64, 'mime': mime},
+    );
   }
 }

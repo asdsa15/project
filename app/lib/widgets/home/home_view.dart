@@ -43,7 +43,9 @@ import '../../pages/family_hub_page.dart';
 import '../../pages/fixed_costs_page.dart';
 import '../../pages/handoffs_page.dart';
 import '../../pages/health_page.dart';
+
 import 'package:shared_preferences/shared_preferences.dart';
+
 import '../../pages/kitchen_page.dart';
 import '../../pages/focus_page.dart';
 import '../../pages/tools/image_extract_page.dart';
@@ -87,10 +89,14 @@ import '../travel_city_marks.dart';
 import '../travel_sphere_view.dart';
 import 'home_bento_strip.dart';
 import 'home_daily_view.dart';
+import 'home_focus_card.dart';
+import 'home_focus_handoff_page.dart';
+import 'home_focus_model.dart';
 import 'favorites_editor.dart';
 import '../attention_strip.dart';
 import 'home_sheets.dart';
 import 'home_template_headers.dart';
+import 'home_leisure_continue.dart';
 import '../../services/leisure_store.dart';
 
 class HomeView extends StatefulWidget {
@@ -114,7 +120,7 @@ class HomeView extends StatefulWidget {
 
   final bool startCompact;
   const HomeView({
-    this.startCompact=false,
+    this.startCompact = false,
     super.key,
     required this.state,
     required this.onPickRegion,
@@ -187,10 +193,11 @@ class _HomePalette {
       card: cs.surfaceContainerLow,
       ink: cs.onSurface,
       inkSecondary: cs.onSurfaceVariant,
-      inkTertiary: Color.lerp(cs.onSurfaceVariant, cs.surface, 0.32) ??
+      inkTertiary:
+          Color.lerp(cs.onSurfaceVariant, cs.surface, 0.32) ??
           cs.onSurfaceVariant,
-      hairline: Color.lerp(cs.outlineVariant, cs.surface, 0.35) ??
-          cs.outlineVariant,
+      hairline:
+          Color.lerp(cs.outlineVariant, cs.surface, 0.35) ?? cs.outlineVariant,
       track: cs.surfaceContainerHighest,
       terracotta: cs.primary,
       terracottaSoft: soft(cs.primaryContainer),
@@ -213,9 +220,7 @@ class _HomePalette {
     return BoxDecoration(
       color: card,
       borderRadius: BorderRadius.circular(radius),
-      border: dark
-          ? Border.all(color: hairline, width: 1)
-          : null,
+      border: dark ? Border.all(color: hairline, width: 1) : null,
       boxShadow: dark
           ? null
           : <BoxShadow>[
@@ -279,7 +284,7 @@ class _HomeViewState extends State<HomeView> {
 
   // ---- v2.0 首页内编辑态（长按任意卡片 / 顶栏编辑入口进入） ----
   bool _editing = false;
-  late bool _overview=widget.startCompact;
+  late bool _overview = widget.startCompact;
   HomeDashboardPrefs? _editBasePrefs;
   List<HomeCard> _editOrder = <HomeCard>[];
   Set<HomeCard> _editHidden = <HomeCard>{};
@@ -305,6 +310,7 @@ class _HomeViewState extends State<HomeView> {
   String? _highlightCardId;
   String? _pendingRevealCardId;
   Timer? _highlightTimer;
+
   /// v2.3 H7：带「撤销」的编辑提示显示期间，为编辑列表预留底部空间，避免浮动
   /// SnackBar 盖住新加入卡片底部的「一键常驻 / 改回有内容时显示」等控件。
   bool _editActionSnackVisible = false;
@@ -312,9 +318,9 @@ class _HomeViewState extends State<HomeView> {
   final ScrollController _editScrollController = ScrollController();
   final Map<String, GlobalKey> _cardAnchors = <String, GlobalKey>{};
   GlobalKey _anchorFor(String cardId) => _cardAnchors.putIfAbsent(
-        cardId,
-        () => GlobalKey(debugLabel: 'home_card_anchor_$cardId'),
-      );
+    cardId,
+    () => GlobalKey(debugLabel: 'home_card_anchor_$cardId'),
+  );
 
   // ---- v2.3 H2/H4/H5：我的常用（可替换 8 项）与首次个人工具提示 ----
   // 持久化按「服务器·家庭·成员」隔离（featureScopeIdOf）；身份未确认时不读不写，
@@ -323,27 +329,43 @@ class _HomeViewState extends State<HomeView> {
   bool _oneRow = false;
 
   String? get _favoritePartition {
-    final verified=featureScopeIdOf(state);
-    if(verified!=null)return verified;
-    if(state.currentMember==null && state.displayMemberId!=null && state.accountScopeKey.isNotEmpty)return state.accountScopeKey;
+    final verified = featureScopeIdOf(state);
+    if (verified != null) return verified;
+    if (state.currentMember == null &&
+        state.displayMemberId != null &&
+        state.accountScopeKey.isNotEmpty)
+      return state.accountScopeKey;
     return null;
   }
 
   Future<void> _editFavorites() async {
-    final scope=_favoritePartition;
-    final result=await showModalBottomSheet<FavoriteLayout>(context:context,isScrollControlled:true,useSafeArea:true,showDragHandle:true,
-      builder:(_)=>FavoritesEditor(initial:(keys:_favKeys,oneRow:_oneRow),options:kHomeFavoriteSupportedKeys.where(_favAllowed).toList(),defaults:_resolveFavorites([])));
-    if(!mounted||result==null||scope!=_favoritePartition)return;
-    if(scope==null){
-      setState((){_favKeys=result.keys;_oneRow=result.oneRow;});
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('身份尚未确认，本次调整仅在当前页面有效')));
+    final scope = _favoritePartition;
+    final result = await showModalBottomSheet<FavoriteLayout>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      showDragHandle: true,
+      builder: (_) => FavoritesEditor(
+        initial: (keys: _favKeys, oneRow: _oneRow),
+        options: kHomeFavoriteSupportedKeys.where(_favAllowed).toList(),
+        defaults: _resolveFavorites([]),
+      ),
+    );
+    if (!mounted || result == null || scope != _favoritePartition) return;
+    if (scope == null) {
+      setState(() {
+        _favKeys = result.keys;
+        _oneRow = result.oneRow;
+      });
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('身份尚未确认，本次调整仅在当前页面有效')));
       return;
     }
-    final id=homeFavoriteScopeId(scope);
-    final prefs=await SharedPreferences.getInstance();
-    await saveHomeFavorites(id,result.keys);
-    await prefs.setBool('fav_one_$id',result.oneRow);
-    if(mounted)await _syncFavorites(reload:true);
+    final id = homeFavoriteScopeId(scope);
+    final prefs = await SharedPreferences.getInstance();
+    await saveHomeFavorites(id, result.keys);
+    await prefs.setBool('fav_one_$id', result.oneRow);
+    if (mounted) await _syncFavorites(reload: true);
   }
 
   Future<void> _arrange(String key) async {
@@ -351,33 +373,77 @@ class _HomeViewState extends State<HomeView> {
     if (scope == null) return;
     final items = [..._favKeys];
     final i = items.indexOf(key);
-    if(i<0)return;
+    if (i < 0) return;
     final result = await showModalBottomSheet<String>(
-      context: context, showDragHandle:true, useSafeArea:true, isScrollControlled:true,
-      builder:(ctx)=>SafeArea(child:SingleChildScrollView(child:Column(mainAxisSize:MainAxisSize.min,children:[
-        Text(homeFavoriteLabel(key),style:Theme.of(ctx).textTheme.titleMedium),
-        ListTile(leading:const Icon(Icons.view_agenda_outlined),title:Text(_oneRow?'显示两行常用':'只显示前四项'),onTap:()=>Navigator.pop(ctx,'rows')),
-        if(i>0)ListTile(leading:const Icon(Icons.vertical_align_top),title:const Text('移到首位'),onTap:()=>Navigator.pop(ctx,'first')),
-        if(items.length>1)ListTile(leading:const Icon(Icons.remove_circle_outline),title:const Text('从常用移除'),onTap:()=>Navigator.pop(ctx,'remove')),
-        const Divider(),const Text('替换为'),
-        Padding(padding:const EdgeInsets.all(12),child:Wrap(spacing:6,children:[
-          for(final k in kHomeFavoriteSupportedKeys)
-            if(_favAllowed(k)&&!items.contains(k)) ActionChip(label:Text(homeFavoriteLabel(k)),onPressed:()=>Navigator.pop(ctx,k)),
-        ])),
-      ]))));
-    if(!mounted||result==null||scope!=_favoritePartition)return;
-    final id=homeFavoriteScopeId(scope);
-    if(result=='rows'){
-      final prefs=await SharedPreferences.getInstance();
-      await prefs.setBool('fav_one_$id',!_oneRow);
-    }else{
-      if(result=='first'){items.insert(0,items.removeAt(i));}
-      else if(result=='remove'){items.removeAt(i);}
-      else{items[i]=result;}
-      await saveHomeFavorites(id,items);
+      context: context,
+      showDragHandle: true,
+      useSafeArea: true,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                homeFavoriteLabel(key),
+                style: Theme.of(ctx).textTheme.titleMedium,
+              ),
+              ListTile(
+                leading: const Icon(Icons.view_agenda_outlined),
+                title: Text(_oneRow ? '显示两行常用' : '只显示前四项'),
+                onTap: () => Navigator.pop(ctx, 'rows'),
+              ),
+              if (i > 0)
+                ListTile(
+                  leading: const Icon(Icons.vertical_align_top),
+                  title: const Text('移到首位'),
+                  onTap: () => Navigator.pop(ctx, 'first'),
+                ),
+              if (items.length > 1)
+                ListTile(
+                  leading: const Icon(Icons.remove_circle_outline),
+                  title: const Text('从常用移除'),
+                  onTap: () => Navigator.pop(ctx, 'remove'),
+                ),
+              const Divider(),
+              const Text('替换为'),
+              Padding(
+                padding: const EdgeInsets.all(12),
+                child: Wrap(
+                  spacing: 6,
+                  children: [
+                    for (final k in kHomeFavoriteSupportedKeys)
+                      if (_favAllowed(k) && !items.contains(k))
+                        ActionChip(
+                          label: Text(homeFavoriteLabel(k)),
+                          onPressed: () => Navigator.pop(ctx, k),
+                        ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (!mounted || result == null || scope != _favoritePartition) return;
+    final id = homeFavoriteScopeId(scope);
+    if (result == 'rows') {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('fav_one_$id', !_oneRow);
+    } else {
+      if (result == 'first') {
+        items.insert(0, items.removeAt(i));
+      } else if (result == 'remove') {
+        items.removeAt(i);
+      } else {
+        items[i] = result;
+      }
+      await saveHomeFavorites(id, items);
     }
-    if(mounted)await _syncFavorites(reload:true);
+    if (mounted) await _syncFavorites(reload: true);
   }
+
   List<String> _favSaved = const <String>[];
   List<String> _favKeys = List<String>.of(kHomeFavoriteDefaultKeys);
   bool _favLoaded = false;
@@ -406,10 +472,10 @@ class _HomeViewState extends State<HomeView> {
   }
 
   List<String> _resolveFavorites(List<String> saved) => resolveHomeFavorites(
-        saved,
-        allowed: _favAllowed,
-        voiceFirst: HomeA11yPrefs.instance.voiceFirst,
-      );
+    saved,
+    allowed: _favAllowed,
+    voiceFirst: HomeA11yPrefs.instance.voiceFirst,
+  );
 
   /// 读取当前归属的常用与提示记录；角色 / 语音优先 / 厨房开关变化时也会重新校验。
   Future<void> _syncFavorites({bool reload = false}) async {
@@ -428,9 +494,11 @@ class _HomeViewState extends State<HomeView> {
     }
     var saved = _favSaved;
     if (reload || scope != _favScope || !_favLoaded) {
-      final prefs=await SharedPreferences.getInstance();
+      final prefs = await SharedPreferences.getInstance();
       saved = await loadHomeFavorites(homeFavoriteScopeId(scope));
-      if(mounted && epoch==_favEpoch) _oneRow=prefs.getBool('fav_one_${homeFavoriteScopeId(scope)}')??false;
+      if (mounted && epoch == _favEpoch)
+        _oneRow =
+            prefs.getBool('fav_one_${homeFavoriteScopeId(scope)}') ?? false;
       if (!mounted || epoch != _favEpoch) return;
     }
     var tip = _tipRecord;
@@ -526,15 +594,33 @@ class _HomeViewState extends State<HomeView> {
   /// 打开常用区里的任一入口（首页四格、首次提示、目录里的「打开」共用）。
   void _openFavoriteKey(String key) {
     switch (key) {
-      case 'week_view': _openPage(WeekViewPage(state:state));return;
-      case 'trip_import': _openPage(TripImportPage(state:state));return;
-      case 'music_library': _openPage(MusicLibraryPage(state:state)); return;
-case 'reader_library': _openPage(ReaderLibraryPage(state:state)); return;
-case 'family_kitchen': _openPage(KitchenPage(state:state)); return;
-case 'wish_package': _openPage(PersonalExtrasPage(state:state,initialTab:2)); return;
-case 'health_trends': _openPage(HealthPage(state:state)); return;
-case 'focus_timer': _openPage(FocusPage(state:state)); return;
-case 'image_extract': _openPage(const ImageExtractPage()); return;
+      case 'week_view':
+        _openPage(WeekViewPage(state: state));
+        return;
+      case 'trip_import':
+        _openPage(TripImportPage(state: state));
+        return;
+      case 'music_library':
+        _openPage(MusicLibraryPage(state: state));
+        return;
+      case 'reader_library':
+        _openPage(ReaderLibraryPage(state: state));
+        return;
+      case 'family_kitchen':
+        _openPage(KitchenPage(state: state));
+        return;
+      case 'wish_package':
+        _openPage(PersonalExtrasPage(state: state, initialTab: 2));
+        return;
+      case 'health_trends':
+        _openPage(HealthPage(state: state));
+        return;
+      case 'focus_timer':
+        _openPage(FocusPage(state: state));
+        return;
+      case 'image_extract':
+        _openPage(const ImageExtractPage());
+        return;
       case 'quick_expense':
         widget.onQuickExpense();
         return;
@@ -639,9 +725,11 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
     HomeA11yPrefs.instance.addListener(_onStateChanged);
     unawaited(HomeA11yPrefs.instance.load());
     HomeTemplateStore.instance.addListener(_onStateChanged);
-    unawaited(HomeTemplateStore.instance.load(
-      (state.currentMember?['id'] ?? '').toString(),
-    ));
+    unawaited(
+      HomeTemplateStore.instance.load(
+        (state.currentMember?['id'] ?? '').toString(),
+      ),
+    );
     _scrollController.addListener(_onScroll);
     _loadWeather();
     _loadOil();
@@ -785,6 +873,35 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
     Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => page));
   }
 
+  /// 首页「现在做什么」：只用已加载的待办与家庭交接投影，不发网络请求。
+  /// 具体记录直达：待办 → ActionPage(highlightId)，交接 → 单条交接记录页。
+  void _openHomeFocusItem(HomeFocusItem item) {
+    switch (item.source) {
+      case HomeFocusSource.todo:
+        _openPage(
+          ActionPage(state: state, initialTab: 0, highlightId: item.recordId),
+        );
+      case HomeFocusSource.handoff:
+        _openPage(HomeFocusHandoffPage(state: state, handoffId: item.recordId));
+    }
+  }
+
+  HomeFocusProjection _homeFocusProjection(DateTime now) {
+    final myMemberId =
+        (state.currentMember?['id'] ?? state.displayMemberId ?? '')
+            .toString()
+            .trim();
+    return buildHomeFocusProjection(
+      buildHomeFocusCandidates(
+        todos: state.todos,
+        handoffs: state.taskHandoffs,
+        myMemberId: myMemberId,
+        members: state.familyMembers,
+      ),
+      now: now,
+    );
+  }
+
   void _openAi() => _openPage(AiChatPage(state: state));
 
   /// AI 建议 chip：直接带 initialQuery 打开 AiChatPage（自动发送该问题）。
@@ -861,17 +978,20 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
     if (status.label == '同步中') {
       detail = '正在与服务器同步，完成后这里会显示结果。';
     } else if (data.failedOutbox > 0) {
-      detail = '${data.failedOutbox} 项同步失败，${data.pendingOutbox} 项等待同步。'
+      detail =
+          '${data.failedOutbox} 项同步失败，${data.pendingOutbox} 项等待同步。'
           '记录仍保存在本机，重试不会丢失数据。';
     } else if (data.pendingOutbox > 0) {
       detail = '${data.pendingOutbox} 项记录正在本机等待同步，联网后会自动上传。';
     } else if (state.syncErrors.isNotEmpty) {
-      detail = '当前离线或部分数据未刷新（${state.syncErrors.keys.join('、')}），'
+      detail =
+          '当前离线或部分数据未刷新（${state.syncErrors.keys.join('、')}），'
           '当前显示的是本机缓存内容。';
     } else {
       detail = '本机记录与服务器已一致。';
     }
-    final canRetry = data.failedOutbox > 0 ||
+    final canRetry =
+        data.failedOutbox > 0 ||
         data.pendingOutbox > 0 ||
         state.syncErrors.isNotEmpty;
     showModalBottomSheet<void>(
@@ -907,8 +1027,8 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
                       status.syncing
                           ? Icons.sync_rounded
                           : (status.label == '已同步'
-                              ? Icons.cloud_done_outlined
-                              : Icons.cloud_off_outlined),
+                                ? Icons.cloud_done_outlined
+                                : Icons.cloud_off_outlined),
                       size: 20,
                       color: status.color,
                     ),
@@ -1141,23 +1261,27 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
     };
   }
 
-  List<HomeCard> _dailyOrder(List<HomeCard> cards){
-    const first=[HomeCard.date,HomeCard.quick,HomeCard.today];
-    return [...first.where(cards.contains),...cards.where((c)=>!first.contains(c))];
+  List<HomeCard> _dailyOrder(List<HomeCard> cards) {
+    const first = [HomeCard.date, HomeCard.quick, HomeCard.today];
+    return [
+      ...first.where(cards.contains),
+      ...cards.where((c) => !first.contains(c)),
+    ];
   }
 
-  HomeDashboardPrefs _initialLayout(HomeDashboardPrefs prefs){
-    final saved=state.memberSettings?['home_json'];
-    if(saved!=null&&saved.toString().trim().isNotEmpty)return prefs;
-    return prefs.copyWith(order:_dailyOrder(prefs.order));
+  HomeDashboardPrefs _initialLayout(HomeDashboardPrefs prefs) {
+    final saved = state.memberSettings?['home_json'];
+    if (saved != null && saved.toString().trim().isNotEmpty) return prefs;
+    return prefs.copyWith(order: _dailyOrder(prefs.order));
   }
 
   void _enterEditMode(HomeDashboardPrefs prefs) {
-    prefs=_initialLayout(prefs);
+    prefs = _initialLayout(prefs);
     if (_editing) return;
     HapticFeedback.mediumImpact();
-    final visible =
-        prefs.order.where((c) => !prefs.hidden.contains(c)).toList();
+    final visible = prefs.order
+        .where((c) => !prefs.hidden.contains(c))
+        .toList();
     final sizes = <String, String>{
       for (final c in HomeCard.values) c.id: prefs.sizeFor(c),
     };
@@ -1425,7 +1549,7 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
       setState(() => _editSaving = false);
       return;
     }
-    _overview=false;
+    _overview = false;
     final synced = s.isConfigured;
     _clearEditFeedback(hideSnack: true);
     setState(() {
@@ -1493,9 +1617,8 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
     final s = state;
     final gen = _editGeneration;
     final base = _editBasePrefs ?? HomeDashboardPrefs.defaults;
-    final next = HomeDashboardPrefs.fromMemberSettings(
-      s.memberSettings,
-    ).copyWith(showFamilyOnHome: true);
+    final next = HomeDashboardPrefs.fromMemberSettings(s.memberSettings)
+        .copyWith(showFamilyOnHome: true);
     setState(() => _editSaving = true);
     final ok = await s.updateHomePrefs(<String, dynamic>{
       'home_json': next.toJsonString(),
@@ -1724,8 +1847,8 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
         color: palette.bg,
         child: LayoutBuilder(
           builder: (context, constraints) {
-            final width = constraints.maxWidth.isFinite &&
-                    constraints.maxWidth > 0
+            final width =
+                constraints.maxWidth.isFinite && constraints.maxWidth > 0
                 ? constraints.maxWidth
                 : 360.0;
             final draft = _editDraftPrefs();
@@ -1880,10 +2003,25 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
                     ),
                   ),
                 ),
-                if(MediaQuery.sizeOf(context).height>620)Wrap(alignment:WrapAlignment.center,children:[
-                  TextButton.icon(onPressed:_editSaving?null:()=>setState(()=>_editOrder=_dailyOrder(_editOrder)),icon:const Icon(Icons.vertical_align_top,size:16),label:const Text('常用和今日提前')),
-                  TextButton(onPressed:_editFavorites,child:const Text('常用设置')),
-                ]),
+                if (MediaQuery.sizeOf(context).height > 620)
+                  Wrap(
+                    alignment: WrapAlignment.center,
+                    children: [
+                      TextButton.icon(
+                        onPressed: _editSaving
+                            ? null
+                            : () => setState(
+                                () => _editOrder = _dailyOrder(_editOrder),
+                              ),
+                        icon: const Icon(Icons.vertical_align_top, size: 16),
+                        label: const Text('常用和今日提前'),
+                      ),
+                      TextButton(
+                        onPressed: _editFavorites,
+                        child: const Text('常用设置'),
+                      ),
+                    ],
+                  ),
                 if (_editSaving ||
                     state.homePrefsSavePhase != HomePrefsSavePhase.idle)
                   _buildEditSaveStatus(palette, hPad),
@@ -1947,9 +2085,7 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
                   padding: EdgeInsets.fromLTRB(hPad, 6, hPad, pad.bottom + 8),
                   decoration: BoxDecoration(
                     color: palette.bg,
-                    border: Border(
-                      top: BorderSide(color: palette.hairline),
-                    ),
+                    border: Border(top: BorderSide(color: palette.hairline)),
                   ),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
@@ -1980,7 +2116,9 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
                                   horizontal: 10,
                                 ),
                               ),
-                              onPressed: _editSaving ? null : _enableFamilyOnHome,
+                              onPressed: _editSaving
+                                  ? null
+                                  : _enableFamilyOnHome,
                               child: const Text(
                                 '去开启',
                                 style: TextStyle(
@@ -1993,39 +2131,41 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
                         ),
                       Row(
                         children: <Widget>[
-                      Text(
-                        '+ 添加模块',
-                        style: TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w600,
-                          height: 1.2,
-                          color: palette.inkSecondary,
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: addable.isEmpty
-                            ? Text(
-                                '全部模块都已添加',
-                                style: TextStyle(
-                                  fontSize: 14,
-                                  color: palette.inkTertiary,
-                                ),
-                              )
-                            : SingleChildScrollView(
-                                scrollDirection: Axis.horizontal,
-                                child: Row(
-                                  children: <Widget>[
-                                    for (var i = 0;
-                                        i < addable.length;
-                                        i++) ...<Widget>[
-                                      if (i > 0) const SizedBox(width: 6),
-                                      _editAddChip(addable[i], palette),
-                                    ],
-                                  ],
-                                ),
-                              ),
-                      ),
+                          Text(
+                            '+ 添加模块',
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
+                              height: 1.2,
+                              color: palette.inkSecondary,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: addable.isEmpty
+                                ? Text(
+                                    '全部模块都已添加',
+                                    style: TextStyle(
+                                      fontSize: 14,
+                                      color: palette.inkTertiary,
+                                    ),
+                                  )
+                                : SingleChildScrollView(
+                                    scrollDirection: Axis.horizontal,
+                                    child: Row(
+                                      children: <Widget>[
+                                        for (
+                                          var i = 0;
+                                          i < addable.length;
+                                          i++
+                                        ) ...<Widget>[
+                                          if (i > 0) const SizedBox(width: 6),
+                                          _editAddChip(addable[i], palette),
+                                        ],
+                                      ],
+                                    ),
+                                  ),
+                          ),
                         ],
                       ),
                     ],
@@ -2047,8 +2187,8 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
     final label = _editSaving
         ? '保存中…'
         : (s.homePrefsSavePhase == HomePrefsSavePhase.idle
-            ? '本机已保存'
-            : s.homePrefsSavePhase.label);
+              ? '本机已保存'
+              : s.homePrefsSavePhase.label);
     final buttonStyle = TextButton.styleFrom(
       foregroundColor: palette.terracotta,
       minimumSize: const Size(48, 40),
@@ -2075,8 +2215,8 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
                   _editSaving
                       ? Icons.cloud_upload_outlined
                       : (pending
-                          ? Icons.cloud_off_outlined
-                          : Icons.cloud_done_outlined),
+                            ? Icons.cloud_off_outlined
+                            : Icons.cloud_done_outlined),
                   size: 16,
                   color: pending ? palette.coral : palette.terracotta,
                 ),
@@ -2149,22 +2289,22 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
       textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
     );
     Widget badge(String text, String keyId) => Container(
-          key: ValueKey<String>(keyId),
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-          decoration: BoxDecoration(
-            color: palette.track,
-            borderRadius: BorderRadius.circular(999),
-          ),
-          child: Text(
-            text,
-            style: TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w600,
-              height: 1.2,
-              color: palette.inkSecondary,
-            ),
-          ),
-        );
+      key: ValueKey<String>(keyId),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(
+        color: palette.track,
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Text(
+        text,
+        style: TextStyle(
+          fontSize: 12,
+          fontWeight: FontWeight.w600,
+          height: 1.2,
+          color: palette.inkSecondary,
+        ),
+      ),
+    );
     final trigger = card == HomeCard.family && !familyAllowed
         ? '家庭动态已在首页关闭（隐私开关未开启，不会出现）'
         : HomeCardDisplay.triggerFor(card.id);
@@ -2229,11 +2369,7 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
               '家庭动态关闭时不会显示在首页；从下方「去开启」可回到首页，'
               '这是账号级隐私开关，不会自动打开。',
               key: const ValueKey('home_edit_family_off_note'),
-              style: TextStyle(
-                fontSize: 12,
-                height: 1.3,
-                color: palette.coral,
-              ),
+              style: TextStyle(fontSize: 12, height: 1.3, color: palette.coral),
             ),
           ),
       ],
@@ -2260,7 +2396,10 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
             onTap: _editSaving ? null : () => _setEditSize(card, size),
             child: Center(
               child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 4,
+                ),
                 decoration: BoxDecoration(
                   color: selected ? palette.terracottaSoft : palette.track,
                   borderRadius: radius,
@@ -2342,9 +2481,11 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
         duration: const Duration(milliseconds: 220),
         curve: Curves.easeOut,
         decoration: highlighted
-            ? palette.cardDecoration(radius: 16).copyWith(
-                  border: Border.all(color: palette.terracotta, width: 1.6),
-                )
+            ? palette
+                  .cardDecoration(radius: 16)
+                  .copyWith(
+                    border: Border.all(color: palette.terracotta, width: 1.6),
+                  )
             : palette.cardDecoration(radius: 16),
         child: Padding(
           padding: const EdgeInsets.fromLTRB(4, 4, 4, 4),
@@ -2379,10 +2520,14 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
                         children: <Widget>[
                           if (fixedSize)
                             Container(
-                              key: ValueKey<String>('home_edit_fixed_${card.id}'),
+                              key: ValueKey<String>(
+                                'home_edit_fixed_${card.id}',
+                              ),
                               constraints: const BoxConstraints(minHeight: 48),
                               alignment: Alignment.center,
-                              padding: const EdgeInsets.symmetric(horizontal: 10),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                              ),
                               decoration: BoxDecoration(
                                 color: palette.track,
                                 borderRadius: BorderRadius.circular(999),
@@ -2469,7 +2614,9 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
                           fixedSize: const Size(48, 48),
                           padding: EdgeInsets.zero,
                         ),
-                        onPressed: _editSaving ? null : () => _removeEditCard(card),
+                        onPressed: _editSaving
+                            ? null
+                            : () => _removeEditCard(card),
                         icon: Icon(
                           Icons.remove_circle_outline_rounded,
                           color: palette.coral,
@@ -2566,6 +2713,7 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
     final pad = MediaQuery.paddingOf(context);
     final ts = MediaQuery.textScalerOf(context).scale(1.0);
     final now = DateTime.now();
+    final focusProjection = _homeFocusProjection(now);
     final activeTpl = HomeTemplateStore.instance.effectiveFor(
       (state.currentMember?['id'] ?? '').toString(),
     );
@@ -2575,13 +2723,13 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
       color: palette.dark ? palette.bg : tplStyle.pageBg,
       child: LayoutBuilder(
         builder: (context, constraints) {
-          final width = constraints.maxWidth.isFinite &&
-                  constraints.maxWidth > 0
+          final width =
+              constraints.maxWidth.isFinite && constraints.maxWidth > 0
               ? constraints.maxWidth
               : 360.0;
           final data = HomeDashboardData.fromState(
             state,
-            localMemberId:state.displayMemberId,
+            localMemberId: state.displayMemberId,
             now: now,
             // v2.0：动态农历/节气节假日 ∪ 2026-2027 静态连休兜底。
             holidays: AppState.cnHolidaySetFor(now.year),
@@ -2605,18 +2753,27 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
           final gap = densish ? 7.0 : (layout.gap < 9 ? 9.0 : layout.gap);
           final topPad = pad.top + (layout.adaptive ? 4 : 2);
           // 未设预算的轻量行可关闭（本地状态）；L 档保留旧版完整 Hero，不在此隐藏。
-          final hideBudgetEmpty = !data.hasBudget &&
+          final hideBudgetEmpty =
+              !data.hasBudget &&
               _budgetEmptyDismissed &&
               layout.sizeOf(HomeCard.metrics) != HomeCardSizes.l;
           final allCards = visible
-              .where((c) =>
-                  !(hideBudgetEmpty && c == HomeCard.metrics))
+              .where((c) => !(hideBudgetEmpty && c == HomeCard.metrics))
               .toList(growable: false);
           // H4：首次只推荐一项个人工具（内联卡片，可关闭；不是弹窗，不打断操作）。
-          final displayCards=_overview?allCards.where((c)=>
-            c==HomeCard.date||c==HomeCard.quick||c==HomeCard.today||
-            data.prefs.pinned.contains(c)||data.prefs.isAlwaysDisplayed(c)).toList():allCards;
-          final personalTip = _overview?null:_currentPersonalTip();
+          final displayCards = _overview
+              ? allCards
+                    .where(
+                      (c) =>
+                          c == HomeCard.date ||
+                          c == HomeCard.quick ||
+                          c == HomeCard.today ||
+                          data.prefs.pinned.contains(c) ||
+                          data.prefs.isAlwaysDisplayed(c),
+                    )
+                    .toList()
+              : allCards;
+          final personalTip = _overview ? null : _currentPersonalTip();
           // R1 修复：不再依据估算高度锁死滚动。短页仍可下拉刷新，超屏内容由真实
           // maxScrollExtent 自然决定滚动范围。
           const physics = AlwaysScrollableScrollPhysics();
@@ -2639,6 +2796,16 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
                       pad.bottom + (densish ? 8 : 18),
                     ),
                     children: <Widget>[
+                      // 首页第一屏第一件事：最需要本人处理的一条（+ 最多两条
+                      // 摘要）。没有候选时整块不出现，原布局保持不变。
+                      if (focusProjection.isNotEmpty) ...<Widget>[
+                        HomeFocusCard(
+                          key: const ValueKey<String>('home_focus_card'),
+                          projection: focusProjection,
+                          onTap: _openHomeFocusItem,
+                        ),
+                        SizedBox(height: gap),
+                      ],
                       // v2.0：场景自动切换轻提示（仅 notice 非空时出现；一行、可撤销）。
                       if (state.sceneSwitchNotice != null) ...<Widget>[
                         _buildSceneSwitchBanner(
@@ -2647,10 +2814,10 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
                         ),
                         SizedBox(height: gap),
                       ],
-                      if(!displayCards.contains(HomeCard.date))...[
-                        _buildBentoStrip(data,palette,tplStyle,now),
-                        SizedBox(height:gap),
-                        HomeJourneys(state:state,now:now),
+                      if (!displayCards.contains(HomeCard.date)) ...[
+                        _buildBentoStrip(data, palette, tplStyle, now),
+                        SizedBox(height: gap),
+                        HomeJourneys(state: state, now: now),
                       ],
                       for (var i = 0; i < displayCards.length; i++) ...<Widget>[
                         if (i > 0) SizedBox(height: gap),
@@ -2670,30 +2837,53 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
                         ),
                         if (displayCards[i] == HomeCard.date) ...<Widget>[
                           SizedBox(height: gap),
-                          _buildBentoStrip(data,palette,tplStyle,now),
+                          _buildBentoStrip(data, palette, tplStyle, now),
                           SizedBox(height: gap),
-                          HomeJourneys(state:state,now:now),
+                          HomeJourneys(state: state, now: now),
                         ],
                       ],
-                      if(_overview&&state.pendingReviewCount>0)...[
-                        SizedBox(height:gap), AttentionStrip(state),
+                      if (_overview && state.pendingReviewCount > 0) ...[
+                        SizedBox(height: gap),
+                        AttentionStrip(state),
                       ],
-                      if(widget.startCompact)
-                        Row(children:[
-                          if(displayCards.contains(HomeCard.quick))Expanded(child:Align(alignment:Alignment.centerLeft,child:TextButton.icon(
-                            key:const ValueKey('home_edit_entry'),onPressed:()=>_enterEditMode(data.prefs),
-                            icon:const Icon(Icons.tune,size:17),label:const Text('首页布局')))),
-                          TextButton.icon(key:const ValueKey('home_more_cards'),onPressed:(){
-                            setState(()=>_overview=!_overview);
-                            if(_overview&&_scrollController.hasClients)_scrollController.jumpTo(0);
-                          },icon:Icon(_overview?Icons.expand_more:Icons.expand_less),label:Text(_overview?'更多卡片':'收起卡片')),
-                        ]),
+                      if (widget.startCompact)
+                        Row(
+                          children: [
+                            if (displayCards.contains(HomeCard.quick))
+                              Expanded(
+                                child: Align(
+                                  alignment: Alignment.centerLeft,
+                                  child: TextButton.icon(
+                                    key: const ValueKey('home_edit_entry'),
+                                    onPressed: () => _enterEditMode(data.prefs),
+                                    icon: const Icon(Icons.tune, size: 17),
+                                    label: const Text('首页布局'),
+                                  ),
+                                ),
+                              ),
+                            TextButton.icon(
+                              key: const ValueKey('home_more_cards'),
+                              onPressed: () {
+                                setState(() => _overview = !_overview);
+                                if (_overview && _scrollController.hasClients)
+                                  _scrollController.jumpTo(0);
+                              },
+                              icon: Icon(
+                                _overview
+                                    ? Icons.expand_more
+                                    : Icons.expand_less,
+                              ),
+                              label: Text(_overview ? '更多卡片' : '收起卡片'),
+                            ),
+                          ],
+                        ),
                       if (personalTip != null) ...<Widget>[
                         SizedBox(height: gap),
                         _buildPersonalToolTip(palette, personalTip),
                       ],
                       SizedBox(height: densish ? 2 : 6),
-                      if(MediaQuery.textScalerOf(context).scale(12)>=17)_buildFooter(palette, dense: densish),
+                      if (MediaQuery.textScalerOf(context).scale(12) >= 17)
+                        _buildFooter(palette, dense: densish),
                     ],
                   ),
                 ),
@@ -2787,13 +2977,22 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
       case HomeCard.date:
         final header = _buildHeader(data, palette, now);
         if (tpl == HomeTemplate.mountains) {
-          return ClipRRect(borderRadius:BorderRadius.circular(20),child:CustomPaint(
-            painter:DailyMountainPainter(bg:tplStyle.pageBg,sky:tplStyle.heroTop,rock:tplStyle.hill,sun:tplStyle.sun,dark:palette.dark),
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(10, 2, 6, 6),
-              child: header,
+          return ClipRRect(
+            borderRadius: BorderRadius.circular(20),
+            child: CustomPaint(
+              painter: DailyMountainPainter(
+                bg: tplStyle.pageBg,
+                sky: tplStyle.heroTop,
+                rock: tplStyle.hill,
+                sun: tplStyle.sun,
+                dark: palette.dark,
+              ),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(10, 2, 6, 6),
+                child: header,
+              ),
             ),
-          ));
+          );
         }
         if (tpl == HomeTemplate.leisure) {
           return Column(
@@ -2801,41 +3000,39 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
             children: <Widget>[
               header,
               const SizedBox(height: 10),
-              ValueListenableBuilder<int>(
-                valueListenable: LeisureDatabase.instance.revision,
-                builder: (_, revision, _) => FutureBuilder<LeisureMediaItem?>(
-                  key: ValueKey(memberId),
-                  future: LeisureDatabase.instance.latestItem(leisureScopeOfMember(state.currentMember)),
-                  builder: (_, snapshot) {
-                    final recent = snapshot.data;
-                    final music = recent?.mediaType == 'music';
-                    return LeisureContinueCard(
-                title: recent?.displayName,
-                music: music,
-                subtitle: recent == null ? null : music
-                    ? '音乐 · ${recent.positionMs ~/ 60000}:${(recent.positionMs ~/ 1000 % 60).toString().padLeft(2,"0")}'
-                    : '阅读 · 第 ${recent.chapterIndex + 1} 章',
+              HomeLeisureContinue(
+                key: ValueKey(memberId),
+                memberScope: leisureScopeOfMember(state.currentMember),
                 backgroundColor: tplStyle.cardBg,
                 borderColor: tplStyle.hairline,
                 accentColor: tplStyle.accent,
                 inkColor: palette.ink,
                 secondaryInkColor: palette.inkSecondary,
-                onOpenReader: () => Navigator.of(context).push(
-                  MaterialPageRoute<void>(
-                    builder: (_) => ReaderLibraryPage(state: state, resumeId: music ? null : recent?.id),
-                  ),
-                ),
-                onOpenMusic: () => Navigator.of(context).push(
-                  MaterialPageRoute<void>(
-                    builder: (_) => MusicLibraryPage(state: state, resumeId: music ? recent?.id : null),
-                  ),
-                ),
+                onOpenReader: (recent) {
+                  final music = recent?.mediaType == 'music';
+                  Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => ReaderLibraryPage(
+                        state: state,
+                        resumeId: music ? null : recent?.id,
+                      ),
+                    ),
+                  );
+                },
+                onOpenMusic: (recent) {
+                  final music = recent?.mediaType == 'music';
+                  Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => MusicLibraryPage(
+                        state: state,
+                        resumeId: music ? recent?.id : null,
+                      ),
+                    ),
+                  );
+                },
                 onSwitchToDaily: () => HomeTemplateStore.instance.apply(
                   memberId,
                   HomeTemplate.mountains,
-                ),
-              );
-                  },
                 ),
               ),
             ],
@@ -2843,22 +3040,23 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
         }
         // timeline（纸页时光）：超大日期数字 + 细墨分隔线
         final schedCount = data.schedule.length;
-        final summary = schedCount > 0
-            ? '今天有 $schedCount 件安排'
-            : '本周日程 · 点此查看';
+        final summary = schedCount > 0 ? '今天有 $schedCount 件安排' : '本周日程 · 点此查看';
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
             header,
             const SizedBox(height: 6),
-            InkWell(onTap:()=>_handleTap(HomeTap.weekViewPage),child:PaperTimelineHero(
-              dayNumber: now.day,
-              weekdayLabel: '星期${_weekdays[now.weekday - 1]}',
-              summaryLabel: summary,
-              style: tplStyle,
-              inkColor: palette.ink,
-              secondaryInkColor: palette.inkSecondary,
-            )),
+            InkWell(
+              onTap: () => _handleTap(HomeTap.weekViewPage),
+              child: PaperTimelineHero(
+                dayNumber: now.day,
+                weekdayLabel: '星期${_weekdays[now.weekday - 1]}',
+                summaryLabel: summary,
+                style: tplStyle,
+                inkColor: palette.ink,
+                secondaryInkColor: palette.inkSecondary,
+              ),
+            ),
           ],
         );
       case HomeCard.weather:
@@ -2880,11 +3078,9 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
           data: data,
         );
       case HomeCard.reminders:
-        return _buildAttention(data, palette, size,
-            dense: !layout.adaptive);
+        return _buildAttention(data, palette, size, dense: !layout.adaptive);
       case HomeCard.family:
-        return _buildFamily(data, palette, now, size,
-            dense: !layout.adaptive);
+        return _buildFamily(data, palette, now, size, dense: !layout.adaptive);
       case HomeCard.briefing:
         return _buildBriefing(palette, size, dense: !layout.adaptive);
       case HomeCard.footprint:
@@ -2912,17 +3108,31 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
     final grades = oil == null
         ? const <({String label, double? price})>[]
         : oilCompactGrades(oil)
-            .where((g) => g.price != null)
-            .toList(growable: false);
+              .where((g) => g.price != null)
+              .toList(growable: false);
     final oilVal = grades.isNotEmpty
         ? '${grades.first.label} ${grades.first.price!.toStringAsFixed(2)}'
-        : _oilLoading?'获取中':'点此重试';
+        : _oilLoading
+        ? '获取中'
+        : '点此重试';
 
-    final region=state.region;
-    final city=kTrafficCityPresets.where((p)=>['chengdu','hangzhou','xian'].contains(p.id) && region.label.contains(p.label)).firstOrNull;
-    final traffic = city==null?(value:'查看规则',highlight:false):computeHomeBentoTrafficStatus(now, cityId:city.id);
-    final waiting=state.packages.where((e)=>e['status']=='pickup').length;
-    final pkgVal = waiting>0?"$waiting 件待取":data.packageCount > 0 ? '${data.packageCount} 件在途' : '无在途';
+    final region = state.region;
+    final city = kTrafficCityPresets
+        .where(
+          (p) =>
+              ['chengdu', 'hangzhou', 'xian'].contains(p.id) &&
+              region.label.contains(p.label),
+        )
+        .firstOrNull;
+    final traffic = city == null
+        ? (value: '查看规则', highlight: false)
+        : computeHomeBentoTrafficStatus(now, cityId: city.id);
+    final waiting = state.packages.where((e) => e['status'] == 'pickup').length;
+    final pkgVal = waiting > 0
+        ? "$waiting 件待取"
+        : data.packageCount > 0
+        ? '${data.packageCount} 件在途'
+        : '无在途';
 
     return HomeBentoStrip(
       style: tplStyle,
@@ -2941,9 +3151,12 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
         HomeBentoCellData(
           keyName: 'oil',
           icon: Icons.local_gas_station_outlined,
-          label: oil!=null&&isOilStaticFallback(oil)?'参考油价':'油价',
+          label: oil != null && isOilStaticFallback(oil) ? '参考油价' : '油价',
           value: oilVal,
-          onTap: () {if(grades.isEmpty)_loadOil(force:true);showOilPriceDetailSheet(context, state);},
+          onTap: () {
+            if (grades.isEmpty) _loadOil(force: true);
+            showOilPriceDetailSheet(context, state);
+          },
         ),
         HomeBentoCellData(
           keyName: 'traffic',
@@ -2959,7 +3172,8 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
           label: '快递',
           value: pkgVal,
           highlight: data.packageCount > 0,
-          onTap: () => _openPage(PersonalExtrasPage(state: state, initialTab: 2)),
+          onTap: () =>
+              _openPage(PersonalExtrasPage(state: state, initialTab: 2)),
         ),
       ],
     );
@@ -2971,7 +3185,10 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
         key: const ValueKey('home_all_features_btn'),
         style: TextButton.styleFrom(
           foregroundColor: p.inkSecondary,
-          padding: EdgeInsets.symmetric(horizontal: 12, vertical: dense ? 4 : 8),
+          padding: EdgeInsets.symmetric(
+            horizontal: 12,
+            vertical: dense ? 4 : 8,
+          ),
           minimumSize: Size(0, dense ? 30 : 36),
           tapTargetSize: MaterialTapTargetSize.shrinkWrap,
           textStyle: TextStyle(
@@ -3021,11 +3238,7 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
     );
   }
 
-  Widget _buildHeader(
-    HomeDashboardData data,
-    _HomePalette p,
-    DateTime now,
-  ) {
+  Widget _buildHeader(HomeDashboardData data, _HomePalette p, DateTime now) {
     final name = (state.currentMember?['name'] ?? '').toString().trim();
     final dateLabel = '${now.month}月${now.day}日';
     final weekday = '周${_weekdays[now.weekday - 1]}';
@@ -3034,14 +3247,16 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
     // v2.3：农历摘要跟随日期行（节日/法定节日 → 节气 → 农历日期），空间不足自动换行。
     final lunarLine = homeLunarLine(now);
     // v2.3：首页显示当前模式（旧 standard/elder 归一到个人 / 长辈模式标签）。
-    final sceneModeLabel =
-        featureRoleModeLabel(featureRoleOfScene(state.sceneMode));
+    final sceneModeLabel = featureRoleModeLabel(
+      featureRoleOfScene(state.sceneMode),
+    );
     final dark = p.dark;
     final activeTpl = HomeTemplateStore.instance.effectiveFor(
       (state.currentMember?['id'] ?? '').toString(),
     );
     final tplStyle = HomeTemplateStyle.of(activeTpl, dark: dark);
-    final inlineTools = MediaQuery.sizeOf(context).width >= 344 &&
+    final inlineTools =
+        MediaQuery.sizeOf(context).width >= 344 &&
         MediaQuery.textScalerOf(context).scale(14) <= 15;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -3059,10 +3274,20 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
               onTap: widget.onOpenDrawer,
             ),
             if (inlineTools) ...[
-              _headerIcon(key: const ValueKey('home_search_entry'), icon: Icons.search_rounded,
-                tooltip: '搜索功能', color: p.ink, onTap: _openFeatureSearch),
-              _headerIcon(key: const ValueKey('home_scan_entry'), icon: Icons.qr_code_scanner_rounded,
-                tooltip: '扫一扫', color: p.ink, onTap: _handleUniversalScan),
+              _headerIcon(
+                key: const ValueKey('home_search_entry'),
+                icon: Icons.search_rounded,
+                tooltip: '搜索功能',
+                color: p.ink,
+                onTap: _openFeatureSearch,
+              ),
+              _headerIcon(
+                key: const ValueKey('home_scan_entry'),
+                icon: Icons.qr_code_scanner_rounded,
+                tooltip: '扫一扫',
+                color: p.ink,
+                onTap: _handleUniversalScan,
+              ),
             ],
             const Spacer(),
             if (!status.syncing && status.label == '已同步')
@@ -3089,61 +3314,75 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
                 ),
               )
             else
-              Flexible(flex: 10, fit: FlexFit.loose, child: Tooltip(
-                message: status.tooltip,
-                child: Material(
-                  color: tplStyle.cardBg.withValues(alpha: dark ? 0.55 : 0.72),
-                  shape: const StadiumBorder(),
-                  clipBehavior: Clip.antiAlias,
-                  child: InkWell(
-                    key: const ValueKey('home_sync_dot'),
-                    customBorder: const StadiumBorder(),
-                    onTap: () => _showSyncStatusSheet(data, p),
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(minHeight: 48, minWidth: 48),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: <Widget>[
-                            if (status.syncing)
-                              SizedBox(
-                                width: 10,
-                                height: 10,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 1.8,
-                                  color: status.color,
+              Flexible(
+                flex: 10,
+                fit: FlexFit.loose,
+                child: Tooltip(
+                  message: status.tooltip,
+                  child: Material(
+                    color: tplStyle.cardBg.withValues(
+                      alpha: dark ? 0.55 : 0.72,
+                    ),
+                    shape: const StadiumBorder(),
+                    clipBehavior: Clip.antiAlias,
+                    child: InkWell(
+                      key: const ValueKey('home_sync_dot'),
+                      customBorder: const StadiumBorder(),
+                      onTap: () => _showSyncStatusSheet(data, p),
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(
+                          minHeight: 48,
+                          minWidth: 48,
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 6,
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              if (status.syncing)
+                                SizedBox(
+                                  width: 10,
+                                  height: 10,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 1.8,
+                                    color: status.color,
+                                  ),
+                                )
+                              else
+                                Container(
+                                  width: 7,
+                                  height: 7,
+                                  decoration: BoxDecoration(
+                                    color: status.color,
+                                    shape: BoxShape.circle,
+                                  ),
                                 ),
-                              )
-                            else
-                              Container(
-                                width: 7,
-                                height: 7,
-                                decoration: BoxDecoration(
-                                  color: status.color,
-                                  shape: BoxShape.circle,
+                              const SizedBox(width: 5),
+                              Flexible(
+                                child: Text(
+                                  status.label,
+                                  overflow: TextOverflow.ellipsis,
+                                  maxLines: 1,
+                                  softWrap: false,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                    height: 1.15,
+                                    color: p.ink.withValues(alpha: 0.84),
+                                  ),
                                 ),
                               ),
-                            const SizedBox(width: 5),
-                            Flexible(child: Text(
-                              status.label,
-                              overflow: TextOverflow.ellipsis,
-                              maxLines: 1,
-                              softWrap: false,
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w600,
-                                height: 1.15,
-                                color: p.ink.withValues(alpha: 0.84),
-                              ),
-                            )),
-                          ],
+                            ],
+                          ),
                         ),
                       ),
                     ),
                   ),
                 ),
-              )),
+              ),
             const SizedBox(width: 2),
             Transform.translate(
               offset: const Offset(8, 0),
@@ -3165,26 +3404,35 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
           runSpacing: 4,
           children: <Widget>[
             if (activeTpl == HomeTemplate.timeline)
-              Text('${now.month}月 · ${now.year}', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700, color: p.ink))
-            else Text(
-              dateLabel,
-              style: TextStyle(
-                fontSize: 26,
-                fontWeight: FontWeight.w700,
-                height: 1.1,
-                letterSpacing: -0.5,
-                color: p.ink,
+              Text(
+                '${now.month}月 · ${now.year}',
+                style: TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.w700,
+                  color: p.ink,
+                ),
+              )
+            else
+              Text(
+                dateLabel,
+                style: TextStyle(
+                  fontSize: 26,
+                  fontWeight: FontWeight.w700,
+                  height: 1.1,
+                  letterSpacing: -0.5,
+                  color: p.ink,
+                ),
               ),
-            ),
-            if (activeTpl != HomeTemplate.timeline) Text(
-              weekday,
-              style: TextStyle(
-                fontSize: 14,
-                fontWeight: FontWeight.w500,
-                height: 1.2,
-                color: p.inkSecondary,
+            if (activeTpl != HomeTemplate.timeline)
+              Text(
+                weekday,
+                style: TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w500,
+                  height: 1.2,
+                  color: p.inkSecondary,
+                ),
               ),
-            ),
             HomeTemplateCyclePill(
               template: activeTpl,
               style: tplStyle,
@@ -3207,7 +3455,9 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
                 key: const ValueKey('home_lunar_date'),
                 padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                 decoration: BoxDecoration(
-                  color: tplStyle.accentSoft.withValues(alpha: dark ? 0.65 : 0.88),
+                  color: tplStyle.accentSoft.withValues(
+                    alpha: dark ? 0.65 : 0.88,
+                  ),
                   borderRadius: BorderRadius.circular(6),
                 ),
                 child: Text(
@@ -3307,11 +3557,56 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
           ],
         ),
         if (!inlineTools)
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.center,
-          children: <Widget>[
-            Expanded(
-              child: Material(
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: <Widget>[
+              Expanded(
+                child: Material(
+                  color: p.card,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    side: BorderSide(color: p.hairline),
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    key: const ValueKey('home_search_entry'),
+                    onTap: _openFeatureSearch,
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(minHeight: 48),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 5,
+                        ),
+                        child: Row(
+                          children: <Widget>[
+                            Icon(
+                              Icons.search_rounded,
+                              size: 18,
+                              color: p.inkTertiary,
+                            ),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Text(
+                                '搜索功能：还卡、转账、考试、音乐…',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  height: 1.2,
+                                  color: p.inkTertiary,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Material(
                 color: p.card,
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(14),
@@ -3319,72 +3614,30 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
                 ),
                 clipBehavior: Clip.antiAlias,
                 child: InkWell(
-                  key: const ValueKey('home_search_entry'),
-                  onTap: _openFeatureSearch,
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(minHeight: 48),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 5,
-                      ),
-                      child: Row(
-                        children: <Widget>[
-                          Icon(
-                            Icons.search_rounded,
-                            size: 18,
-                            color: p.inkTertiary,
-                          ),
-                          const SizedBox(width: 6),
-                          Expanded(
-                            child: Text(
-                              '搜索功能：还卡、转账、考试、音乐…',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 12.5,
-                                height: 1.2,
-                                color: p.inkTertiary,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-            const SizedBox(width: 8),
-            Material(
-              color: p.card,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(14),
-                side: BorderSide(color: p.hairline),
-              ),
-              clipBehavior: Clip.antiAlias,
-                child: InkWell(
                   key: const ValueKey('home_scan_entry'),
                   onTap: _handleUniversalScan,
                   child: ConstrainedBox(
-                    constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-                  child: Center(
-                    widthFactor: 1,
-                    heightFactor: 1,
-                    child: Padding(
-                      padding: const EdgeInsets.all(8),
-                      child: Icon(
-                        Icons.qr_code_scanner_rounded,
-                        size: 21,
-                        color: p.ink,
+                    constraints: const BoxConstraints(
+                      minWidth: 48,
+                      minHeight: 48,
+                    ),
+                    child: Center(
+                      widthFactor: 1,
+                      heightFactor: 1,
+                      child: Padding(
+                        padding: const EdgeInsets.all(8),
+                        child: Icon(
+                          Icons.qr_code_scanner_rounded,
+                          size: 21,
+                          color: p.ink,
+                        ),
                       ),
                     ),
                   ),
                 ),
               ),
-            ),
-          ],
-        ),
+            ],
+          ),
       ],
     );
   }
@@ -3398,8 +3651,12 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
     final w = _weather;
     final fallback = homeWeatherShort(state.briefing);
     final dense = size == HomeCardSizes.s;
-    final tempFont = size == HomeCardSizes.s ? 26.0 : (size == HomeCardSizes.l ? 38.0 : 34.0);
-    final iconSize = size == HomeCardSizes.s ? 26.0 : (size == HomeCardSizes.l ? 38.0 : 32.0);
+    final tempFont = size == HomeCardSizes.s
+        ? 26.0
+        : (size == HomeCardSizes.l ? 38.0 : 34.0);
+    final iconSize = size == HomeCardSizes.s
+        ? 26.0
+        : (size == HomeCardSizes.l ? 38.0 : 32.0);
     final radius = BorderRadius.circular(16);
 
     Widget? content;
@@ -3418,7 +3675,11 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
       content = Row(
         crossAxisAlignment: CrossAxisAlignment.center,
         children: <Widget>[
-          Icon(_weatherIcon(w.category, isDay: w.isDay), size: iconSize, color: p.terracotta),
+          Icon(
+            _weatherIcon(w.category, isDay: w.isDay),
+            size: iconSize,
+            color: p.terracotta,
+          ),
           const SizedBox(width: 10),
           Text(
             w.tempText,
@@ -3507,7 +3768,10 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
           SizedBox(
             width: 16,
             height: 16,
-            child: CircularProgressIndicator(strokeWidth: 2, color: p.terracotta),
+            child: CircularProgressIndicator(
+              strokeWidth: 2,
+              color: p.terracotta,
+            ),
           ),
           const SizedBox(width: 10),
           Expanded(
@@ -3576,10 +3840,7 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
               horizontal: 14,
               vertical: size == HomeCardSizes.s ? 6 : 8,
             ),
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: content,
-            ),
+            child: Align(alignment: Alignment.centerLeft, child: content),
           ),
         ),
       ),
@@ -3626,14 +3887,19 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
         children: <Widget>[
           Row(
             children: <Widget>[
-              Icon(Icons.local_gas_station_outlined,
-                  size: 18, color: p.terracotta),
+              Icon(
+                Icons.local_gas_station_outlined,
+                size: 18,
+                color: p.terracotta,
+              ),
               const SizedBox(width: 6),
               if (staticFallback) ...<Widget>[
                 Container(
                   key: const ValueKey('home_oil_static_tag'),
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 4,
+                    vertical: 1,
+                  ),
                   decoration: BoxDecoration(
                     color: p.track,
                     borderRadius: BorderRadius.circular(4),
@@ -3699,8 +3965,7 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
                   ),
                 ),
               const SizedBox(width: 2),
-              Icon(Icons.chevron_right_rounded,
-                  size: 18, color: p.inkTertiary),
+              Icon(Icons.chevron_right_rounded, size: 18, color: p.inkTertiary),
             ],
           ),
           if (adjust.isNotEmpty) ...<Widget>[
@@ -3713,11 +3978,7 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: _tabular(
-                  TextStyle(
-                    fontSize: 10.5,
-                    height: 1.2,
-                    color: p.inkSecondary,
-                  ),
+                  TextStyle(fontSize: 10.5, height: 1.2, color: p.inkSecondary),
                 ),
               ),
             ),
@@ -3727,13 +3988,19 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
     } else if (_oilLoading) {
       body = Row(
         children: <Widget>[
-          Icon(Icons.local_gas_station_outlined,
-              size: 18, color: p.inkTertiary),
+          Icon(
+            Icons.local_gas_station_outlined,
+            size: 18,
+            color: p.inkTertiary,
+          ),
           const SizedBox(width: 8),
           SizedBox(
             width: 13,
             height: 13,
-            child: CircularProgressIndicator(strokeWidth: 1.8, color: p.terracotta),
+            child: CircularProgressIndicator(
+              strokeWidth: 1.8,
+              color: p.terracotta,
+            ),
           ),
           const SizedBox(width: 8),
           Expanded(
@@ -3749,8 +4016,11 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
     } else {
       body = Row(
         children: <Widget>[
-          Icon(Icons.local_gas_station_outlined,
-              size: 18, color: p.inkTertiary),
+          Icon(
+            Icons.local_gas_station_outlined,
+            size: 18,
+            color: p.inkTertiary,
+          ),
           const SizedBox(width: 8),
           Expanded(
             child: Text(
@@ -3789,10 +4059,7 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
               horizontal: 14,
               vertical: size == HomeCardSizes.s ? 4 : 8,
             ),
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: body,
-            ),
+            child: Align(alignment: Alignment.centerLeft, child: body),
           ),
         ),
       ),
@@ -3963,8 +4230,11 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
             padding: const EdgeInsets.fromLTRB(14, 6, 6, 6),
             child: Row(
               children: <Widget>[
-                Icon(Icons.account_balance_wallet_outlined,
-                    size: 16, color: p.terracotta),
+                Icon(
+                  Icons.account_balance_wallet_outlined,
+                  size: 16,
+                  color: p.terracotta,
+                ),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
@@ -4368,18 +4638,15 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
         tap: HomeTap.quickExpense,
       ),
     );
-    final hasBudget = data.hasBudget &&
-        data.monthBudget.isFinite &&
-        data.monthBudget > 0;
+    final hasBudget =
+        data.hasBudget && data.monthBudget.isFinite && data.monthBudget > 0;
     final spent = data.monthSpent.isFinite ? data.monthSpent : 0.0;
     final over = hasBudget && spent > data.monthBudget;
     final remaining = data.monthBudget - spent;
     final bigText = hasBudget
         ? formatHomeYuan(over ? -remaining : remaining)
         : formatHomeYuan(spent);
-    final bigCaption = hasBudget
-        ? (over ? '本月已超支' : '本月预算余额')
-        : '本月已支出';
+    final bigCaption = hasBudget ? (over ? '本月已超支' : '本月预算余额') : '本月已支出';
     final ratio = data.budgetUsedRatio;
     final pct = data.budgetUsedPercent;
     final pending = data.pendingCount;
@@ -4482,9 +4749,7 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
               children: <Widget>[
                 Expanded(
                   child: Text(
-                    hasBudget
-                        ? '已用 ${formatHomeYuan(spent)}'
-                        : '还没有设置本月预算',
+                    hasBudget ? '已用 ${formatHomeYuan(spent)}' : '还没有设置本月预算',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: _tabular(
@@ -4817,15 +5082,18 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
     );
   }
 
-  Widget _todayEmpty(HomeDashboardData data, _HomePalette p,
-      {bool dense = false}) {
+  Widget _todayEmpty(
+    HomeDashboardData data,
+    _HomePalette p, {
+    bool dense = false,
+  }) {
     final next = data.nextUp;
     return Material(
       color: Colors.transparent,
       child: InkWell(
         key: const ValueKey('home_today_empty'),
         borderRadius: BorderRadius.circular(12),
-        onTap: next==null?widget.onQuickTodo:()=>_handleTap(next.tap),
+        onTap: next == null ? widget.onQuickTodo : () => _handleTap(next.tap),
         child: Padding(
           padding: EdgeInsets.symmetric(vertical: dense ? 4 : 10),
           child: Row(
@@ -4966,8 +5234,9 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                           fontSize: dense ? 14.5 : 15,
-                          fontWeight:
-                              item.highlight ? FontWeight.w700 : FontWeight.w600,
+                          fontWeight: item.highlight
+                              ? FontWeight.w700
+                              : FontWeight.w600,
                           height: 1.35,
                           color: p.ink,
                         ),
@@ -5025,7 +5294,6 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
     final keys = _oneRow ? _favKeys.take(4).toList() : _favKeys;
     final voiceFirst = HomeA11yPrefs.instance.voiceFirst;
 
-
     ({IconData icon, Color color}) styleFor(String key) {
       switch (key) {
         case 'quick_expense':
@@ -5034,7 +5302,9 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
           return (icon: Icons.add_task_rounded, color: p.sage);
         case 'ask_ai':
           return (
-            icon: voiceFirst ? Icons.mic_none_rounded : Icons.auto_awesome_rounded,
+            icon: voiceFirst
+                ? Icons.mic_none_rounded
+                : Icons.auto_awesome_rounded,
             color: p.blue,
           );
         case 'family_chat':
@@ -5064,7 +5334,10 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
         case 'price_tracker':
           return (icon: Icons.local_offer_outlined, color: p.gold);
       }
-      return (icon: FeatureCatalog.byKey(key)?.icon ?? Icons.apps_rounded, color: Theme.of(context).colorScheme.primary);
+      return (
+        icon: FeatureCatalog.byKey(key)?.icon ?? Icons.apps_rounded,
+        color: Theme.of(context).colorScheme.primary,
+      );
     }
 
     Key keyFor(String key) {
@@ -5087,13 +5360,12 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
       final label = homeFavoriteLabel(key, voiceFirst: voiceFirst);
       return Material(
         color: Colors.transparent,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(14),
-        ),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
           key: keyFor(key),
-          onTap: () => _openFavoriteKey(key), onLongPress:_favScope==null?null:()=>_arrange(key),
+          onTap: () => _openFavoriteKey(key),
+          onLongPress: _favScope == null ? null : () => _arrange(key),
           child: ConstrainedBox(
             constraints: const BoxConstraints(minHeight: 60),
             child: Padding(
@@ -5102,7 +5374,15 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
                 mainAxisAlignment: MainAxisAlignment.center,
                 mainAxisSize: MainAxisSize.min,
                 children: <Widget>[
-                  Container(width:36,height:36,decoration:BoxDecoration(color:style.color.withValues(alpha:.12),borderRadius:BorderRadius.circular(13)),child:Icon(style.icon, size: 20, color: style.color)),
+                  Container(
+                    width: 36,
+                    height: 36,
+                    decoration: BoxDecoration(
+                      color: style.color.withValues(alpha: .12),
+                      borderRadius: BorderRadius.circular(13),
+                    ),
+                    child: Icon(style.icon, size: 20, color: style.color),
+                  ),
                   const SizedBox(height: 4),
                   Text(
                     label,
@@ -5129,8 +5409,14 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
     Widget grid(List<String> list) {
       return LayoutBuilder(
         builder: (ctx, c) {
-          final count = size==HomeCardSizes.l || c.maxWidth<296 || MediaQuery.textScalerOf(ctx).scale(12)>15 ? 2:4;
-          final half = ((c.maxWidth - gap*(count-1)) / count).floorToDouble();
+          final count =
+              size == HomeCardSizes.l ||
+                  c.maxWidth < 296 ||
+                  MediaQuery.textScalerOf(ctx).scale(12) > 15
+              ? 2
+              : 4;
+          final half = ((c.maxWidth - gap * (count - 1)) / count)
+              .floorToDouble();
           return Wrap(
             spacing: gap,
             runSpacing: gap,
@@ -5174,9 +5460,7 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
 
     return Container(
       key: const ValueKey('home_favorites_card'),
-      padding: EdgeInsets.fromLTRB(
-        0,0,0,4,
-      ),
+      padding: EdgeInsets.fromLTRB(0, 0, 0, 4),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         mainAxisSize: MainAxisSize.min,
@@ -5197,24 +5481,36 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
                   ),
                 ),
               ),
-              TextButton(key:const ValueKey('home_fav_edit'),onPressed:_editFavorites,style:TextButton.styleFrom(minimumSize:const Size(44,44),padding:EdgeInsets.zero),child:const Text('编辑')),
-              if(MediaQuery.textScalerOf(context).scale(12)<17)_buildFooter(p,dense:true),
-              if(!widget.startCompact)TextButton.icon(
-                key: const ValueKey('home_edit_entry'),
+              TextButton(
+                key: const ValueKey('home_fav_edit'),
+                onPressed: _editFavorites,
                 style: TextButton.styleFrom(
-                  foregroundColor: p.inkSecondary,
-                  minimumSize: const Size(48, 48),
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                  tapTargetSize: MaterialTapTargetSize.padded,
-                  textStyle: const TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w600,
-                  ),
+                  minimumSize: const Size(44, 44),
+                  padding: EdgeInsets.zero,
                 ),
-                onPressed: data == null ? null : () => _enterEditMode(data.prefs),
-                icon: const Icon(Icons.tune_rounded, size: 16),
-                label: const Text('首页'),
+                child: const Text('编辑'),
               ),
+              if (MediaQuery.textScalerOf(context).scale(12) < 17)
+                _buildFooter(p, dense: true),
+              if (!widget.startCompact)
+                TextButton.icon(
+                  key: const ValueKey('home_edit_entry'),
+                  style: TextButton.styleFrom(
+                    foregroundColor: p.inkSecondary,
+                    minimumSize: const Size(48, 48),
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    tapTargetSize: MaterialTapTargetSize.padded,
+                    textStyle: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  onPressed: data == null
+                      ? null
+                      : () => _enterEditMode(data.prefs),
+                  icon: const Icon(Icons.tune_rounded, size: 16),
+                  label: const Text('首页'),
+                ),
             ],
           ),
           body,
@@ -5371,7 +5667,8 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
 
   Widget _buildSceneSwitchBanner(SceneSwitchNotice notice, _HomePalette p) {
     final reason = notice.reason.trim();
-    final text = '${notice.contextLabel} · 已切到${_sceneLabelForBanner(notice.toScene)}'
+    final text =
+        '${notice.contextLabel} · 已切到${_sceneLabelForBanner(notice.toScene)}'
         '${reason.isEmpty ? '' : '（$reason）'}';
     return Container(
       key: const ValueKey('home_scene_switch_banner'),
@@ -5984,11 +6281,7 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
                 ),
               ),
               const SizedBox(width: 4),
-              Icon(
-                Icons.chevron_right_rounded,
-                size: 18,
-                color: p.inkTertiary,
-              ),
+              Icon(Icons.chevron_right_rounded, size: 18, color: p.inkTertiary),
             ],
           ),
         ),
@@ -6157,7 +6450,10 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
                       width: 30,
                       height: 30,
                       alignment: Alignment.center,
-                      decoration: BoxDecoration(color: soft, shape: BoxShape.circle),
+                      decoration: BoxDecoration(
+                        color: soft,
+                        shape: BoxShape.circle,
+                      ),
                       child: Icon(icon, size: 16, color: color),
                     ),
                 const SizedBox(width: 10),
@@ -6181,7 +6477,8 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
                               ),
                             ),
                           ),
-                          if (progressLabel != null && progressLabel.isNotEmpty) ...<Widget>[
+                          if (progressLabel != null &&
+                              progressLabel.isNotEmpty) ...<Widget>[
                             const SizedBox(width: 6),
                             Text(
                               progressLabel,
@@ -6220,7 +6517,9 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
                                 ColoredBox(color: p.track),
                                 FractionallySizedBox(
                                   alignment: Alignment.centerLeft,
-                                  widthFactor: progress.clamp(0.0, 1.0).toDouble(),
+                                  widthFactor: progress
+                                      .clamp(0.0, 1.0)
+                                      .toDouble(),
                                   child: DecoratedBox(
                                     decoration: BoxDecoration(
                                       color: color,
@@ -6236,7 +6535,11 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
                     ],
                   ),
                 ),
-                Icon(Icons.chevron_right_rounded, size: 18, color: p.inkTertiary),
+                Icon(
+                  Icons.chevron_right_rounded,
+                  size: 18,
+                  color: p.inkTertiary,
+                ),
               ],
             ),
           ),
@@ -6246,8 +6549,12 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
   }
 
   Widget _buildFootprintCard(
-      HomeDashboardData data, _HomePalette p, String size) {
-    final empty = data.footprintProvinces <= 0 &&
+    HomeDashboardData data,
+    _HomePalette p,
+    String size,
+  ) {
+    final empty =
+        data.footprintProvinces <= 0 &&
         data.footprintCities <= 0 &&
         data.tripCount <= 0;
     // 首页足迹卡嵌伪 3D 小球（静态绘制、无地图引擎），与足迹页入口球面一致。
@@ -6267,7 +6574,8 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
       p: p,
       size: size,
       leading: TravelSphereMini(
-        marks: _sphereMarks ??
+        marks:
+            _sphereMarks ??
             const TravelCityMarks(pins: [], unlocated: [], routes: []),
         litProvinces: _sphereLitProvinces,
         size: 42,
@@ -6280,16 +6588,18 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
       subtitle: empty
           ? HomeCardDisplay.emptyFootprint
           : '点亮 ${data.footprintProvinces} 省 · ${data.footprintCities} 城'
-              '${data.tripCount > 0 ? ' · ${data.tripCount} 段旅程' : ''}',
-      progressLabel:
-          empty ? null : '${(data.footprintRatio * 100).round()}%',
+                '${data.tripCount > 0 ? ' · ${data.tripCount} 段旅程' : ''}',
+      progressLabel: empty ? null : '${(data.footprintRatio * 100).round()}%',
       progress: empty ? -1 : data.footprintRatio,
       onTap: () => _handleTap(HomeTap.travelPage),
     );
   }
 
   Widget _buildPackageCard(
-      HomeDashboardData data, _HomePalette p, String size) {
+    HomeDashboardData data,
+    _HomePalette p,
+    String size,
+  ) {
     final carrier = data.packageLatestCarrier;
     final empty = data.packageCount <= 0;
     return _miniCard(
@@ -6302,9 +6612,7 @@ case 'image_extract': _openPage(const ImageExtractPage()); return;
       title: empty ? '快递' : '快递在途 ${data.packageCount} 个',
       subtitle: empty
           ? HomeCardDisplay.emptyPackage
-          : (carrier.isNotEmpty
-              ? '最新：$carrier · 点开看取件码'
-              : '点开查看取件码与物流'),
+          : (carrier.isNotEmpty ? '最新：$carrier · 点开看取件码' : '点开查看取件码与物流'),
       onTap: () => _openPage(PersonalExtrasPage(state: state, initialTab: 2)),
     );
   }

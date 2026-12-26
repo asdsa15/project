@@ -1,18 +1,25 @@
 import 'dart:async';
 import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
+
 import '../utils/duplicate_fingerprint.dart';
+
 import 'package:url_launcher/url_launcher.dart';
+
+import '../services/ai_boundary_guard.dart';
 import '../services/app_state.dart';
 import '../services/capture_health.dart';
 import '../services/outbox.dart';
 import '../services/payment_inbox_service.dart';
+import '../services/vision_preprocess_service.dart';
 import '../utils/todo_group.dart';
 import '../services/native_bridge.dart';
 import '../theme/tokens.dart';
 import '../utils/ledger_aa.dart' show decodeAaSplit;
 import '../utils/ledger_duplicates.dart';
+import '../utils/inbox_organize.dart';
 import '../utils/period.dart';
 import '../widgets/common/common.dart';
 import '../widgets/auto_record_guide_entry.dart';
@@ -38,7 +45,17 @@ import 'life_planner/budget_period_page.dart';
 import 'life_planner/life_planner_page.dart';
 import 'recycle_bin_page.dart' show recycleResourceLabel;
 
-const List<String> kExpenseCategories = ['餐饮', '交通', '购物', '日用', '娱乐', '医疗', '住房', '工资', '其他'];
+const List<String> kExpenseCategories = [
+  '餐饮',
+  '交通',
+  '购物',
+  '日用',
+  '娱乐',
+  '医疗',
+  '住房',
+  '工资',
+  '其他',
+];
 
 enum _LedgerPeriodMode {
   day('按日'),
@@ -67,6 +84,9 @@ class ActionPage extends StatefulWidget {
 
   /// v1.9 O7：自动记账健康横幅的检查服务（测试注入用；缺省使用真实原生服务）。
   final CaptureHealthService? healthBannerService;
+
+  /// 仅测试注入：本机 OCR 预检替身；为空时使用真实端侧 OCR。
+  final VisionPreprocessService? preprocessService;
   const ActionPage({
     super.key,
     required this.state,
@@ -75,6 +95,7 @@ class ActionPage extends StatefulWidget {
     this.highlightId,
     this.addTransactionSignal = 0,
     this.healthBannerService,
+    this.preprocessService,
   });
 
   @override
@@ -86,29 +107,88 @@ class _ActionPageState extends State<ActionPage> {
   final GlobalKey _highlightAnchorKey = GlobalKey();
   bool _highlightScrollScheduled = false;
   final _picker = ImagePicker();
+  late final VisionPreprocessService _preprocess =
+      widget.preprocessService ?? VisionPreprocessService();
   bool _recognizing = false;
   bool _importing = false;
   // v1.7：待办过滤 / 已完成折叠 / 完成按钮防重复，记账筛选，收集箱操作防重复。
   DateTime? _todoDate;
 
-  Widget _week(DateTime now,List<Map<String,dynamic>> todos){
-    final cs=Theme.of(context).colorScheme;
-    final monday=DateTime(now.year,now.month,now.day-now.weekday+1);
-    return Row(children:List.generate(7,(i){
-      final d=DateUtils.addDaysToDate(monday,i);
-      final active=DateUtils.isSameDay(_todoDate,d);
-      final today=DateUtils.isSameDay(now,d);
-      final count=todos.where((t)=>DateUtils.isSameDay(d,DateTime.tryParse('${t['due_date']}')?.toLocal())).length;
-      return Expanded(child:Material(color:active?cs.primary:today?cs.primaryContainer:Colors.transparent,borderRadius:BorderRadius.circular(15),child:InkWell(
-        onTap:()=>setState(()=>_todoDate=active?null:d),
-        child:Semantics(selected:active,label:'${d.month}月${d.day}日，$count 项',child:Padding(padding:const EdgeInsets.symmetric(vertical:5),child:Column(children:[
-          Text(today?'今':'一二三四五六日'[i],style:TextStyle(fontSize:11,color:active?cs.onPrimary:today?cs.onPrimaryContainer:cs.onSurfaceVariant)),
-          Text('${d.day}',style:TextStyle(fontWeight:FontWeight.bold,color:active?cs.onPrimary:today?cs.onPrimaryContainer:cs.onSurface)),
-          CircleAvatar(radius:2,backgroundColor:count==0?Colors.transparent:active?cs.onPrimary:cs.primary)
-        ]))))));
-    }));
+  Widget _week(DateTime now, List<Map<String, dynamic>> todos) {
+    final cs = Theme.of(context).colorScheme;
+    final monday = DateTime(now.year, now.month, now.day - now.weekday + 1);
+    return Row(
+      children: List.generate(7, (i) {
+        final d = DateUtils.addDaysToDate(monday, i);
+        final active = DateUtils.isSameDay(_todoDate, d);
+        final today = DateUtils.isSameDay(now, d);
+        final count = todos
+            .where(
+              (t) => DateUtils.isSameDay(
+                d,
+                DateTime.tryParse('${t['due_date']}')?.toLocal(),
+              ),
+            )
+            .length;
+        return Expanded(
+          child: Material(
+            color: active
+                ? cs.primary
+                : today
+                ? cs.primaryContainer
+                : Colors.transparent,
+            borderRadius: BorderRadius.circular(15),
+            child: InkWell(
+              onTap: () => setState(() => _todoDate = active ? null : d),
+              child: Semantics(
+                selected: active,
+                label: '${d.month}月${d.day}日，$count 项',
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 5),
+                  child: Column(
+                    children: [
+                      Text(
+                        today ? '今' : '一二三四五六日'[i],
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: active
+                              ? cs.onPrimary
+                              : today
+                              ? cs.onPrimaryContainer
+                              : cs.onSurfaceVariant,
+                        ),
+                      ),
+                      Text(
+                        '${d.day}',
+                        style: TextStyle(
+                          fontWeight: FontWeight.bold,
+                          color: active
+                              ? cs.onPrimary
+                              : today
+                              ? cs.onPrimaryContainer
+                              : cs.onSurface,
+                        ),
+                      ),
+                      CircleAvatar(
+                        radius: 2,
+                        backgroundColor: count == 0
+                            ? Colors.transparent
+                            : active
+                            ? cs.onPrimary
+                            : cs.primary,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      }),
+    );
   }
-  bool _hideTotals=false;
+
+  bool _hideTotals = false;
   String _todoFilter = 'all'; // all / open / done
   bool _showCompleted = false;
   final Set<String> _todoBusy = <String>{};
@@ -117,6 +197,9 @@ class _ActionPageState extends State<ActionPage> {
   final TextEditingController _ledgerSearchCtrl = TextEditingController();
   String _ledgerQuery = '';
   final Set<String> _inboxBusy = <String>{};
+
+  /// 收集箱整理筛选；null 表示按「待整理优先」的默认规则自动选择。
+  InboxOrganizeStatus? _inboxFilter;
   // v1.9 O7：记账页「待核对」横幅点击后滚动到待确认分区。
   final GlobalKey _pendingAnchorKey = GlobalKey();
   final ScrollController _ledgerScrollCtrl = ScrollController();
@@ -131,9 +214,16 @@ class _ActionPageState extends State<ActionPage> {
   DateTime _ledgerAnchor = DateTime.now();
   // v2.5.7：自定义日期范围（默认最近 7 天，可快捷选近 7/15/30/90 天或任意起止日历范围）。
   DateTimeRange _customRange = DateTimeRange(
-    start: DateTime(DateTime.now().year, DateTime.now().month, DateTime.now().day)
-        .subtract(const Duration(days: 6)),
-    end: DateTime(DateTime.now().year, DateTime.now().month, DateTime.now().day),
+    start: DateTime(
+      DateTime.now().year,
+      DateTime.now().month,
+      DateTime.now().day,
+    ).subtract(const Duration(days: 6)),
+    end: DateTime(
+      DateTime.now().year,
+      DateTime.now().month,
+      DateTime.now().day,
+    ),
   );
 
   Future<void> _showCustomRangeSheet() async {
@@ -165,7 +255,9 @@ class _ActionPageState extends State<ActionPage> {
                       onPressed: () {
                         setState(() {
                           _customRange = DateTimeRange(
-                            start: todayStart.subtract(Duration(days: days - 1)),
+                            start: todayStart.subtract(
+                              Duration(days: days - 1),
+                            ),
                             end: todayStart,
                           );
                           _ledgerPeriod = _LedgerPeriodMode.custom;
@@ -195,8 +287,16 @@ class _ActionPageState extends State<ActionPage> {
                     if (picked != null && mounted) {
                       setState(() {
                         _customRange = DateTimeRange(
-                          start: DateTime(picked.start.year, picked.start.month, picked.start.day),
-                          end: DateTime(picked.end.year, picked.end.month, picked.end.day),
+                          start: DateTime(
+                            picked.start.year,
+                            picked.start.month,
+                            picked.start.day,
+                          ),
+                          end: DateTime(
+                            picked.end.year,
+                            picked.end.month,
+                            picked.end.day,
+                          ),
                         );
                         _ledgerPeriod = _LedgerPeriodMode.custom;
                         _selectedSevenDay = null;
@@ -229,7 +329,8 @@ class _ActionPageState extends State<ActionPage> {
         case _LedgerPeriodMode.month:
           _ledgerAnchor = DateTime(a.year, a.month + delta, 1);
         case _LedgerPeriodMode.custom:
-          final span = _customRange.end.difference(_customRange.start).inDays + 1;
+          final span =
+              _customRange.end.difference(_customRange.start).inDays + 1;
           _customRange = DateTimeRange(
             start: _customRange.start.add(Duration(days: delta * span)),
             end: _customRange.end.add(Duration(days: delta * span)),
@@ -240,46 +341,77 @@ class _ActionPageState extends State<ActionPage> {
     });
   }
 
-  ({DateTime? start, DateTime? end, String title, String metricLabel, bool isCurrent})
-      _ledgerPeriodWindow(DateTime todayStart) {
-    final anchorDay = DateTime(_ledgerAnchor.year, _ledgerAnchor.month, _ledgerAnchor.day);
+  ({
+    DateTime? start,
+    DateTime? end,
+    String title,
+    String metricLabel,
+    bool isCurrent,
+  })
+  _ledgerPeriodWindow(DateTime todayStart) {
+    final anchorDay = DateTime(
+      _ledgerAnchor.year,
+      _ledgerAnchor.month,
+      _ledgerAnchor.day,
+    );
     switch (_ledgerPeriod) {
       case _LedgerPeriodMode.day:
         final isToday = anchorDay == todayStart;
-        final prefix = anchorDay.year == todayStart.year ? '' : '${anchorDay.year}年';
+        final prefix = anchorDay.year == todayStart.year
+            ? ''
+            : '${anchorDay.year}年';
         return (
           start: anchorDay,
           end: anchorDay.add(const Duration(days: 1)),
-          title: '$prefix${anchorDay.month}月${anchorDay.day}日${isToday ? ' · 今天' : ''}',
-          metricLabel: isToday ? '今日支出' : '${anchorDay.month}/${anchorDay.day} 支出',
+          title:
+              '$prefix${anchorDay.month}月${anchorDay.day}日${isToday ? ' · 今天' : ''}',
+          metricLabel: isToday
+              ? '今日支出'
+              : '${anchorDay.month}/${anchorDay.day} 支出',
           isCurrent: isToday,
         );
       case _LedgerPeriodMode.week:
-        final monday = anchorDay.subtract(Duration(days: anchorDay.weekday - 1));
+        final monday = anchorDay.subtract(
+          Duration(days: anchorDay.weekday - 1),
+        );
         final sunday = monday.add(const Duration(days: 6));
-        final thisMonday = todayStart.subtract(Duration(days: todayStart.weekday - 1));
+        final thisMonday = todayStart.subtract(
+          Duration(days: todayStart.weekday - 1),
+        );
         final isThisWeek = monday == thisMonday;
         return (
           start: monday,
           end: monday.add(const Duration(days: 7)),
-          title: '${monday.month}/${monday.day} - ${sunday.month}/${sunday.day}${isThisWeek ? ' · 本周' : ''}',
+          title:
+              '${monday.month}/${monday.day} - ${sunday.month}/${sunday.day}${isThisWeek ? ' · 本周' : ''}',
           metricLabel: isThisWeek ? '本周支出' : '该周支出',
           isCurrent: isThisWeek,
         );
       case _LedgerPeriodMode.month:
         final start = DateTime(anchorDay.year, anchorDay.month, 1);
         final end = DateTime(anchorDay.year, anchorDay.month + 1, 1);
-        final isThisMonth = anchorDay.year == todayStart.year && anchorDay.month == todayStart.month;
+        final isThisMonth =
+            anchorDay.year == todayStart.year &&
+            anchorDay.month == todayStart.month;
         return (
           start: start,
           end: end,
-          title: '${anchorDay.year}年${anchorDay.month}月${isThisMonth ? ' · 本月' : ''}',
+          title:
+              '${anchorDay.year}年${anchorDay.month}月${isThisMonth ? ' · 本月' : ''}',
           metricLabel: isThisMonth ? '本月支出' : '${anchorDay.month}月支出',
           isCurrent: isThisMonth,
         );
       case _LedgerPeriodMode.custom:
-        final s = DateTime(_customRange.start.year, _customRange.start.month, _customRange.start.day);
-        final e = DateTime(_customRange.end.year, _customRange.end.month, _customRange.end.day);
+        final s = DateTime(
+          _customRange.start.year,
+          _customRange.start.month,
+          _customRange.start.day,
+        );
+        final e = DateTime(
+          _customRange.end.year,
+          _customRange.end.month,
+          _customRange.end.day,
+        );
         final days = e.difference(s).inDays + 1;
         return (
           start: s,
@@ -382,8 +514,9 @@ class _ActionPageState extends State<ActionPage> {
   }
 
   /// 列表底部滚动留白：FAB 高度 + 间距 + SafeArea 底部，最后一行不被悬浮按钮遮挡。
-  double _listBottomPadding() =>
-      actionListBottomPadding(safeAreaBottom: MediaQuery.paddingOf(context).bottom);
+  double _listBottomPadding() => actionListBottomPadding(
+    safeAreaBottom: MediaQuery.paddingOf(context).bottom,
+  );
 
   /// 待办完成切换：同一条待办在处理中时忽略重复点击。
   Future<void> _toggleTodo(AppState s, Map<String, dynamic> t) async {
@@ -394,7 +527,8 @@ class _ActionPageState extends State<ActionPage> {
       await s.toggleTodo(t);
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('更新待办失败：$e')));
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('更新待办失败：$e')));
       }
     } finally {
       if (mounted) setState(() => _todoBusy.remove(id));
@@ -405,48 +539,72 @@ class _ActionPageState extends State<ActionPage> {
     try {
       await s.deleteItem('transactions', tx['id'].toString());
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('账单已删除')));
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('账单已删除')));
       }
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('删除失败：$e')));
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('删除失败：$e')));
       }
     }
   }
 
   /// 收集箱操作：同一条目处理中时忽略重复点击。
-  Future<void> _runInboxAction(String id, Future<void> Function() action, String okMsg) async {
+  Future<void> _runInboxAction(
+    String id,
+    Future<void> Function() action,
+    String okMsg,
+  ) async {
     if (_inboxBusy.contains(id)) return;
     setState(() => _inboxBusy.add(id));
     try {
       await action();
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(okMsg)));
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(okMsg)));
       }
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('操作失败：$e')));
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('操作失败：$e')));
       }
     } finally {
       if (mounted) setState(() => _inboxBusy.remove(id));
     }
   }
 
-  Future<void> _addTodoDialog({String? initial,String? goalId}) async {
-    final ctrl = TextEditingController(text:initial);
+  Future<void> _addTodoDialog({String? initial, String? goalId}) async {
+    final ctrl = TextEditingController(text: initial);
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('新增私有待办'),
-        content: TextField(controller: ctrl, autofocus: true, decoration: const InputDecoration(hintText: '待办内容')),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          decoration: const InputDecoration(hintText: '待办内容'),
+        ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('保存')),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('保存'),
+          ),
         ],
       ),
     );
     if (ok == true && ctrl.text.trim().isNotEmpty) {
-      await widget.state.addTodo(ctrl.text,goalId:goalId,dueDate:_tab==0?_todoDate?.toIso8601String().split('T').first:null);
+      await widget.state.addTodo(
+        ctrl.text,
+        goalId: goalId,
+        dueDate: _tab == 0
+            ? _todoDate?.toIso8601String().split('T').first
+            : null,
+      );
     }
   }
 
@@ -458,7 +616,9 @@ class _ActionPageState extends State<ActionPage> {
     Map<String, dynamic>? editing,
   }) async {
     final isEdit = editing != null;
-    final String myName = (widget.state.currentMember?['name'] ?? '').toString().trim();
+    final String myName = (widget.state.currentMember?['name'] ?? '')
+        .toString()
+        .trim();
     final amountCtrl = TextEditingController(
       text: initialAmount != null && initialAmount > 0
           ? initialAmount.toString()
@@ -467,15 +627,24 @@ class _ActionPageState extends State<ActionPage> {
     final noteCtrl = TextEditingController(
       text: isEdit ? (editing['note']?.toString() ?? '') : initialNote,
     );
-    final String rawType = isEdit ? (editing['type']?.toString() ?? initialType) : initialType;
+    final String rawType = isEdit
+        ? (editing['type']?.toString() ?? initialType)
+        : initialType;
     String type = rawType == 'income' ? 'income' : 'expense';
-    final String rawCategory = isEdit ? (editing['category']?.toString() ?? initialCategory) : initialCategory;
+    final String rawCategory = isEdit
+        ? (editing['category']?.toString() ?? initialCategory)
+        : initialCategory;
     final bool rawCategoryEmpty = isEdit && rawCategory.trim().isEmpty;
-    String category = kExpenseCategories.contains(rawCategory) ? rawCategory : '其他';
+    String category = kExpenseCategories.contains(rawCategory)
+        ? rawCategory
+        : '其他';
     final String dialogInitialCategory = category;
     bool learnRule = true;
     String occurredDate = isEdit
-        ? appFormatYmd(parseLedgerTimestamp(editing['occurred_at'])?.toLocal() ?? DateTime.now())
+        ? appFormatYmd(
+            parseLedgerTimestamp(editing['occurred_at'])?.toLocal() ??
+                DateTime.now(),
+          )
         : appFormatYmd(DateTime.now());
 
     // AA 分摊草稿：第一行固定是「我」（记账人自己的份额），其余是可增删的成员行。
@@ -516,7 +685,11 @@ class _ActionPageState extends State<ActionPage> {
           final double aaDiff = total - aaSum;
           final bool aaMismatch = aaEnabled && aaDiff.abs() > 0.005;
           return AlertDialog(
-            title: Text(isEdit ? '编辑账单' : (initialAmount != null ? 'AI 识图记账确认' : '记一笔（个人私密账本）')),
+            title: Text(
+              isEdit
+                  ? '编辑账单'
+                  : (initialAmount != null ? 'AI 识图记账确认' : '记一笔（个人私密账本）'),
+            ),
             content: SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -532,14 +705,23 @@ class _ActionPageState extends State<ActionPage> {
                   const SizedBox(height: 10),
                   TextField(
                     controller: amountCtrl,
-                    keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                    decoration: const InputDecoration(labelText: '金额（元）', border: OutlineInputBorder(), isDense: true),
+                    keyboardType: const TextInputType.numberWithOptions(
+                      decimal: true,
+                    ),
+                    decoration: const InputDecoration(
+                      labelText: '金额（元）',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
                     onChanged: (_) => setD(() {}),
                   ),
                   const SizedBox(height: 10),
                   const Align(
                     alignment: Alignment.centerLeft,
-                    child: Text('选择分类', style: TextStyle(fontSize: 12, color: Colors.grey)),
+                    child: Text(
+                      '选择分类',
+                      style: TextStyle(fontSize: 12, color: Colors.grey),
+                    ),
                   ),
                   const SizedBox(height: 6),
                   Wrap(
@@ -565,14 +747,24 @@ class _ActionPageState extends State<ActionPage> {
                       controlAffinity: ListTileControlAffinity.leading,
                       value: learnRule,
                       onChanged: (v) => setD(() => learnRule = v ?? true),
-                      title: const Text('以后同类自动归为该分类', style: TextStyle(fontSize: 12.5)),
-                      subtitle: const Text('保存后按本次对方/备注关键词自动创建或更新分类规则', style: TextStyle(fontSize: 11)),
+                      title: const Text(
+                        '以后同类自动归为该分类',
+                        style: TextStyle(fontSize: 12.5),
+                      ),
+                      subtitle: const Text(
+                        '保存后按本次对方/备注关键词自动创建或更新分类规则',
+                        style: TextStyle(fontSize: 11),
+                      ),
                     ),
                   ],
                   const SizedBox(height: 10),
                   TextField(
                     controller: noteCtrl,
-                    decoration: const InputDecoration(labelText: '备注（商户/说明）', border: OutlineInputBorder(), isDense: true),
+                    decoration: const InputDecoration(
+                      labelText: '备注（商户/说明）',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
                   ),
                   const SizedBox(height: 10),
                   AppDatePickerField(
@@ -593,7 +785,10 @@ class _ActionPageState extends State<ActionPage> {
                     contentPadding: EdgeInsets.zero,
                     dense: true,
                     title: const Text('AA 分摊'),
-                    subtitle: const Text('填每位成员分摊的金额，用于 AA 结算（仅作建议，不自动转账）', style: TextStyle(fontSize: 11)),
+                    subtitle: const Text(
+                      '填每位成员分摊的金额，用于 AA 结算（仅作建议，不自动转账）',
+                      style: TextStyle(fontSize: 11),
+                    ),
                     value: aaEnabled,
                     onChanged: (v) => setD(() {
                       aaEnabled = v;
@@ -604,24 +799,48 @@ class _ActionPageState extends State<ActionPage> {
                     const SizedBox(height: 4),
                     const Row(
                       children: [
-                        Expanded(flex: 4, child: Text('成员', style: TextStyle(fontSize: 12, color: Colors.grey))),
+                        Expanded(
+                          flex: 4,
+                          child: Text(
+                            '成员',
+                            style: TextStyle(fontSize: 12, color: Colors.grey),
+                          ),
+                        ),
                         SizedBox(width: 8),
-                        Expanded(flex: 5, child: Text('分摊金额（元）', style: TextStyle(fontSize: 12, color: Colors.grey))),
+                        Expanded(
+                          flex: 5,
+                          child: Text(
+                            '分摊金额（元）',
+                            style: TextStyle(fontSize: 12, color: Colors.grey),
+                          ),
+                        ),
                         SizedBox(width: 32),
                       ],
                     ),
                     const SizedBox(height: 4),
                     Row(
                       children: [
-                        const Expanded(flex: 4, child: Text('我', style: TextStyle(fontWeight: FontWeight.w600))),
+                        const Expanded(
+                          flex: 4,
+                          child: Text(
+                            '我',
+                            style: TextStyle(fontWeight: FontWeight.w600),
+                          ),
+                        ),
                         const SizedBox(width: 8),
                         Expanded(
                           flex: 5,
                           child: TextField(
                             key: const ValueKey('ledger-aa-my-amount'),
                             controller: myAmountCtrl,
-                            keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                            decoration: const InputDecoration(isDense: true, border: OutlineInputBorder(), hintText: '0'),
+                            keyboardType: const TextInputType.numberWithOptions(
+                              decimal: true,
+                            ),
+                            decoration: const InputDecoration(
+                              isDense: true,
+                              border: OutlineInputBorder(),
+                              hintText: '0',
+                            ),
                             onChanged: (_) => setD(() {}),
                           ),
                         ),
@@ -641,11 +860,14 @@ class _ActionPageState extends State<ActionPage> {
                                 key: ValueKey('ledger-aa-name-$index'),
                                 child: AppMemberDropdown(
                                   state: widget.state,
-                                  value: row.nameCtrl.text.trim().isEmpty ? null : row.nameCtrl.text.trim(),
+                                  value: row.nameCtrl.text.trim().isEmpty
+                                      ? null
+                                      : row.nameCtrl.text.trim(),
                                   label: '成员',
                                   hint: '选成员',
                                   customLabel: '外部成员…',
-                                  onChanged: (v) => setD(() => row.nameCtrl.text = v ?? ''),
+                                  onChanged: (v) =>
+                                      setD(() => row.nameCtrl.text = v ?? ''),
                                 ),
                               ),
                             ),
@@ -655,8 +877,15 @@ class _ActionPageState extends State<ActionPage> {
                               child: TextField(
                                 key: ValueKey('ledger-aa-amount-$index'),
                                 controller: row.amountCtrl,
-                                keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                                decoration: const InputDecoration(isDense: true, border: OutlineInputBorder(), hintText: '0'),
+                                keyboardType:
+                                    const TextInputType.numberWithOptions(
+                                      decimal: true,
+                                    ),
+                                decoration: const InputDecoration(
+                                  isDense: true,
+                                  border: OutlineInputBorder(),
+                                  hintText: '0',
+                                ),
                                 onChanged: (_) => setD(() {}),
                               ),
                             ),
@@ -665,9 +894,13 @@ class _ActionPageState extends State<ActionPage> {
                               child: IconButton(
                                 key: ValueKey('ledger-aa-remove-$index'),
                                 padding: EdgeInsets.zero,
-                                icon: const Icon(Icons.remove_circle_outline, size: 20),
+                                icon: const Icon(
+                                  Icons.remove_circle_outline,
+                                  size: 20,
+                                ),
                                 tooltip: '删除成员',
-                                onPressed: () => setD(() => aaRows.removeAt(index)),
+                                onPressed: () =>
+                                    setD(() => aaRows.removeAt(index)),
                               ),
                             ),
                           ],
@@ -688,7 +921,10 @@ class _ActionPageState extends State<ActionPage> {
                       child: Text(
                         '分摊合计 ¥${aaSum.toStringAsFixed(2)} / 总额 ¥${total.toStringAsFixed(2)}',
                         key: const ValueKey('ledger-aa-summary'),
-                        style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
                     ),
                     if (aaMismatch)
@@ -697,9 +933,15 @@ class _ActionPageState extends State<ActionPage> {
                         child: Padding(
                           padding: const EdgeInsets.only(top: 4),
                           child: Text(
-                            aaDiff > 0 ? '还差 ¥${aaDiff.toStringAsFixed(2)}' : '超出 ¥${(-aaDiff).toStringAsFixed(2)}',
+                            aaDiff > 0
+                                ? '还差 ¥${aaDiff.toStringAsFixed(2)}'
+                                : '超出 ¥${(-aaDiff).toStringAsFixed(2)}',
                             key: const ValueKey('ledger-aa-diff-warning'),
-                            style: const TextStyle(fontSize: 12, color: kWarning, fontWeight: FontWeight.w600),
+                            style: const TextStyle(
+                              fontSize: 12,
+                              color: kWarning,
+                              fontWeight: FontWeight.w600,
+                            ),
                           ),
                         ),
                       ),
@@ -711,7 +953,11 @@ class _ActionPageState extends State<ActionPage> {
                           child: Text(
                             aaError!,
                             key: const ValueKey('ledger-aa-error'),
-                            style: const TextStyle(fontSize: 12, color: kDanger, fontWeight: FontWeight.w600),
+                            style: const TextStyle(
+                              fontSize: 12,
+                              color: kDanger,
+                              fontWeight: FontWeight.w600,
+                            ),
                           ),
                         ),
                       ),
@@ -720,30 +966,42 @@ class _ActionPageState extends State<ActionPage> {
               ),
             ),
             actions: [
-              TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('取消'),
+              ),
               FilledButton(
                 key: const ValueKey('ledger-save'),
                 onPressed: () {
                   List<Map<String, dynamic>>? splitEntries;
                   if (aaEnabled) {
-                    final double t = double.tryParse(amountCtrl.text.trim()) ?? 0;
+                    final double t =
+                        double.tryParse(amountCtrl.text.trim()) ?? 0;
                     if (!t.isFinite || t <= 0) {
                       setD(() => aaError = '请先填写大于 0 的总金额');
                       return;
                     }
-                    final double? mine = double.tryParse(myAmountCtrl.text.trim());
+                    final double? mine = double.tryParse(
+                      myAmountCtrl.text.trim(),
+                    );
                     if (mine == null || !mine.isFinite || mine < 0) {
                       setD(() => aaError = '「我」的分摊金额需为不小于 0 的数字');
                       return;
                     }
-                    final List<Map<String, dynamic>> entries = <Map<String, dynamic>>[
-                      {'name': '我', 'amount': double.parse(mine.toStringAsFixed(2))},
-                    ];
+                    final List<Map<String, dynamic>> entries =
+                        <Map<String, dynamic>>[
+                          {
+                            'name': '我',
+                            'amount': double.parse(mine.toStringAsFixed(2)),
+                          },
+                        ];
                     double sum = mine;
                     for (int i = 0; i < aaRows.length; i++) {
                       final r = aaRows[i];
                       final String name = r.nameCtrl.text.trim();
-                      final double? amt = double.tryParse(r.amountCtrl.text.trim());
+                      final double? amt = double.tryParse(
+                        r.amountCtrl.text.trim(),
+                      );
                       if (name.isEmpty) {
                         setD(() => aaError = '第 ${i + 1} 位成员的姓名不能为空');
                         return;
@@ -753,11 +1011,17 @@ class _ActionPageState extends State<ActionPage> {
                         return;
                       }
                       sum += amt;
-                      entries.add({'name': name, 'amount': double.parse(amt.toStringAsFixed(2))});
+                      entries.add({
+                        'name': name,
+                        'amount': double.parse(amt.toStringAsFixed(2)),
+                      });
                     }
                     if ((t - sum).abs() > 0.005) {
                       final String dir = t - sum > 0 ? '还差' : '超出';
-                      setD(() => aaError = '分摊合计与总额不一致：$dir ¥${(t - sum).abs().toStringAsFixed(2)}');
+                      setD(
+                        () => aaError =
+                            '分摊合计与总额不一致：$dir ¥${(t - sum).abs().toStringAsFixed(2)}',
+                      );
                       return;
                     }
                     splitEntries = entries;
@@ -767,8 +1031,11 @@ class _ActionPageState extends State<ActionPage> {
                     'category': category,
                     'note': noteCtrl.text,
                     'occurred_at': occurredDate,
-                    'split_json': splitEntries == null ? null : jsonEncode(splitEntries),
-                    'learn_rule': learnRule && category != dialogInitialCategory,
+                    'split_json': splitEntries == null
+                        ? null
+                        : jsonEncode(splitEntries),
+                    'learn_rule':
+                        learnRule && category != dialogInitialCategory,
                   });
                 },
                 child: Text(isEdit ? '保存修改' : '确认入账'),
@@ -784,20 +1051,26 @@ class _ActionPageState extends State<ActionPage> {
     if (result == null) return;
     if (amt == null || !amt.isFinite || amt <= 0) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('请输入大于 0 的金额')));
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('请输入大于 0 的金额')));
       }
       return;
     }
     final String finalType = result['type']?.toString() ?? type;
     final String finalCategoryRaw = result['category']?.toString() ?? category;
-    final bool categoryChanged = finalCategoryRaw.trim() != dialogInitialCategory.trim();
+    final bool categoryChanged =
+        finalCategoryRaw.trim() != dialogInitialCategory.trim();
     // 低置信度待核对交易分类为空时，未改分类不强行写成「其他」，保留空分类让规则/历史补全
     final String finalCategory =
-        (isEdit && !categoryChanged && rawCategoryEmpty) ? '' : finalCategoryRaw;
-    final bool learnRuleNow = result['learn_rule'] == true &&
+        (isEdit && !categoryChanged && rawCategoryEmpty)
+        ? ''
+        : finalCategoryRaw;
+    final bool learnRuleNow =
+        result['learn_rule'] == true &&
         categoryChanged &&
         finalCategoryRaw.trim().isNotEmpty;
-    final String finalOccurred = (result['occurred_at']?.toString().trim() ?? '').isNotEmpty
+    final String finalOccurred =
+        (result['occurred_at']?.toString().trim() ?? '').isNotEmpty
         ? result['occurred_at'].toString().trim()
         : occurredDate;
     try {
@@ -839,11 +1112,13 @@ class _ActionPageState extends State<ActionPage> {
         }
       }
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(isEdit ? '账单已更新' : '已入账')));
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(isEdit ? '账单已更新' : '已入账')));
       }
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('保存失败：$e')));
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('保存失败：$e')));
       }
     }
   }
@@ -856,7 +1131,8 @@ class _ActionPageState extends State<ActionPage> {
       picked = await NativeBridge.pickTextFile();
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('导入失败：$e')));
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('导入失败：$e')));
       }
       return;
     }
@@ -871,18 +1147,24 @@ class _ActionPageState extends State<ActionPage> {
       await _showImportResult(result, fileName);
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('导入失败：$e')));
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('导入失败：$e')));
       }
     } finally {
       if (mounted) setState(() => _importing = false);
     }
   }
 
-  Future<void> _showImportResult(Map<String, dynamic> result, String fileName) async {
+  Future<void> _showImportResult(
+    Map<String, dynamic> result,
+    String fileName,
+  ) async {
     final imported = (result['imported'] as num?)?.toInt() ?? 0;
     final skipped = (result['skipped'] as num?)?.toInt() ?? 0;
     final rawErrors = result['errors'];
-    final List<dynamic> errors = rawErrors is List ? rawErrors : const <dynamic>[];
+    final List<dynamic> errors = rawErrors is List
+        ? rawErrors
+        : const <dynamic>[];
     await showDialog<void>(
       context: context,
       builder: (ctx) {
@@ -895,7 +1177,10 @@ class _ActionPageState extends State<ActionPage> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(fileName, style: const TextStyle(fontSize: 12, color: Colors.grey)),
+                Text(
+                  fileName,
+                  style: const TextStyle(fontSize: 12, color: Colors.grey),
+                ),
                 const SizedBox(height: 6),
                 Text(
                   '导入 $imported 条 · 跳过 $skipped 条',
@@ -904,28 +1189,45 @@ class _ActionPageState extends State<ActionPage> {
                 ),
                 if (shown.isNotEmpty) ...[
                   const SizedBox(height: 10),
-                  const Text('以下行未导入：', style: TextStyle(fontSize: 12, color: Colors.grey)),
+                  const Text(
+                    '以下行未导入：',
+                    style: TextStyle(fontSize: 12, color: Colors.grey),
+                  ),
                   const SizedBox(height: 4),
                   ...shown.map((e) {
-                    final Map<dynamic, dynamic> m = e is Map ? e : const <dynamic, dynamic>{};
+                    final Map<dynamic, dynamic> m = e is Map
+                        ? e
+                        : const <dynamic, dynamic>{};
                     final row = m['row']?.toString() ?? '?';
                     final message = m['message']?.toString() ?? '格式不正确';
                     return Padding(
                       padding: const EdgeInsets.only(bottom: 2),
-                      child: Text('第 $row 行：$message', style: const TextStyle(fontSize: 12)),
+                      child: Text(
+                        '第 $row 行：$message',
+                        style: const TextStyle(fontSize: 12),
+                      ),
                     );
                   }),
                   if (rest > 0)
                     Padding(
                       padding: const EdgeInsets.only(top: 4),
-                      child: Text('另有 $rest 条错误未显示', style: const TextStyle(fontSize: 12, color: Colors.grey)),
+                      child: Text(
+                        '另有 $rest 条错误未显示',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: Colors.grey,
+                        ),
+                      ),
                     ),
                 ],
               ],
             ),
           ),
           actions: [
-            FilledButton(onPressed: () => Navigator.pop(ctx), child: const Text('知道了')),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('知道了'),
+            ),
           ],
         );
       },
@@ -940,18 +1242,27 @@ class _ActionPageState extends State<ActionPage> {
         Text(label, style: const TextStyle(fontSize: 11, color: Colors.grey)),
         const SizedBox(height: 2),
         Text(
-          _hideTotals?'••••':'$prefix¥${formatMoney(value.abs())}',
+          _hideTotals ? '••••' : '$prefix¥${formatMoney(value.abs())}',
           key: key,
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
-          style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: color),
+          style: TextStyle(
+            fontSize: 15,
+            fontWeight: FontWeight.w700,
+            color: color,
+          ),
         ),
       ],
     );
   }
 
   /// 本月总览：只按 occurred_at 的本地月份归属，收入/支出看 type（沿用 _isPositiveTx，refund 计收入侧）。
-  Widget _buildMonthOverview(String monthKey, double income, double expense, double balance) {
+  Widget _buildMonthOverview(
+    String monthKey,
+    double income,
+    double expense,
+    double balance,
+  ) {
     final cs = Theme.of(context).colorScheme;
     return Card(
       key: const ValueKey('ledger-month-overview'),
@@ -963,13 +1274,38 @@ class _ActionPageState extends State<ActionPage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('$monthKey 本月总览', style: Theme.of(context).textTheme.labelMedium?.copyWith(color: cs.onPrimaryContainer)),
+            Text(
+              '$monthKey 本月总览',
+              style: Theme.of(context).textTheme.labelMedium
+                  ?.copyWith(color: cs.onPrimaryContainer),
+            ),
             const SizedBox(height: 4),
             Row(
               children: [
-                Expanded(child: _monthStat('本月收入', income, const Color(0xFF10B981), const ValueKey('ledger-month-income'))),
-                Expanded(child: _monthStat('本月支出', expense, const Color(0xFFE11D48), const ValueKey('ledger-month-expense'))),
-                Expanded(child: _monthStat('本月结余', balance, cs.primary, const ValueKey('ledger-month-balance'))),
+                Expanded(
+                  child: _monthStat(
+                    '本月收入',
+                    income,
+                    const Color(0xFF10B981),
+                    const ValueKey('ledger-month-income'),
+                  ),
+                ),
+                Expanded(
+                  child: _monthStat(
+                    '本月支出',
+                    expense,
+                    const Color(0xFFE11D48),
+                    const ValueKey('ledger-month-expense'),
+                  ),
+                ),
+                Expanded(
+                  child: _monthStat(
+                    '本月结余',
+                    balance,
+                    cs.primary,
+                    const ValueKey('ledger-month-balance'),
+                  ),
+                ),
               ],
             ),
           ],
@@ -1019,7 +1355,10 @@ class _ActionPageState extends State<ActionPage> {
               hintText: '搜索备注 / 分类 / 金额',
               hintStyle: const TextStyle(fontSize: 13),
               prefixIcon: const Icon(Icons.search, size: 18),
-              prefixIconConstraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+              prefixIconConstraints: const BoxConstraints(
+                minWidth: 36,
+                minHeight: 36,
+              ),
               suffixIcon: _ledgerQuery.isEmpty
                   ? null
                   : IconButton(
@@ -1034,7 +1373,10 @@ class _ActionPageState extends State<ActionPage> {
                       },
                     ),
               isDense: true,
-              contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 8,
+                vertical: 8,
+              ),
               border: const OutlineInputBorder(),
             ),
           ),
@@ -1071,7 +1413,12 @@ class _ActionPageState extends State<ActionPage> {
                 padding: const EdgeInsets.symmetric(horizontal: 4),
                 visualDensity: VisualDensity.compact,
               ),
-              onPressed: () => Navigator.push(context, MaterialPageRoute<void>(builder: (_) => ReconcilePage(state: s))),
+              onPressed: () => Navigator.push(
+                context,
+                MaterialPageRoute<void>(
+                  builder: (_) => ReconcilePage(state: s),
+                ),
+              ),
               icon: const Icon(Icons.fact_check_outlined, size: 17),
               label: FittedBox(
                 fit: BoxFit.scaleDown,
@@ -1084,7 +1431,16 @@ class _ActionPageState extends State<ActionPage> {
             ),
           ),
           const SizedBox(width: 6),
-          IconButton.filledTonal(tooltip:'资金日历',onPressed:()=>Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>CashCalendarPage(state:s))),icon:const Icon(Icons.calendar_month_outlined,size:19)),
+          IconButton.filledTonal(
+            tooltip: '资金日历',
+            onPressed: () => Navigator.push(
+              context,
+              MaterialPageRoute<void>(
+                builder: (_) => CashCalendarPage(state: s),
+              ),
+            ),
+            icon: const Icon(Icons.calendar_month_outlined, size: 19),
+          ),
           Expanded(
             child: OutlinedButton.icon(
               key: const ValueKey('ledger-tools-button'),
@@ -1109,15 +1465,23 @@ class _ActionPageState extends State<ActionPage> {
       child: ListTile(
         key: const ValueKey('ledger-duplicate-banner'),
         leading: const Icon(Icons.warning_amber_rounded, color: kWarning),
-        title: Text('发现 ${groups.length} 组疑似重复', style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14)),
-        subtitle: const Text('金额、方向、成员相同且时间相差不超过 5 分钟，点开逐组确认', style: TextStyle(fontSize: 12)),
+        title: Text(
+          '发现 ${groups.length} 组疑似重复',
+          style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
+        ),
+        subtitle: const Text(
+          '金额、方向、成员相同且时间相差不超过 5 分钟，点开逐组确认',
+          style: TextStyle(fontSize: 12),
+        ),
         trailing: const Icon(Icons.chevron_right),
         onTap: () => _showDuplicateSheet(groups),
       ),
     );
   }
 
-  Future<void> _showDuplicateSheet(List<List<Map<String, dynamic>>> groups) async {
+  Future<void> _showDuplicateSheet(
+    List<List<Map<String, dynamic>>> groups,
+  ) async {
     final remaining = List<List<Map<String, dynamic>>>.of(groups);
     await showModalBottomSheet<void>(
       context: context,
@@ -1125,14 +1489,19 @@ class _ActionPageState extends State<ActionPage> {
       builder: (sheetCtx) => StatefulBuilder(
         builder: (sheetCtx, setSheet) => SafeArea(
           child: ConstrainedBox(
-            constraints: BoxConstraints(maxHeight: MediaQuery.of(sheetCtx).size.height * 0.82),
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.of(sheetCtx).size.height * 0.82,
+            ),
             child: SingleChildScrollView(
               padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Text('疑似重复的账目', style: Theme.of(sheetCtx).textTheme.titleMedium),
+                  Text(
+                    '疑似重复的账目',
+                    style: Theme.of(sheetCtx).textTheme.titleMedium,
+                  ),
                   const SizedBox(height: 4),
                   const Text(
                     '金额、方向、成员相同，且时间相差不超过 5 分钟；合并时保留最早的一条。',
@@ -1144,7 +1513,9 @@ class _ActionPageState extends State<ActionPage> {
                       padding: EdgeInsets.symmetric(vertical: 24),
                       child: Center(child: Text('已处理完所有疑似重复')),
                     ),
-                  ...remaining.map((group) => _duplicateGroupCard(group, remaining, setSheet)),
+                  ...remaining.map(
+                    (group) => _duplicateGroupCard(group, remaining, setSheet),
+                  ),
                 ],
               ),
             ),
@@ -1154,7 +1525,11 @@ class _ActionPageState extends State<ActionPage> {
     );
   }
 
-  Widget _duplicateGroupCard(List<Map<String, dynamic>> group, List<List<Map<String, dynamic>>> remaining, StateSetter setSheet) {
+  Widget _duplicateGroupCard(
+    List<Map<String, dynamic>> group,
+    List<List<Map<String, dynamic>>> remaining,
+    StateSetter setSheet,
+  ) {
     final key = _duplicateGroupKey(group);
     return AppCard(
       key: ValueKey('duplicate-group-$key'),
@@ -1165,10 +1540,14 @@ class _ActionPageState extends State<ActionPage> {
           ...group.map((tx) {
             final amt = (tx['amount'] as num?)?.toDouble() ?? 0;
             final isPositive = _isPositiveTx(tx);
-            final cat = _isRefundTx(tx) ? '退款' : (tx['category'] ?? '其他').toString();
+            final cat = _isRefundTx(tx)
+                ? '退款'
+                : (tx['category'] ?? '其他').toString();
             final note = (tx['note'] ?? '').toString();
             final occurred = parseLedgerTimestamp(tx['occurred_at']);
-            final timeLabel = occurred == null ? (tx['occurred_at'] ?? '').toString() : _formatLocalDateTime(occurred.toLocal());
+            final timeLabel = occurred == null
+                ? (tx['occurred_at'] ?? '').toString()
+                : _formatLocalDateTime(occurred.toLocal());
             final sourceLabel = _ledgerSourceLabel(tx['source']?.toString());
             return Padding(
               padding: const EdgeInsets.only(bottom: 8),
@@ -1179,9 +1558,27 @@ class _ActionPageState extends State<ActionPage> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(note.isNotEmpty ? note : cat, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14)),
-                        Text('$cat · $timeLabel', style: const TextStyle(fontSize: 12, color: Colors.grey)),
-                        Text('来源：$sourceLabel', style: const TextStyle(fontSize: 12, color: Colors.grey)),
+                        Text(
+                          note.isNotEmpty ? note : cat,
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w600,
+                            fontSize: 14,
+                          ),
+                        ),
+                        Text(
+                          '$cat · $timeLabel',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: Colors.grey,
+                          ),
+                        ),
+                        Text(
+                          '来源：$sourceLabel',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: Colors.grey,
+                          ),
+                        ),
                       ],
                     ),
                   ),
@@ -1191,7 +1588,9 @@ class _ActionPageState extends State<ActionPage> {
                     style: TextStyle(
                       fontWeight: FontWeight.w600,
                       fontSize: 14,
-                      color: isPositive ? const Color(0xFF10B981) : const Color(0xFFE11D48),
+                      color: isPositive
+                          ? const Color(0xFF10B981)
+                          : const Color(0xFFE11D48),
                     ),
                   ),
                 ],
@@ -1203,10 +1602,17 @@ class _ActionPageState extends State<ActionPage> {
               Expanded(
                 child: OutlinedButton(
                   key: ValueKey('duplicate-keep-$key'),
-                  style: OutlinedButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 4), visualDensity: VisualDensity.compact),
+                  style: OutlinedButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    visualDensity: VisualDensity.compact,
+                  ),
                   onPressed: () {
-                    final ownerId = widget.state.currentMember?['id']?.toString() ?? '';
-                    final fps = duplicateGroupFingerprints(group, fallbackOwnerId: ownerId);
+                    final ownerId =
+                        widget.state.currentMember?['id']?.toString() ?? '';
+                    final fps = duplicateGroupFingerprints(
+                      group,
+                      fallbackOwnerId: ownerId,
+                    );
                     unawaited(widget.state.ignoreDuplicateFingerprints(fps));
                     setState(() {});
                     setSheet(() => remaining.remove(group));
@@ -1219,9 +1625,16 @@ class _ActionPageState extends State<ActionPage> {
                 flex: 2,
                 child: FilledButton(
                   key: ValueKey('duplicate-merge-$key'),
-                  style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 4), visualDensity: VisualDensity.compact),
-                  onPressed: () => _mergeDuplicateGroup(group, remaining, setSheet),
-                  child: const Text('合并为一条（保留最早）', style: TextStyle(fontSize: 12)),
+                  style: FilledButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  onPressed: () =>
+                      _mergeDuplicateGroup(group, remaining, setSheet),
+                  child: const Text(
+                    '合并为一条（保留最早）',
+                    style: TextStyle(fontSize: 12),
+                  ),
                 ),
               ),
             ],
@@ -1254,7 +1667,8 @@ class _ActionPageState extends State<ActionPage> {
     } catch (e) {
       if (mounted) {
         setSheet(() {});
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('合并失败：$e')));
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('合并失败：$e')));
       }
     }
   }
@@ -1271,8 +1685,31 @@ class _ActionPageState extends State<ActionPage> {
     setState(() => _recognizing = true);
     try {
       final bytes = await file.readAsBytes();
-      final b64 = base64Encode(bytes);
-      final res = await widget.state.client.recognizeTransactionImage(b64, mime: 'image/jpeg');
+      // 先在本机 OCR 判定内容；失败/无法判定/命中敏感内容都不上传云端。
+      final precheck = await precheckClientImageForCloud(
+        _preprocess,
+        bytes,
+        name: file.name,
+        mimeType: 'image/jpeg',
+        filePath: file.path,
+      );
+      if (!mounted) return;
+      if (!precheck.allowed) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              '${precheck.reason ?? '图片未通过本机安全预检，不会上传云端模型。'}也可直接手动记一笔。',
+            ),
+          ),
+        );
+        return;
+      }
+      final upload = precheck.preprocess!;
+      final b64 = base64Encode(upload.bytes);
+      final res = await widget.state.client.recognizeTransactionImage(
+        b64,
+        mime: upload.mimeType,
+      );
       if (!mounted) return;
       await _addTransactionDialog(
         initialAmount: (res['amount'] as num?)?.toDouble(),
@@ -1282,7 +1719,8 @@ class _ActionPageState extends State<ActionPage> {
       );
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('AI 识图记账失败：$e')));
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('AI 识图记账失败：$e')));
       }
     } finally {
       if (mounted) setState(() => _recognizing = false);
@@ -1290,17 +1728,17 @@ class _ActionPageState extends State<ActionPage> {
   }
 
   Future<void> _addGoalDialog({String? preset}) async {
-    final draft=switch(preset){
-      'milestone'=>('完成 10 件事','10','件'),
-      'finance'=>('个人结余','1000','元'),
-      'sleep'=>('睡够 7 小时','20','天'),
-      'screen'=>('每日屏幕不超 4 小时','15','天'),
-      _=>('','10','次'),
+    final draft = switch (preset) {
+      'milestone' => ('完成 10 件事', '10', '件'),
+      'finance' => ('个人结余', '1000', '元'),
+      'sleep' => ('睡够 7 小时', '20', '天'),
+      'screen' => ('每日屏幕不超 4 小时', '15', '天'),
+      _ => ('', '10', '次'),
     };
-    final titleCtrl = TextEditingController(text:draft.$1);
-    final targetCtrl = TextEditingController(text:draft.$2);
-    final unitCtrl = TextEditingController(text:draft.$3);
-    String type = preset??'milestone';
+    final titleCtrl = TextEditingController(text: draft.$1);
+    final targetCtrl = TextEditingController(text: draft.$2);
+    final unitCtrl = TextEditingController(text: draft.$3);
+    String type = preset ?? 'milestone';
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
@@ -1311,46 +1749,78 @@ class _ActionPageState extends State<ActionPage> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                TextField(controller: titleCtrl, decoration: const InputDecoration(labelText: '目标名称', border: OutlineInputBorder(), isDense: true)),
+                TextField(
+                  controller: titleCtrl,
+                  decoration: const InputDecoration(
+                    labelText: '目标名称',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
                 const SizedBox(height: 10),
-                const Text('目标类型', style: TextStyle(fontSize: 12, color: Colors.grey)),
+                const Text(
+                  '目标类型',
+                  style: TextStyle(fontSize: 12, color: Colors.grey),
+                ),
                 const SizedBox(height: 6),
                 Wrap(
                   spacing: 6,
                   runSpacing: 6,
-                  children: const [
-                    ('milestone', '里程碑'),
-                    ('finance', '个人财务'),
-                    ('sleep', '睡眠达标'),
-                    ('screen', '屏幕控制'),
-                  ]
-                      .map(
-                        (pair) => ChoiceChip(
-                          label: Text(pair.$2),
-                          selected: type == pair.$1,
-                          visualDensity: VisualDensity.compact,
-                          onSelected: (_) => setD(() {
-                            type=pair.$1;
-                            unitCtrl.text=switch(type){'finance'=>'元','milestone'=>'件',_=>'天'};
-                          }),
-                        ),
-                      )
-                      .toList(),
+                  children:
+                      const [
+                            ('milestone', '里程碑'),
+                            ('finance', '个人财务'),
+                            ('sleep', '睡眠达标'),
+                            ('screen', '屏幕控制'),
+                          ]
+                          .map(
+                            (pair) => ChoiceChip(
+                              label: Text(pair.$2),
+                              selected: type == pair.$1,
+                              visualDensity: VisualDensity.compact,
+                              onSelected: (_) => setD(() {
+                                type = pair.$1;
+                                unitCtrl.text = switch (type) {
+                                  'finance' => '元',
+                                  'milestone' => '件',
+                                  _ => '天',
+                                };
+                              }),
+                            ),
+                          )
+                          .toList(),
                 ),
                 const SizedBox(height: 10),
                 TextField(
                   controller: targetCtrl,
                   keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(labelText: '目标数值', border: OutlineInputBorder(), isDense: true),
+                  decoration: const InputDecoration(
+                    labelText: '目标数值',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
                 ),
                 const SizedBox(height: 8),
-                TextField(controller: unitCtrl, decoration: const InputDecoration(labelText: '单位（如 元/本/天）', border: OutlineInputBorder(), isDense: true)),
+                TextField(
+                  controller: unitCtrl,
+                  decoration: const InputDecoration(
+                    labelText: '单位（如 元/本/天）',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
               ],
             ),
           ),
           actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
-            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('保存')),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('保存'),
+            ),
           ],
         ),
       ),
@@ -1377,13 +1847,22 @@ class _ActionPageState extends State<ActionPage> {
       showDragHandle: true,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setS) => Padding(
-          padding: EdgeInsets.fromLTRB(18, 4, 18, MediaQuery.of(ctx).viewInsets.bottom + 18),
+          padding: EdgeInsets.fromLTRB(
+            18,
+            4,
+            18,
+            MediaQuery.of(ctx).viewInsets.bottom + 18,
+          ),
           child: SingleChildScrollView(
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('记入收集箱（支持文字 / 链接 / 图片）', style: Theme.of(ctx).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.bold)),
+                Text(
+                  '记入收集箱（支持文字 / 链接 / 图片）',
+                  style: Theme.of(ctx).textTheme.titleMedium
+                      ?.copyWith(fontWeight: FontWeight.bold),
+                ),
                 const SizedBox(height: 12),
                 TextField(
                   controller: ctrl,
@@ -1407,23 +1886,38 @@ class _ActionPageState extends State<ActionPage> {
                       onPressed: uploading
                           ? null
                           : () async {
-                              final f = await _picker.pickImage(source: ImageSource.gallery, maxWidth: 1280, maxHeight: 1280, imageQuality: 75);
+                              final f = await _picker.pickImage(
+                                source: ImageSource.gallery,
+                                maxWidth: 1280,
+                                maxHeight: 1280,
+                                imageQuality: 75,
+                              );
                               if (f == null) return;
                               setS(() => uploading = true);
                               try {
                                 final bytes = await f.readAsBytes();
-                                final res = await widget.state.client.uploadImage(base64Encode(bytes));
-                                setS(() => uploadedImageUrl = res['url']?.toString());
+                                final res = await widget.state.client
+                                    .uploadImage(base64Encode(bytes));
+                                setS(
+                                  () =>
+                                      uploadedImageUrl = res['url']?.toString(),
+                                );
                               } catch (e) {
                                 if (mounted) {
-                                  ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('上传图片失败：$e')));
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(content: Text('上传图片失败：$e')),
+                                  );
                                 }
                               } finally {
                                 setS(() => uploading = false);
                               }
                             },
                       icon: uploading
-                          ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
+                          ? const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
                           : const Icon(Icons.image_outlined, size: 18),
                       label: Text(uploadedImageUrl != null ? '已附图片 ✓' : '添加图片'),
                     ),
@@ -1432,16 +1926,27 @@ class _ActionPageState extends State<ActionPage> {
                       onPressed: uploading
                           ? null
                           : () async {
-                              final f = await _picker.pickImage(source: ImageSource.camera, maxWidth: 1280, maxHeight: 1280, imageQuality: 75);
+                              final f = await _picker.pickImage(
+                                source: ImageSource.camera,
+                                maxWidth: 1280,
+                                maxHeight: 1280,
+                                imageQuality: 75,
+                              );
                               if (f == null) return;
                               setS(() => uploading = true);
                               try {
                                 final bytes = await f.readAsBytes();
-                                final res = await widget.state.client.uploadImage(base64Encode(bytes));
-                                setS(() => uploadedImageUrl = res['url']?.toString());
+                                final res = await widget.state.client
+                                    .uploadImage(base64Encode(bytes));
+                                setS(
+                                  () =>
+                                      uploadedImageUrl = res['url']?.toString(),
+                                );
                               } catch (e) {
                                 if (mounted) {
-                                  ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('上传图片失败：$e')));
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(content: Text('上传图片失败：$e')),
+                                  );
                                 }
                               } finally {
                                 setS(() => uploading = false);
@@ -1452,7 +1957,9 @@ class _ActionPageState extends State<ActionPage> {
                     ),
                     const Spacer(),
                     FilledButton(
-                      onPressed: uploading ? null : () => Navigator.pop(ctx, true),
+                      onPressed: uploading
+                          ? null
+                          : () => Navigator.pop(ctx, true),
                       child: const Text('存入'),
                     ),
                   ],
@@ -1463,7 +1970,10 @@ class _ActionPageState extends State<ActionPage> {
         ),
       ),
     );
-    if (ok == true && (ctrl.text.trim().isNotEmpty || urlCtrl.text.trim().isNotEmpty || uploadedImageUrl != null)) {
+    if (ok == true &&
+        (ctrl.text.trim().isNotEmpty ||
+            urlCtrl.text.trim().isNotEmpty ||
+            uploadedImageUrl != null)) {
       await widget.state.addInbox(
         ctrl.text,
         imageUrl: uploadedImageUrl,
@@ -1494,12 +2004,54 @@ class _ActionPageState extends State<ActionPage> {
                 crossAxisSpacing: 10,
                 childAspectRatio: 2.5,
                 children: [
-                  _sheetAction(ctx, cs, Icons.checklist, '新增待办', () => _addTodoDialog(), key: const ValueKey('quick-add-todo')),
-                  _sheetAction(ctx, cs, Icons.edit_note, '手动记一笔', () => _addTransactionDialog(), key: const ValueKey('quick-add-transaction')),
-                  _sheetAction(ctx, cs, Icons.camera_alt_outlined, '拍照 AI 记账', () => _recognizeFromImage(ImageSource.camera), key: const ValueKey('quick-add-camera')),
-                  _sheetAction(ctx, cs, Icons.photo_library_outlined, '截图 AI 记账', () => _recognizeFromImage(ImageSource.gallery), key: const ValueKey('quick-add-gallery')),
-                  _sheetAction(ctx, cs, Icons.flag_outlined, '新增个人目标', () => _addGoalDialog(), key: const ValueKey('quick-add-goal')),
-                  _sheetAction(ctx, cs, Icons.inbox_outlined, '记入收集箱', () => _addInboxDialog(), key: const ValueKey('quick-add-inbox')),
+                  _sheetAction(
+                    ctx,
+                    cs,
+                    Icons.checklist,
+                    '新增待办',
+                    () => _addTodoDialog(),
+                    key: const ValueKey('quick-add-todo'),
+                  ),
+                  _sheetAction(
+                    ctx,
+                    cs,
+                    Icons.edit_note,
+                    '手动记一笔',
+                    () => _addTransactionDialog(),
+                    key: const ValueKey('quick-add-transaction'),
+                  ),
+                  _sheetAction(
+                    ctx,
+                    cs,
+                    Icons.camera_alt_outlined,
+                    '拍照 AI 记账',
+                    () => _recognizeFromImage(ImageSource.camera),
+                    key: const ValueKey('quick-add-camera'),
+                  ),
+                  _sheetAction(
+                    ctx,
+                    cs,
+                    Icons.photo_library_outlined,
+                    '截图 AI 记账',
+                    () => _recognizeFromImage(ImageSource.gallery),
+                    key: const ValueKey('quick-add-gallery'),
+                  ),
+                  _sheetAction(
+                    ctx,
+                    cs,
+                    Icons.flag_outlined,
+                    '新增个人目标',
+                    () => _addGoalDialog(),
+                    key: const ValueKey('quick-add-goal'),
+                  ),
+                  _sheetAction(
+                    ctx,
+                    cs,
+                    Icons.inbox_outlined,
+                    '记入收集箱',
+                    () => _addInboxDialog(),
+                    key: const ValueKey('quick-add-inbox'),
+                  ),
                 ],
               ),
             ],
@@ -1544,14 +2096,20 @@ class _ActionPageState extends State<ActionPage> {
                     label,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5),
+                    style: const TextStyle(
+                      fontWeight: FontWeight.w700,
+                      fontSize: 13.5,
+                    ),
                   ),
                   if (subtitle != null)
                     Text(
                       subtitle,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: cs.onSurfaceVariant,
+                      ),
                     ),
                 ],
               ),
@@ -1606,7 +2164,11 @@ class _ActionPageState extends State<ActionPage> {
                     cs,
                     Icons.file_upload_outlined,
                     '导入账单',
-                    () => nav.push(MaterialPageRoute<void>(builder: (_) => BillImportPage(state: s))),
+                    () => nav.push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => BillImportPage(state: s),
+                      ),
+                    ),
                     key: const ValueKey('ledger-import'),
                   ),
                   _sheetAction(
@@ -1614,7 +2176,11 @@ class _ActionPageState extends State<ActionPage> {
                     cs,
                     Icons.event_repeat,
                     '周期账',
-                    () => nav.push(MaterialPageRoute<void>(builder: (_) => RecurringPage(state: s))),
+                    () => nav.push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => RecurringPage(state: s),
+                      ),
+                    ),
                     key: const ValueKey('ledger-recurring'),
                   ),
                   _sheetAction(
@@ -1622,7 +2188,11 @@ class _ActionPageState extends State<ActionPage> {
                     cs,
                     Icons.group_outlined,
                     'AA 结算',
-                    () => nav.push(MaterialPageRoute<void>(builder: (_) => AaSettlementPage(state: s))),
+                    () => nav.push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => AaSettlementPage(state: s),
+                      ),
+                    ),
                     key: const ValueKey('ledger-aa'),
                   ),
                   _sheetAction(
@@ -1630,7 +2200,11 @@ class _ActionPageState extends State<ActionPage> {
                     cs,
                     Icons.inbox_outlined,
                     '支付收件箱',
-                    () => nav.push(MaterialPageRoute<void>(builder: (_) => const PaymentInboxPage())),
+                    () => nav.push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => const PaymentInboxPage(),
+                      ),
+                    ),
                     key: const ValueKey('ledger-payment-inbox-entry'),
                   ),
                   _sheetAction(
@@ -1638,7 +2212,11 @@ class _ActionPageState extends State<ActionPage> {
                     cs,
                     Icons.calendar_view_week_outlined,
                     '预算周期',
-                    () => nav.push(MaterialPageRoute<void>(builder: (_) => BudgetPeriodPage(state: s))),
+                    () => nav.push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => BudgetPeriodPage(state: s),
+                      ),
+                    ),
                     key: const ValueKey('ledger-budget-period'),
                   ),
                   _sheetAction(
@@ -1646,7 +2224,11 @@ class _ActionPageState extends State<ActionPage> {
                     cs,
                     Icons.explore_outlined,
                     '生活规划',
-                    () => nav.push(MaterialPageRoute<void>(builder: (_) => LifePlannerPage(state: s))),
+                    () => nav.push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => LifePlannerPage(state: s),
+                      ),
+                    ),
                     key: const ValueKey('ledger-life-planner'),
                   ),
                   _sheetAction(
@@ -1654,7 +2236,11 @@ class _ActionPageState extends State<ActionPage> {
                     cs,
                     Icons.receipt_long_outlined,
                     '报销 / 垫付',
-                    () => nav.push(MaterialPageRoute<void>(builder: (_) => ReimbursementsPage(state: s))),
+                    () => nav.push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => ReimbursementsPage(state: s),
+                      ),
+                    ),
                     key: const ValueKey('reimburse_entry'),
                   ),
                 ],
@@ -1673,7 +2259,10 @@ class _ActionPageState extends State<ActionPage> {
     return Scaffold(
       appBar: AppBar(
         leading: widget.onOpenDrawer != null
-            ? IconButton(icon: const Icon(Icons.menu), onPressed: widget.onOpenDrawer)
+            ? IconButton(
+                icon: const Icon(Icons.menu),
+                onPressed: widget.onOpenDrawer,
+              )
             : null,
         title: const Text('行动与私人记账'),
         actions: [
@@ -1683,9 +2272,15 @@ class _ActionPageState extends State<ActionPage> {
             IconButton(
               tooltip: 'AI 识图记账（相册/小票）',
               icon: _recognizing
-                  ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
                   : const Icon(Icons.document_scanner_outlined),
-              onPressed: _recognizing ? null : () => _recognizeFromImage(ImageSource.gallery),
+              onPressed: _recognizing
+                  ? null
+                  : () => _recognizeFromImage(ImageSource.gallery),
             ),
             IconButton(
               tooltip: '拉取本机支付通知',
@@ -1694,7 +2289,15 @@ class _ActionPageState extends State<ActionPage> {
                 final count = await s.syncPendingPaymentNotifications();
                 if (context.mounted) {
                   ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(content: Text(count < 0 ? '部分通知导入失败，已保留，请重试' : count > 0 ? '已导入 $count 条待确认自动记账' : '暂无新的支付通知')),
+                    SnackBar(
+                      content: Text(
+                        count < 0
+                            ? '部分通知导入失败，已保留，请重试'
+                            : count > 0
+                            ? '已导入 $count 条待确认自动记账'
+                            : '暂无新的支付通知',
+                      ),
+                    ),
                   );
                 }
               },
@@ -1705,9 +2308,8 @@ class _ActionPageState extends State<ActionPage> {
       // v1.9 O1：待办为空时只保留空态大按钮，隐藏 FAB，避免两个主按钮重复。
       // v2.4 R4：记账页常驻区已提供「记一笔」主按钮，隐藏重复的浮动按钮。
       // v2.2 P1：其余分页 FAB 点击绑定当前分页主操作，长按弹出其他快捷新增方式。
-      floatingActionButton: s.isConfigured &&
-              _tab != 1 &&
-              !(_tab == 0 && s.todos.isEmpty)
+      floatingActionButton:
+          s.isConfigured && _tab != 1 && !(_tab == 0 && s.todos.isEmpty)
           ? Semantics(
               button: true,
               label: '${_fabPrimaryLabel()}（长按更多新增方式）',
@@ -1743,10 +2345,10 @@ class _ActionPageState extends State<ActionPage> {
               child: _tab == 0
                   ? _buildTodos(s)
                   : _tab == 1
-                      ? _buildLedger(s)
-                      : _tab == 2
-                          ? _buildGoals(s)
-                          : _buildInbox(s),
+                  ? _buildLedger(s)
+                  : _tab == 2
+                  ? _buildGoals(s)
+                  : _buildInbox(s),
             ),
           ),
         ],
@@ -1804,11 +2406,18 @@ class _ActionPageState extends State<ActionPage> {
                       ),
                       selected: _todoFilter == filters[i].$1,
                       showCheckmark: false,
-                      visualDensity: const VisualDensity(horizontal: -3, vertical: -3),
+                      visualDensity: const VisualDensity(
+                        horizontal: -3,
+                        vertical: -3,
+                      ),
                       materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                       labelPadding: const EdgeInsets.symmetric(horizontal: 2),
-                      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-                      onSelected: (_) => setState(() => _todoFilter = filters[i].$1),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 4,
+                        vertical: 2,
+                      ),
+                      onSelected: (_) =>
+                          setState(() => _todoFilter = filters[i].$1),
                     ),
                   ),
                 ],
@@ -1868,7 +2477,10 @@ class _ActionPageState extends State<ActionPage> {
                     cs,
                     Icons.local_shipping_outlined,
                     '快递包裹',
-                    () => _pushFromSheet(ctx, PersonalExtrasPage(state: s, initialTab: 2)),
+                    () => _pushFromSheet(
+                      ctx,
+                      PersonalExtrasPage(state: s, initialTab: 2),
+                    ),
                     key: const ValueKey('todo-quick-packages'),
                     subtitle: '${s.packages.length} 个在途',
                   ),
@@ -1886,7 +2498,10 @@ class _ActionPageState extends State<ActionPage> {
                     cs,
                     Icons.school_outlined,
                     '成绩 GPA',
-                    () => _pushFromSheet(ctx, PersonalExtrasPage(state: s, initialTab: 1)),
+                    () => _pushFromSheet(
+                      ctx,
+                      PersonalExtrasPage(state: s, initialTab: 1),
+                    ),
                     key: const ValueKey('todo-quick-grades'),
                     subtitle: '${s.grades.length} 条成绩',
                   ),
@@ -1895,7 +2510,10 @@ class _ActionPageState extends State<ActionPage> {
                     cs,
                     Icons.medication_outlined,
                     '用药打卡',
-                    () => _pushFromSheet(ctx, FamilyHubPage(state: s, initialTab: 3)),
+                    () => _pushFromSheet(
+                      ctx,
+                      FamilyHubPage(state: s, initialTab: 3),
+                    ),
                     key: const ValueKey('todo-quick-meds'),
                     subtitle: '${s.medications.length} 种用药',
                   ),
@@ -1914,9 +2532,22 @@ class _ActionPageState extends State<ActionPage> {
 
   Widget _buildTodos(AppState s) {
     final now = DateTime.now();
-    final list=_todoDate==null?s.todos:s.todos.where((t)=>DateUtils.isSameDay(_todoDate,DateTime.tryParse('${t['due_date']}')?.toLocal())).toList();
+    final list = _todoDate == null
+        ? s.todos
+        : s.todos
+              .where(
+                (t) => DateUtils.isSameDay(
+                  _todoDate,
+                  DateTime.tryParse('${t['due_date']}')?.toLocal(),
+                ),
+              )
+              .toList();
     final groups = groupTodos(list, now);
-    final openCount = groups.pinned.length + groups.overdue.length + groups.today.length + groups.later.length;
+    final openCount =
+        groups.pinned.length +
+        groups.overdue.length +
+        groups.today.length +
+        groups.later.length;
     final doneCount = groups.completed.length;
     final sections = <(String, IconData, Color, List<Map<String, dynamic>>)>[
       ('已置顶', Icons.push_pin_outlined, const Color(0xFF2563EB), groups.pinned),
@@ -1931,8 +2562,9 @@ class _ActionPageState extends State<ActionPage> {
     // v2.3 B1：统一待核对任务作为「一件待办任务」置顶展示（不进 todos，不可勾选/共享）。
     // 仅在「全部 / 未完成」下展示；「已完成」筛选只关心已完成事项。
     final reviewBoard = s.reconcileBoard;
-    final showReviewTask = reviewBoard.count > 0 && showOpen && _todoDate==null;
-    final pickup=showOpen && _todoDate==null && pickupCount(s)>0;
+    final showReviewTask =
+        reviewBoard.count > 0 && showOpen && _todoDate == null;
+    final pickup = showOpen && _todoDate == null && pickupCount(s) > 0;
 
     return ListView(
       key: const Key('todo-list'),
@@ -1940,23 +2572,44 @@ class _ActionPageState extends State<ActionPage> {
       children: [
         // v1.8.1：顶部只留清爽的 1 行状态筛选 + 右侧紧凑「快捷工具」菜单；
         // 心愿单与价格追踪已合并为统一入口「心愿与追价」（WishlistPage）。
-        _week(now,s.todos),
-        if(_todoDate!=null)TextButton(onPressed:()=>setState(()=>_todoDate=null),child:Text('显示全部日期 · 当天 ${list.length} 项')),
+        _week(now, s.todos),
+        if (_todoDate != null)
+          TextButton(
+            onPressed: () => setState(() => _todoDate = null),
+            child: Text('显示全部日期 · 当天 ${list.length} 项'),
+          ),
         _todoFilterBar(s, openCount, doneCount),
-        if(_todoFilter=='all' && widget.highlightId==null)
-          DayLinks(s,_todoDate??now,todoDone:doneCount,todoOpen:openCount,openInbox:()=>setState(()=>_tab=3)),
-        if(pickup)...[const SizedBox(height:6),AttentionStrip(s,review:false)],
+        if (_todoFilter == 'all' && widget.highlightId == null)
+          DayLinks(
+            s,
+            _todoDate ?? now,
+            todoDone: doneCount,
+            todoOpen: openCount,
+            openInbox: () => setState(() => _tab = 3),
+          ),
+        if (pickup) ...[
+          const SizedBox(height: 6),
+          AttentionStrip(s, review: false),
+        ],
         if (showReviewTask) _pendingReviewTodoCard(s),
-        if (s.todos.isEmpty && !showReviewTask && !pickup && _todoDate==null)
+        if (s.todos.isEmpty && !showReviewTask && !pickup && _todoDate == null)
           // v1.9 O1：唯一空态（图标 + 文案 + 主按钮）；此时 FAB 已隐藏，只有一个主入口。
           Padding(
             padding: const EdgeInsets.only(top: 48),
             child: Center(
               child: Column(
                 children: [
-                  Icon(Icons.checklist_outlined, size: 48, color: Theme.of(context).colorScheme.onSurfaceVariant),
+                  Icon(
+                    Icons.checklist_outlined,
+                    size: 48,
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  ),
                   const SizedBox(height: 10),
-                  const Text('还没有待办，先记下第一件要做的事', textAlign: TextAlign.center, style: TextStyle(color: Colors.grey)),
+                  const Text(
+                    '还没有待办，先记下第一件要做的事',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: Colors.grey),
+                  ),
                   const SizedBox(height: 14),
                   FilledButton.icon(
                     key: const ValueKey('todo-empty-add'),
@@ -1981,12 +2634,14 @@ class _ActionPageState extends State<ActionPage> {
               ),
             ),
           ),
-        ]
-        else ...[
+        ] else ...[
           // v1.9 O1：空态提示与「已完成」分区互斥显示——
           // 「全部」下未完成清空时直接展示已完成的折叠分区（FAB 仍是唯一新增入口）；
           // 仅「未完成」筛选下无内容时才显示纯文案提示，不再放第二个「新增待办」大按钮。
-          if (_todoFilter == 'open' && openCount == 0 && !pickup && !showReviewTask)
+          if (_todoFilter == 'open' &&
+              openCount == 0 &&
+              !pickup &&
+              !showReviewTask)
             _todoEmptyHint(
               key: const ValueKey('todo-all-done'),
               icon: Icons.task_alt,
@@ -2000,7 +2655,12 @@ class _ActionPageState extends State<ActionPage> {
             ),
           for (final section in sections)
             if (showOpen && section.$4.isNotEmpty) ...[
-              _todoSectionHeader(section.$1, section.$2, section.$3, section.$4.length),
+              _todoSectionHeader(
+                section.$1,
+                section.$2,
+                section.$3,
+                section.$4.length,
+              ),
               ...section.$4.map((t) => _todoCard(s, t, false, now: now)),
             ],
           if (showDone) ...[
@@ -2010,10 +2670,17 @@ class _ActionPageState extends State<ActionPage> {
               Colors.grey,
               doneCount,
               key: const ValueKey('todo-completed-toggle'),
-              trailing: Icon(completedExpanded ? Icons.expand_less : Icons.expand_more, size: 20, color: Colors.grey),
-              onTap: _todoFilter == 'done' ? null : () => setState(() => _showCompleted = !_showCompleted),
+              trailing: Icon(
+                completedExpanded ? Icons.expand_less : Icons.expand_more,
+                size: 20,
+                color: Colors.grey,
+              ),
+              onTap: _todoFilter == 'done'
+                  ? null
+                  : () => setState(() => _showCompleted = !_showCompleted),
             ),
-            if (completedExpanded) ...groups.completed.map((t) => _todoCard(s, t, true, now: now)),
+            if (completedExpanded)
+              ...groups.completed.map((t) => _todoCard(s, t, true, now: now)),
           ],
         ],
       ],
@@ -2057,7 +2724,11 @@ class _ActionPageState extends State<ActionPage> {
                     color: cs.onSecondaryContainer.withValues(alpha: 0.08),
                     borderRadius: BorderRadius.circular(10),
                   ),
-                  child: Icon(Icons.fact_check_outlined, size: 20, color: cs.onSecondaryContainer),
+                  child: Icon(
+                    Icons.fact_check_outlined,
+                    size: 20,
+                    color: cs.onSecondaryContainer,
+                  ),
                 ),
                 const SizedBox(width: 10),
                 Expanded(
@@ -2098,7 +2769,11 @@ class _ActionPageState extends State<ActionPage> {
                     color: cs.onSecondaryContainer,
                   ),
                 ),
-                Icon(Icons.chevron_right_rounded, size: 18, color: cs.onSecondaryContainer),
+                Icon(
+                  Icons.chevron_right_rounded,
+                  size: 18,
+                  color: cs.onSecondaryContainer,
+                ),
               ],
             ),
           ),
@@ -2157,7 +2832,8 @@ class _ActionPageState extends State<ActionPage> {
               '$title（$count）',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: Theme.of(context).textTheme.labelLarge?.copyWith(color: color, fontWeight: FontWeight.w600),
+              style: Theme.of(context).textTheme.labelLarge
+                  ?.copyWith(color: color, fontWeight: FontWeight.w600),
             ),
           ),
           ?trailing,
@@ -2165,7 +2841,12 @@ class _ActionPageState extends State<ActionPage> {
       ),
     );
     if (onTap == null) return KeyedSubtree(key: key, child: row);
-    return InkWell(key: key, borderRadius: BorderRadius.circular(8), onTap: onTap, child: row);
+    return InkWell(
+      key: key,
+      borderRadius: BorderRadius.circular(8),
+      onTap: onTap,
+      child: row,
+    );
   }
 
   Widget _todoChip(String label, Color color, {IconData? icon}) {
@@ -2182,13 +2863,25 @@ class _ActionPageState extends State<ActionPage> {
             Icon(icon, size: 11, color: color),
             const SizedBox(width: 2),
           ],
-          Text(label, style: TextStyle(fontSize: 11, color: color, fontWeight: FontWeight.w500)),
+          Text(
+            label,
+            style: TextStyle(
+              fontSize: 11,
+              color: color,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
         ],
       ),
     );
   }
 
-  Widget _todoCard(AppState s, Map<String, dynamic> t, bool done, {required DateTime now}) {
+  Widget _todoCard(
+    AppState s,
+    Map<String, dynamic> t,
+    bool done, {
+    required DateTime now,
+  }) {
     final isShared = t['owner_id'] == null;
     final isFocus = t['is_top_focus'] == 1;
     final cs = Theme.of(context).colorScheme;
@@ -2206,85 +2899,104 @@ class _ActionPageState extends State<ActionPage> {
     return _withHighlight(
       id,
       Card(
-      key: ValueKey('todo-card-$id'),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(16),
-        onTap: busy ? null : () => _toggleTodo(s, t),
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(6, 10, 6, 10),
-          child: Row(
-            children: [
-              IconButton(
-                key: ValueKey('todo-toggle-$id'),
-                tooltip: done ? '标记为未完成' : '标记为完成',
-                onPressed: busy ? null : () => _toggleTodo(s, t),
-                visualDensity: VisualDensity.compact,
-                padding: const EdgeInsets.all(4),
-                constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
-                icon: busy
-                    ? const SizedBox(
-                        width: 20,
-                        height: 20,
-                        child: CircularProgressIndicator(strokeWidth: 2.2),
-                      )
-                    : Icon(
-                        done ? Icons.check_circle : Icons.radio_button_unchecked,
-                        color: done
-                            ? const Color(0xFF10B981)
-                            : (isOverdue ? const Color(0xFFDC2626) : (isFocus ? cs.primary : Colors.grey.shade400)),
-                        size: 24,
-                      ),
-              ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      t['title']?.toString() ?? '',
-                      softWrap: true,
-                      style: TextStyle(
-                        fontSize: 15,
-                        fontWeight: done ? FontWeight.normal : FontWeight.w500,
-                        decoration: done ? TextDecoration.lineThrough : null,
-                        color: done ? Colors.grey : null,
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 4,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        _todoChip(isShared ? '家庭共享' : '个人待办', badgeColor),
-                        if (isFocus) _todoChip('已置顶', cs.primary, icon: Icons.push_pin),
-                        if (isOverdue) _todoChip('已逾期', const Color(0xFFDC2626)),
-                        if (dueText != null) ...[
-                          Text(
-                            dueText,
-                            softWrap: true,
-                            style: TextStyle(
-                              fontSize: 11,
-                              color: dueColor,
-                              fontWeight: (isOverdue || isToday) ? FontWeight.w600 : FontWeight.normal,
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
-                  ],
+        key: ValueKey('todo-card-$id'),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(16),
+          onTap: busy ? null : () => _toggleTodo(s, t),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(6, 10, 6, 10),
+            child: Row(
+              children: [
+                IconButton(
+                  key: ValueKey('todo-toggle-$id'),
+                  tooltip: done ? '标记为未完成' : '标记为完成',
+                  onPressed: busy ? null : () => _toggleTodo(s, t),
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.all(4),
+                  constraints: const BoxConstraints(
+                    minWidth: 36,
+                    minHeight: 36,
+                  ),
+                  icon: busy
+                      ? const SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(strokeWidth: 2.2),
+                        )
+                      : Icon(
+                          done
+                              ? Icons.check_circle
+                              : Icons.radio_button_unchecked,
+                          color: done
+                              ? const Color(0xFF10B981)
+                              : (isOverdue
+                                    ? const Color(0xFFDC2626)
+                                    : (isFocus
+                                          ? cs.primary
+                                          : Colors.grey.shade400)),
+                          size: 24,
+                        ),
                 ),
-              ),
-              IconButton(
-                tooltip: '删除待办',
-                icon: Icon(Icons.delete_outline, size: 20, color: Colors.grey.shade500),
-                onPressed: busy ? null : () => s.deleteItem('todos', id),
-              ),
-            ],
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        t['title']?.toString() ?? '',
+                        softWrap: true,
+                        style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: done
+                              ? FontWeight.normal
+                              : FontWeight.w500,
+                          decoration: done ? TextDecoration.lineThrough : null,
+                          color: done ? Colors.grey : null,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          _todoChip(isShared ? '家庭共享' : '个人待办', badgeColor),
+                          if (isFocus)
+                            _todoChip('已置顶', cs.primary, icon: Icons.push_pin),
+                          if (isOverdue)
+                            _todoChip('已逾期', const Color(0xFFDC2626)),
+                          if (dueText != null) ...[
+                            Text(
+                              dueText,
+                              softWrap: true,
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: dueColor,
+                                fontWeight: (isOverdue || isToday)
+                                    ? FontWeight.w600
+                                    : FontWeight.normal,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  tooltip: '删除待办',
+                  icon: Icon(
+                    Icons.delete_outline,
+                    size: 20,
+                    color: Colors.grey.shade500,
+                  ),
+                  onPressed: busy ? null : () => s.deleteItem('todos', id),
+                ),
+              ],
+            ),
           ),
         ),
       ),
-    ),
     );
   }
 
@@ -2300,7 +3012,8 @@ class _ActionPageState extends State<ActionPage> {
         child: InkWell(
           borderRadius: BorderRadius.circular(12),
           onTap: () async {
-            if (widget.state.pendingTransactions.length==count && _pendingAnchorKey.currentContext != null) {
+            if (widget.state.pendingTransactions.length == count &&
+                _pendingAnchorKey.currentContext != null) {
               _scrollToPending();
               return;
             }
@@ -2319,7 +3032,11 @@ class _ActionPageState extends State<ActionPage> {
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
             child: Row(
               children: [
-                Icon(Icons.pending_actions_outlined, size: 20, color: cs.onTertiaryContainer),
+                Icon(
+                  Icons.pending_actions_outlined,
+                  size: 20,
+                  color: cs.onTertiaryContainer,
+                ),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
@@ -2335,9 +3052,16 @@ class _ActionPageState extends State<ActionPage> {
                 ),
                 Text(
                   '去确认',
-                  style: TextStyle(fontSize: 12, color: cs.onTertiaryContainer.withValues(alpha: 0.85)),
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: cs.onTertiaryContainer.withValues(alpha: 0.85),
+                  ),
                 ),
-                Icon(Icons.chevron_right_rounded, size: 18, color: cs.onTertiaryContainer),
+                Icon(
+                  Icons.chevron_right_rounded,
+                  size: 18,
+                  color: cs.onTertiaryContainer,
+                ),
               ],
             ),
           ),
@@ -2350,35 +3074,44 @@ class _ActionPageState extends State<ActionPage> {
   String _pendingMetaLine(Map<String, dynamic> tx) {
     final src = categorySourceLabel(tx['category_source']);
     final note = (tx['note'] ?? '').toString();
-    final ruleVer = RegExp(r'payment-rules-[\d.]+').firstMatch(note)?.group(0) ?? '';
+    final ruleVer =
+        RegExp(r'payment-rules-[\d.]+').firstMatch(note)?.group(0) ?? '';
     final confRaw = tx['category_confidence'];
     final double? conf = confRaw is num
         ? confRaw.toDouble()
         : (confRaw is String ? double.tryParse(confRaw.trim()) : null);
     final candRaw = tx['candidate_categories'];
     final candidates = candRaw is List
-        ? candRaw.map((e) => e.toString().trim()).where((e) => e.isNotEmpty).toList()
+        ? candRaw
+              .map((e) => e.toString().trim())
+              .where((e) => e.isNotEmpty)
+              .toList()
         : const <String>[];
     final parts = <String>[];
     if (src.isNotEmpty || tx['source'] == 'auto_notification') {
       parts.add('来源 ${src.isNotEmpty ? src : '解析'}');
     }
     if (ruleVer.isNotEmpty) parts.add('规则 $ruleVer');
-    if (conf != null && conf.isFinite) parts.add('置信度 ${(conf.clamp(0.0, 1.0) * 100).round()}%');
+    if (conf != null && conf.isFinite)
+      parts.add('置信度 ${(conf.clamp(0.0, 1.0) * 100).round()}%');
     if (candidates.isNotEmpty) parts.add('候选 ${candidates.join('/')}');
     return parts.join(' · ');
   }
 
   /// v2.2 P1：待核对撤销 —— 单笔确认后 SnackBar 提供撤销，通过现有 saveTransaction
   /// 把 confirm_status 恢复为 pending（只写 confirm_status，不改其它字段）。
-  Future<void> _confirmPendingTransaction(AppState s, Map<String, dynamic> tx) async {
+  Future<void> _confirmPendingTransaction(
+    AppState s,
+    Map<String, dynamic> tx,
+  ) async {
     final id = tx['id']?.toString() ?? '';
     if (id.isEmpty) return;
     try {
       await s.confirmTransaction(tx);
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('确认失败：$e')));
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('确认失败：$e')));
       }
       return;
     }
@@ -2395,10 +3128,12 @@ class _ActionPageState extends State<ActionPage> {
             try {
               await s.saveTransaction({'id': id, 'confirm_status': 'pending'});
               if (!mounted) return;
-              ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已撤销确认，恢复为待核对')));
+              ScaffoldMessenger.of(context)
+                  .showSnackBar(const SnackBar(content: Text('已撤销确认，恢复为待核对')));
             } catch (e) {
               if (!mounted) return;
-              ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('撤销失败：$e')));
+              ScaffoldMessenger.of(context)
+                  .showSnackBar(SnackBar(content: Text('撤销失败：$e')));
             }
           },
         ),
@@ -2406,7 +3141,10 @@ class _ActionPageState extends State<ActionPage> {
     );
   }
 
-  Future<void> _confirmAllPending(AppState s, List<Map<String, dynamic>> pending) async {
+  Future<void> _confirmAllPending(
+    AppState s,
+    List<Map<String, dynamic>> pending,
+  ) async {
     if (pending.isEmpty || _confirmAllBusy) return;
     setState(() => _confirmAllBusy = true);
     final confirmedIds = <String>[];
@@ -2435,29 +3173,40 @@ class _ActionPageState extends State<ActionPage> {
                   var reverted = 0;
                   for (final id in confirmedIds) {
                     try {
-                      await s.saveTransaction({'id': id, 'confirm_status': 'pending'});
+                      await s.saveTransaction({
+                        'id': id,
+                        'confirm_status': 'pending',
+                      });
                       reverted += 1;
                     } catch (_) {
                       // 单条回退失败不影响其余条目
                     }
                   }
                   if (!mounted) return;
-                  ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('已撤销 $reverted 笔确认，恢复为待核对')));
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text('已撤销 $reverted 笔确认，恢复为待核对')),
+                  );
                 },
               ),
       ),
     );
   }
 
-  Future<void> _rejectTransactionAsBill(AppState s, Map<String, dynamic> tx) async {
+  Future<void> _rejectTransactionAsBill(
+    AppState s,
+    Map<String, dynamic> tx,
+  ) async {
     try {
       await s.rejectTransactionAsBill(tx);
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已删除并拉黑该来源，后续同类通知不再入账')));
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('已删除并拉黑该来源，后续同类通知不再入账')));
       }
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('操作失败：$e')));
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('操作失败：$e')));
       }
     }
   }
@@ -2475,7 +3224,9 @@ class _ActionPageState extends State<ActionPage> {
     }
     if (!_ledgerScrollCtrl.hasClients) return;
     final pos = _ledgerScrollCtrl.position;
-    final target = 220.0.clamp(pos.minScrollExtent, pos.maxScrollExtent).toDouble();
+    final target = 220.0
+        .clamp(pos.minScrollExtent, pos.maxScrollExtent)
+        .toDouble();
     _ledgerScrollCtrl.animateTo(
       target,
       duration: const Duration(milliseconds: 240),
@@ -2490,10 +3241,9 @@ class _ActionPageState extends State<ActionPage> {
     // v2.3 B1：待核对总数统一由 reconcileBoard 计算（本机通知优先、按明确关联去重，
     // 纯同步重试/已删/已结/他人不计），与核对页、待办卡、首页摘要共用同一数据源。
     final pendingTotal = s.pendingReviewCount;
-    final confirmed = s.transactions
-        .where((tx) => tx['confirm_status'] != 'pending')
-        .toList()
-      ..sort(_compareTxDesc);
+    final confirmed =
+        s.transactions.where((tx) => tx['confirm_status'] != 'pending').toList()
+          ..sort(_compareTxDesc);
     final today = DateTime.now();
     final todayStart = DateTime(today.year, today.month, today.day);
     final window = _ledgerPeriodWindow(todayStart);
@@ -2519,7 +3269,9 @@ class _ActionPageState extends State<ActionPage> {
     }).toList();
     final visible = _ledgerQuery.trim().isEmpty
         ? filtered
-        : filtered.where((tx) => ledgerTransactionMatchesQuery(tx, _ledgerQuery)).toList();
+        : filtered
+              .where((tx) => ledgerTransactionMatchesQuery(tx, _ledgerQuery))
+              .toList();
 
     double totalExpense = 0;
     double totalIncome = 0;
@@ -2546,11 +3298,16 @@ class _ActionPageState extends State<ActionPage> {
     }
 
     // 7日柱状图：按周模式显示该周周一~周日；其余模式显示截至锚点日（不超过今天）的近7日
-    final DateTime chartStartDay = _ledgerPeriod == _LedgerPeriodMode.week && window.start != null
+    final DateTime chartStartDay =
+        _ledgerPeriod == _LedgerPeriodMode.week && window.start != null
         ? window.start!
         : (() {
             final endRef = _ledgerPeriod == _LedgerPeriodMode.day
-                ? DateTime(_ledgerAnchor.year, _ledgerAnchor.month, _ledgerAnchor.day)
+                ? DateTime(
+                    _ledgerAnchor.year,
+                    _ledgerAnchor.month,
+                    _ledgerAnchor.day,
+                  )
                 : todayStart;
             return endRef.subtract(const Duration(days: 6));
           })();
@@ -2580,11 +3337,13 @@ class _ActionPageState extends State<ActionPage> {
     ];
     final currentOwnerId = s.currentMember?['id']?.toString() ?? '';
     final dupGroups = findDuplicateGroups(s.transactions)
-        .where((g) => !isDuplicateGroupIgnored(
-              g,
-              s.ignoredDuplicateFingerprints,
-              fallbackOwnerId: currentOwnerId,
-            ))
+        .where(
+          (g) => !isDuplicateGroupIgnored(
+            g,
+            s.ignoredDuplicateFingerprints,
+            fallbackOwnerId: currentOwnerId,
+          ),
+        )
         .toList();
 
     // 金融风总览数据：今日支出 + 选中7日柱 + 预算汇总
@@ -2597,24 +3356,36 @@ class _ActionPageState extends State<ActionPage> {
         todayExpense += (tx['amount'] as num?)?.toDouble() ?? 0;
       }
     }
-    final activeSevenDay = _selectedSevenDay ??
-        sevenDayPoints.firstWhere((p) => p.isToday, orElse: () => sevenDayPoints.last);
-    final monthBudgets = s.budgets.where((b) => b['month'] == activeMonthKey).toList();
+    final activeSevenDay =
+        _selectedSevenDay ??
+        sevenDayPoints.firstWhere(
+          (p) => p.isToday,
+          orElse: () => sevenDayPoints.last,
+        );
+    final monthBudgets = s.budgets
+        .where((b) => b['month'] == activeMonthKey)
+        .toList();
     final expenseMap = s.currentMonthExpenseByCategory;
     double budgetLimitTotal = 0;
     double budgetSpentTotal = 0;
     for (final b in monthBudgets) {
       final cat = (b['category'] ?? '总预算').toString();
       budgetLimitTotal += (b['amount'] as num?)?.toDouble() ?? 0;
-      budgetSpentTotal += activeMonthKey == s.currentMonthKey ? (expenseMap[cat] ?? 0) : 0;
+      budgetSpentTotal += activeMonthKey == s.currentMonthKey
+          ? (expenseMap[cat] ?? 0)
+          : 0;
     }
-    if (monthBudgets.any((b) => (b['category'] ?? '') == '总预算' || (b['category'] ?? '') == '全部') ||
+    if (monthBudgets.any(
+          (b) =>
+              (b['category'] ?? '') == '总预算' || (b['category'] ?? '') == '全部',
+        ) ||
         activeMonthKey != s.currentMonthKey) {
       final totalB = monthBudgets.where(
         (b) => (b['category'] ?? '') == '总预算' || (b['category'] ?? '') == '全部',
       );
       if (totalB.isNotEmpty) {
-        budgetLimitTotal = (totalB.first['amount'] as num?)?.toDouble() ?? budgetLimitTotal;
+        budgetLimitTotal =
+            (totalB.first['amount'] as num?)?.toDouble() ?? budgetLimitTotal;
       }
       budgetSpentTotal = monthExpense;
     }
@@ -2637,7 +3408,9 @@ class _ActionPageState extends State<ActionPage> {
     const weekdayNames = ['一', '二', '三', '四', '五', '六', '日'];
     String friendlyDateTitle(String ymd) {
       if (ymd == todayKey) return '今天';
-      final yesterdayKey = appFormatYmd(todayStart.subtract(const Duration(days: 1)));
+      final yesterdayKey = appFormatYmd(
+        todayStart.subtract(const Duration(days: 1)),
+      );
       if (ymd == yesterdayKey) return '昨天';
       final dt = DateTime.tryParse(ymd);
       if (dt == null) return ymd;
@@ -2658,8 +3431,14 @@ class _ActionPageState extends State<ActionPage> {
           decoration: BoxDecoration(
             gradient: LinearGradient(
               colors: [
-                Color.alphaBlend(Colors.black.withValues(alpha: 0.28), cs.primary),
-                Color.alphaBlend(Colors.black.withValues(alpha: 0.56), cs.primary),
+                Color.alphaBlend(
+                  Colors.black.withValues(alpha: 0.28),
+                  cs.primary,
+                ),
+                Color.alphaBlend(
+                  Colors.black.withValues(alpha: 0.56),
+                  cs.primary,
+                ),
               ],
               begin: Alignment.topLeft,
               end: Alignment.bottomRight,
@@ -2703,7 +3482,9 @@ class _ActionPageState extends State<ActionPage> {
                                   });
                                 },
                                 child: Container(
-                                  padding: const EdgeInsets.symmetric(vertical: 4),
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 4,
+                                  ),
                                   decoration: BoxDecoration(
                                     color: _ledgerPeriod == m
                                         ? Colors.white.withValues(alpha: 0.92)
@@ -2718,10 +3499,14 @@ class _ActionPageState extends State<ActionPage> {
                                       fontWeight: FontWeight.w700,
                                       color: _ledgerPeriod == m
                                           ? Color.alphaBlend(
-                                              Colors.black.withValues(alpha: 0.35),
+                                              Colors.black.withValues(
+                                                alpha: 0.35,
+                                              ),
                                               cs.primary,
                                             )
-                                          : Colors.white.withValues(alpha: 0.85),
+                                          : Colors.white.withValues(
+                                              alpha: 0.85,
+                                            ),
                                     ),
                                   ),
                                 ),
@@ -2736,14 +3521,21 @@ class _ActionPageState extends State<ActionPage> {
                     borderRadius: BorderRadius.circular(999),
                     onTap: s.isConfigured ? _setBudgetDialog : null,
                     child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 9,
+                        vertical: 4,
+                      ),
                       decoration: BoxDecoration(
                         color: Colors.white.withValues(alpha: 0.14),
                         borderRadius: BorderRadius.circular(999),
                       ),
                       child: Text(
                         monthBudgets.isEmpty ? '设预算' : '改预算',
-                        style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w600),
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
                     ),
                   ),
@@ -2752,7 +3544,9 @@ class _ActionPageState extends State<ActionPage> {
                     visualDensity: VisualDensity.compact,
                     onPressed: () => setState(() => _hideTotals = !_hideTotals),
                     icon: Icon(
-                      _hideTotals ? Icons.visibility_off_outlined : Icons.visibility_outlined,
+                      _hideTotals
+                          ? Icons.visibility_off_outlined
+                          : Icons.visibility_outlined,
                       size: 18,
                       color: Colors.white.withValues(alpha: 0.9),
                     ),
@@ -2784,7 +3578,10 @@ class _ActionPageState extends State<ActionPage> {
                           ? _showCustomRangeSheet
                           : null,
                       child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 1),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 2,
+                          vertical: 1,
+                        ),
                         child: Text(
                           _ledgerPeriod == _LedgerPeriodMode.custom
                               ? '${window.title} ▾'
@@ -2823,14 +3620,21 @@ class _ActionPageState extends State<ActionPage> {
                         _selectedSevenDay = null;
                       }),
                       child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 7,
+                          vertical: 2,
+                        ),
                         decoration: BoxDecoration(
                           color: Colors.white.withValues(alpha: 0.18),
                           borderRadius: BorderRadius.circular(999),
                         ),
                         child: const Text(
                           '回今天',
-                          style: TextStyle(color: Colors.white, fontSize: 10.5, fontWeight: FontWeight.w600),
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
                       ),
                     ),
@@ -2848,11 +3652,16 @@ class _ActionPageState extends State<ActionPage> {
                       children: [
                         Text(
                           window.metricLabel,
-                          style: TextStyle(color: Colors.white.withValues(alpha: 0.72), fontSize: 11),
+                          style: TextStyle(
+                            color: Colors.white.withValues(alpha: 0.72),
+                            fontSize: 11,
+                          ),
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          _hideTotals ? '••••' : '¥${formatMoney(totalExpense)}',
+                          _hideTotals
+                              ? '••••'
+                              : '¥${formatMoney(totalExpense)}',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
@@ -2865,7 +3674,10 @@ class _ActionPageState extends State<ActionPage> {
                         ),
                         const SizedBox(height: 4),
                         Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 2,
+                          ),
                           decoration: BoxDecoration(
                             color: Colors.white.withValues(alpha: 0.13),
                             borderRadius: BorderRadius.circular(6),
@@ -2895,7 +3707,10 @@ class _ActionPageState extends State<ActionPage> {
                       children: [
                         // 内联显示选中的某一天金额（彻底移除底部黑框 SnackBar）
                         Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 3,
+                          ),
                           decoration: BoxDecoration(
                             color: Colors.white.withValues(alpha: 0.16),
                             borderRadius: BorderRadius.circular(999),
@@ -2916,7 +3731,10 @@ class _ActionPageState extends State<ActionPage> {
                         ),
                         const SizedBox(height: 6),
                         if (_hideTotals)
-                          const Text('••••', style: TextStyle(color: Colors.white))
+                          const Text(
+                            '••••',
+                            style: TextStyle(color: Colors.white),
+                          )
                         else
                           LedgerSevenDayMiniChart(
                             points: sevenDayPoints,
@@ -2946,9 +3764,17 @@ class _ActionPageState extends State<ActionPage> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text('周期支出', style: TextStyle(color: Colors.white.withValues(alpha: 0.72), fontSize: 10.5)),
                         Text(
-                          _hideTotals ? '••••' : '¥${formatMoney(totalExpense)}',
+                          '周期支出',
+                          style: TextStyle(
+                            color: Colors.white.withValues(alpha: 0.72),
+                            fontSize: 10.5,
+                          ),
+                        ),
+                        Text(
+                          _hideTotals
+                              ? '••••'
+                              : '¥${formatMoney(totalExpense)}',
                           key: const ValueKey('ledger-total-expense'),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
@@ -2966,7 +3792,13 @@ class _ActionPageState extends State<ActionPage> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text('周期收入', style: TextStyle(color: Colors.white.withValues(alpha: 0.72), fontSize: 10.5)),
+                        Text(
+                          '周期收入',
+                          style: TextStyle(
+                            color: Colors.white.withValues(alpha: 0.72),
+                            fontSize: 10.5,
+                          ),
+                        ),
                         Text(
                           _hideTotals ? '••••' : '¥${formatMoney(totalIncome)}',
                           key: const ValueKey('ledger-total-income'),
@@ -2986,9 +3818,17 @@ class _ActionPageState extends State<ActionPage> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text('周期结余', style: TextStyle(color: Colors.white.withValues(alpha: 0.72), fontSize: 10.5)),
                         Text(
-                          _hideTotals ? '••••' : '${balance >= 0 ? '+' : '-'}¥${formatMoney(balance.abs())}',
+                          '周期结余',
+                          style: TextStyle(
+                            color: Colors.white.withValues(alpha: 0.72),
+                            fontSize: 10.5,
+                          ),
+                        ),
+                        Text(
+                          _hideTotals
+                              ? '••••'
+                              : '${balance >= 0 ? '+' : '-'}¥${formatMoney(balance.abs())}',
                           key: const ValueKey('ledger-total-balance'),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
@@ -3004,7 +3844,9 @@ class _ActionPageState extends State<ActionPage> {
                   ),
                 ],
               ),
-              if (monthBudgets.isNotEmpty && budgetLimitTotal > 0 && !_hideTotals) ...[
+              if (monthBudgets.isNotEmpty &&
+                  budgetLimitTotal > 0 &&
+                  !_hideTotals) ...[
                 const SizedBox(height: 10),
                 InkWell(
                   borderRadius: BorderRadius.circular(8),
@@ -3016,7 +3858,10 @@ class _ActionPageState extends State<ActionPage> {
                         children: [
                           Text(
                             '本月预算',
-                            style: TextStyle(color: Colors.white.withValues(alpha: 0.78), fontSize: 11),
+                            style: TextStyle(
+                              color: Colors.white.withValues(alpha: 0.78),
+                              fontSize: 11,
+                            ),
                           ),
                           const Spacer(),
                           Text(
@@ -3027,7 +3872,9 @@ class _ActionPageState extends State<ActionPage> {
                                   : Colors.white.withValues(alpha: 0.92),
                               fontSize: 11,
                               fontWeight: FontWeight.w600,
-                              fontFeatures: const [FontFeature.tabularFigures()],
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
                             ),
                           ),
                         ],
@@ -3036,7 +3883,10 @@ class _ActionPageState extends State<ActionPage> {
                       ClipRRect(
                         borderRadius: BorderRadius.circular(99),
                         child: LinearProgressIndicator(
-                          value: (budgetSpentTotal / budgetLimitTotal).clamp(0.0, 1.0),
+                          value: (budgetSpentTotal / budgetLimitTotal).clamp(
+                            0.0,
+                            1.0,
+                          ),
                           minHeight: 5,
                           backgroundColor: Colors.white.withValues(alpha: 0.18),
                           valueColor: AlwaysStoppedAnimation<Color>(
@@ -3074,10 +3924,17 @@ class _ActionPageState extends State<ActionPage> {
               padding: const EdgeInsets.fromLTRB(4, 8, 4, 4),
               child: Row(
                 children: [
-                  Expanded(child: Text('待确认自动记账', style: Theme.of(context).textTheme.titleSmall)),
+                  Expanded(
+                    child: Text(
+                      '待确认自动记账',
+                      style: Theme.of(context).textTheme.titleSmall,
+                    ),
+                  ),
                   TextButton(
                     key: const ValueKey('ledger-confirm-all-pending'),
-                    onPressed: _confirmAllBusy ? null : () => _confirmAllPending(s, pendingMine),
+                    onPressed: _confirmAllBusy
+                        ? null
+                        : () => _confirmAllPending(s, pendingMine),
                     child: const Text('全部确认'),
                   ),
                 ],
@@ -3089,7 +3946,9 @@ class _ActionPageState extends State<ActionPage> {
             final isRefund = _isRefundTx(tx);
             final isPositive = _isPositiveTx(tx);
             final catRaw = (tx['category'] ?? '').toString().trim();
-            final catLabel = isRefund ? '退款' : (catRaw.isEmpty ? '待分类' : catRaw);
+            final catLabel = isRefund
+                ? '退款'
+                : (catRaw.isEmpty ? '待分类' : catRaw);
             final txId = tx['id'].toString();
             final meta = _pendingMetaLine(tx);
             final noteText = (tx['note'] ?? '').toString();
@@ -3109,7 +3968,10 @@ class _ActionPageState extends State<ActionPage> {
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
                             style: isRefund
-                                ? const TextStyle(color: Color(0xFF10B981), fontWeight: FontWeight.w600)
+                                ? const TextStyle(
+                                    color: Color(0xFF10B981),
+                                    fontWeight: FontWeight.w600,
+                                  )
                                 : const TextStyle(fontWeight: FontWeight.w600),
                           ),
                         ),
@@ -3118,7 +3980,12 @@ class _ActionPageState extends State<ActionPage> {
                     if (noteText.isNotEmpty)
                       Padding(
                         padding: const EdgeInsets.only(top: 2),
-                        child: Text(noteText, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12.5)),
+                        child: Text(
+                          noteText,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 12.5),
+                        ),
                       ),
                     if (meta.isNotEmpty)
                       Padding(
@@ -3128,7 +3995,13 @@ class _ActionPageState extends State<ActionPage> {
                           key: ValueKey('ledger-pending-meta-$txId'),
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
-                          style: TextStyle(fontSize: 11, color: Theme.of(context).colorScheme.onSecondaryContainer.withValues(alpha: 0.8)),
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: Theme.of(context)
+                                .colorScheme
+                                .onSecondaryContainer
+                                .withValues(alpha: 0.8),
+                          ),
                         ),
                       ),
                     Wrap(
@@ -3167,14 +4040,19 @@ class _ActionPageState extends State<ActionPage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text('管理员 · 家庭整合账单（侧边栏已开启）', style: Theme.of(context).textTheme.titleSmall),
+                  Text(
+                    '管理员 · 家庭整合账单（侧边栏已开启）',
+                    style: Theme.of(context).textTheme.titleSmall,
+                  ),
                   const SizedBox(height: 6),
                   Text(
                     '全家合计：支出 ¥${((s.adminFamilyTx!['total_expense'] as num?) ?? 0).toStringAsFixed(2)} · 收入 ¥${((s.adminFamilyTx!['total_income'] as num?) ?? 0).toStringAsFixed(2)}',
                     style: const TextStyle(fontWeight: FontWeight.w600),
                   ),
                   const SizedBox(height: 4),
-                  ...((s.adminFamilyTx!['by_member'] as List<dynamic>? ?? []).map((m) {
+                  ...((s.adminFamilyTx!['by_member'] as List<dynamic>? ?? []).map((
+                    m,
+                  ) {
                     final mm = m as Map<String, dynamic>;
                     return Text(
                       '· ${mm['member_name']}：支出 ¥${((mm['expense'] as num?) ?? 0).toStringAsFixed(2)} / 收入 ¥${((mm['income'] as num?) ?? 0).toStringAsFixed(2)}（${mm['count']}笔）',
@@ -3192,7 +4070,9 @@ class _ActionPageState extends State<ActionPage> {
               child: Text(
                 confirmed.isEmpty
                     ? '暂无个人账单，点右下角 + 手动记账或拍照 AI 识图记账'
-                    : (_ledgerQuery.trim().isNotEmpty ? '没有匹配「${_ledgerQuery.trim()}」的账单' : '当前筛选下暂无账单'),
+                    : (_ledgerQuery.trim().isNotEmpty
+                          ? '没有匹配「${_ledgerQuery.trim()}」的账单'
+                          : '当前筛选下暂无账单'),
                 textAlign: TextAlign.center,
               ),
             ),
@@ -3202,11 +4082,15 @@ class _ActionPageState extends State<ActionPage> {
             () {
               final dayTxs = dateGroups[dayKey]!;
               final isTodayGroup = dayKey == todayKey;
-              final forceOpen = _ledgerPeriod == _LedgerPeriodMode.day ||
+              final forceOpen =
+                  _ledgerPeriod == _LedgerPeriodMode.day ||
                   _ledgerQuery.trim().isNotEmpty ||
                   (widget.highlightId != null &&
-                      dayTxs.any((t) => t['id']?.toString() == widget.highlightId));
-              final expanded = forceOpen ||
+                      dayTxs.any(
+                        (t) => t['id']?.toString() == widget.highlightId,
+                      ));
+              final expanded =
+                  forceOpen ||
                   (isTodayGroup
                       ? !_todayCollapsed
                       : _expandedLedgerDays.contains(dayKey));
@@ -3262,7 +4146,9 @@ class _ActionPageState extends State<ActionPage> {
                                       style: TextStyle(
                                         fontSize: 14,
                                         fontWeight: FontWeight.w700,
-                                        color: isTodayGroup ? cs.primary : cs.onSurface,
+                                        color: isTodayGroup
+                                            ? cs.primary
+                                            : cs.onSurface,
                                       ),
                                     ),
                                   ),
@@ -3293,18 +4179,23 @@ class _ActionPageState extends State<ActionPage> {
                                             fontSize: 13.5,
                                             fontWeight: FontWeight.w700,
                                             color: Color(0xFFE11D48),
-                                            fontFeatures: [FontFeature.tabularFigures()],
+                                            fontFeatures: [
+                                              FontFeature.tabularFigures(),
+                                            ],
                                           ),
                                         ),
                                       if (dayInc > 0) ...[
-                                        if (dayExp > 0) const SizedBox(width: 8),
+                                        if (dayExp > 0)
+                                          const SizedBox(width: 8),
                                         Text(
                                           '+¥${formatMoney(dayInc)}',
                                           style: const TextStyle(
                                             fontSize: 13,
                                             fontWeight: FontWeight.w600,
                                             color: Color(0xFF10B981),
-                                            fontFeatures: [FontFeature.tabularFigures()],
+                                            fontFeatures: [
+                                              FontFeature.tabularFigures(),
+                                            ],
                                           ),
                                         ),
                                       ],
@@ -3338,20 +4229,28 @@ class _ActionPageState extends State<ActionPage> {
                           final cat = isRefund
                               ? '退款'
                               : (tx['category'] ?? '其他').toString();
-                          final rawCatTrim = (tx['category'] ?? '').toString().trim();
+                          final rawCatTrim = (tx['category'] ?? '')
+                              .toString()
+                              .trim();
                           final srcLabel = rawCatTrim.isNotEmpty && !isRefund
                               ? categorySourceLabel(tx['category_source'])
                               : '';
                           final note = (tx['note'] ?? '').toString();
                           final occurred = (tx['occurred_at'] ?? '').toString();
-                          final parsedAt = parseLedgerTimestamp(occurred)?.toLocal();
-                          final timeLabel = parsedAt != null &&
-                                  (occurred.contains('T') || occurred.contains(':'))
+                          final parsedAt = parseLedgerTimestamp(occurred)
+                              ?.toLocal();
+                          final timeLabel =
+                              parsedAt != null &&
+                                  (occurred.contains('T') ||
+                                      occurred.contains(':'))
                               ? '${parsedAt.hour.toString().padLeft(2, '0')}:${parsedAt.minute.toString().padLeft(2, '0')}'
                               : dayKey;
                           final txId = tx['id'].toString();
                           final style = isRefund
-                              ? (Icons.assignment_return_outlined, const Color(0xFF10B981))
+                              ? (
+                                  Icons.assignment_return_outlined,
+                                  const Color(0xFF10B981),
+                                )
                               : _categoryStyle(cat, isPositive);
                           final compactBtnStyle = TextButton.styleFrom(
                             visualDensity: VisualDensity.compact,
@@ -3366,55 +4265,84 @@ class _ActionPageState extends State<ActionPage> {
                                   height: 1,
                                   indent: 58,
                                   endIndent: 12,
-                                  color: cs.outlineVariant.withValues(alpha: 0.28),
+                                  color: cs.outlineVariant.withValues(
+                                    alpha: 0.28,
+                                  ),
                                 ),
                               _withHighlight(
                                 txId,
                                 InkWell(
                                   key: ValueKey('ledger-tx-$txId'),
-                                  onTap: () => _addTransactionDialog(editing: tx),
+                                  onTap: () =>
+                                      _addTransactionDialog(editing: tx),
                                   child: Padding(
-                                    padding: const EdgeInsets.fromLTRB(12, 9, 8, 4),
+                                    padding: const EdgeInsets.fromLTRB(
+                                      12,
+                                      9,
+                                      8,
+                                      4,
+                                    ),
                                     child: Row(
-                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
                                       children: [
                                         Padding(
-                                          padding: const EdgeInsets.only(top: 2),
+                                          padding: const EdgeInsets.only(
+                                            top: 2,
+                                          ),
                                           child: CircleAvatar(
                                             radius: 18,
-                                            backgroundColor: style.$2.withValues(alpha: 0.14),
-                                            child: Icon(style.$1, color: style.$2, size: 18),
+                                            backgroundColor: style.$2
+                                                .withValues(alpha: 0.14),
+                                            child: Icon(
+                                              style.$1,
+                                              color: style.$2,
+                                              size: 18,
+                                            ),
                                           ),
                                         ),
                                         const SizedBox(width: 10),
                                         Expanded(
                                           child: Column(
-                                            crossAxisAlignment: CrossAxisAlignment.start,
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
                                             children: [
                                               Row(
-                                                crossAxisAlignment: CrossAxisAlignment.start,
+                                                crossAxisAlignment:
+                                                    CrossAxisAlignment.start,
                                                 children: [
                                                   Expanded(
                                                     child: Text(
-                                                      note.isNotEmpty ? note : cat,
+                                                      note.isNotEmpty
+                                                          ? note
+                                                          : cat,
                                                       style: const TextStyle(
-                                                        fontWeight: FontWeight.w600,
+                                                        fontWeight:
+                                                            FontWeight.w600,
                                                         fontSize: 14.5,
                                                       ),
                                                       maxLines: 2,
-                                                      overflow: TextOverflow.ellipsis,
+                                                      overflow:
+                                                          TextOverflow.ellipsis,
                                                     ),
                                                   ),
                                                   const SizedBox(width: 8),
                                                   Text(
                                                     '${isPositive ? '+' : '-'}¥${formatMoney(amt)}',
                                                     style: TextStyle(
-                                                      fontWeight: FontWeight.w700,
+                                                      fontWeight:
+                                                          FontWeight.w700,
                                                       fontSize: 15.5,
-                                                      fontFeatures: const [FontFeature.tabularFigures()],
+                                                      fontFeatures: const [
+                                                        FontFeature.tabularFigures(),
+                                                      ],
                                                       color: isPositive
-                                                          ? const Color(0xFF10B981)
-                                                          : const Color(0xFFE11D48),
+                                                          ? const Color(
+                                                              0xFF10B981,
+                                                            )
+                                                          : const Color(
+                                                              0xFFE11D48,
+                                                            ),
                                                     ),
                                                   ),
                                                 ],
@@ -3425,24 +4353,47 @@ class _ActionPageState extends State<ActionPage> {
                                                     child: Text(
                                                       '$cat · $timeLabel${srcLabel.isNotEmpty ? ' · $srcLabel' : ''}',
                                                       maxLines: 1,
-                                                      overflow: TextOverflow.ellipsis,
+                                                      overflow:
+                                                          TextOverflow.ellipsis,
                                                       style: TextStyle(
                                                         fontSize: 11.5,
-                                                        color: cs.onSurfaceVariant,
+                                                        color:
+                                                            cs.onSurfaceVariant,
                                                       ),
                                                     ),
                                                   ),
                                                   TextButton(
-                                                    key: ValueKey('ledger-edit-$txId'),
+                                                    key: ValueKey(
+                                                      'ledger-edit-$txId',
+                                                    ),
                                                     style: compactBtnStyle,
-                                                    onPressed: () => _addTransactionDialog(editing: tx),
-                                                    child: const Text('编辑', style: TextStyle(fontSize: 11.5)),
+                                                    onPressed: () =>
+                                                        _addTransactionDialog(
+                                                          editing: tx,
+                                                        ),
+                                                    child: const Text(
+                                                      '编辑',
+                                                      style: TextStyle(
+                                                        fontSize: 11.5,
+                                                      ),
+                                                    ),
                                                   ),
                                                   TextButton(
-                                                    key: ValueKey('ledger-delete-$txId'),
+                                                    key: ValueKey(
+                                                      'ledger-delete-$txId',
+                                                    ),
                                                     style: compactBtnStyle,
-                                                    onPressed: () => _deleteTransaction(s, tx),
-                                                    child: const Text('删除', style: TextStyle(fontSize: 11.5)),
+                                                    onPressed: () =>
+                                                        _deleteTransaction(
+                                                          s,
+                                                          tx,
+                                                        ),
+                                                    child: const Text(
+                                                      '删除',
+                                                      style: TextStyle(
+                                                        fontSize: 11.5,
+                                                      ),
+                                                    ),
                                                   ),
                                                 ],
                                               ),
@@ -3472,45 +4423,89 @@ class _ActionPageState extends State<ActionPage> {
 
   Widget _buildGoals(AppState s) {
     return ListView.builder(
-      padding: EdgeInsets.fromLTRB(12,6,12,_listBottomPadding()),
-      itemCount: s.goals.length+1,
+      padding: EdgeInsets.fromLTRB(12, 6, 12, _listBottomPadding()),
+      itemCount: s.goals.length + 1,
       itemBuilder: (_, i) {
-        if(i==0)return GoalLinks(s,(key)=>_addGoalDialog(preset:key));
-        final g = s.goals[i-1];
-        final kind=g['goal_type']?.toString();
-        final kindName=switch(kind){'finance'=>'个人结余','milestone'=>'里程碑','sleep'=>'睡眠达标','screen'=>'屏幕控制',_=>'目标'};
+        if (i == 0) return GoalLinks(s, (key) => _addGoalDialog(preset: key));
+        final g = s.goals[i - 1];
+        final kind = g['goal_type']?.toString();
+        final kindName = switch (kind) {
+          'finance' => '个人结余',
+          'milestone' => '里程碑',
+          'sleep' => '睡眠达标',
+          'screen' => '屏幕控制',
+          _ => '目标',
+        };
         final cur = (g['current_value'] as num?)?.toDouble() ?? 0;
         final target = (g['target_value'] as num?)?.toDouble() ?? 1;
         final progress = target > 0 ? (cur / target).clamp(0.0, 1.0) : 0.0;
         return Card(
           child: ListTile(
-            leading:CircleAvatar(child:FittedBox(child:Text('${(progress*100).round()}%'))),
+            leading: CircleAvatar(
+              child: FittedBox(child: Text('${(progress * 100).round()}%')),
+            ),
             title: Text(g['title']?.toString() ?? ''),
             subtitle: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 const SizedBox(height: 6),
                 LinearProgressIndicator(value: progress),
-                if(progress<1&&s.isConfigured)TextButton.icon(
-                  icon:const Icon(Icons.add_task,size:16),
-                  label:Text(switch(kind){'finance'=>'查看记账','sleep'||'screen'=>'查看健康记录',_=>'安排下一步'}),
-                  onPressed:(){
-                    if(kind=='finance'){setState(()=>_tab=1);return;}
-                    if(kind=='sleep'||kind=='screen'){
-                      Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>HealthPage(state:s)));return;
-                    }
-                    _addTodoDialog(initial:'${g['title']} · ',goalId:g['id']?.toString());
-                  }),
+                if (progress < 1 && s.isConfigured)
+                  TextButton.icon(
+                    icon: const Icon(Icons.add_task, size: 16),
+                    label: Text(switch (kind) {
+                      'finance' => '查看记账',
+                      'sleep' || 'screen' => '查看健康记录',
+                      _ => '安排下一步',
+                    }),
+                    onPressed: () {
+                      if (kind == 'finance') {
+                        setState(() => _tab = 1);
+                        return;
+                      }
+                      if (kind == 'sleep' || kind == 'screen') {
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute<void>(
+                            builder: (_) => HealthPage(state: s),
+                          ),
+                        );
+                        return;
+                      }
+                      _addTodoDialog(
+                        initial: '${g['title']} · ',
+                        goalId: g['id']?.toString(),
+                      );
+                    },
+                  ),
                 const SizedBox(height: 4),
-                Text('${cur.toStringAsFixed(0)} / ${target.toStringAsFixed(0)} ${g['unit'] ?? ''} · $kindName'),
+                Text(
+                  '${cur.toStringAsFixed(0)} / ${target.toStringAsFixed(0)} ${g['unit'] ?? ''} · $kindName',
+                ),
               ],
             ),
             trailing: IconButton(
               icon: const Icon(Icons.delete_outline, size: 20),
               onPressed: () async {
-                final sure=await showDialog<bool>(context:context,builder:(ctx)=>AlertDialog(title:const Text('删除目标？'),content:Text('${g['title']}'),actions:[
-                  TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('取消')),TextButton(onPressed:()=>Navigator.pop(ctx,true),child:const Text('删除'))]));
-                if(sure==true&&mounted)await s.deleteItem('goals',g['id'].toString());
+                final sure = await showDialog<bool>(
+                  context: context,
+                  builder: (ctx) => AlertDialog(
+                    title: const Text('删除目标？'),
+                    content: Text('${g['title']}'),
+                    actions: [
+                      TextButton(
+                        onPressed: () => Navigator.pop(ctx),
+                        child: const Text('取消'),
+                      ),
+                      TextButton(
+                        onPressed: () => Navigator.pop(ctx, true),
+                        child: const Text('删除'),
+                      ),
+                    ],
+                  ),
+                );
+                if (sure == true && mounted)
+                  await s.deleteItem('goals', g['id'].toString());
               },
             ),
           ),
@@ -3535,7 +4530,10 @@ class _ActionPageState extends State<ActionPage> {
               children: [
                 Icon(Icons.pie_chart_outline, size: 18, color: cs.primary),
                 const SizedBox(width: 6),
-                Text('$month 月度预算', style: Theme.of(context).textTheme.titleSmall),
+                Text(
+                  '$month 月度预算',
+                  style: Theme.of(context).textTheme.titleSmall,
+                ),
                 const Spacer(),
                 TextButton.icon(
                   onPressed: s.isConfigured ? _setBudgetDialog : null,
@@ -3544,8 +4542,13 @@ class _ActionPageState extends State<ActionPage> {
                 ),
               ],
             ),
-            if(_hideTotals&&monthBudgets.isNotEmpty)const Text("••••") else if (monthBudgets.isEmpty)
-              const Text('未设置本月预算，点击右上角「设预算」可开启分类超支预警', style: TextStyle(fontSize: 12, color: Colors.grey))
+            if (_hideTotals && monthBudgets.isNotEmpty)
+              const Text("••••")
+            else if (monthBudgets.isEmpty)
+              const Text(
+                '未设置本月预算，点击右上角「设预算」可开启分类超支预警',
+                style: TextStyle(fontSize: 12, color: Colors.grey),
+              )
             else
               ...monthBudgets.map((b) {
                 final cat = (b['category'] ?? '总预算').toString();
@@ -3554,7 +4557,9 @@ class _ActionPageState extends State<ActionPage> {
                 final ratio = limit > 0 ? (spent / limit).clamp(0.0, 1.0) : 0.0;
                 final over = spent > limit;
                 final warn = !over && spent >= limit * 0.8;
-                final barColor = over ? cs.error : (warn ? Colors.orange : cs.primary);
+                final barColor = over
+                    ? cs.error
+                    : (warn ? Colors.orange : cs.primary);
 
                 return Padding(
                   padding: const EdgeInsets.only(top: 6),
@@ -3563,18 +4568,33 @@ class _ActionPageState extends State<ActionPage> {
                     children: [
                       Row(
                         children: [
-                          Text(cat, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500)),
+                          Text(
+                            cat,
+                            style: const TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
                           const Spacer(),
                           Text(
                             '¥${spent.toStringAsFixed(0)} / ¥${limit.toStringAsFixed(0)}${over ? '（已超支!）' : (warn ? '（将超支）' : '')}',
-                            style: TextStyle(fontSize: 12, color: over ? cs.error : (warn ? Colors.orange : null)),
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: over
+                                  ? cs.error
+                                  : (warn ? Colors.orange : null),
+                            ),
                           ),
                         ],
                       ),
                       const SizedBox(height: 4),
                       ClipRRect(
                         borderRadius: BorderRadius.circular(4),
-                        child: LinearProgressIndicator(value: ratio, minHeight: 6, color: barColor),
+                        child: LinearProgressIndicator(
+                          value: ratio,
+                          minHeight: 6,
+                          color: barColor,
+                        ),
                       ),
                     ],
                   ),
@@ -3613,22 +4633,211 @@ class _ActionPageState extends State<ActionPage> {
               const SizedBox(height: 10),
               TextField(
                 controller: amtCtrl,
-                keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                decoration: const InputDecoration(labelText: '预算金额', prefixText: '¥ ', border: OutlineInputBorder(), isDense: true),
+                keyboardType: const TextInputType.numberWithOptions(
+                  decimal: true,
+                ),
+                decoration: const InputDecoration(
+                  labelText: '预算金额',
+                  prefixText: '¥ ',
+                  border: OutlineInputBorder(),
+                  isDense: true,
+                ),
               ),
             ],
           ),
           actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
-            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('保存')),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('保存'),
+            ),
           ],
         ),
       ),
     );
     final val = double.tryParse(amtCtrl.text.trim());
     if (ok == true && val != null && val > 0) {
-      await widget.state.upsertBudget(month: widget.state.currentMonthKey, category: cat, amount: val);
+      await widget.state.upsertBudget(
+        month: widget.state.currentMonthKey,
+        category: cat,
+        amount: val,
+      );
     }
+  }
+
+  Widget _buildInboxFilterBar(
+    Map<InboxOrganizeStatus, List<Map<String, dynamic>>> buckets,
+    InboxOrganizeStatus selected,
+  ) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 2, 12, 4),
+      child: Row(
+        children: [
+          for (final status in InboxOrganizeStatus.values)
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 2),
+                child: _inboxFilterTab(
+                  status,
+                  '${inboxOrganizeStatusLabel(status)} ${buckets[status]!.length}',
+                  status == selected,
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _inboxFilterTab(
+    InboxOrganizeStatus status,
+    String label,
+    bool selected,
+  ) {
+    final cs = Theme.of(context).colorScheme;
+    return Semantics(
+      selected: selected,
+      button: true,
+      child: Material(
+        color: selected ? cs.primaryContainer : cs.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(12),
+        child: InkWell(
+          key: ValueKey('inbox-filter-${kInboxOrganizeStatusValues[status]}'),
+          borderRadius: BorderRadius.circular(12),
+          onTap: () => setState(() => _inboxFilter = status),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 9, horizontal: 4),
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                color: selected ? cs.onPrimaryContainer : cs.onSurfaceVariant,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _inboxStatusBadge(InboxOrganizeStatus status, String id) {
+    final cs = Theme.of(context).colorScheme;
+    final (Color bg, Color fg) = switch (status) {
+      InboxOrganizeStatus.pending => (
+        cs.secondaryContainer,
+        cs.onSecondaryContainer,
+      ),
+      InboxOrganizeStatus.processing => (
+        Colors.orange.withValues(alpha: .16),
+        Colors.orange.shade800,
+      ),
+      InboxOrganizeStatus.done => (
+        Colors.green.withValues(alpha: .14),
+        Colors.green.shade700,
+      ),
+    };
+    return Container(
+      key: ValueKey('inbox-status-$id'),
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Text(
+        inboxOrganizeStatusLabel(status),
+        style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: fg),
+      ),
+    );
+  }
+
+  /// 当前筛选桶为空时的上下文空态：说明该状态的含义，并给出能继续推进的主操作。
+  Widget _buildInboxBucketEmpty(
+    Map<InboxOrganizeStatus, List<Map<String, dynamic>>> buckets,
+    InboxOrganizeStatus filter,
+  ) {
+    final pendingCount = buckets[InboxOrganizeStatus.pending]!.length;
+    final processingCount = buckets[InboxOrganizeStatus.processing]!.length;
+    final doneCount = buckets[InboxOrganizeStatus.done]!.length;
+    String title = '待整理已清空';
+    String message = '';
+    String actionLabel = '记入收集箱';
+    VoidCallback action = _addInboxDialog;
+    InboxOrganizeStatus? secondary;
+    switch (filter) {
+      case InboxOrganizeStatus.pending:
+        title = '待整理已清空';
+        message = processingCount > 0
+            ? '开始整理的内容都在「处理中」，完成后才会进入「已处理」'
+            : '收集箱里的条目都已处理完，可以继续记下新的想法';
+        actionLabel = '记入收集箱';
+        action = _addInboxDialog;
+        secondary = processingCount > 0
+            ? InboxOrganizeStatus.processing
+            : (doneCount > 0 ? InboxOrganizeStatus.done : null);
+      case InboxOrganizeStatus.processing:
+        title = '没有处理中的条目';
+        message = '打开「带入记账 / 解析行程」或选择「开始整理」后，条目会留在这里直到完成';
+        if (pendingCount > 0) {
+          actionLabel = '看看待整理';
+          action = () =>
+              setState(() => _inboxFilter = InboxOrganizeStatus.pending);
+          secondary = null;
+        } else {
+          actionLabel = '记入收集箱';
+          action = _addInboxDialog;
+          secondary = doneCount > 0 ? InboxOrganizeStatus.done : null;
+        }
+      case InboxOrganizeStatus.done:
+        title = '还没有已处理的条目';
+        message = '转待办、转目标或标记已处理后会出现在这里';
+        if (pendingCount > 0) {
+          actionLabel = '看看待整理';
+          action = () =>
+              setState(() => _inboxFilter = InboxOrganizeStatus.pending);
+        } else if (processingCount > 0) {
+          actionLabel = '看看处理中';
+          action = () =>
+              setState(() => _inboxFilter = InboxOrganizeStatus.processing);
+        } else {
+          actionLabel = '记入收集箱';
+          action = _addInboxDialog;
+        }
+        secondary = null;
+    }
+    final icon = filter == InboxOrganizeStatus.done
+        ? Icons.task_alt_outlined
+        : (filter == InboxOrganizeStatus.processing
+              ? Icons.autorenew
+              : Icons.inbox_outlined);
+    final other = secondary;
+    return Column(
+      key: ValueKey('inbox-filter-empty-${kInboxOrganizeStatusValues[filter]}'),
+      children: [
+        AppEmptyState(
+          icon: icon,
+          title: title,
+          message: message,
+          actionLabel: actionLabel,
+          actionKey: const ValueKey('inbox-filter-empty-action'),
+          onAction: action,
+        ),
+        if (other != null)
+          TextButton(
+            key: const ValueKey('inbox-filter-empty-secondary'),
+            onPressed: () => setState(() => _inboxFilter = other),
+            child: Text(
+              '看看${inboxOrganizeStatusLabel(other)} ${buckets[other]!.length}',
+            ),
+          ),
+      ],
+    );
   }
 
   Widget _buildInbox(AppState s) {
@@ -3639,8 +4848,11 @@ class _ActionPageState extends State<ActionPage> {
         physics: const AlwaysScrollableScrollPhysics(),
         padding: EdgeInsets.fromLTRB(0, 4, 0, _listBottomPadding()),
         children: [
-          InboxLinks(s,_addInboxDialog),
-          Padding(padding:const EdgeInsets.symmetric(horizontal:12),child:AttentionStrip(s)),
+          InboxLinks(s, _addInboxDialog),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            child: AttentionStrip(s),
+          ),
           AppEmptyState(
             key: const ValueKey('inbox-empty'),
             icon: Icons.inbox_outlined,
@@ -3650,190 +4862,413 @@ class _ActionPageState extends State<ActionPage> {
             actionKey: const ValueKey('inbox-empty-add'),
             onAction: _addInboxDialog,
           ),
-          Padding(padding:const EdgeInsets.symmetric(horizontal:12),child:Material(
-            borderRadius:BorderRadius.circular(18),color:Theme.of(context).colorScheme.surfaceContainerLow,
-            child:Column(children:[
-              ListTile(leading:const Icon(Icons.task_alt_outlined),title:const Text('查看待办清单'),subtitle:Text('未完成 ${s.todos.where((t)=>t['is_completed']!=1&&t['is_completed']!=true).length} 项'),contentPadding:const EdgeInsets.fromLTRB(16,0,76,0),onTap:()=>setState((){_tab=0;_todoDate=null;_todoFilter='open';})),
-              ListTile(leading:const Icon(Icons.flag_outlined),title:const Text('管理个人目标'),subtitle:Text(s.goals.isEmpty?'从目标模板开始':'共 ${s.goals.length} 个目标'),contentPadding:const EdgeInsets.fromLTRB(16,0,76,0),onTap:()=>setState(()=>_tab=2)),
-              ListTile(leading:const Icon(Icons.fact_check_outlined),title:const Text('核对支付通知'),subtitle:Text('待核对 ${s.pendingReviewCount} 笔'),contentPadding:const EdgeInsets.fromLTRB(16,0,76,0),onTap:()=>Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>ReconcilePage(state:s)))),
-            ]),
-          )),
-
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            child: Material(
+              borderRadius: BorderRadius.circular(18),
+              color: Theme.of(context).colorScheme.surfaceContainerLow,
+              child: Column(
+                children: [
+                  ListTile(
+                    leading: const Icon(Icons.task_alt_outlined),
+                    title: const Text('查看待办清单'),
+                    subtitle: Text(
+                      '未完成 ${s.todos.where((t) => t['is_completed'] != 1 && t['is_completed'] != true).length} 项',
+                    ),
+                    contentPadding: const EdgeInsets.fromLTRB(16, 0, 76, 0),
+                    onTap: () => setState(() {
+                      _tab = 0;
+                      _todoDate = null;
+                      _todoFilter = 'open';
+                    }),
+                  ),
+                  ListTile(
+                    leading: const Icon(Icons.flag_outlined),
+                    title: const Text('管理个人目标'),
+                    subtitle: Text(
+                      s.goals.isEmpty ? '从目标模板开始' : '共 ${s.goals.length} 个目标',
+                    ),
+                    contentPadding: const EdgeInsets.fromLTRB(16, 0, 76, 0),
+                    onTap: () => setState(() => _tab = 2),
+                  ),
+                  ListTile(
+                    leading: const Icon(Icons.fact_check_outlined),
+                    title: const Text('核对支付通知'),
+                    subtitle: Text('待核对 ${s.pendingReviewCount} 笔'),
+                    contentPadding: const EdgeInsets.fromLTRB(16, 0, 76, 0),
+                    onTap: () => Navigator.push(
+                      context,
+                      MaterialPageRoute<void>(
+                        builder: (_) => ReconcilePage(state: s),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
         ],
       );
     }
     final cs = Theme.of(context).colorScheme;
-    return Column(children:[
-      InboxLinks(s,_addInboxDialog),
-      Expanded(child:ListView.builder(
-      key: const Key('inbox-list'),
-      physics: const AlwaysScrollableScrollPhysics(),
-      padding: EdgeInsets.fromLTRB(0, 4, 0, _listBottomPadding()),
-      itemCount: s.inbox.length+(s.pendingReviewCount+pickupCount(s)>0?1:0),
-      itemBuilder: (_, index) {
-        final hasStrip=s.pendingReviewCount+pickupCount(s)>0;
-        if(index==0&&hasStrip)return Padding(padding:const EdgeInsets.symmetric(horizontal:12),child:AttentionStrip(s));
-        final i=index-(hasStrip?1:0);
-        final item = s.inbox[i];
-        final id = item['id'].toString();
-        final busy = _inboxBusy.contains(id);
-        final processed = item['processed_at'] != null && item['processed_at'].toString().isNotEmpty;
-        final imgUrl = (item['image_url'] ?? '').toString();
-        final linkUrl = (item['url'] ?? '').toString();
-        final content = (item['content'] ?? '').toString();
-        final timeLabel = formatInboxTime(item['created_at']);
-        final compactBtnStyle = TextButton.styleFrom(
-          visualDensity: VisualDensity.compact,
-          padding: const EdgeInsets.symmetric(horizontal: 8),
-          minimumSize: const Size(0, 32),
-          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-        );
-        return _withHighlight(
-          id,
-          Card(
-          key: ValueKey('inbox-item-$id'),
-          margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(12, 10, 8, 8),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.only(top: 2),
-                      child: Icon(
-                        processed
-                            ? Icons.check_circle_outline
-                            : (imgUrl.isNotEmpty
-                                ? Icons.image_outlined
-                                : (linkUrl.isNotEmpty ? Icons.link : Icons.notes_outlined)),
-                        size: 18,
-                        color: processed ? Colors.green : cs.primary,
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        content,
-                        softWrap: true,
-                        style: TextStyle(
-                          fontSize: 14.5,
-                          decoration: processed ? TextDecoration.lineThrough : null,
-                          color: processed ? Colors.grey : null,
-                        ),
-                      ),
-                    ),
-                    if(!processed && content.trim().isNotEmpty)
-                      PopupMenuButton<String>(
-                        tooltip:'带入记账或解析行程',enabled:!busy,
-                        icon:const Icon(Icons.ios_share_outlined,size:19),
-                        itemBuilder:(_)=>const [
-                          PopupMenuItem(value:'ledger',child:Text('带入记账')),
-                          PopupMenuItem(value:'trip',child:Text('解析行程')),
-                        ],
-                        onSelected:(key){
-                          if(key=='ledger'){
-                            _addTransactionDialog(initialNote:content,initialCategory:'其他');
-                          }else{
-                            Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>TripImportPage(state:s,initialText:content)));
-                          }
-                        },
-                      ),
-                    IconButton(
-                      tooltip: '删除',
-                      icon: const Icon(Icons.delete_outline, size: 20),
-                      onPressed: busy ? null : () => _runInboxAction(id, () => s.deleteItem('inbox', id), '已删除'),
-                    ),
-                  ],
-                ),
-                if (linkUrl.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 6),
-                    child: ActionChip(
-                      avatar: Icon(Icons.open_in_new, size: 15, color: cs.primary),
-                      tooltip: linkUrl,
-                      label: Text(linkUrl, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12, color: cs.primary)),
-                      visualDensity: VisualDensity.compact,
-                      onPressed: () async {
-                        final u = Uri.tryParse(linkUrl);
-                        if (u != null && await canLaunchUrl(u)) {
-                          await launchUrl(u, mode: LaunchMode.externalApplication);
-                        }
-                      },
-                    ),
+    final buckets = partitionInboxItems(s.inbox);
+    final filter = _inboxFilter ?? defaultInboxOrganizeFilter(s.inbox);
+    final visible = buckets[filter]!;
+    final hasStrip = s.pendingReviewCount + pickupCount(s) > 0;
+    return Column(
+      children: [
+        InboxLinks(s, _addInboxDialog),
+        _buildInboxFilterBar(buckets, filter),
+        Expanded(
+          child: ListView.builder(
+            key: const Key('inbox-list'),
+            physics: const AlwaysScrollableScrollPhysics(),
+            padding: EdgeInsets.fromLTRB(0, 4, 0, _listBottomPadding()),
+            itemCount:
+                visible.length + (hasStrip ? 1 : 0) + (visible.isEmpty ? 1 : 0),
+            itemBuilder: (_, index) {
+              if (index == 0 && hasStrip)
+                return Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  child: AttentionStrip(s),
+                );
+              final i = index - (hasStrip ? 1 : 0);
+              if (visible.isEmpty && i == 0) {
+                return _buildInboxBucketEmpty(buckets, filter);
+              }
+              final item = visible[i];
+              final id = item['id'].toString();
+              final busy = _inboxBusy.contains(id);
+              final status = inboxOrganizeStatusOf(item);
+              final processed = status == InboxOrganizeStatus.done;
+              final imgUrl = (item['image_url'] ?? '').toString();
+              final linkUrl = (item['url'] ?? '').toString();
+              final content = (item['content'] ?? '').toString();
+              final timeLabel = formatInboxTime(item['created_at']);
+              final compactBtnStyle = TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                minimumSize: const Size(0, 32),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              );
+              return _withHighlight(
+                id,
+                Card(
+                  key: ValueKey('inbox-item-$id'),
+                  margin: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 5,
                   ),
-                if (imgUrl.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 8),
-                    child: GestureDetector(
-                      onTap: () => showDialog(
-                        context: context,
-                        builder: (_) => Dialog(
-                          insetPadding: const EdgeInsets.all(12),
-                          child: InteractiveViewer(
-                            child: Image.network(s.client.fullUrl(imgUrl), headers: s.client.authHeaders, fit: BoxFit.contain),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 10, 8, 8),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Padding(
+                              padding: const EdgeInsets.only(top: 2),
+                              child: Icon(
+                                processed
+                                    ? Icons.check_circle_outline
+                                    : (status == InboxOrganizeStatus.processing
+                                          ? Icons.autorenew
+                                          : (imgUrl.isNotEmpty
+                                                ? Icons.image_outlined
+                                                : (linkUrl.isNotEmpty
+                                                      ? Icons.link
+                                                      : Icons.notes_outlined))),
+                                size: 18,
+                                color: processed
+                                    ? Colors.green
+                                    : (status == InboxOrganizeStatus.processing
+                                          ? Colors.orange
+                                          : cs.primary),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                content,
+                                softWrap: true,
+                                style: TextStyle(
+                                  fontSize: 14.5,
+                                  decoration: processed
+                                      ? TextDecoration.lineThrough
+                                      : null,
+                                  color: processed ? Colors.grey : null,
+                                ),
+                              ),
+                            ),
+                            if (!processed && content.trim().isNotEmpty)
+                              PopupMenuButton<String>(
+                                tooltip: '带入记账或解析行程',
+                                enabled: !busy,
+                                icon: const Icon(
+                                  Icons.ios_share_outlined,
+                                  size: 19,
+                                ),
+                                itemBuilder: (_) => const [
+                                  PopupMenuItem(
+                                    value: 'ledger',
+                                    child: Text('带入记账'),
+                                  ),
+                                  PopupMenuItem(
+                                    value: 'trip',
+                                    child: Text('解析行程'),
+                                  ),
+                                ],
+                                onSelected: (key) async {
+                                  // 开始带入即进入「处理中」：先持久化（仅待整理→处理中，绝不降级已处理），再打开预填界面。
+                                  if (inboxOrganizeStatusOf(item) ==
+                                      InboxOrganizeStatus.pending) {
+                                    await _runInboxAction(
+                                      id,
+                                      () => s.beginInboxHandling(item),
+                                      '已移至处理中',
+                                    );
+                                    if (!mounted) return;
+                                  }
+                                  if (key == 'ledger') {
+                                    _addTransactionDialog(
+                                      initialNote: content,
+                                      initialCategory: '其他',
+                                    );
+                                  } else {
+                                    Navigator.push(
+                                      context,
+                                      MaterialPageRoute<void>(
+                                        builder: (_) => TripImportPage(
+                                          state: s,
+                                          initialText: content,
+                                        ),
+                                      ),
+                                    );
+                                  }
+                                },
+                              ),
+                            PopupMenuButton<String>(
+                              key: ValueKey('inbox-more-$id'),
+                              tooltip: '整理状态',
+                              enabled: !busy,
+                              icon: const Icon(Icons.more_horiz, size: 20),
+                              itemBuilder: (_) => [
+                                if (status ==
+                                    InboxOrganizeStatus.pending) ...const <
+                                  PopupMenuItem<String>
+                                >[
+                                  PopupMenuItem(
+                                    value: 'start',
+                                    child: Text('开始整理'),
+                                  ),
+                                  PopupMenuItem(
+                                    value: 'done',
+                                    child: Text('标记已处理'),
+                                  ),
+                                ] else if (status ==
+                                    InboxOrganizeStatus.processing) ...const <
+                                  PopupMenuItem<String>
+                                >[
+                                  PopupMenuItem(
+                                    value: 'done',
+                                    child: Text('完成整理'),
+                                  ),
+                                  PopupMenuItem(
+                                    value: 'reopen',
+                                    child: Text('放回待整理'),
+                                  ),
+                                ] else ...const <PopupMenuItem<String>>[
+                                  PopupMenuItem(
+                                    value: 'reopen',
+                                    child: Text('重新整理'),
+                                  ),
+                                ],
+                              ],
+                              onSelected: (action) {
+                                if (action == 'start') {
+                                  _runInboxAction(
+                                    id,
+                                    () => s.setInboxOrganizeStatus(
+                                      item,
+                                      InboxOrganizeStatus.processing,
+                                    ),
+                                    '已移至处理中',
+                                  );
+                                } else if (action == 'done') {
+                                  _runInboxAction(
+                                    id,
+                                    () => s.setInboxOrganizeStatus(
+                                      item,
+                                      InboxOrganizeStatus.done,
+                                    ),
+                                    '已标记为已处理',
+                                  );
+                                } else if (action == 'reopen') {
+                                  _runInboxAction(
+                                    id,
+                                    () => s.setInboxOrganizeStatus(
+                                      item,
+                                      InboxOrganizeStatus.pending,
+                                    ),
+                                    '已放回待整理',
+                                  );
+                                }
+                              },
+                            ),
+                            IconButton(
+                              tooltip: '删除',
+                              icon: const Icon(Icons.delete_outline, size: 20),
+                              onPressed: busy
+                                  ? null
+                                  : () => _runInboxAction(
+                                      id,
+                                      () => s.deleteItem('inbox', id),
+                                      '已删除',
+                                    ),
+                            ),
+                          ],
+                        ),
+                        if (linkUrl.isNotEmpty)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 6),
+                            child: ActionChip(
+                              avatar: Icon(
+                                Icons.open_in_new,
+                                size: 15,
+                                color: cs.primary,
+                              ),
+                              tooltip: linkUrl,
+                              label: Text(
+                                linkUrl,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: cs.primary,
+                                ),
+                              ),
+                              visualDensity: VisualDensity.compact,
+                              onPressed: () async {
+                                final u = Uri.tryParse(linkUrl);
+                                if (u != null && await canLaunchUrl(u)) {
+                                  await launchUrl(
+                                    u,
+                                    mode: LaunchMode.externalApplication,
+                                  );
+                                }
+                              },
+                            ),
                           ),
+                        if (imgUrl.isNotEmpty)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 8),
+                            child: GestureDetector(
+                              onTap: () => showDialog(
+                                context: context,
+                                builder: (_) => Dialog(
+                                  insetPadding: const EdgeInsets.all(12),
+                                  child: InteractiveViewer(
+                                    child: Image.network(
+                                      s.client.fullUrl(imgUrl),
+                                      headers: s.client.authHeaders,
+                                      fit: BoxFit.contain,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              child: ClipRRect(
+                                borderRadius: BorderRadius.circular(10),
+                                child: Image.network(
+                                  s.client.fullUrl(imgUrl),
+                                  headers: s.client.authHeaders,
+                                  height: 150,
+                                  width: double.infinity,
+                                  fit: BoxFit.cover,
+                                  errorBuilder: (_, _, _) =>
+                                      const Text('[图片加载失败]'),
+                                ),
+                              ),
+                            ),
+                          ),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Row(
+                                children: [
+                                  Flexible(
+                                    child: Text(
+                                      timeLabel,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        fontSize: 11,
+                                        color: Colors.grey,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  _inboxStatusBadge(status, id),
+                                ],
+                              ),
+                            ),
+                            if (!processed) ...[
+                              TextButton(
+                                style: compactBtnStyle,
+                                onPressed: busy
+                                    ? null
+                                    : () => _runInboxAction(
+                                        id,
+                                        () => s.convertInboxToTodo(item),
+                                        '已转为待办',
+                                      ),
+                                child: const Text('转待办'),
+                              ),
+                              TextButton(
+                                style: compactBtnStyle,
+                                onPressed: busy
+                                    ? null
+                                    : () => _runInboxAction(
+                                        id,
+                                        () => s.convertInboxToGoal(item),
+                                        '已转为目标',
+                                      ),
+                                child: const Text('转目标'),
+                              ),
+                            ],
+                            if (busy)
+                              const Padding(
+                                padding: EdgeInsets.only(left: 6),
+                                child: SizedBox(
+                                  width: 14,
+                                  height: 14,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                ),
+                              ),
+                          ],
                         ),
-                      ),
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(10),
-                        child: Image.network(
-                          s.client.fullUrl(imgUrl),
-                          headers: s.client.authHeaders,
-                          height: 150,
-                          width: double.infinity,
-                          fit: BoxFit.cover,
-                          errorBuilder: (_, _, _) => const Text('[图片加载失败]'),
-                        ),
-                      ),
+                      ],
                     ),
                   ),
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        '$timeLabel${processed ? ' · 已转化' : ''}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 11, color: Colors.grey),
-                      ),
-                    ),
-                    if (!processed) ...[
-                      TextButton(
-                        style: compactBtnStyle,
-                        onPressed: busy ? null : () => _runInboxAction(id, () => s.convertInboxToTodo(item), '已转为待办'),
-                        child: const Text('转待办'),
-                      ),
-                      TextButton(
-                        style: compactBtnStyle,
-                        onPressed: busy ? null : () => _runInboxAction(id, () => s.convertInboxToGoal(item), '已转为目标'),
-                        child: const Text('转目标'),
-                      ),
-                    ],
-                    if (busy)
-                      const Padding(
-                        padding: EdgeInsets.only(left: 6),
-                        child: SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2)),
-                      ),
-                  ],
                 ),
-              ],
-            ),
+              );
+            },
           ),
         ),
-        );
-      },
-    ))]);
+      ],
+    );
   }
 }
 
 /// 按发生时间倒序排列（时间靠前/最新在最上方；同时间按创建时间、ID 倒序稳定排序）。
 int _compareTxDesc(Map<String, dynamic> a, Map<String, dynamic> b) {
-  final ta = parseLedgerTimestamp(a['occurred_at']) ??
+  final ta =
+      parseLedgerTimestamp(a['occurred_at']) ??
       parseLedgerTimestamp(a['created_at']);
-  final tb = parseLedgerTimestamp(b['occurred_at']) ??
+  final tb =
+      parseLedgerTimestamp(b['occurred_at']) ??
       parseLedgerTimestamp(b['created_at']);
   if (ta != null && tb != null) {
     final cmp = tb.compareTo(ta);
@@ -3882,7 +5317,11 @@ bool ledgerTransactionMatchesQuery(Map<String, dynamic> tx, String rawQuery) {
 List<String> _ledgerAmountTexts(Map<String, dynamic> tx) {
   final amt = (tx['amount'] as num?)?.toDouble() ?? 0;
   final fixed = amt.toStringAsFixed(2);
-  return <String>[fixed, formatMoney(amt), amt == amt.roundToDouble() ? amt.round().toString() : fixed];
+  return <String>[
+    fixed,
+    formatMoney(amt),
+    amt == amt.roundToDouble() ? amt.round().toString() : fixed,
+  ];
 }
 
 // -----------------------------------------------------------------------------
@@ -4214,8 +5653,8 @@ class _OutboxSheetState extends State<_OutboxSheet> {
 /// AA 分摊编辑行草稿（action_page 私有；只在记账弹窗存活期间使用）。
 class _AaDraftRow {
   _AaDraftRow({String name = '', String amount = ''})
-      : nameCtrl = TextEditingController(text: name),
-        amountCtrl = TextEditingController(text: amount);
+    : nameCtrl = TextEditingController(text: name),
+      amountCtrl = TextEditingController(text: amount);
 
   final TextEditingController nameCtrl;
   final TextEditingController amountCtrl;

@@ -482,13 +482,10 @@ void main() {
       final ymd =
           '${today.year.toString().padLeft(4, '0')}-${today.month.toString().padLeft(2, '0')}-${today.day.toString().padLeft(2, '0')}';
       final dayCard = find.byKey(ValueKey('shift-day-$ymd'));
-      await tester.scrollUntilVisible(
-        dayCard,
-        200,
-        scrollable: find
-            .descendant(of: find.byType(ListView), matching: find.byType(Scrollable))
-            .first,
-      );
+      // ListView 为非懒加载 children，目标卡片一开始就在树里（周日时位于首屏下方，
+      // scrollUntilVisible 因 finder 已命中而不会滚动），需显式滚动到可见位置再点击。
+      await tester.ensureVisible(dayCard);
+      await tester.pumpAndSettle();
       await tester.tap(dayCard);
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('shift-add-exception')));

@@ -36,6 +36,7 @@ import 'music_background_service.dart';
 import '../utils/bill_xlsx_parser.dart';
 import '../utils/course_time.dart' as ct;
 import '../utils/home_prefs.dart';
+import '../utils/inbox_organize.dart';
 import '../utils/kitchen_insights.dart' show normalizeMinQty;
 import '../utils/period.dart';
 import '../utils/region.dart';
@@ -4964,6 +4965,7 @@ class AppState extends ChangeNotifier {
           : clean,
       'source': 'manual',
       'kind': kind,
+      'organize_status': kInboxOrganizeStatusValues[InboxOrganizeStatus.pending],
       'image_url': ?imageUrl,
       'url': ?extractedUrl,
     });
@@ -5135,6 +5137,7 @@ class AppState extends ChangeNotifier {
       'content': shared.trim(),
       'source': 'share',
       'kind': isLink ? 'link' : 'text',
+      'organize_status': kInboxOrganizeStatusValues[InboxOrganizeStatus.pending],
     });
     return shared.trim();
   }
@@ -7456,6 +7459,7 @@ class AppState extends ChangeNotifier {
     await _optimisticUpsert('inbox', {
       'id': item['id'],
       'processed_at': DateTime.now().toUtc().toIso8601String(),
+      kInboxOrganizeStatusKey: kInboxOrganizeStatusValues[InboxOrganizeStatus.done],
     });
   }
 
@@ -7474,6 +7478,29 @@ class AppState extends ChangeNotifier {
     await _optimisticUpsert('inbox', {
       'id': item['id'],
       'processed_at': DateTime.now().toUtc().toIso8601String(),
+      kInboxOrganizeStatusKey: kInboxOrganizeStatusValues[InboxOrganizeStatus.done],
+    });
+  }
+
+  /// 开始整理一条收集箱条目：只把「待整理」推进为「处理中」。
+  /// 处理中保持不变，已处理绝不降级；在打开带入记账 / 解析行程前调用。
+  Future<void> beginInboxHandling(Map<String, dynamic> item) async {
+    if (inboxOrganizeStatusOf(item) != InboxOrganizeStatus.pending) return;
+    await setInboxOrganizeStatus(item, InboxOrganizeStatus.processing);
+  }
+
+  /// 显式切换收集箱整理状态并持久化（乐观更新 + outbox 同步到服务端）。
+  /// 待整理 / 处理中会清空 processed_at；已处理会补 processed_at（已有值保留）。
+  Future<void> setInboxOrganizeStatus(
+    Map<String, dynamic> item,
+    InboxOrganizeStatus status,
+  ) async {
+    final id = item['id'];
+    if (id == null || id.toString().isEmpty) return;
+    if (inboxOrganizeStatusOf(item) == status) return;
+    await _optimisticUpsert('inbox', {
+      'id': id,
+      ...inboxOrganizePatch(item, status),
     });
   }
 
@@ -7488,13 +7515,12 @@ class AppState extends ChangeNotifier {
     return result['repeated'] != true;
   }
 
-  /// 保存个人档案配置并同步到服务端（换机登录自动恢复）
-  Future<bool> scheduleReminders({DateTime? now}) async {
-    final plan = planReminders(
-      now ?? DateTime.now(),
-      reminderTypes(memberSettings),
-      memberSettings?['quiet_hours'] ?? '22:00-08:00',
-      {
+  /// 提醒排程所依据的成员数据（只读组装，不触发同步或通知）。
+  ///
+  /// v2.3 B4：统一待核对列表（本机通知 + 待确认流水/入站事件，按明确关联去重）→
+  /// 每日 20:30 一条「核对账单」提醒（key pending-review-<yyyy-MM-dd>）；归零后不再产出该项。
+  /// 只传 id 与发生时间（用于逾期条数），不把金额/商户等敏感明细交给通知栏。
+  Map<String, List<Map<String, dynamic>>> reminderPlanData() => {
         'todos': todos,
         'subscriptions': subscriptions,
         'certificates': certificates,
@@ -7502,9 +7528,6 @@ class AppState extends ChangeNotifier {
         'medications': medicationSlots,
         'packages': packages,
         'chores': chores,
-        // v2.3 B4：统一待核对列表（本机通知 + 待确认流水/入站事件，按明确关联去重）→
-        // 每日 20:30 一条「核对账单」提醒（key pending-review-<yyyy-MM-dd>）；归零后不再产出该项。
-        // 只传 id 与发生时间（用于逾期条数），不把金额/商户等敏感明细交给通知栏。
         'pending_reviews': reconcileBoard.cards
             .map((c) => <String, dynamic>{
                   'id': c.reviewId.isNotEmpty
@@ -7513,10 +7536,23 @@ class AppState extends ChangeNotifier {
                   'occurred_at': c.occurredAt,
                 })
             .toList(),
-      },
-      currentMember?['id'] ?? '',
-      currentMember?['name'] ?? '',
-    );
+      };
+
+  /// 给定时刻的本机提醒计划（纯计算，不调用原生、不写网络/本地状态）。
+  /// 提醒中心与 [scheduleReminders] 共用这一份生成逻辑，避免展示与实际排程分叉。
+  List<Map<String, dynamic>> buildReminderPlan({DateTime? now}) =>
+      planReminders(
+        now ?? DateTime.now(),
+        reminderTypes(memberSettings),
+        memberSettings?['quiet_hours'] ?? '22:00-08:00',
+        reminderPlanData(),
+        currentMember?['id'] ?? '',
+        currentMember?['name'] ?? '',
+      );
+
+  /// 保存个人档案配置并同步到服务端（换机登录自动恢复）
+  Future<bool> scheduleReminders({DateTime? now}) async {
+    final plan = buildReminderPlan(now: now);
     return NativeBridge.setReminders(plan);
   }
 
@@ -8869,6 +8905,26 @@ class AppState extends ChangeNotifier {
     } catch (_) {
       // 弱网下先保持会话内已忽略，下次同步时仍由用户重试
     }
+  }
+
+  /// v2.5.15：取消疑似重复忽略（恢复提示），以服务端返回的剩余忽略列表为准更新内存真源。
+  ///
+  /// - 已连接服务端时必须先 DELETE 成功，才移除本地指纹；请求失败会抛出异常且本地状态不变，
+  ///   让界面能提示重试并保持当前忽略状态。
+  /// - 未配置服务端（离线本机会话）时忽略只存在于内存，直接移除即可撤销。
+  Future<void> unignoreDuplicateFingerprints(Iterable<String> fingerprints) async {
+    final cleaned = fingerprints.map((e) => e.trim()).where((e) => e.isNotEmpty).toSet().toList(growable: false);
+    if (cleaned.isEmpty) return;
+    if (!isConfigured) {
+      ignoredDuplicateFingerprints.removeAll(cleaned);
+      notifyListeners();
+      return;
+    }
+    final serverFps = await client.removeDuplicateIgnores(cleaned);
+    ignoredDuplicateFingerprints
+      ..clear()
+      ..addAll(serverFps);
+    notifyListeners();
   }
 
   /// v2.5.15：一次性批量入账历史导入积压的 pending 支付事件（仅金额与方向明确项）。

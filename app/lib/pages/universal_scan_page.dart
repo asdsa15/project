@@ -12,11 +12,14 @@ import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+
 import 'tools/image_extract_page.dart';
+
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
 
+import '../services/ai_boundary_guard.dart';
 import '../services/app_state.dart';
 import '../services/vision_preprocess_service.dart';
 import '../widgets/vision/scan_receipt_models.dart';
@@ -52,21 +55,26 @@ class ScanRecognizeRequest {
   });
 
   Map<String, dynamic> toJson() => <String, dynamic>{
-        'kind': kind,
-        'images_base64': imagesBase64,
-        'mime': mime,
-        if (ocrHint != null && ocrHint!.isNotEmpty) 'ocr_hint': ocrHint,
-      };
+    'kind': kind,
+    'images_base64': imagesBase64,
+    'mime': mime,
+    if (ocrHint != null && ocrHint!.isNotEmpty) 'ocr_hint': ocrHint,
+  };
 
   @override
-  String toString() => 'ScanRecognizeRequest(kind: $kind, images: ${imagesBase64.length}, hasOcrHint: ${ocrHint != null})';
+  String toString() =>
+      'ScanRecognizeRequest(kind: $kind, images: ${imagesBase64.length}, hasOcrHint: ${ocrHint != null})';
 }
 
 /// 识别函数：返回 `/api/recognize-image` 的 JSON。
-typedef ScanRecognizer = Future<Map<String, dynamic>> Function(ScanRecognizeRequest request);
+typedef ScanRecognizer = Future<Map<String, dynamic>> Function(
+  ScanRecognizeRequest request,
+);
 
 /// 入账函数：提交给 `/api/receipts/commit`，返回分步回执 JSON。
-typedef ScanReceiptCommitter = Future<Map<String, dynamic>> Function(Map<String, dynamic> payload);
+typedef ScanReceiptCommitter = Future<Map<String, dynamic>> Function(
+  Map<String, dynamic> payload,
+);
 
 /// 识别失败（服务端返回非 2xx 或响应非法）。
 class ScanRecognizeException implements Exception {
@@ -83,7 +91,11 @@ class ScanCommitException implements Exception {
   final String message;
   final int? statusCode;
   final bool notSupported;
-  const ScanCommitException(this.message, {this.statusCode, this.notSupported = false});
+  const ScanCommitException(
+    this.message, {
+    this.statusCode,
+    this.notSupported = false,
+  });
 
   @override
   String toString() => message;
@@ -93,7 +105,11 @@ String _scanErrText(Object e, {String fallback = '操作失败'}) {
   if (e is ScanRecognizeException) return e.message;
   if (e is ScanCommitException) return e.message;
   if (e is VisionPreprocessException) return e.message;
-  var s = e.toString().replaceFirst(RegExp(r'^Exception:\s*'), '').replaceAll(RegExp(r'\s+'), ' ').trim();
+  var s = e
+      .toString()
+      .replaceFirst(RegExp(r'^Exception:\s*'), '')
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .trim();
   if (s.isEmpty) s = fallback;
   if (s.length > 160) s = '${s.substring(0, 160)}…';
   return s;
@@ -115,21 +131,41 @@ String? _bodyMessage(dynamic decoded, String rawBody) {
   return null;
 }
 
-String _normalizeBase(String baseUrl) => baseUrl.trim().replaceAll(RegExp(r'/+$'), '');
+String _normalizeBase(String baseUrl) =>
+    baseUrl.trim().replaceAll(RegExp(r'/+$'), '');
 
 /// 读取图片字节失败以外的选图异常（如相机权限被拒）也一并抛出，由页面提示。
-Future<List<XFile>> _systemPicker(ImagePicker picker, ImageSource source) async {
+Future<List<XFile>> _systemPicker(
+  ImagePicker picker,
+  ImageSource source,
+) async {
   if (source == ImageSource.camera) {
-    final x = await picker.pickImage(source: ImageSource.camera, maxWidth: 2400, maxHeight: 2400, imageQuality: 92);
+    final x = await picker.pickImage(
+      source: ImageSource.camera,
+      maxWidth: 2400,
+      maxHeight: 2400,
+      imageQuality: 92,
+    );
     return x == null ? const <XFile>[] : <XFile>[x];
   }
-  return picker.pickMultiImage(maxWidth: 2400, maxHeight: 2400, imageQuality: 92);
+  return picker.pickMultiImage(
+    maxWidth: 2400,
+    maxHeight: 2400,
+    imageQuality: 92,
+  );
 }
 
 class _ScannedImage {
   final XFile file;
   final VisionPreprocessResult result;
-  const _ScannedImage({required this.file, required this.result});
+
+  /// 本机 OCR 文本的隐私边界判定；blocked 时该图片仅在本机保留、不得上传云端。
+  final AiBoundaryCheckResult boundary;
+  const _ScannedImage({
+    required this.file,
+    required this.result,
+    required this.boundary,
+  });
 
   String get displayName {
     final n = file.name.trim();
@@ -149,14 +185,15 @@ class _ReceiptLineEditor {
   int? estShelfDays;
 
   _ReceiptLineEditor(ReceiptLine source)
-      : name = TextEditingController(text: source.name),
-        qty = TextEditingController(text: source.qty),
-        unit = TextEditingController(text: moneyInputText(source.unitPrice)),
-        line = TextEditingController(text: moneyInputText(source.lineTotal)),
-        isFood = source.isFood,
-        estShelfDays = source.estShelfDays;
+    : name = TextEditingController(text: source.name),
+      qty = TextEditingController(text: source.qty),
+      unit = TextEditingController(text: moneyInputText(source.unitPrice)),
+      line = TextEditingController(text: moneyInputText(source.lineTotal)),
+      isFood = source.isFood,
+      estShelfDays = source.estShelfDays;
 
-  double get qtyValue => double.tryParse(qty.text.trim().replaceAll(RegExp(r'[xX×*]'), '')) ?? 0;
+  double get qtyValue =>
+      double.tryParse(qty.text.trim().replaceAll(RegExp(r'[xX×*]'), '')) ?? 0;
   double? get unitValue => parseMoney(unit.text);
   double? get lineValue => parseMoney(line.text);
 
@@ -250,7 +287,8 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
     _mode = widget.initialMode == 'receipt' ? 'receipt' : 'auto';
     _maxImages = widget.maxImages.clamp(1, 3);
     _preprocess = widget.preprocessService ?? VisionPreprocessService();
-    _picker = widget.picker ?? ((source) => _systemPicker(_imagePicker, source));
+    _picker =
+        widget.picker ?? ((source) => _systemPicker(_imagePicker, source));
     _recognizer = widget.recognizer ?? _httpRecognize;
     _committer = widget.receiptCommitter ?? _httpCommit;
     _merchantCtrl.addListener(_onMetaEdited);
@@ -279,20 +317,37 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
   // ---------------------------------------------------------------------------
 
   Map<String, String> _headers({required bool stream}) => <String, String>{
-        'Content-Type': 'application/json',
-        'Accept': stream ? 'application/json' : 'application/json',
-        if (widget.state.apiKey.trim().isNotEmpty) 'X-API-Key': widget.state.apiKey.trim(),
-      };
+    'Content-Type': 'application/json',
+    'Accept': stream ? 'application/json' : 'application/json',
+    if (widget.state.apiKey.trim().isNotEmpty)
+      'X-API-Key': widget.state.apiKey.trim(),
+  };
 
   Future<Map<String, dynamic>> _httpRecognize(ScanRecognizeRequest req) async {
+    // §6.2 设备端发送前最后一道检查：OCR 不可用/失败、未识别到文字或含敏感内容时，
+    // 在打开任何 HTTP 请求之前直接拒绝；不能依赖服务端收到图片后再拒绝。
+    final guard = checkClientImageForCloud(
+      ocrText: req.ocrHint,
+      kind: req.kind,
+    );
+    if (guard.blocked) {
+      throw ScanRecognizeException(guard.reason ?? '图片未通过本机隐私预检，不会上传云端模型。');
+    }
     final base = _normalizeBase(widget.state.serverUrl);
     if (base.isEmpty) {
       throw const ScanRecognizeException('尚未连接服务器，请先在设置中配置服务端地址');
     }
+    // §6.2 最终出站载荷：随 ocr_hint 上送的本机 OCR 文本先脱敏取件凭证与手机号；
+    // images_base64 属于不透明字段保持原样，小票品名、金额不受影响。
+    final outboundBody = scrubClientCloudPayload(req.toJson());
     http.Response resp;
     try {
       resp = await http
-          .post(Uri.parse('$base/api/recognize-image'), headers: _headers(stream: false), body: jsonEncode(req.toJson()))
+          .post(
+            Uri.parse('$base/api/recognize-image'),
+            headers: _headers(stream: false),
+            body: jsonEncode(outboundBody),
+          )
           .timeout(const Duration(seconds: 120));
     } on TimeoutException {
       throw const ScanRecognizeException('识别超时（云端模型繁忙），请稍后重试或换一张更清晰的图片');
@@ -308,20 +363,30 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
     if (resp.statusCode >= 200 && resp.statusCode < 300 && decoded is Map) {
       return Map<String, dynamic>.from(decoded);
     }
-    final msg = _bodyMessage(decoded, resp.body) ??
-        (resp.statusCode == 404 ? '服务端暂不支持万能识别（/api/recognize-image），请升级服务端' : '识别失败（HTTP ${resp.statusCode}）');
+    final msg =
+        _bodyMessage(decoded, resp.body) ??
+        (resp.statusCode == 404
+            ? '服务端暂不支持万能识别（/api/recognize-image），请升级服务端'
+            : '识别失败（HTTP ${resp.statusCode}）');
     throw ScanRecognizeException(msg, statusCode: resp.statusCode);
   }
 
   Future<Map<String, dynamic>> _httpCommit(Map<String, dynamic> payload) async {
     final base = _normalizeBase(widget.state.serverUrl);
     if (base.isEmpty) {
-      throw const ScanCommitException('尚未连接服务器，编辑内容已保留，连接后可重试', notSupported: true);
+      throw const ScanCommitException(
+        '尚未连接服务器，编辑内容已保留，连接后可重试',
+        notSupported: true,
+      );
     }
     http.Response resp;
     try {
       resp = await http
-          .post(Uri.parse('$base/api/receipts/commit'), headers: _headers(stream: false), body: jsonEncode(payload))
+          .post(
+            Uri.parse('$base/api/receipts/commit'),
+            headers: _headers(stream: false),
+            body: jsonEncode(payload),
+          )
           .timeout(const Duration(seconds: 30));
     } on TimeoutException {
       throw const ScanCommitException('入账请求超时，编辑内容已保留，请检查网络后重试');
@@ -356,7 +421,8 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
 
   void _showSnack(String message) {
     if (!mounted) return;
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content: Text(message)));
+    ScaffoldMessenger.maybeOf(context)
+        ?.showSnackBar(SnackBar(content: Text(message)));
   }
 
   Future<void> _pick(ImageSource source) async {
@@ -400,12 +466,23 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
     for (final file in accepted) {
       try {
         final result = await _preprocess.process(file);
-        added.add(_ScannedImage(file: file, result: result));
+        // §6.2：按本机 OCR 结果做隐私预检；无法判定（OCR 不可用/失败/无文字）或命中
+        // 敏感内容时标记为 blocked，后续提交一律拦截，图片只在本机保留。
+        final boundary = checkClientImageForCloud(
+          ocrText: result.ocrHint,
+          localOcrError: result.ocrError,
+        );
+        added.add(
+          _ScannedImage(file: file, result: result, boundary: boundary),
+        );
       } catch (e) {
         failures.add(_scanErrText(e, fallback: '图片处理失败'));
       }
     }
     if (!mounted) return;
+    final blocked = added
+        .where((e) => e.boundary.blocked)
+        .toList(growable: false);
     setState(() {
       _preprocessing = false;
       if (added.isNotEmpty) {
@@ -415,8 +492,18 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
         _clearReceipt();
         _images.addAll(added);
       }
-      if (failures.isNotEmpty) _error = failures.join('；');
+      final notes = <String>[...failures];
+      if (blocked.isNotEmpty) {
+        notes.add(
+          '有 ${blocked.length} 张图片未通过本机隐私预检，不会上传云端模型。'
+          '${blocked.first.boundary.reason ?? ''}',
+        );
+      }
+      _error = notes.isEmpty ? null : notes.join('；');
     });
+    if (blocked.isNotEmpty) {
+      _showSnack(blocked.first.boundary.reason ?? '图片未通过本机隐私预检，不会上传云端模型。');
+    }
   }
 
   void _removeImage(int index) {
@@ -455,18 +542,47 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
     if (_recognizing || _preprocessing || _picking || _images.isEmpty) return;
     final kind = _mode == 'receipt' ? 'receipt' : 'auto';
     final images = List<_ScannedImage>.of(_images);
+    // §6.2：真正发出请求前按当前识图类型再判定一次。OCR 不可用/失败、无文字或
+    // 命中健康/用药、证件、敏感保单的图片一律不上传（fail-closed），保留本机图片与
+    // 本机 OCR 文本，用户可用「图片取字」或手动录入继续。
+    AiBoundaryCheckResult? blockedCheck;
+    for (final img in images) {
+      final r = img.result;
+      final check = checkClientImageForCloud(
+        ocrText: r.ocrHint,
+        kind: kind == 'auto' ? null : kind,
+        localOcrError: r.ocrError,
+      );
+      if (check.blocked) {
+        blockedCheck = check;
+        break;
+      }
+    }
+    if (blockedCheck != null) {
+      final reason = blockedCheck.reason ?? '图片未通过本机隐私预检，不会上传云端模型。';
+      setState(() {
+        _error = reason;
+        _result = null;
+        _detectedKind = null;
+      });
+      _showSnack(reason);
+      return;
+    }
     final encoded = <String>[];
     final hints = <String>[];
     for (final img in images) {
       final r = img.result;
       final b64 = base64Encode(r.bytes);
       // 压缩结果一律为 JPEG；降级直传的非 JPEG 原图用 data URL 携带自身 MIME（服务端支持 data URL）。
-      encoded.add(r.mimeType == 'image/jpeg' ? b64 : 'data:${r.mimeType};base64,$b64');
+      encoded.add(
+        r.mimeType == 'image/jpeg' ? b64 : 'data:${r.mimeType};base64,$b64',
+      );
       final hint = r.ocrHint?.trim() ?? '';
       if (hint.isNotEmpty) hints.add(hint);
     }
     var ocrHint = hints.join('\n\n');
-    if (ocrHint.length > kVisionOcrHintMaxChars) ocrHint = ocrHint.substring(0, kVisionOcrHintMaxChars);
+    if (ocrHint.length > kVisionOcrHintMaxChars)
+      ocrHint = ocrHint.substring(0, kVisionOcrHintMaxChars);
     final request = ScanRecognizeRequest(
       kind: kind,
       imagesBase64: encoded,
@@ -502,7 +618,10 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
     final detectedRaw = (resp['detected_kind'] ?? '').toString().trim();
     final receiptRaw = resp['receipt'];
     final hasReceiptObj = receiptRaw is Map && receiptRaw.isNotEmpty;
-    final isReceipt = kind == 'receipt' || detectedRaw == 'receipt' || (kind.isEmpty && hasReceiptObj);
+    final isReceipt =
+        kind == 'receipt' ||
+        detectedRaw == 'receipt' ||
+        (kind.isEmpty && hasReceiptObj);
     _result = resp;
     if (isReceipt) {
       _detectedKind = 'receipt';
@@ -553,7 +672,9 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
     }
     _editors.clear();
     _receipt = draft;
-    _receiptId = draft.receiptId ?? 'rcpt_${DateTime.now().millisecondsSinceEpoch}_${_randomSuffix()}';
+    _receiptId =
+        draft.receiptId ??
+        'rcpt_${DateTime.now().millisecondsSinceEpoch}_${_randomSuffix()}';
     _selectedShoppingIds = draft.matchedShoppingIds.toSet();
     _linkMatchedPayment = true;
     _committed = false;
@@ -603,7 +724,10 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
       _syncing = false;
     }
     _syncDraftFromEditors();
-    _recalculate(recomputeSubtotal: !_subtotalTouched, recomputePaid: !_paidTouched);
+    _recalculate(
+      recomputeSubtotal: !_subtotalTouched,
+      recomputePaid: !_paidTouched,
+    );
     _onUserEdited();
   }
 
@@ -685,13 +809,17 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
   }
 
   /// 重算合计：subtotal 未手动改过时跟随行合计；实付未手动改过时跟随「小计 − 优惠」。
-  void _recalculate({required bool recomputeSubtotal, required bool recomputePaid}) {
+  void _recalculate({
+    required bool recomputeSubtotal,
+    required bool recomputePaid,
+  }) {
     final sum = _lineSum;
     final subtotal = recomputeSubtotal ? sum : (_subtotalValue ?? sum);
     final discount = _discountValue;
     _syncing = true;
     if (recomputeSubtotal) _subtotalCtrl.text = moneyInputText(subtotal);
-    if (recomputePaid) _paidCtrl.text = moneyInputText(moneyRound(subtotal - discount));
+    if (recomputePaid)
+      _paidCtrl.text = moneyInputText(moneyRound(subtotal - discount));
     _syncing = false;
     _syncDraftTotals();
   }
@@ -712,7 +840,9 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
     if (sub == null) {
       out.add('小计为空或格式不正确');
     } else if ((sub - sum).abs() > 0.005) {
-      out.add('小计 ${formatReceiptMoney(sub)} 与商品行合计 ${formatReceiptMoney(sum)} 不一致（差 ${formatReceiptMoney(moneyRound(sub - sum))}）');
+      out.add(
+        '小计 ${formatReceiptMoney(sub)} 与商品行合计 ${formatReceiptMoney(sum)} 不一致（差 ${formatReceiptMoney(moneyRound(sub - sum))}）',
+      );
     }
     final discountRaw = _discountCtrl.text.trim();
     final discount = parseMoney(discountRaw);
@@ -723,7 +853,9 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
     if (paid == null) {
       out.add('实付金额为空或格式不正确');
     } else if ((paid - expected).abs() > 0.005) {
-      out.add('实付 ${formatReceiptMoney(paid)} 与小计 − 优惠 ${formatReceiptMoney(expected)} 不一致');
+      out.add(
+        '实付 ${formatReceiptMoney(paid)} 与小计 − 优惠 ${formatReceiptMoney(expected)} 不一致',
+      );
     }
     return out;
   }
@@ -737,13 +869,24 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
 
   void _addItem() {
     if (_committing) return;
-    final ed = _makeEditor(ReceiptLine(name: '', qty: '1', unitPrice: null, lineTotal: null, isFood: true));
+    final ed = _makeEditor(
+      ReceiptLine(
+        name: '',
+        qty: '1',
+        unitPrice: null,
+        lineTotal: null,
+        isFood: true,
+      ),
+    );
     _syncing = true;
     ed.line.text = '';
     _syncing = false;
     _editors.add(ed);
     _syncDraftFromEditors();
-    _recalculate(recomputeSubtotal: !_subtotalTouched, recomputePaid: !_paidTouched);
+    _recalculate(
+      recomputeSubtotal: !_subtotalTouched,
+      recomputePaid: !_paidTouched,
+    );
     _onUserEdited();
   }
 
@@ -752,7 +895,10 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
     if (index < 0 || index >= _editors.length) return;
     _editors.removeAt(index).dispose();
     _syncDraftFromEditors();
-    _recalculate(recomputeSubtotal: !_subtotalTouched, recomputePaid: !_paidTouched);
+    _recalculate(
+      recomputeSubtotal: !_subtotalTouched,
+      recomputePaid: !_paidTouched,
+    );
     _onUserEdited();
   }
 
@@ -806,7 +952,9 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
       if (!mounted) return;
       // 服务端「一拍四联」可能 200 + status='partial'（部分步骤失败、其余已落库）：
       // 此时不能显示「已入账」并锁死按钮——已成功的步骤服务端会缓存，再次提交只重试失败步骤。
-      final partial = result['ok'] == false || (result['status'] != null && result['status'] != 'completed');
+      final partial =
+          result['ok'] == false ||
+          (result['status'] != null && result['status'] != 'completed');
       setState(() {
         _committing = false;
         _committed = !partial;
@@ -842,7 +990,12 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
     }
 
     final details = <String>[];
-    for (final step in const <String>['transaction', 'shopping', 'pantry', 'prices']) {
+    for (final step in const <String>[
+      'transaction',
+      'shopping',
+      'pantry',
+      'prices',
+    ]) {
       final raw = result[step];
       if (raw is! Map) continue;
       if (raw['ok'] == false) {
@@ -861,7 +1014,8 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
     final pending = <String>[
       if (pendingRaw is List)
         for (final p in pendingRaw)
-          if (p != null && p.toString().trim().isNotEmpty) stepLabel(p.toString().trim()),
+          if (p != null && p.toString().trim().isNotEmpty)
+            stepLabel(p.toString().trim()),
     ];
     final head = details.isNotEmpty
         ? details.join('；')
@@ -874,12 +1028,25 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
   // 构建：页面骨架
   // ---------------------------------------------------------------------------
 
-  bool get _inputLocked => _picking || _preprocessing || _recognizing || _committing;
+  bool get _inputLocked =>
+      _picking || _preprocessing || _recognizing || _committing;
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('万能拍一拍'),actions:[IconButton(tooltip:'图片取字',icon:const Icon(Icons.text_snippet_outlined,size:21),onPressed:()=>Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>const ImageExtractPage()))),]),
+      appBar: AppBar(
+        title: const Text('万能拍一拍'),
+        actions: [
+          IconButton(
+            tooltip: '图片取字',
+            icon: const Icon(Icons.text_snippet_outlined, size: 21),
+            onPressed: () => Navigator.push(
+              context,
+              MaterialPageRoute<void>(builder: (_) => const ImageExtractPage()),
+            ),
+          ),
+        ],
+      ),
       body: SafeArea(
         child: ListView(
           padding: const EdgeInsets.fromLTRB(14, 10, 14, 28),
@@ -890,7 +1057,8 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
             const SizedBox(height: 10),
             if (_recognizing) _recognizingCard(context),
             if (_error != null) _errorBanner(context),
-            if (_result != null && _detectedKind != null) _resultSection(context),
+            if (_result != null && _detectedKind != null)
+              _resultSection(context),
             if (_result == null && !_recognizing) _introCard(context),
           ],
         ),
@@ -911,7 +1079,12 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
               children: <Widget>[
                 Icon(Icons.auto_awesome, size: 18, color: cs.primary),
                 const SizedBox(width: 6),
-                Expanded(child: Text('拍什么？', style: Theme.of(context).textTheme.titleSmall)),
+                Expanded(
+                  child: Text(
+                    '拍什么？',
+                    style: Theme.of(context).textTheme.titleSmall,
+                  ),
+                ),
               ],
             ),
             const SizedBox(height: 8),
@@ -940,7 +1113,11 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
               _mode == 'auto'
                   ? '自动识别小票、快递、课表、成绩单、证件、用药、食材、购物清单等，并给出下一步动作。'
                   : '按商超/外卖小票逐行核对：可改商品、数量、单价与合计，确认后入账（含防重记账与购物清单联动）。',
-              style: TextStyle(fontSize: 12, height: 1.45, color: cs.onSurfaceVariant),
+              style: TextStyle(
+                fontSize: 12,
+                height: 1.45,
+                color: cs.onSurfaceVariant,
+              ),
             ),
           ],
         ),
@@ -960,34 +1137,57 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
           children: <Widget>[
             Row(
               children: <Widget>[
-                Expanded(child: Text('待识别图片（${_images.length}/$_maxImages）', style: Theme.of(context).textTheme.titleSmall)),
+                Expanded(
+                  child: Text(
+                    '待识别图片（${_images.length}/$_maxImages）',
+                    style: Theme.of(context).textTheme.titleSmall,
+                  ),
+                ),
                 if (_preprocessing)
-                  const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2)),
+                  const SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
               ],
             ),
             const SizedBox(height: 8),
             if (_images.isEmpty)
               Container(
                 key: const Key('scan_images_empty'),
-                padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 10),
+                padding: const EdgeInsets.symmetric(
+                  vertical: 16,
+                  horizontal: 10,
+                ),
                 decoration: BoxDecoration(
                   color: cs.surfaceContainerHighest.withValues(alpha: 0.45),
                   borderRadius: BorderRadius.circular(10),
                 ),
                 child: Column(
                   children: <Widget>[
-                    Icon(Icons.add_photo_alternate_outlined, size: 30, color: cs.onSurfaceVariant),
+                    Icon(
+                      Icons.add_photo_alternate_outlined,
+                      size: 30,
+                      color: cs.onSurfaceVariant,
+                    ),
                     const SizedBox(height: 6),
                     Text(
                       '拍照或从相册选图，最多 $_maxImages 张（长小票/多页课表可连拍）',
                       textAlign: TextAlign.center,
-                      style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant, height: 1.45),
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: cs.onSurfaceVariant,
+                        height: 1.45,
+                      ),
                     ),
                     const SizedBox(height: 2),
                     Text(
                       '上传前自动压缩到 ≤400KB，弱网更省时',
                       textAlign: TextAlign.center,
-                      style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: cs.onSurfaceVariant,
+                      ),
                     ),
                   ],
                 ),
@@ -1024,7 +1224,11 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
                   key: const Key('scan_submit'),
                   onPressed: busy || _images.isEmpty ? null : _submit,
                   icon: _recognizing
-                      ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
                       : const Icon(Icons.auto_awesome, size: 18),
                   label: Text(_recognizing ? '识别中…' : '开始识别'),
                 ),
@@ -1041,17 +1245,37 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
     final img = _images[i];
     final r = img.result;
     final degraded = r.degraded;
+    final guard = checkClientImageForCloud(
+      ocrText: r.ocrHint,
+      kind: _mode == 'receipt' ? 'receipt' : null,
+      localOcrError: r.ocrError,
+    );
+    final blocked = guard.blocked;
     final ocrText = r.hasOcrHint
         ? '端侧 OCR 已提取 ${r.ocrHint!.length} 字'
-        : (r.ocrError != null ? '端侧 OCR 不可用，已交由云端识别' : '未提取到端侧 OCR 文本');
+        : (r.ocrError != null
+              ? '端侧 OCR 不可用，图片仅在本机保留，不会上传云端'
+              : '未提取到端侧 OCR 文本，图片仅在本机保留，不会上传云端');
+    final blockedHint =
+        guard.reasonCode == 'client_boundary_blocked_recognize_kind'
+        ? '该类型图片只在本机处理'
+        : (guard.reasonCode == 'client_boundary_blocked_image_undecidable'
+              ? '未通过本机隐私预检（无法确认图片内容）'
+              : '未通过本机隐私预检（含受限内容）');
     return Container(
       key: ValueKey('scan_image_$i'),
       margin: const EdgeInsets.only(bottom: 8),
       padding: const EdgeInsets.all(8),
       decoration: BoxDecoration(
-        color: degraded ? _kScanOrangeBg.withValues(alpha: 0.55) : cs.surfaceContainerHighest.withValues(alpha: 0.35),
+        color: (degraded || blocked)
+            ? _kScanOrangeBg.withValues(alpha: 0.55)
+            : cs.surfaceContainerHighest.withValues(alpha: 0.35),
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: degraded ? _kScanOrangeBorder : cs.outlineVariant.withValues(alpha: 0.5)),
+        border: Border.all(
+          color: (degraded || blocked)
+              ? _kScanOrangeBorder
+              : cs.outlineVariant.withValues(alpha: 0.5),
+        ),
       ),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -1077,7 +1301,15 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                Text(img.displayName, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                Text(
+                  img.displayName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
                 const SizedBox(height: 2),
                 Text(
                   '${formatVisionKb(r.originalBytes)} → ${formatVisionKb(r.compressedBytes)} · 质量 ${r.quality}${r.attempts > 0 ? ' · ${r.attempts} 档' : ''}',
@@ -1086,24 +1318,70 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
                 ),
                 const SizedBox(height: 2),
                 Text(
-                  r.withinLimit ? '压缩完成，已满足 ≤${formatVisionKb(kVisionMaxBytes)} 上传要求' : '超出 ${formatVisionKb(kVisionMaxBytes)} 仍尝试上传（降级）',
-                  style: TextStyle(fontSize: 11.5, color: r.withinLimit ? _kScanGreenFg : _kScanOrangeFg),
+                  blocked
+                      ? '仅在本机保留，不会上传云端；可用右上角「图片取字」在本机取字后手动录入'
+                      : (r.withinLimit
+                            ? '压缩完成，已满足 ≤${formatVisionKb(kVisionMaxBytes)} 上传要求'
+                            : '超出 ${formatVisionKb(kVisionMaxBytes)} 仍尝试上传（降级）'),
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: (blocked || !r.withinLimit)
+                        ? _kScanOrangeFg
+                        : _kScanGreenFg,
+                  ),
                 ),
                 if (degraded)
                   Padding(
                     padding: const EdgeInsets.only(top: 2),
                     child: Text(
-                      '降级：${r.degradedReason ?? '端侧压缩不可用，已使用原图' }',
+                      '降级：${r.degradedReason ?? '端侧压缩不可用，已使用原图'}',
                       key: ValueKey('scan_image_degraded_$i'),
-                      style: const TextStyle(fontSize: 11.5, color: _kScanOrangeFg, height: 1.35),
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        color: _kScanOrangeFg,
+                        height: 1.35,
+                      ),
                     ),
                   ),
                 const SizedBox(height: 2),
                 Text(
                   ocrText,
                   key: ValueKey('scan_image_ocr_$i'),
-                  style: TextStyle(fontSize: 11.5, color: r.hasOcrHint ? _kScanBlueFg : cs.onSurfaceVariant),
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: r.hasOcrHint ? _kScanBlueFg : cs.onSurfaceVariant,
+                  ),
                 ),
+                if (blocked)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 3),
+                    child: Text(
+                      '$blockedHint：图片仅在本机保留，不会上传云端模型。'
+                      '可改用右上角「图片取字」在本机查看文字后手动录入。',
+                      key: ValueKey('scan_image_blocked_$i'),
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        color: _kScanOrangeFg,
+                        height: 1.35,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                if (blocked && r.hasOcrHint)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 3),
+                    child: Text(
+                      '本机识别文字（仅供本机查看）：${r.ocrHint!.trim()}',
+                      key: ValueKey('scan_image_ocr_preview_$i'),
+                      maxLines: 4,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: cs.onSurfaceVariant,
+                        height: 1.35,
+                      ),
+                    ),
+                  ),
               ],
             ),
           ),
@@ -1132,7 +1410,9 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
             const LinearProgressIndicator(minHeight: 3),
             const SizedBox(height: 8),
             Text(
-              _mode == 'receipt' ? '正在按小票逐行拆解（云端 VLM 分析中，约 10-30 秒）…' : '正在自动识别（云端 VLM 分析中，约 10-30 秒）…',
+              _mode == 'receipt'
+                  ? '正在按小票逐行拆解（云端 VLM 分析中，约 10-30 秒）…'
+                  : '正在自动识别（云端 VLM 分析中，约 10-30 秒）…',
               style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
             ),
           ],
@@ -1159,7 +1439,11 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
           Expanded(
             child: Text(
               '$_error',
-              style: const TextStyle(fontSize: 12.5, height: 1.45, color: Color(0xFF8A1C13)),
+              style: const TextStyle(
+                fontSize: 12.5,
+                height: 1.45,
+                color: Color(0xFF8A1C13),
+              ),
             ),
           ),
         ],
@@ -1181,7 +1465,11 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
             '• 长小票可分别拍上半段和下半段，最多 3 张一起上传。\n'
             '• 端侧 OCR 只用于预提取文本，不联网、不上传图片内容；无 GMS 的设备会自动跳过，仍由云端识别。\n'
             '• 识别结果需你核对后再使用，金额与日期以原始票据为准。',
-            style: TextStyle(fontSize: 12.5, height: 1.6, color: cs.onSurfaceVariant),
+            style: TextStyle(
+              fontSize: 12.5,
+              height: 1.6,
+              color: cs.onSurfaceVariant,
+            ),
           ),
         ],
       ),
@@ -1211,11 +1499,19 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
           Expanded(
             child: Text(
               '检测类型：${scanKindLabel(kind)}${_mode == 'auto' ? '（自动识别）' : ''}',
-              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: _kScanBlueFg),
+              style: const TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+                color: _kScanBlueFg,
+              ),
             ),
           ),
-          if (_result != null && (_result!['model'] ?? '').toString().trim().isNotEmpty)
-            Text((_result!['model'] ?? '').toString(), style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant)),
+          if (_result != null &&
+              (_result!['model'] ?? '').toString().trim().isNotEmpty)
+            Text(
+              (_result!['model'] ?? '').toString(),
+              style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+            ),
         ],
       ),
     );
@@ -1268,7 +1564,13 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
     return false;
   }
 
-  Widget _fieldRow(BuildContext context, String key, String label, String value, {bool low = false}) {
+  Widget _fieldRow(
+    BuildContext context,
+    String key,
+    String label,
+    String value, {
+    bool low = false,
+  }) {
     final cs = Theme.of(context).colorScheme;
     return Container(
       key: ValueKey('scan_field_$key'),
@@ -1284,18 +1586,33 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
         children: <Widget>[
           SizedBox(
             width: 86,
-            child: Text(label, style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant)),
+            child: Text(
+              label,
+              style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
+            ),
           ),
           Expanded(
             child: Text(
               value.isEmpty ? '—' : value,
-              style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: cs.onSurface, height: 1.4),
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+                color: cs.onSurface,
+                height: 1.4,
+              ),
             ),
           ),
           if (low)
             const Padding(
               padding: EdgeInsets.only(left: 6),
-              child: Text('低置信', style: TextStyle(fontSize: 11, color: _kScanOrangeFg, fontWeight: FontWeight.w600)),
+              child: Text(
+                '低置信',
+                style: TextStyle(
+                  fontSize: 11,
+                  color: _kScanOrangeFg,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
             ),
         ],
       ),
@@ -1316,12 +1633,26 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          const Text('识别提示', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: _kScanOrangeFg)),
+          const Text(
+            '识别提示',
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w600,
+              color: _kScanOrangeFg,
+            ),
+          ),
           const SizedBox(height: 3),
           for (final w in warnings)
             Padding(
               padding: const EdgeInsets.only(bottom: 2),
-              child: Text('• $w', style: const TextStyle(fontSize: 12, height: 1.4, color: _kScanOrangeFg)),
+              child: Text(
+                '• $w',
+                style: const TextStyle(
+                  fontSize: 12,
+                  height: 1.4,
+                  color: _kScanOrangeFg,
+                ),
+              ),
             ),
         ],
       ),
@@ -1334,9 +1665,16 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
     final kind = _detectedKind ?? 'unknown';
     final fields = asStringKeyedMap(resp['fields']);
     final confidence = asStringKeyedMap(resp['field_confidence']);
-    final items = resp['items'] is List ? resp['items'] as List : const <dynamic>[];
-    final warnings = resp['warnings'] is List ? resp['warnings'] as List : const <dynamic>[];
-    final warningTexts = warnings.map((e) => e?.toString().trim() ?? '').where((s) => s.isNotEmpty).toList();
+    final items = resp['items'] is List
+        ? resp['items'] as List
+        : const <dynamic>[];
+    final warnings = resp['warnings'] is List
+        ? resp['warnings'] as List
+        : const <dynamic>[];
+    final warningTexts = warnings
+        .map((e) => e?.toString().trim() ?? '')
+        .where((s) => s.isNotEmpty)
+        .toList();
 
     // 字段：跳过 items / field_confidence（单独展示），以及空值。
     final fieldEntries = <MapEntry<String, dynamic>>[];
@@ -1369,9 +1707,18 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
               children: <Widget>[
                 Row(
                   children: <Widget>[
-                    Icon(Icons.fact_check_outlined, size: 18, color: cs.primary),
+                    Icon(
+                      Icons.fact_check_outlined,
+                      size: 18,
+                      color: cs.primary,
+                    ),
                     const SizedBox(width: 6),
-                    Expanded(child: Text('识别字段', style: Theme.of(context).textTheme.titleSmall)),
+                    Expanded(
+                      child: Text(
+                        '识别字段',
+                        style: Theme.of(context).textTheme.titleSmall,
+                      ),
+                    ),
                   ],
                 ),
                 const SizedBox(height: 8),
@@ -1382,7 +1729,11 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
                     padding: const EdgeInsets.symmetric(vertical: 10),
                     child: Text(
                       '没有提取到结构化字段，请换一张更清晰的图片或手动填写。',
-                      style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant, height: 1.45),
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: cs.onSurfaceVariant,
+                        height: 1.45,
+                      ),
                     ),
                   ),
                 for (final e in fieldEntries)
@@ -1395,9 +1746,17 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
                   ),
                 if (plainItems.isNotEmpty) ...<Widget>[
                   const SizedBox(height: 6),
-                  Text('明细（${plainItems.length}）', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: cs.onSurfaceVariant)),
+                  Text(
+                    '明细（${plainItems.length}）',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
                   const SizedBox(height: 6),
-                  for (var i = 0; i < plainItems.length; i++) _itemCard(context, i, plainItems[i], kind),
+                  for (var i = 0; i < plainItems.length; i++)
+                    _itemCard(context, i, plainItems[i], kind),
                 ],
               ],
             ),
@@ -1409,15 +1768,33 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
         Text(
           '识别结果由 AI 生成，请核对后使用；金额与日期以原始凭证为准。',
           key: const Key('scan_result_disclaimer'),
-          style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant, height: 1.45),
+          style: TextStyle(
+            fontSize: 11.5,
+            color: cs.onSurfaceVariant,
+            height: 1.45,
+          ),
         ),
       ],
     );
   }
 
-  Widget _itemCard(BuildContext context, int index, Map<String, dynamic> item, String kind) {
+  Widget _itemCard(
+    BuildContext context,
+    int index,
+    Map<String, dynamic> item,
+    String kind,
+  ) {
     final cs = Theme.of(context).colorScheme;
-    final titleKeys = <String>['name', 'title', 'course', 'course_name', 'item', 'medicine', 'product', 'goods'];
+    final titleKeys = <String>[
+      'name',
+      'title',
+      'course',
+      'course_name',
+      'item',
+      'medicine',
+      'product',
+      'goods',
+    ];
     String? titleKey;
     for (final k in titleKeys) {
       final v = item[k];
@@ -1426,8 +1803,12 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
         break;
       }
     }
-    final title = titleKey != null ? item[titleKey]!.toString().trim() : '明细 ${index + 1}';
-    final rest = item.entries.where((e) => e.key != titleKey && !_isEmptyValue(e.value)).toList();
+    final title = titleKey != null
+        ? item[titleKey]!.toString().trim()
+        : '明细 ${index + 1}';
+    final rest = item.entries
+        .where((e) => e.key != titleKey && !_isEmptyValue(e.value))
+        .toList();
     return Container(
       key: ValueKey('scan_item_$index'),
       margin: const EdgeInsets.only(bottom: 6),
@@ -1439,14 +1820,21 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          Text(title, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+          Text(
+            title,
+            style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+          ),
           if (rest.isNotEmpty) const SizedBox(height: 4),
           for (final e in rest)
             Padding(
               padding: const EdgeInsets.only(bottom: 2),
               child: Text(
                 '${scanFieldLabel(e.key)}：${_formatFieldValue(e.value)}',
-                style: TextStyle(fontSize: 12.5, height: 1.4, color: cs.onSurfaceVariant),
+                style: TextStyle(
+                  fontSize: 12.5,
+                  height: 1.4,
+                  color: cs.onSurfaceVariant,
+                ),
               ),
             ),
         ],
@@ -1455,7 +1843,9 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
   }
 
   /// 各识别类型对应的下一步动作（现有页面已有构造参数，无需改动他人文件）。
-  ({String label, IconData icon, VoidCallback onTap})? _primaryAction(String kind) {
+  ({String label, IconData icon, VoidCallback onTap})? _primaryAction(
+    String kind,
+  ) {
     final state = widget.state;
     void push(Widget page) {
       Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => page));
@@ -1463,21 +1853,53 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
 
     switch (kind) {
       case 'package':
-        return (label: '查看我的包裹', icon: Icons.local_shipping_outlined, onTap: () => push(PersonalExtrasPage(state: state, initialTab: 2)));
+        return (
+          label: '查看我的包裹',
+          icon: Icons.local_shipping_outlined,
+          onTap: () => push(PersonalExtrasPage(state: state, initialTab: 2)),
+        );
       case 'exam':
-        return (label: '查看课程表', icon: Icons.calendar_month_outlined, onTap: () => push(SchedulePage(state: state)));
+        return (
+          label: '查看课程表',
+          icon: Icons.calendar_month_outlined,
+          onTap: () => push(SchedulePage(state: state)),
+        );
       case 'grade':
-        return (label: '查看成绩与 GPA', icon: Icons.school_outlined, onTap: () => push(PersonalExtrasPage(state: state, initialTab: 1)));
+        return (
+          label: '查看成绩与 GPA',
+          icon: Icons.school_outlined,
+          onTap: () => push(PersonalExtrasPage(state: state, initialTab: 1)),
+        );
       case 'medication':
-        return (label: '查看用药打卡', icon: Icons.medication_outlined, onTap: () => push(PersonalExtrasPage(state: state, initialTab: 3)));
+        return (
+          label: '查看用药打卡',
+          icon: Icons.medication_outlined,
+          onTap: () => push(PersonalExtrasPage(state: state, initialTab: 3)),
+        );
       case 'wishlist':
-        return (label: '查看心愿单', icon: Icons.favorite_outline, onTap: () => push(PersonalExtrasPage(state: state, initialTab: 0)));
+        return (
+          label: '查看心愿单',
+          icon: Icons.favorite_outline,
+          onTap: () => push(PersonalExtrasPage(state: state, initialTab: 0)),
+        );
       case 'event':
-        return (label: '查看家庭事件', icon: Icons.event_outlined, onTap: () => push(FamilyHubPage(state: state, initialTab: 2)));
+        return (
+          label: '查看家庭事件',
+          icon: Icons.event_outlined,
+          onTap: () => push(FamilyHubPage(state: state, initialTab: 2)),
+        );
       case 'shopping':
-        return (label: '查看购物清单', icon: Icons.add_shopping_cart_outlined, onTap: () => push(FamilyHubPage(state: state, initialTab: 0)));
+        return (
+          label: '查看购物清单',
+          icon: Icons.add_shopping_cart_outlined,
+          onTap: () => push(FamilyHubPage(state: state, initialTab: 0)),
+        );
       case 'pantry':
-        return (label: '打开厨房与冰箱', icon: Icons.kitchen_outlined, onTap: () => push(KitchenPage(state: state)));
+        return (
+          label: '打开厨房与冰箱',
+          icon: Icons.kitchen_outlined,
+          onTap: () => push(KitchenPage(state: state)),
+        );
     }
     return null;
   }
@@ -1507,22 +1929,39 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
 
   // ------------------------------- 小票核对视图 -------------------------------
 
-  InputDecoration _receiptDeco(String label, {bool low = false, String? hint, String? prefix}) {
+  InputDecoration _receiptDeco(
+    String label, {
+    bool low = false,
+    String? hint,
+    String? prefix,
+  }) {
     return InputDecoration(
       labelText: label,
       hintText: hint,
       prefixText: prefix,
       isDense: true,
       helperText: low ? '低置信，请重点核对' : null,
-      helperStyle: const TextStyle(fontSize: 11, color: _kScanOrangeFg, fontWeight: FontWeight.w600),
+      helperStyle: const TextStyle(
+        fontSize: 11,
+        color: _kScanOrangeFg,
+        fontWeight: FontWeight.w600,
+      ),
       filled: low,
       fillColor: low ? const Color(0xFFFFF6E9) : null,
       contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
       border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
       enabledBorder: low
-          ? OutlineInputBorder(borderRadius: BorderRadius.circular(8), borderSide: const BorderSide(color: _kScanOrangeBorder, width: 1.6))
+          ? OutlineInputBorder(
+              borderRadius: BorderRadius.circular(8),
+              borderSide: const BorderSide(
+                color: _kScanOrangeBorder,
+                width: 1.6,
+              ),
+            )
           : OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
-      disabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
+      disabledBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(8),
+      ),
     );
   }
 
@@ -1532,7 +1971,13 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
     if (itemsAllLow) return true;
     final draft = _receipt;
     if (draft == null) return false;
-    for (final key in <String>['items.$index.$sub', 'items[$index].$sub', 'item_${index}_$sub', 'items.$index', 'item_$index']) {
+    for (final key in <String>[
+      'items.$index.$sub',
+      'items[$index].$sub',
+      'item_${index}_$sub',
+      'items.$index',
+      'item_$index',
+    ]) {
       if (draft.confidenceOf(key) == 'low') return true;
     }
     return false;
@@ -1576,12 +2021,21 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
-              const Icon(Icons.warning_amber_rounded, size: 18, color: _kScanOrangeFg),
+              const Icon(
+                Icons.warning_amber_rounded,
+                size: 18,
+                color: _kScanOrangeFg,
+              ),
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
                   '以下字段置信度较低，请重点核对：${lowLabels.join('、')}',
-                  style: const TextStyle(fontSize: 12.5, height: 1.45, color: _kScanOrangeFg, fontWeight: FontWeight.w600),
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    height: 1.45,
+                    color: _kScanOrangeFg,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
             ],
@@ -1589,7 +2043,8 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
         ),
       ],
       // 已有支付事件命中提示（防重记账）
-      if (draft.matchedPaymentEventId != null && draft.matchedPaymentEventId!.isNotEmpty) ...<Widget>[
+      if (draft.matchedPaymentEventId != null &&
+          draft.matchedPaymentEventId!.isNotEmpty) ...<Widget>[
         Container(
           key: const Key('scan_receipt_matched_payment'),
           margin: const EdgeInsets.only(bottom: 10),
@@ -1605,7 +2060,9 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
               Checkbox(
                 key: const Key('scan_receipt_link_payment'),
                 value: _linkMatchedPayment,
-                onChanged: lock ? null : (v) => setState(() => _linkMatchedPayment = v == true),
+                onChanged: lock
+                    ? null
+                    : (v) => setState(() => _linkMatchedPayment = v == true),
               ),
               Expanded(
                 child: Padding(
@@ -1613,13 +2070,24 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: <Widget>[
-                      const Text('已匹配到一笔现有支付事件', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: _kScanBlueFg)),
+                      const Text(
+                        '已匹配到一笔现有支付事件',
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          color: _kScanBlueFg,
+                        ),
+                      ),
                       const SizedBox(height: 2),
                       Text(
                         _linkMatchedPayment
                             ? '确认入账只关联小票与备注，不会重复记一笔支出（匹配事件：${draft.matchedPaymentEventId}）。'
                             : '已取消关联：确认入账将按「新支出」记一笔实付金额流水（匹配事件：${draft.matchedPaymentEventId}）。',
-                        style: const TextStyle(fontSize: 12, height: 1.45, color: _kScanBlueFg),
+                        style: const TextStyle(
+                          fontSize: 12,
+                          height: 1.45,
+                          color: _kScanBlueFg,
+                        ),
                       ),
                     ],
                   ),
@@ -1645,35 +2113,61 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
             children: <Widget>[
               Text(
                 '命中购物清单 ${draft.matchedShoppingIds.length} 项',
-                style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: _kScanGreenFg),
+                style: const TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: _kScanGreenFg,
+                ),
               ),
               const SizedBox(height: 2),
               const Text(
                 '确认入账后，已勾选的购物清单项会自动标记为已购买（可在下方取消勾选）。',
-                style: TextStyle(fontSize: 12, height: 1.45, color: _kScanGreenFg),
+                style: TextStyle(
+                  fontSize: 12,
+                  height: 1.45,
+                  color: _kScanGreenFg,
+                ),
               ),
               const SizedBox(height: 4),
               for (var i = 0; i < draft.matchedShoppingIds.length; i++)
                 InkWell(
                   key: ValueKey('scan_receipt_shopping_row_$i'),
-                  onTap: lock ? null : () => _toggleShoppingItem(draft.matchedShoppingIds[i], !_selectedShoppingIds.contains(draft.matchedShoppingIds[i])),
+                  onTap: lock
+                      ? null
+                      : () => _toggleShoppingItem(
+                          draft.matchedShoppingIds[i],
+                          !_selectedShoppingIds.contains(
+                            draft.matchedShoppingIds[i],
+                          ),
+                        ),
                   child: Padding(
                     padding: const EdgeInsets.symmetric(vertical: 2),
                     child: Row(
                       children: <Widget>[
                         Checkbox(
                           key: ValueKey('scan_receipt_shopping_$i'),
-                          value: _selectedShoppingIds.contains(draft.matchedShoppingIds[i]),
-                          onChanged: lock ? null : (v) => _toggleShoppingItem(draft.matchedShoppingIds[i], v == true),
+                          value: _selectedShoppingIds.contains(
+                            draft.matchedShoppingIds[i],
+                          ),
+                          onChanged: lock
+                              ? null
+                              : (v) => _toggleShoppingItem(
+                                  draft.matchedShoppingIds[i],
+                                  v == true,
+                                ),
                           visualDensity: VisualDensity.compact,
-                          materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          materialTapTargetSize:
+                              MaterialTapTargetSize.shrinkWrap,
                         ),
                         Expanded(
                           child: Text(
                             '清单项 ${i + 1} · ${draft.matchedShoppingIds[i]}',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontSize: 12, color: _kScanGreenFg),
+                            style: const TextStyle(
+                              fontSize: 12,
+                              color: _kScanGreenFg,
+                            ),
                           ),
                         ),
                       ],
@@ -1698,9 +2192,18 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
             children: <Widget>[
               Row(
                 children: <Widget>[
-                  Icon(Icons.receipt_long_outlined, size: 18, color: cs.primary),
+                  Icon(
+                    Icons.receipt_long_outlined,
+                    size: 18,
+                    color: cs.primary,
+                  ),
                   const SizedBox(width: 6),
-                  Expanded(child: Text('小票信息', style: Theme.of(context).textTheme.titleSmall)),
+                  Expanded(
+                    child: Text(
+                      '小票信息',
+                      style: Theme.of(context).textTheme.titleSmall,
+                    ),
+                  ),
                   TextButton.icon(
                     key: const Key('scan_reset'),
                     onPressed: lock || _recognizing ? null : _resetScan,
@@ -1715,7 +2218,11 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
                 controller: _merchantCtrl,
                 enabled: !lock,
                 textInputAction: TextInputAction.next,
-                decoration: _receiptDeco('商户', low: _isLow('merchant'), hint: '如：永辉超市'),
+                decoration: _receiptDeco(
+                  '商户',
+                  low: _isLow('merchant'),
+                  hint: '如：永辉超市',
+                ),
               ),
               const SizedBox(height: 10),
               TextField(
@@ -1723,7 +2230,11 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
                 controller: _occurredCtrl,
                 enabled: !lock,
                 textInputAction: TextInputAction.next,
-                decoration: _receiptDeco('消费时间', low: _isLow('occurred_at'), hint: '如：2025-11-28 18:30'),
+                decoration: _receiptDeco(
+                  '消费时间',
+                  low: _isLow('occurred_at'),
+                  hint: '如：2025-11-28 18:30',
+                ),
               ),
               if (_receiptId != null)
                 Padding(
@@ -1742,7 +2253,12 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
       // 商品行
       Row(
         children: <Widget>[
-          Expanded(child: Text('商品明细（${_editors.length}）', style: Theme.of(context).textTheme.titleSmall)),
+          Expanded(
+            child: Text(
+              '商品明细（${_editors.length}）',
+              style: Theme.of(context).textTheme.titleSmall,
+            ),
+          ),
           TextButton.icon(
             key: const Key('scan_receipt_item_add'),
             onPressed: lock ? null : _addItem,
@@ -1763,17 +2279,29 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
-              Text('没有识别到商品行', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: cs.onSurface)),
+              Text(
+                '没有识别到商品行',
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: cs.onSurface,
+                ),
+              ),
               const SizedBox(height: 2),
               Text(
                 '可以点右上角「添加一行」手动补录，或重新拍一张更清晰的小票。',
-                style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant, height: 1.45),
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: cs.onSurfaceVariant,
+                  height: 1.45,
+                ),
               ),
             ],
           ),
         )
       else
-        for (var i = 0; i < _editors.length; i++) _receiptItemCard(context, i, itemsAllLow),
+        for (var i = 0; i < _editors.length; i++)
+          _receiptItemCard(context, i, itemsAllLow),
       const SizedBox(height: 10),
       _totalsCard(context, issues, hints, paidOk),
       const SizedBox(height: 10),
@@ -1783,14 +2311,25 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
             ? null
             : _commitReceipt,
         icon: _committing
-            ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
-            : Icon(_committed ? Icons.check_circle_outline : Icons.save_alt, size: 18),
+            ? const SizedBox(
+                width: 14,
+                height: 14,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              )
+            : Icon(
+                _committed ? Icons.check_circle_outline : Icons.save_alt,
+                size: 18,
+              ),
         label: Text(_committing ? '入账中…' : (_committed ? '已入账' : '确认入账')),
       ),
       const SizedBox(height: 8),
       Text(
         '确认入账会把核对后的商品行提交到 /api/receipts/commit：若命中已有支付事件则只关联凭证、不重复记账；食材行可入冰箱，命中购物清单的条目可自动勾选。提交失败或接口未开放时，你的编辑会完整保留。',
-        style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant, height: 1.5),
+        style: TextStyle(
+          fontSize: 11.5,
+          color: cs.onSurfaceVariant,
+          height: 1.5,
+        ),
       ),
     ];
     return children;
@@ -1800,10 +2339,16 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
     final cs = Theme.of(context).colorScheme;
     final ed = _editors[index];
     final lock = _committing;
-    final nameLow = _isItemFieldLow(index, 'name', itemsAllLow) || _isLow('items.$index.name');
+    final nameLow =
+        _isItemFieldLow(index, 'name', itemsAllLow) ||
+        _isLow('items.$index.name');
     final qtyLow = _isItemFieldLow(index, 'qty', itemsAllLow);
-    final unitLow = _isItemFieldLow(index, 'unit_price', itemsAllLow) || _isItemFieldLow(index, 'price', itemsAllLow);
-    final lineLow = _isItemFieldLow(index, 'line_total', itemsAllLow) || _isItemFieldLow(index, 'amount', itemsAllLow);
+    final unitLow =
+        _isItemFieldLow(index, 'unit_price', itemsAllLow) ||
+        _isItemFieldLow(index, 'price', itemsAllLow);
+    final lineLow =
+        _isItemFieldLow(index, 'line_total', itemsAllLow) ||
+        _isItemFieldLow(index, 'amount', itemsAllLow);
     final anyLow = nameLow || qtyLow || unitLow || lineLow;
 
     return Card(
@@ -1812,7 +2357,9 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
       color: anyLow ? const Color(0xFFFFFBF3) : null,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(12),
-        side: anyLow ? const BorderSide(color: _kScanOrangeBorder, width: 1.4) : BorderSide(color: cs.outlineVariant.withValues(alpha: 0.6)),
+        side: anyLow
+            ? const BorderSide(color: _kScanOrangeBorder, width: 1.4)
+            : BorderSide(color: cs.outlineVariant.withValues(alpha: 0.6)),
       ),
       child: Padding(
         padding: const EdgeInsets.fromLTRB(10, 6, 6, 10),
@@ -1821,11 +2368,25 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
           children: <Widget>[
             Row(
               children: <Widget>[
-                Text('商品 ${index + 1}', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: cs.onSurfaceVariant)),
+                Text(
+                  '商品 ${index + 1}',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
                 if (anyLow)
                   const Padding(
                     padding: EdgeInsets.only(left: 6),
-                    child: Text('低置信', style: TextStyle(fontSize: 11, color: _kScanOrangeFg, fontWeight: FontWeight.w600)),
+                    child: Text(
+                      '低置信',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: _kScanOrangeFg,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
                   ),
                 const Spacer(),
                 InkWell(
@@ -1833,16 +2394,22 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
                   onTap: lock ? null : () => _toggleFood(index, !ed.isFood),
                   borderRadius: BorderRadius.circular(6),
                   child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 4,
+                      vertical: 2,
+                    ),
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: <Widget>[
                         Checkbox(
                           key: ValueKey('scan_receipt_item_food_$index'),
                           value: ed.isFood,
-                          onChanged: lock ? null : (v) => _toggleFood(index, v == true),
+                          onChanged: lock
+                              ? null
+                              : (v) => _toggleFood(index, v == true),
                           visualDensity: VisualDensity.compact,
-                          materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          materialTapTargetSize:
+                              MaterialTapTargetSize.shrinkWrap,
                         ),
                         const Text('食材（可入冰箱）', style: TextStyle(fontSize: 12)),
                       ],
@@ -1864,7 +2431,11 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
               controller: ed.name,
               enabled: !lock,
               textInputAction: TextInputAction.next,
-              decoration: _receiptDeco('商品名称', low: nameLow, hint: '如：伊利纯牛奶 1L'),
+              decoration: _receiptDeco(
+                '商品名称',
+                low: nameLow,
+                hint: '如：伊利纯牛奶 1L',
+              ),
             ),
             const SizedBox(height: 8),
             Row(
@@ -1876,8 +2447,12 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
                     key: ValueKey('scan_receipt_item_qty_$index'),
                     controller: ed.qty,
                     enabled: !lock,
-                    keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                    inputFormatters: <TextInputFormatter>[FilteringTextInputFormatter.allow(RegExp(r'[0-9.]'))],
+                    keyboardType: const TextInputType.numberWithOptions(
+                      decimal: true,
+                    ),
+                    inputFormatters: <TextInputFormatter>[
+                      FilteringTextInputFormatter.allow(RegExp(r'[0-9.]')),
+                    ],
                     decoration: _receiptDeco('数量', low: qtyLow),
                   ),
                 ),
@@ -1888,8 +2463,12 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
                     key: ValueKey('scan_receipt_item_unit_price_$index'),
                     controller: ed.unit,
                     enabled: !lock,
-                    keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                    inputFormatters: <TextInputFormatter>[FilteringTextInputFormatter.allow(RegExp(r'[0-9.]'))],
+                    keyboardType: const TextInputType.numberWithOptions(
+                      decimal: true,
+                    ),
+                    inputFormatters: <TextInputFormatter>[
+                      FilteringTextInputFormatter.allow(RegExp(r'[0-9.]')),
+                    ],
                     decoration: _receiptDeco('单价', low: unitLow, prefix: '¥'),
                   ),
                 ),
@@ -1900,8 +2479,12 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
                     key: ValueKey('scan_receipt_item_line_total_$index'),
                     controller: ed.line,
                     enabled: !lock,
-                    keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                    inputFormatters: <TextInputFormatter>[FilteringTextInputFormatter.allow(RegExp(r'[0-9.]'))],
+                    keyboardType: const TextInputType.numberWithOptions(
+                      decimal: true,
+                    ),
+                    inputFormatters: <TextInputFormatter>[
+                      FilteringTextInputFormatter.allow(RegExp(r'[0-9.]')),
+                    ],
                     decoration: _receiptDeco('行小计', low: lineLow, prefix: '¥'),
                   ),
                 ),
@@ -1913,11 +2496,18 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
     );
   }
 
-  Widget _totalsCard(BuildContext context, List<String> issues, List<String> hints, bool paidOk) {
+  Widget _totalsCard(
+    BuildContext context,
+    List<String> issues,
+    List<String> hints,
+    bool paidOk,
+  ) {
     final cs = Theme.of(context).colorScheme;
     final lock = _committing;
     final moneyKeyboard = const TextInputType.numberWithOptions(decimal: true);
-    final formatters = <TextInputFormatter>[FilteringTextInputFormatter.allow(RegExp(r'[0-9.]'))];
+    final formatters = <TextInputFormatter>[
+      FilteringTextInputFormatter.allow(RegExp(r'[0-9.]')),
+    ];
     return Card(
       margin: EdgeInsets.zero,
       child: Padding(
@@ -1929,7 +2519,12 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
               children: <Widget>[
                 Icon(Icons.calculate_outlined, size: 18, color: cs.primary),
                 const SizedBox(width: 6),
-                Expanded(child: Text('合计核对', style: Theme.of(context).textTheme.titleSmall)),
+                Expanded(
+                  child: Text(
+                    '合计核对',
+                    style: Theme.of(context).textTheme.titleSmall,
+                  ),
+                ),
               ],
             ),
             const SizedBox(height: 8),
@@ -1945,7 +2540,10 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
                     inputFormatters: formatters,
                     decoration: _receiptDeco(
                       '小计',
-                      low: _isLow('subtotal') || (issues.any((s) => s.startsWith('小计 '))) || issues.any((s) => s == '小计为空或格式不正确'),
+                      low:
+                          _isLow('subtotal') ||
+                          (issues.any((s) => s.startsWith('小计 '))) ||
+                          issues.any((s) => s == '小计为空或格式不正确'),
                       prefix: '¥',
                     ),
                   ),
@@ -1960,7 +2558,9 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
                     inputFormatters: formatters,
                     decoration: _receiptDeco(
                       '优惠',
-                      low: _isLow('discount') || issues.any((s) => s.startsWith('优惠金额')),
+                      low:
+                          _isLow('discount') ||
+                          issues.any((s) => s.startsWith('优惠金额')),
                       prefix: '−¥',
                     ),
                   ),
@@ -1976,7 +2576,9 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
               inputFormatters: formatters,
               decoration: _receiptDeco(
                 '实付金额',
-                low: _isLow('paid_amount') || issues.any((s) => s.startsWith('实付')),
+                low:
+                    _isLow('paid_amount') ||
+                    issues.any((s) => s.startsWith('实付')),
                 prefix: '¥',
                 hint: '小票上实际支付的金额',
               ),
@@ -1985,13 +2587,20 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
             Text(
               '商品行合计 ${formatReceiptMoney(_lineSum)} · 行小计由「数量 × 单价」自动计算，改数量或单价后行小计、小计与实付会自动联动。',
               key: const Key('scan_receipt_line_sum'),
-              style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant, height: 1.45),
+              style: TextStyle(
+                fontSize: 12,
+                color: cs.onSurfaceVariant,
+                height: 1.45,
+              ),
             ),
             const SizedBox(height: 8),
             if (issues.isEmpty)
               Container(
                 key: const Key('scan_receipt_totals_ok'),
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 8,
+                ),
                 decoration: BoxDecoration(
                   color: _kScanGreenBg,
                   borderRadius: BorderRadius.circular(8),
@@ -2000,12 +2609,21 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
                 child: Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
-                    const Icon(Icons.check_circle_outline, size: 16, color: _kScanGreenFg),
+                    const Icon(
+                      Icons.check_circle_outline,
+                      size: 16,
+                      color: _kScanGreenFg,
+                    ),
                     const SizedBox(width: 6),
                     Expanded(
                       child: Text(
                         '合计校验通过：小计 ${formatReceiptMoney(_subtotalValue)} = 商品行合计，实付 ${formatReceiptMoney(_paidValue)} = 小计 − 优惠 ${formatReceiptMoney(_discountValue)}',
-                        style: const TextStyle(fontSize: 12, height: 1.45, color: _kScanGreenFg, fontWeight: FontWeight.w600),
+                        style: const TextStyle(
+                          fontSize: 12,
+                          height: 1.45,
+                          color: _kScanGreenFg,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
                     ),
                   ],
@@ -2014,7 +2632,10 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
             else
               Container(
                 key: const Key('scan_receipt_mismatch'),
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 8,
+                ),
                 decoration: BoxDecoration(
                   color: _kScanOrangeBg,
                   borderRadius: BorderRadius.circular(8),
@@ -2023,12 +2644,21 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
                 child: Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
-                    const Icon(Icons.error_outline, size: 16, color: _kScanOrangeFg),
+                    const Icon(
+                      Icons.error_outline,
+                      size: 16,
+                      color: _kScanOrangeFg,
+                    ),
                     const SizedBox(width: 6),
                     Expanded(
                       child: Text(
                         '合计校验未通过，请修正后再入账：\n${issues.map((e) => '• $e').join('\n')}',
-                        style: const TextStyle(fontSize: 12, height: 1.45, color: _kScanOrangeFg, fontWeight: FontWeight.w600),
+                        style: const TextStyle(
+                          fontSize: 12,
+                          height: 1.45,
+                          color: _kScanOrangeFg,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
                     ),
                   ],
@@ -2040,7 +2670,11 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
                 child: Text(
                   hints.map((e) => '提示：$e').join('；'),
                   key: const Key('scan_receipt_hints'),
-                  style: const TextStyle(fontSize: 11.5, color: _kScanOrangeFg, height: 1.4),
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    color: _kScanOrangeFg,
+                    height: 1.4,
+                  ),
                 ),
               ),
           ],
@@ -2067,11 +2701,32 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                const Text('未完成入账', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: Color(0xFF8A1C13))),
+                const Text(
+                  '未完成入账',
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: Color(0xFF8A1C13),
+                  ),
+                ),
                 const SizedBox(height: 2),
-                Text(message, style: const TextStyle(fontSize: 12.5, height: 1.45, color: Color(0xFF8A1C13))),
+                Text(
+                  message,
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    height: 1.45,
+                    color: Color(0xFF8A1C13),
+                  ),
+                ),
                 const SizedBox(height: 2),
-                const Text('你的商户、商品行与合计编辑均已保留，可修改后重试。', style: TextStyle(fontSize: 12, height: 1.45, color: Color(0xFF8A1C13))),
+                const Text(
+                  '你的商户、商品行与合计编辑均已保留，可修改后重试。',
+                  style: TextStyle(
+                    fontSize: 12,
+                    height: 1.45,
+                    color: Color(0xFF8A1C13),
+                  ),
+                ),
               ],
             ),
           ),
@@ -2080,18 +2735,31 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
     );
   }
 
-  Widget _commitSuccessBanner(BuildContext context, Map<String, dynamic> result) {
+  Widget _commitSuccessBanner(
+    BuildContext context,
+    Map<String, dynamic> result,
+  ) {
     final lines = <String>[];
     final tx = result['transaction'];
     if (tx is Map && tx.isNotEmpty) {
-      final linked = tx['linked'] == true || tx['action'] == 'linked' || tx['created'] == false || tx['duplicate'] == true;
+      final linked =
+          tx['linked'] == true ||
+          tx['action'] == 'linked' ||
+          tx['created'] == false ||
+          tx['duplicate'] == true;
       final amount = tx['amount'] ?? tx['paid_amount'];
-      final amountText = amount == null ? '' : ' ¥${formatReceiptMoney(parseMoney(amount))}';
+      final amountText = amount == null
+          ? ''
+          : ' ¥${formatReceiptMoney(parseMoney(amount))}';
       lines.add(linked ? '已关联到现有支付事件，未重复记账$amountText' : '已记一笔支出$amountText');
     }
     final shopping = result['shopping'];
     if (shopping is Map && shopping.isNotEmpty) {
-      final marked = shopping['marked'] ?? shopping['done'] ?? shopping['count'] ?? shopping['updated'];
+      final marked =
+          shopping['marked'] ??
+          shopping['done'] ??
+          shopping['count'] ??
+          shopping['updated'];
       if (marked != null) lines.add('购物清单已勾选 $marked 项');
     }
     final pantry = result['pantry'];
@@ -2101,7 +2769,8 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
     }
     final prices = result['prices'];
     if (prices is Map && prices.isNotEmpty) {
-      final recorded = prices['recorded'] ?? prices['count'] ?? prices['inserted'];
+      final recorded =
+          prices['recorded'] ?? prices['count'] ?? prices['inserted'];
       if (recorded != null) lines.add('记录商品价格 $recorded 条');
     }
     return Container(
@@ -2115,17 +2784,34 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          const Icon(Icons.check_circle_outline, size: 18, color: _kScanGreenFg),
+          const Icon(
+            Icons.check_circle_outline,
+            size: 18,
+            color: _kScanGreenFg,
+          ),
           const SizedBox(width: 8),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                const Text('已确认入账', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: _kScanGreenFg)),
+                const Text(
+                  '已确认入账',
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: _kScanGreenFg,
+                  ),
+                ),
                 const SizedBox(height: 2),
                 Text(
-                  lines.isEmpty ? '小票已入账（按凭证 $_receiptId 幂等处理），重复提交不会重复记账。' : '${lines.join('；')}。凭证 $_receiptId 幂等，重复提交不会重复记账。',
-                  style: const TextStyle(fontSize: 12.5, height: 1.45, color: _kScanGreenFg),
+                  lines.isEmpty
+                      ? '小票已入账（按凭证 $_receiptId 幂等处理），重复提交不会重复记账。'
+                      : '${lines.join('；')}。凭证 $_receiptId 幂等，重复提交不会重复记账。',
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    height: 1.45,
+                    color: _kScanGreenFg,
+                  ),
                 ),
               ],
             ),

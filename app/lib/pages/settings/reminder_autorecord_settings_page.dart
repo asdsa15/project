@@ -15,6 +15,7 @@ import '../../theme/tokens.dart';
 import '../auto_record_guide_page.dart';
 import '../payment_inbox_page.dart';
 import '../txn_rules_page.dart';
+import 'reminder_center_page.dart';
 import 'settings_ui.dart';
 
 class ReminderAutorecordSettingsPage extends StatefulWidget {
@@ -225,6 +226,20 @@ class _ReminderAutorecordSettingsPageState
                   ),
                   onTap: s.currentMember == null ? null : _configureReminders,
                   trailing: const Icon(Icons.chevron_right),
+                ),
+                ListTile(
+                  key: const ValueKey('profile_reminder_center_entry'),
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.fact_check_outlined),
+                  title: const Text('提醒中心 · 来源与关闭方式'),
+                  subtitle: const Text('查看提醒来源、仅本机排程与最近同步时间'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => ReminderCenterPage(state: s),
+                    ),
+                  ),
                 ),
                 // v2.0：低风险自动确认开关（默认开启；关闭后所有通知账单都进入待核对）。
                 SwitchListTile(

@@ -163,6 +163,33 @@ export function addIgnoredDuplicateFingerprints(
 }
 
 /**
+ * v2.5.15：取消疑似重复忽略（按成员作用域，幂等）。
+ * 只删除 ownerId 自己的 `duplicate_ignore` 记录；指纹不存在时静默跳过，返回实际删除行数。
+ */
+export function removeIgnoredDuplicateFingerprints(
+  db: ReturnType<typeof getDb>,
+  ownerId: string,
+  fingerprints: readonly string[],
+): number {
+  const cleaned = fingerprints
+    .map((f) => (typeof f === 'string' ? f.trim() : ''))
+    .filter((f) => f.length > 0 && f.length <= 400);
+  if (cleaned.length === 0) return 0;
+  const stmt = db.prepare(
+    `DELETE FROM duplicate_ignore WHERE owner_id = ? AND fingerprint = ?`,
+  );
+  let removed = 0;
+  const run = db.transaction(() => {
+    for (const fp of cleaned) {
+      const info = stmt.run(ownerId, fp);
+      if (info.changes > 0) removed += 1;
+    }
+  });
+  run();
+  return removed;
+}
+
+/**
  * 收集成员当前全部「待核对」条目（/api/reconcile/today 与每日个人摘要的 pending_reconcile_count 共用同一口径）：
  * 待处理支付事件（不限发生日期，含跨日积压；status ∈ pending/retry/retrying）+ 待确认账单 + 疑似重复。
  * 已被待处理事件关联的交易只由事件代表；只读，不写任何表。调用方按 item.status 区分 needs_me / system_retrying。
@@ -356,6 +383,27 @@ export function registerReconcileRoutes(app: FastifyInstance): void {
     const added = addIgnoredDuplicateFingerprints(db, req.member.id, fps);
     return {
       added,
+      fingerprints: Array.from(loadIgnoredDuplicateFingerprints(db, req.member.id)),
+    };
+  });
+
+  // v2.5.15：取消疑似重复忽略（幂等）。DELETE 不携带请求体：指纹放 query（支持重复的
+  // `fingerprints=` 或单个 `fingerprint=`），同时兼容 JSON body。只按当前成员作用域删除。
+  app.delete('/api/reconcile/duplicate-ignores', async (req) => {
+    const collect = (src: Record<string, unknown>): string[] => {
+      const raw = src.fingerprints ?? src.fingerprint;
+      const list = Array.isArray(raw) ? raw : typeof raw === 'string' ? [raw] : [];
+      return list.filter((v): v is string => typeof v === 'string');
+    };
+    const query = (req.query ?? {}) as Record<string, unknown>;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const db = getDb();
+    const removed = removeIgnoredDuplicateFingerprints(db, req.member.id, [
+      ...collect(query),
+      ...collect(body),
+    ]);
+    return {
+      removed,
       fingerprints: Array.from(loadIgnoredDuplicateFingerprints(db, req.member.id)),
     };
   });

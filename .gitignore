@@ -23,6 +23,7 @@ lifeos-deploy.tar.gz
 
 # Android signing & build artifacts
 app/android/key.properties
+app/android/.kotlin/
 *.jks
 *.keystore
 *.apk

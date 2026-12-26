@@ -12,6 +12,7 @@ import '../widgets/member_avatar.dart';
 import 'assets_depreciation_page.dart';
 import 'family_chat_page.dart';
 import 'family_hub_page.dart';
+import 'family_plan_hub_page.dart';
 import 'travel_page.dart';
 
 /// 家庭页「足迹」入口的统计行：与足迹页「全家」视图同一口径。
@@ -954,6 +955,78 @@ class _FamilyPageState extends State<FamilyPage> {
                           ],
                         ),
                       ),
+                      Icon(
+                        Icons.chevron_right_rounded,
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+          // 家庭协作与计划固定入口：把八项协作能力收在一处，不参与「家庭入口」的排序与显隐。
+          Padding(
+            padding: const EdgeInsets.fromLTRB(kGapPage, 0, kGapPage, 4),
+            child: Material(
+              color: Theme.of(context).colorScheme.surfaceContainerLow,
+              borderRadius: BorderRadius.circular(16),
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                key: const ValueKey('family_plan_entry'),
+                onTap: () => Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => FamilyPlanHubPage(state: s),
+                  ),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 12,
+                  ),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 40,
+                        height: 40,
+                        decoration: BoxDecoration(
+                          color: Theme.of(context).colorScheme.primaryContainer,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Icon(
+                          Icons.event_note_outlined,
+                          size: 20,
+                          color: Theme.of(context).colorScheme.primary,
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              '家庭协作与计划',
+                              style: TextStyle(
+                                fontSize: 14.5,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              '采购与小票核对 · 共同空闲 · 家庭任务 · 每周待决定 · 出行准备 · 财务与售后',
+                              style: TextStyle(
+                                fontSize: 12,
+                                height: 1.35,
+                                color: Theme.of(context)
+                                    .colorScheme
+                                    .onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 4),
                       Icon(
                         Icons.chevron_right_rounded,
                         color: Theme.of(context).colorScheme.onSurfaceVariant,

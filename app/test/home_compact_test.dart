@@ -373,12 +373,20 @@ void main() {
     expect(find.byKey(const ValueKey('home_card_date')), findsOneWidget);
     expect(find.byKey(const ValueKey('home_card_metrics')), findsOneWidget);
     expect(find.byKey(const ValueKey('home_card_today')), findsOneWidget);
-    expect(find.byKey(const ValueKey('home_card_weather')), findsOneWidget);
+    // 先记录首屏内三张卡片的纵向顺序（滚动后顶部卡片会被懒加载回收）。
     final todayTop = tester.getRect(find.byKey(const ValueKey('home_card_today'))).top;
     final metricsTop = tester.getRect(find.byKey(const ValueKey('home_card_metrics'))).top;
     final dateTop = tester.getRect(find.byKey(const ValueKey('home_card_date'))).top;
     expect(todayTop, lessThan(metricsTop), reason: '置顶的「接下来」应排到预算卡之前');
     expect(metricsTop, lessThan(dateTop), reason: 'order 生效：metrics 在 date 之前');
+    // 顶部新增焦点卡后，天气卡被推到首屏之外；ListView 懒加载需先滚到可见。
+    await tester.scrollUntilVisible(
+      find.byKey(const ValueKey('home_card_weather')),
+      120,
+      scrollable: _homeScrollable(),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('home_card_weather')), findsOneWidget);
     await tester.scrollUntilVisible(find.byKey(const ValueKey('home_card_oil')),120,scrollable:find.byType(Scrollable).first);
     expect(find.byKey(const ValueKey('home_card_oil')), findsOneWidget);
     await tester.scrollUntilVisible(
@@ -394,12 +402,34 @@ void main() {
     bad.memberSettings = <String, dynamic>{'home_json': '{broken json'};
     await _pump(tester, _shell(bad));
     expect(tester.takeException(), isNull);
-    final dateTop2 = tester.getRect(find.byKey(const ValueKey('home_card_date'))).top;
-    final heroTop2 = tester.getRect(find.byKey(const ValueKey('home_card_metrics'))).top;
-    final timelineTop2 = tester.getRect(find.byKey(const ValueKey('home_card_today'))).top;
+    // 用「视口内 top + 当前滚动偏移」还原内容坐标；焦点卡使 today 不在首屏，需逐个滚到可见。
+    final dateTop2 =
+        tester.getRect(find.byKey(const ValueKey('home_card_date'))).top + _homeScroll(tester).pixels;
+    final heroTop2 =
+        tester.getRect(find.byKey(const ValueKey('home_card_metrics'))).top + _homeScroll(tester).pixels;
     expect(dateTop2, lessThan(heroTop2));
-    expect(heroTop2, lessThan(timelineTop2));
+    await tester.scrollUntilVisible(
+      find.byKey(const ValueKey('home_card_weather')),
+      120,
+      scrollable: _homeScrollable(),
+    );
+    await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('home_card_weather')), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.byKey(const ValueKey('home_card_today')),
+      120,
+      scrollable: _homeScrollable(),
+    );
+    await tester.pumpAndSettle();
+    final timelineTop2 =
+        tester.getRect(find.byKey(const ValueKey('home_card_today'))).top + _homeScroll(tester).pixels;
+    expect(heroTop2, lessThan(timelineTop2), reason: '默认顺序：预算卡在时间轴之前');
+    await tester.scrollUntilVisible(
+      find.byKey(const ValueKey('home_card_oil')),
+      120,
+      scrollable: _homeScrollable(),
+    );
+    await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('home_card_oil')), findsOneWidget);
     await tester.scrollUntilVisible(
       find.byKey(const ValueKey('home_card_ai')),
@@ -465,10 +495,17 @@ void main() {
     expect(_inKey('home_card_date', find.text('${now.month}月${now.day}日')), findsOneWidget);
     // 顶栏不再放天气 chip，回退文案在独立天气卡里。
     expect(_inKey('home_card_date', find.text('晴转多云')), findsNothing);
+    expect(_inKey('home_card_date', find.byKey(const ValueKey('home_menu_btn'))), findsOneWidget);
+    // 焦点卡插在顶部后，天气卡需滚动到可见（ListView 懒加载）。
+    await tester.scrollUntilVisible(
+      find.byKey(const ValueKey('home_card_weather')),
+      140,
+      scrollable: _homeScrollable(),
+    );
+    await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('home_card_weather')), findsOneWidget);
     expect(_inKey('home_card_weather', find.text('晴转多云')), findsOneWidget, reason: '无实时天气时天气卡回退 weather_tip 首段');
     expect(_inKey('home_card_weather', find.byType(Icon)), findsWidgets, reason: '离线时天气图标仍显示');
-    expect(_inKey('home_card_date', find.byKey(const ValueKey('home_menu_btn'))), findsOneWidget);
   });
 
   testWidgets('长辈模式 1.5x：自然增高可滚动，默认预设卡片全部可达、无溢出', (tester) async {

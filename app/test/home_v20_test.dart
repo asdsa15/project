@@ -175,6 +175,19 @@ Future<void> _pump(WidgetTester tester, Widget shell) async {
   await tester.pumpAndSettle();
 }
 
+Finder _homeScrollable() => find
+    .descendant(
+      of: find.byKey(const ValueKey('home_scroll')),
+      matching: find.byType(Scrollable),
+    )
+    .first;
+
+/// 首页顶部新增焦点卡后，靠下卡片在 ListView 中懒加载，先滚到可见再断言。
+Future<void> _reveal(WidgetTester tester, Finder f, {double delta = 140}) async {
+  await tester.scrollUntilVisible(f, delta, scrollable: _homeScrollable());
+  await tester.pumpAndSettle();
+}
+
 Finder _inKey(String key, Finder inner) =>
     find.descendant(of: find.byKey(ValueKey(key)), matching: inner);
 
@@ -364,6 +377,7 @@ void main() {
       final state = _fixture();
       await _pump(tester, _shell(state));
       expect(tester.takeException(), isNull);
+      await _reveal(tester, find.byKey(const ValueKey('home_card_oil')));
       expect(_inKey('home_card_oil', find.textContaining('92号 7.20')), findsOneWidget);
       expect(_inKey('home_card_oil', find.textContaining('95号 7.60')), findsOneWidget);
       expect(_inKey('home_card_oil', find.textContaining('98号 8.10')), findsOneWidget);

@@ -14,6 +14,7 @@ import { z } from 'zod';
 import { getDb } from '../db/index.js';
 import { HttpError } from '../lib/sync.js';
 import { isLlmConfigured } from '../lib/llm.js';
+import { checkRecognizeBoundary } from '../lib/ai-boundary.js';
 import {
   HEALTH_METRIC_LIMITS,
   HealthCsvError,
@@ -84,6 +85,8 @@ const ImportBody = OwnerQuery.extend({
 const RecognizeBody = OwnerQuery.extend({
   image_base64: z.string().min(16),
   mime: z.enum(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']).default('image/jpeg'),
+  /** 端侧 OCR 预提取文本（仅作为不可信提示参与发送前边界检查，不进入提示词） */
+  ocr_hint: z.string().max(20000).optional(),
 });
 
 function badBody(issues: Array<{ path: Array<string | number>; message: string }>): HttpError {
@@ -203,13 +206,21 @@ export function registerHealthRoutes(app: FastifyInstance): void {
 
   // 截图 AI 识图：只提取、不落库；失败/未配置大模型时给出可降级提示
   app.post('/api/health/recognize', async (req) => {
-    if (!isLlmConfigured()) {
-      throw new HttpError(503, 'llm_not_configured', '服务端尚未配置大模型密钥，暂不可识图；可手动补录或导入 CSV');
-    }
     const parsed = RecognizeBody.safeParse(req.body ?? {});
     if (!parsed.success) throw badBody(parsed.error.issues);
     const b = parsed.data;
     assertOwnership(req, req.member.id, b as Record<string, unknown>);
+
+    // §2 发送前数据边界：固定 kind=health（与客户端本机 OCR 预检的声明一致），
+    // 并对可选的端侧 OCR 提示做敏感文本拦截；命中时在调用模型前直接 403。
+    // 残留风险：服务端无法独立 OCR 验证图片像素内容，提示文本由客户端提供，仅作不可信输入检查。
+    const boundary = checkRecognizeBoundary('health', b.ocr_hint);
+    if (boundary.blocked) {
+      throw new HttpError(403, boundary.reasonCode ?? 'boundary_blocked', boundary.reason ?? '受限内容禁止上传云端识别');
+    }
+    if (!isLlmConfigured()) {
+      throw new HttpError(503, 'llm_not_configured', '服务端尚未配置大模型密钥，暂不可识图；可手动补录或导入 CSV');
+    }
 
     // 校验图片非空且不超过 2MB；不落盘。失败由 decodeBase64Image 抛 400/413
     decodeBase64Image(b.image_base64);

@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+
 import 'auto_record_guide_page.dart';
 
 import '../services/api_client.dart';
@@ -10,6 +11,7 @@ import '../theme/tokens.dart';
 import '../utils/duplicate_fingerprint.dart';
 import '../utils/payment_review_ui.dart';
 import '../utils/reconcile_cards.dart';
+import '../utils/reconcile_ignored_duplicates.dart';
 import '../utils/reconcile_merge.dart';
 
 /// 今日待核对（v1.7）：服务端 needs_me / system_retrying + 本机发件箱合并展示。
@@ -45,6 +47,9 @@ class _ReconcilePageState extends State<ReconcilePage> {
   /// 正在处理中的条目（防重复点击）。
   final Set<String> _busy = <String>{};
 
+  /// 正在「取消忽略」中的疑似重复指纹（防重复点击）。
+  final Set<String> _unignoring = <String>{};
+
   /// 「稍后处理」：本机本次会话内不再提示。
   final Set<String> _snoozed = <String>{};
 
@@ -66,7 +71,12 @@ class _ReconcilePageState extends State<ReconcilePage> {
     if (s != null) {
       // 同时监听 AppState（服务端数据）与本机发件箱（入队/重试/失败）。
       _listenable = Listenable.merge(<Listenable>[s, s.outbox]);
-      unawaited(s.syncDuplicateIgnores());
+      // 只有页面使用 state 自带客户端时才自动拉取服务端忽略指纹。
+      // 显式注入 client（测试/嵌入）时不能拿 state 自带的另一个客户端发请求，
+      // 否则会在测试结束或页面销毁后残留 20s 的请求超时定时器。
+      if (widget.client == null) {
+        unawaited(s.syncDuplicateIgnores());
+      }
     }
     _fetch(initial: true);
   }
@@ -156,10 +166,15 @@ class _ReconcilePageState extends State<ReconcilePage> {
       }
       return ids.contains(c.key);
     }
+
     final local = board.cards.where((c) => c.isLocal).toList(growable: false);
-    final extra =
-        board.cards.where((c) => !c.isLocal && !covered(c)).toList(growable: false);
-    return ReconcileBoard(cards: <ReconcileCard>[...local, ...extra], retrying: board.retrying);
+    final extra = board.cards
+        .where((c) => !c.isLocal && !covered(c))
+        .toList(growable: false);
+    return ReconcileBoard(
+      cards: <ReconcileCard>[...local, ...extra],
+      retrying: board.retrying,
+    );
   }
 
   @override
@@ -195,19 +210,37 @@ class _ReconcilePageState extends State<ReconcilePage> {
       return '${now.year.toString().padLeft(4, '0')}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
     })();
 
-    final needsMe =
-        result.needsMe.where((e) => !_hiddenItem(e)).toList(growable: false);
-    final retrying =
-        result.retrying.where((e) => !_hiddenItem(e)).toList(growable: false);
+    final needsMe = result.needsMe
+        .where((e) => !_hiddenItem(e))
+        .toList(growable: false);
+    final retrying = result.retrying
+        .where((e) => !_hiddenItem(e))
+        .toList(growable: false);
     // v2.3 B1：本机通知卡永远先显示（不依赖服务端接口成败）；服务端返回后
     // 再把未被旧列表覆盖的事件/流水卡接在后面，避免同一流水重复成两张卡。
     final board = _board(_state, result);
-    final localCards = board.cards.where((c) => c.isLocal).toList(growable: false);
-    final extraCards = board.cards.where((c) => !c.isLocal).toList(growable: false);
-    final hasContent = localCards.isNotEmpty ||
+    final localCards = board.cards
+        .where((c) => c.isLocal)
+        .toList(growable: false);
+    final extraCards = board.cards
+        .where((c) => !c.isLocal)
+        .toList(growable: false);
+    // 已忽略的疑似重复：忽略只静音提醒，不删除账单，仍在这里保留取消入口。
+    // 指纹匹配全部本机账单（而非仅当前重复分组），因为服务端重复规则比本机更宽，
+    // 匹配不到账单的指纹也会列出，避免沉默的忽略记录永远无法恢复。
+    final ignoredDups = _state == null
+        ? const <IgnoredDuplicateEntry>[]
+        : ignoredDuplicateEntries(
+            _state!.transactions,
+            _state!.ignoredDuplicateFingerprints,
+            fallbackOwnerId: _state!.currentMember?['id']?.toString() ?? '',
+          );
+    final hasContent =
+        localCards.isNotEmpty ||
         extraCards.isNotEmpty ||
         needsMe.isNotEmpty ||
-        retrying.isNotEmpty;
+        retrying.isNotEmpty ||
+        ignoredDups.isNotEmpty;
     final isEmpty = !hasContent;
 
     final Widget body;
@@ -237,7 +270,11 @@ class _ReconcilePageState extends State<ReconcilePage> {
             key: const Key('reconcile_error'),
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(Icons.cloud_off_outlined, size: 56, color: cs.outlineVariant),
+              Icon(
+                Icons.cloud_off_outlined,
+                size: 56,
+                color: cs.outlineVariant,
+              ),
               const SizedBox(height: 12),
               Text('核对结果加载失败', style: tt.titleMedium),
               const SizedBox(height: 6),
@@ -286,7 +323,9 @@ class _ReconcilePageState extends State<ReconcilePage> {
                   Expanded(
                     child: Text(
                       '服务端核对结果加载失败，本机待核对仍可处理',
-                      style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant),
+                      style: tt.labelSmall?.copyWith(
+                        color: cs.onSurfaceVariant,
+                      ),
                     ),
                   ),
                   TextButton(
@@ -344,26 +383,39 @@ class _ReconcilePageState extends State<ReconcilePage> {
                 color: cs.primary,
                 subtitle: '核对并补全后，这些条目会自动消失',
               ),
-              if (needsMe.any((e) => e.reason == 'payment_pending' && e.hasAmount))
+              if (needsMe.any(
+                (e) => e.reason == 'payment_pending' && e.hasAmount,
+              ))
                 Padding(
                   padding: const EdgeInsets.only(bottom: 8),
                   child: Card(
                     color: cs.secondaryContainer.withValues(alpha: 0.45),
                     child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 8,
+                      ),
                       child: Row(
                         children: [
-                          Icon(Icons.bolt_rounded, size: 18, color: cs.onSecondaryContainer),
+                          Icon(
+                            Icons.bolt_rounded,
+                            size: 18,
+                            color: cs.onSecondaryContainer,
+                          ),
                           const SizedBox(width: 8),
                           Expanded(
                             child: Text(
                               '历史导入的明确金额支付事件可一键批量入账',
-                              style: tt.bodySmall?.copyWith(color: cs.onSecondaryContainer),
+                              style: tt.bodySmall?.copyWith(
+                                color: cs.onSecondaryContainer,
+                              ),
                             ),
                           ),
                           FilledButton.tonal(
                             key: const Key('reconcile_batch_resolve_btn'),
-                            onPressed: _batchResolving ? null : _onBatchResolveImportEvents,
+                            onPressed: _batchResolving
+                                ? null
+                                : _onBatchResolveImportEvents,
                             child: Text(_batchResolving ? '入账中…' : '一键批量入账'),
                           ),
                         ],
@@ -385,6 +437,19 @@ class _ReconcilePageState extends State<ReconcilePage> {
               for (final item in retrying)
                 _itemCard(context, item, retrying: true),
             ],
+            if (ignoredDups.isNotEmpty) ...[
+              _sectionHeader(
+                context,
+                key: const Key('reconcile_ignored_duplicates_header'),
+                title: '已忽略的疑似重复',
+                count: ignoredDups.length,
+                color: cs.outline,
+                subtitle: '已静音的重复提醒 · 忽略不会删除或合并账单，可随时取消忽略恢复提醒',
+              ),
+              _ignoredDuplicatesNote(cs, tt),
+              for (final entry in ignoredDups)
+                _ignoredDuplicateCard(context, cs, tt, entry),
+            ],
           ],
         ],
       );
@@ -394,7 +459,17 @@ class _ReconcilePageState extends State<ReconcilePage> {
       appBar: AppBar(
         title: const Text('今日待核对'),
         actions: [
-if(_state!=null)IconButton(tooltip:'自动记账健康',icon:const Icon(Icons.health_and_safety_outlined,size:21),onPressed:()=>Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>AutoRecordGuidePage(state:_state!)))),
+          if (_state != null)
+            IconButton(
+              tooltip: '自动记账健康',
+              icon: const Icon(Icons.health_and_safety_outlined, size: 21),
+              onPressed: () => Navigator.push(
+                context,
+                MaterialPageRoute<void>(
+                  builder: (_) => AutoRecordGuidePage(state: _state!),
+                ),
+              ),
+            ),
           IconButton(
             tooltip: '刷新',
             onPressed: _loading ? null : () => _fetch(silent: true),
@@ -691,7 +766,12 @@ if(_state!=null)IconButton(tooltip:'自动记账健康',icon:const Icon(Icons.he
 
     if (item.source == 'outbox') {
       btns.add(
-        btn('retry', '重试同步', () => _onRetryOutbox(context, item), primary: true),
+        btn(
+          'retry',
+          '重试同步',
+          () => _onRetryOutbox(context, item),
+          primary: true,
+        ),
       );
       btns.add(btn('snooze', '稍后处理', () => _snooze(item)));
       return btns;
@@ -707,7 +787,8 @@ if(_state!=null)IconButton(tooltip:'自动记账健康',icon:const Icon(Icons.he
         item.reason == kReasonNeedsAmount;
     final isTxn = id.startsWith('transaction:');
     if (isPayment) {
-      final missingAmount = item.reason == kReasonNeedsAmount || !item.hasAmount;
+      final missingAmount =
+          item.reason == kReasonNeedsAmount || !item.hasAmount;
       if (!missingAmount) {
         btns.add(
           btn(
@@ -775,7 +856,8 @@ if(_state!=null)IconButton(tooltip:'自动记账健康',icon:const Icon(Icons.he
     // 「金额待补」只用于「需要我处理」里的服务端条目；
     // 系统重试中的条目（含本机发件箱 pending）和本机 failed 同步条目
     // 没有金额是正常的，不代表需要用户补金额，不显示该徽标。
-    final showMissingAmount = !hasAmount && !retrying && item.source != 'outbox';
+    final showMissingAmount =
+        !hasAmount && !retrying && item.source != 'outbox';
     final detail = item.detail?.trim() ?? '';
     final showDetail = detail.isNotEmpty && detail != item.title;
     final buttons = retrying ? const <Widget>[] : _actionsFor(context, item);
@@ -818,7 +900,9 @@ if(_state!=null)IconButton(tooltip:'自动记账健康',icon:const Icon(Icons.he
                     decoration: BoxDecoration(
                       color: kWarning.withValues(alpha: 0.12),
                       borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: kWarning.withValues(alpha: 0.35)),
+                      border: Border.all(
+                        color: kWarning.withValues(alpha: 0.35),
+                      ),
                     ),
                     child: const Text(
                       '金额待补',
@@ -985,7 +1069,11 @@ if(_state!=null)IconButton(tooltip:'自动记账健康',icon:const Icon(Icons.he
             ),
             child: Text(
               l,
-              style: TextStyle(color: color, fontSize: 12, fontWeight: FontWeight.w600),
+              style: TextStyle(
+                color: color,
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+              ),
             ),
           ),
       ],
@@ -1001,14 +1089,18 @@ if(_state!=null)IconButton(tooltip:'自动记账健康',icon:const Icon(Icons.he
     final busy = _busy.contains('review:$id');
     final kind = card.kindHint == 'transfer' ? 'transfer' : 'payment';
     final effect = paymentReviewEffectText(
-      card.direction == 'expense' || card.direction == 'income' ? card.direction : null,
+      card.direction == 'expense' || card.direction == 'income'
+          ? card.direction
+          : null,
       kind,
     );
     final srcParts = <String>[
       if (card.sourceLabel.isNotEmpty) card.sourceLabel,
       if (card.accountLabel.isNotEmpty) card.accountLabel,
     ];
-    final timeText = card.occurredAt.isEmpty ? '' : reconcileTimeText(card.occurredAt);
+    final timeText = card.occurredAt.isEmpty
+        ? ''
+        : reconcileTimeText(card.occurredAt);
     return Card(
       key: Key('reconcile_local_$id'),
       margin: const EdgeInsets.only(bottom: kGapItem),
@@ -1042,15 +1134,24 @@ if(_state!=null)IconButton(tooltip:'自动记账健康',icon:const Icon(Icons.he
                   )
                 else
                   Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 3,
+                    ),
                     decoration: BoxDecoration(
                       color: kWarning.withValues(alpha: 0.12),
                       borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: kWarning.withValues(alpha: 0.35)),
+                      border: Border.all(
+                        color: kWarning.withValues(alpha: 0.35),
+                      ),
                     ),
                     child: const Text(
                       '金额待补',
-                      style: TextStyle(color: kWarning, fontSize: 12, fontWeight: FontWeight.w600),
+                      style: TextStyle(
+                        color: kWarning,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ),
               ],
@@ -1071,7 +1172,11 @@ if(_state!=null)IconButton(tooltip:'自动记账健康',icon:const Icon(Icons.he
               runSpacing: 6,
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                _reviewReasonChips(context, card.reasonLabels, color: cs.tertiary),
+                _reviewReasonChips(
+                  context,
+                  card.reasonLabels,
+                  color: cs.tertiary,
+                ),
                 if (timeText.isNotEmpty)
                   Text(
                     timeText,
@@ -1116,12 +1221,16 @@ if(_state!=null)IconButton(tooltip:'自动记账健康',icon:const Icon(Icons.he
               children: [
                 FilledButton.tonal(
                   key: Key('reconcile_review_process_$id'),
-                  onPressed: busy ? null : () => _openReviewSheet(context, card),
+                  onPressed: busy
+                      ? null
+                      : () => _openReviewSheet(context, card),
                   child: const Text('核对入账'),
                 ),
                 TextButton(
                   key: Key('reconcile_review_ignore_$id'),
-                  onPressed: busy ? null : () => _confirmIgnoreReview(context, card),
+                  onPressed: busy
+                      ? null
+                      : () => _confirmIgnoreReview(context, card),
                   style: TextButton.styleFrom(foregroundColor: cs.error),
                   child: const Text('忽略（不记账）'),
                 ),
@@ -1137,7 +1246,12 @@ if(_state!=null)IconButton(tooltip:'自动记账健康',icon:const Icon(Icons.he
                           child: CircularProgressIndicator(strokeWidth: 2),
                         ),
                         const SizedBox(width: 5),
-                        Text('处理中…', style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant)),
+                        Text(
+                          '处理中…',
+                          style: tt.labelSmall?.copyWith(
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
                       ],
                     ),
                   ),
@@ -1154,7 +1268,9 @@ if(_state!=null)IconButton(tooltip:'自动记账健康',icon:const Icon(Icons.he
   Widget _extraCard(BuildContext context, ReconcileCard card) {
     final id = card.txnId.isNotEmpty
         ? 'transaction:${card.txnId}'
-        : (card.eventId.isNotEmpty ? 'payment_event:${card.eventId}' : card.key);
+        : (card.eventId.isNotEmpty
+              ? 'payment_event:${card.eventId}'
+              : card.key);
     final sid = card.txnId.isNotEmpty ? card.txnId : card.eventId;
     final reason = card.reason.isEmpty ? 'payment_pending' : card.reason;
     final item = ReconcileItem(
@@ -1171,7 +1287,10 @@ if(_state!=null)IconButton(tooltip:'自动记账健康',icon:const Icon(Icons.he
     return _itemCard(context, item);
   }
 
-  Future<void> _openReviewSheet(BuildContext context, ReconcileCard card) async {
+  Future<void> _openReviewSheet(
+    BuildContext context,
+    ReconcileCard card,
+  ) async {
     final st = _state;
     if (st == null) {
       _snack('未连接账本状态，无法确认入账，请返回记账页后重试');
@@ -1184,7 +1303,9 @@ if(_state!=null)IconButton(tooltip:'自动记账健康',icon:const Icon(Icons.he
       isScrollControlled: true,
       useSafeArea: true,
       builder: (sheetCtx) => Padding(
-        padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(sheetCtx).bottom),
+        padding: EdgeInsets.only(
+          bottom: MediaQuery.viewInsetsOf(sheetCtx).bottom,
+        ),
         child: _PaymentReviewSheet(
           card: card,
           onSubmit: (data) async {
@@ -1207,7 +1328,9 @@ if(_state!=null)IconButton(tooltip:'自动记账健康',icon:const Icon(Icons.he
     );
     if (!mounted) return;
     // 处理成功（或状态被别处改掉）后统一刷新本页与全局状态；失败时表单仍在弹层内保留。
-    if (!st.paymentReviews.any((r) => (r['review_id'] ?? '').toString() == id) &&
+    if (!st.paymentReviews.any(
+          (r) => (r['review_id'] ?? '').toString() == id,
+        ) &&
         !_busy.contains(busyId)) {
       setState(() {});
       unawaited(_fetch(silent: true, tolerant: true));
@@ -1215,7 +1338,10 @@ if(_state!=null)IconButton(tooltip:'自动记账健康',icon:const Icon(Icons.he
     }
   }
 
-  Future<void> _confirmIgnoreReview(BuildContext context, ReconcileCard card) async {
+  Future<void> _confirmIgnoreReview(
+    BuildContext context,
+    ReconcileCard card,
+  ) async {
     final st = _state;
     if (st == null) {
       _snack('未连接账本状态，无法忽略，请返回记账页后重试');
@@ -1335,13 +1461,9 @@ if(_state!=null)IconButton(tooltip:'自动记账健康',icon:const Icon(Icons.he
       confirmLabel: '确认入账',
     );
     if (!ok || !mounted) return;
-    await _runAction(
-      item,
-      () async {
-        await _client.resolvePaymentEvent(sid);
-      },
-      success: '已确认入账',
-    );
+    await _runAction(item, () async {
+      await _client.resolvePaymentEvent(sid);
+    }, success: '已确认入账');
   }
 
   Future<void> _onAmount(BuildContext context, ReconcileItem item) async {
@@ -1353,13 +1475,9 @@ if(_state!=null)IconButton(tooltip:'自动记账健康',icon:const Icon(Icons.he
     }
     final cents = await _amountDialog(context, item);
     if (cents == null || !mounted) return;
-    await _runAction(
-      item,
-      () async {
-        await _client.resolvePaymentEvent(sid, amountCents: cents);
-      },
-      success: '已补金额并入账：¥${formatYuan(cents / 100)}',
-    );
+    await _runAction(item, () async {
+      await _client.resolvePaymentEvent(sid, amountCents: cents);
+    }, success: '已补金额并入账：¥${formatYuan(cents / 100)}');
   }
 
   Future<void> _onIgnorePayment(
@@ -1380,13 +1498,9 @@ if(_state!=null)IconButton(tooltip:'自动记账健康',icon:const Icon(Icons.he
       danger: true,
     );
     if (!ok || !mounted) return;
-    await _runAction(
-      item,
-      () async {
-        await _client.ignorePaymentEvent(sid);
-      },
-      success: '已忽略，不记入收支',
-    );
+    await _runAction(item, () async {
+      await _client.ignorePaymentEvent(sid);
+    }, success: '已忽略，不记入收支');
   }
 
   Future<void> _onConfirmBill(BuildContext context, ReconcileItem item) async {
@@ -1396,8 +1510,7 @@ if(_state!=null)IconButton(tooltip:'自动记账健康',icon:const Icon(Icons.he
       _snack('缺少账单编号，无法确认入账');
       return;
     }
-    final amountHint =
-        item.hasAmount ? '（¥${formatYuan(item.amount!)}）' : '';
+    final amountHint = item.hasAmount ? '（¥${formatYuan(item.amount!)}）' : '';
     final ok = await _confirmDialog(
       context,
       title: '确认入账',
@@ -1405,13 +1518,9 @@ if(_state!=null)IconButton(tooltip:'自动记账健康',icon:const Icon(Icons.he
       confirmLabel: '确认入账',
     );
     if (!ok || !mounted) return;
-    await _runAction(
-      item,
-      () async {
-        await _client.confirmPendingTransaction(sid);
-      },
-      success: '已确认入账',
-    );
+    await _runAction(item, () async {
+      await _client.confirmPendingTransaction(sid);
+    }, success: '已确认入账');
   }
 
   Future<void> _onDeleteDuplicate(
@@ -1424,8 +1533,7 @@ if(_state!=null)IconButton(tooltip:'自动记账健康',icon:const Icon(Icons.he
       _snack('缺少账单编号，无法去重');
       return;
     }
-    final amountHint =
-        item.hasAmount ? '（¥${formatYuan(item.amount!)}）' : '';
+    final amountHint = item.hasAmount ? '（¥${formatYuan(item.amount!)}）' : '';
     final ok = await _confirmDialog(
       context,
       title: '删除这笔（去重）',
@@ -1434,13 +1542,9 @@ if(_state!=null)IconButton(tooltip:'自动记账健康',icon:const Icon(Icons.he
       danger: true,
     );
     if (!ok || !mounted) return;
-    await _runAction(
-      item,
-      () async {
-        await _client.deleteResource('transactions', sid);
-      },
-      success: '已删除这笔，保留更早的一笔',
-    );
+    await _runAction(item, () async {
+      await _client.deleteResource('transactions', sid);
+    }, success: '已删除这笔，保留更早的一笔');
   }
 
   String? _resolveDuplicateFingerprint(ReconcileItem item) {
@@ -1474,8 +1578,12 @@ if(_state!=null)IconButton(tooltip:'自动记账健康',icon:const Icon(Icons.he
           await _client.addDuplicateIgnores(<String>[fp]);
         } catch (_) {}
       }
+      _snack('已标记保留两笔，服务端已同步永久忽略此重复提醒');
+    } else {
+      // 无法解析内容指纹（如响应缺 fingerprint 且本机没有对应流水）时，
+      // 不能谎报已同步服务端：只在本次会话本机暂存，可随时“全部恢复”。
+      _snack('已在本机标记保留两笔，本次会话内不再提示');
     }
-    _snack('已标记保留两笔，服务端已同步永久忽略此重复提醒');
   }
 
   Future<void> _onBatchResolveImportEvents() async {
@@ -1502,22 +1610,15 @@ if(_state!=null)IconButton(tooltip:'自动记账健康',icon:const Icon(Icons.he
     }
   }
 
-  Future<void> _onRetryOutbox(
-    BuildContext context,
-    ReconcileItem item,
-  ) async {
+  Future<void> _onRetryOutbox(BuildContext context, ReconcileItem item) async {
     final state = _state;
     if (state == null) {
       _snack('本机离线队列不可用，请稍后重试');
       return;
     }
-    await _runAction(
-      item,
-      () async {
-        await state.outbox.retryFailed();
-      },
-      success: '已重新提交本机待同步条目',
-    );
+    await _runAction(item, () async {
+      await state.outbox.retryFailed();
+    }, success: '已重新提交本机待同步条目');
   }
 
   void _snooze(ReconcileItem item) {
@@ -1548,7 +1649,9 @@ if(_state!=null)IconButton(tooltip:'自动记账健康',icon:const Icon(Icons.he
       _snack(success);
       await _fetch(silent: true, tolerant: true);
       final st = _state;
-      if (st != null && st.isConfigured && (widget.client == null || widget.state != null)) {
+      if (st != null &&
+          st.isConfigured &&
+          (widget.client == null || widget.state != null)) {
         unawaited(st.syncAll());
         unawaited(st.refreshReconcileLight());
       }
@@ -1564,6 +1667,141 @@ if(_state!=null)IconButton(tooltip:'自动记账健康',icon:const Icon(Icons.he
       setState(() => _busy.remove(item.id));
       _snack('处理失败，请检查网络后重试');
     }
+  }
+
+  /// 已忽略疑似重复的说明：忽略仅静音提醒，不删除/合并原账单。
+  Widget _ignoredDuplicatesNote(ColorScheme cs, TextTheme tt) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(top: 1),
+            child: Icon(
+              Icons.info_outline,
+              size: 15,
+              color: cs.onSurfaceVariant,
+            ),
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              '忽略只是不再提醒这对疑似重复，不会删除或合并任何一笔账单。'
+              '若确认是两笔真实消费，或想重新决定，可点「取消忽略」恢复提醒。',
+              style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _ignoredDuplicateCard(
+    BuildContext context,
+    ColorScheme cs,
+    TextTheme tt,
+    IgnoredDuplicateEntry entry,
+  ) {
+    final busy = _unignoring.contains(entry.fingerprint);
+    final amount = entry.amount;
+    final occurredAt = entry.occurredAt;
+    return Card(
+      key: ValueKey('reconcile_ignored_${entry.fingerprint}'),
+      margin: const EdgeInsets.only(bottom: 8),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              entry.title,
+              style: tt.bodyLarge?.copyWith(color: cs.onSurface),
+            ),
+            if (amount != null || occurredAt.isNotEmpty) ...[
+              const SizedBox(height: 2),
+              Wrap(
+                spacing: 10,
+                runSpacing: 2,
+                children: [
+                  if (amount != null)
+                    Text(
+                      '¥${formatYuan(amount)}',
+                      style: tt.titleSmall?.copyWith(color: cs.onSurface),
+                    ),
+                  if (occurredAt.isNotEmpty)
+                    Text(
+                      '发生时间 $occurredAt',
+                      style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                    ),
+                ],
+              ),
+            ],
+            const SizedBox(height: 4),
+            Text(
+              entry.hasTransaction
+                  ? '这条疑似重复提醒已静音：之前选择了保留两笔，两条账单都还在，没有删除或合并。'
+                  : '这条已忽略记录的对应账单当前不在本机列表中，可能已删除或尚未同步；取消忽略只会恢复服务端提醒。',
+              style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+            ),
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton.icon(
+                key: ValueKey('reconcile_unignore_${entry.fingerprint}'),
+                onPressed: busy ? null : () => _onCancelIgnore(entry),
+                icon: busy
+                    ? const SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.undo_rounded, size: 18),
+                label: Text(busy ? '取消中…' : '取消忽略'),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 取消忽略：服务端成功后才更新本机忽略集合；失败保持原状并提示。
+  Future<void> _onCancelIgnore(IgnoredDuplicateEntry entry) async {
+    final fp = entry.fingerprint;
+    if (_unignoring.contains(fp)) return;
+    final state = _state;
+    if (state == null) {
+      _snack('取消忽略失败：未连接账本状态，请重启应用后重试');
+      return;
+    }
+    setState(() => _unignoring.add(fp));
+    try {
+      await state.unignoreDuplicateFingerprints(<String>[fp]);
+      if (!mounted) return;
+      setState(() {
+        _unignoring.remove(fp);
+        final txId = entry.transactionId;
+        if (txId.isNotEmpty) {
+          // 之前「保留两笔」可能把这条记在本次会话的暂存隐藏里，一并清掉。
+          _snoozed.remove('transaction:$txId');
+          _handled.remove('transaction:$txId');
+        }
+      });
+      _snack('已取消忽略，疑似重复提醒已恢复');
+      // 静默刷新服务端列表，恢复出的条目会重新回到待核对区域。
+      unawaited(_fetch(silent: true, tolerant: true));
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _unignoring.remove(fp));
+      _snack('取消忽略失败：${_cancelIgnoreErrorText(e)}');
+    }
+  }
+
+  String _cancelIgnoreErrorText(Object error) {
+    if (error is ApiException) return _actionErrorText(error);
+    final raw = error is StateError ? error.message : error.toString();
+    final msg = raw.replaceFirst('Bad state: ', '').trim();
+    return msg.isEmpty ? '请检查网络后重试' : msg;
   }
 
   String _actionErrorText(ApiException e) {
@@ -1672,7 +1910,9 @@ class _ReconcileAmountDialogState extends State<_ReconcileAmountDialog> {
               key: const Key('reconcile_amount_input'),
               controller: _controller,
               autofocus: true,
-              keyboardType: const TextInputType.numberWithOptions(decimal: true),
+              keyboardType: const TextInputType.numberWithOptions(
+                decimal: true,
+              ),
               decoration: InputDecoration(
                 prefixText: '¥ ',
                 hintText: '0.00',
@@ -1748,9 +1988,13 @@ class _PaymentReviewSheetState extends State<_PaymentReviewSheet> {
     super.initState();
     final c = widget.card;
     _amountCtrl = TextEditingController(
-      text: c.amount == null ? '' : formatYuanFromCents((c.amount! * 100).round()),
+      text: c.amount == null
+          ? ''
+          : formatYuanFromCents((c.amount! * 100).round()),
     );
-    _direction = c.direction == 'income' ? 'income' : (c.direction == 'expense' ? 'expense' : '');
+    _direction = c.direction == 'income'
+        ? 'income'
+        : (c.direction == 'expense' ? 'expense' : '');
     _transfer = c.kindHint == 'transfer';
     final seedCat = c.category.trim();
     if (seedCat.isNotEmpty) {
@@ -1774,7 +2018,10 @@ class _PaymentReviewSheetState extends State<_PaymentReviewSheet> {
       setState(() => _error = '请输入正确的金额（大于 0，最多两位小数）');
       return;
     }
-    final kind = paymentReviewFinalKind(direction: _direction, transfer: _transfer);
+    final kind = paymentReviewFinalKind(
+      direction: _direction,
+      transfer: _transfer,
+    );
     if (kind == null) {
       setState(() => _error = '请选择方向（支出 / 收入）');
       return;
@@ -1822,7 +2069,9 @@ class _PaymentReviewSheetState extends State<_PaymentReviewSheet> {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
     final c = widget.card;
-    final dirForEffect = _direction == 'expense' || _direction == 'income' ? _direction : null;
+    final dirForEffect = _direction == 'expense' || _direction == 'income'
+        ? _direction
+        : null;
     final effectKind = _transfer ? 'transfer' : 'payment';
     final effect = paymentReviewEffectText(dirForEffect, effectKind);
     final cents = parseYuanInputToCents(_amountCtrl.text);
@@ -1848,7 +2097,9 @@ class _PaymentReviewSheetState extends State<_PaymentReviewSheet> {
               ),
               TextButton(
                 key: const Key('reconcile_review_close'),
-                onPressed: _busy ? null : () => Navigator.of(context).pop(false),
+                onPressed: _busy
+                    ? null
+                    : () => Navigator.of(context).pop(false),
                 child: const Text('关闭'),
               ),
             ],
@@ -1884,7 +2135,10 @@ class _PaymentReviewSheetState extends State<_PaymentReviewSheet> {
             ),
           ),
           const SizedBox(height: 10),
-          Text('方向', style: tt.labelMedium?.copyWith(color: cs.onSurfaceVariant)),
+          Text(
+            '方向',
+            style: tt.labelMedium?.copyWith(color: cs.onSurfaceVariant),
+          ),
           const SizedBox(height: 4),
           Wrap(
             spacing: 8,
@@ -1893,18 +2147,25 @@ class _PaymentReviewSheetState extends State<_PaymentReviewSheet> {
                 key: const Key('reconcile_review_dir_expense'),
                 label: const Text('支出'),
                 selected: _direction == 'expense',
-                onSelected: _busy ? null : (_) => setState(() => _direction = 'expense'),
+                onSelected: _busy
+                    ? null
+                    : (_) => setState(() => _direction = 'expense'),
               ),
               ChoiceChip(
                 key: const Key('reconcile_review_dir_income'),
                 label: const Text('收入'),
                 selected: _direction == 'income',
-                onSelected: _busy ? null : (_) => setState(() => _direction = 'income'),
+                onSelected: _busy
+                    ? null
+                    : (_) => setState(() => _direction = 'income'),
               ),
             ],
           ),
           const SizedBox(height: 8),
-          Text('类型', style: tt.labelMedium?.copyWith(color: cs.onSurfaceVariant)),
+          Text(
+            '类型',
+            style: tt.labelMedium?.copyWith(color: cs.onSurfaceVariant),
+          ),
           const SizedBox(height: 4),
           Wrap(
             spacing: 8,
@@ -1919,7 +2180,8 @@ class _PaymentReviewSheetState extends State<_PaymentReviewSheet> {
                     : (_) {
                         setState(() {
                           _transfer = false;
-                          if (_categoryCtrl.text.trim() == '转账') _categoryCtrl.text = '其他';
+                          if (_categoryCtrl.text.trim() == '转账')
+                            _categoryCtrl.text = '其他';
                         });
                       },
               ),
@@ -1933,7 +2195,8 @@ class _PaymentReviewSheetState extends State<_PaymentReviewSheet> {
                         setState(() {
                           _transfer = true;
                           final cat = _categoryCtrl.text.trim();
-                          if (cat.isEmpty || cat == '其他') _categoryCtrl.text = '转账';
+                          if (cat.isEmpty || cat == '其他')
+                            _categoryCtrl.text = '转账';
                         });
                       },
               ),
@@ -2003,7 +2266,9 @@ class _PaymentReviewSheetState extends State<_PaymentReviewSheet> {
               Expanded(
                 child: OutlinedButton(
                   key: const Key('reconcile_review_cancel'),
-                  onPressed: _busy ? null : () => Navigator.of(context).pop(false),
+                  onPressed: _busy
+                      ? null
+                      : () => Navigator.of(context).pop(false),
                   child: const Text('稍后处理'),
                 ),
               ),

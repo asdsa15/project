@@ -1,11 +1,14 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'family_hub_page.dart';
 import 'package:image_picker/image_picker.dart';
 
+import '../services/ai_boundary_guard.dart';
 import '../services/api_client.dart';
 import '../services/app_state.dart';
+import '../services/vision_preprocess_service.dart';
 import '../utils/kitchen.dart';
 import '../utils/kitchen_insights.dart' show formatQtyNumber, normalizeMinQty;
 import '../utils/recognize_fields.dart';
@@ -114,6 +117,7 @@ class KitchenPage extends StatefulWidget {
     required this.state,
     this.picker,
     this.recognizer,
+    this.preprocessService,
   });
 
   final AppState state;
@@ -124,6 +128,9 @@ class KitchenPage extends StatefulWidget {
   /// 仅测试注入：识图请求替身；为空时调用 `state.client.recognizeFormImage`。
   final KitchenRecognizer? recognizer;
 
+  /// 仅测试注入：本机 OCR 预检替身；为空时使用真实端侧 OCR。
+  final VisionPreprocessService? preprocessService;
+
   @override
   State<KitchenPage> createState() => _KitchenPageState();
 }
@@ -132,6 +139,8 @@ class _KitchenPageState extends State<KitchenPage>
     with SingleTickerProviderStateMixin {
   late final TabController _tab;
   final ImagePicker _imagePicker = ImagePicker();
+  late final VisionPreprocessService _preprocess =
+      widget.preprocessService ?? VisionPreprocessService();
   late final DateTime _today;
   late DateTime _selectedDay;
   bool _recognizing = false;
@@ -650,7 +659,7 @@ IconButton(tooltip:'购物清单',icon:const Icon(Icons.shopping_cart_outlined,s
 
     setState(() => _recognizing = true);
     try {
-      final List<int> bytes;
+      final Uint8List bytes;
       try {
         bytes = await file.readAsBytes();
       } catch (_) {
@@ -665,15 +674,30 @@ IconButton(tooltip:'购物清单',icon:const Icon(Icons.shopping_cart_outlined,s
         _snack('图片超过 2MB，请裁剪或换一张更清晰的图片后重试');
         return;
       }
+      // 先在本机 OCR 判定内容；失败/无法判定/命中敏感内容都不上传云端。
+      final precheck = await precheckClientImageForCloud(
+        _preprocess,
+        bytes,
+        kind: 'pantry',
+        name: file.name,
+        mimeType: mimeForImagePath(file.path),
+        filePath: file.path,
+      );
+      if (!mounted) return;
+      if (!precheck.allowed) {
+        _snack('${precheck.reason ?? '图片未通过本机安全预检，不会上传云端。'}也可直接手动添加食材。');
+        return;
+      }
+      final upload = precheck.preprocess!;
       final Map<String, dynamic> res;
       try {
         final rec = widget.recognizer;
         res = rec != null
-            ? await rec('pantry', base64Encode(bytes), mimeForImagePath(file.path))
+            ? await rec('pantry', base64Encode(upload.bytes), upload.mimeType)
             : await _state.client.recognizeFormImage(
                 'pantry',
-                base64Encode(bytes),
-                mime: mimeForImagePath(file.path),
+                base64Encode(upload.bytes),
+                mime: upload.mimeType,
               );
       } on ApiException catch (e) {
         _snack(_recognizeErrorText(e));

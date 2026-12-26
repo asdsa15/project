@@ -452,9 +452,14 @@ void main() {
     });
     expect(shadowed, isEmpty, reason: '顶部区应直接平铺在主题表面色上，不套卡片/阴影');
 
-    // 顶部区在首屏内（起点靠上、整块高度克制，不是满屏卡片）。
+    // 新增的首页焦点卡在首屏最顶部；日期顶栏紧随其后且自身保持克制。
+    final focus = find.byKey(const ValueKey('home_focus_card'));
+    expect(focus, findsOneWidget, reason: '有到期待办时首页顶部应出现「现在做什么」焦点卡');
+    final focusBox = tester.getRect(focus);
     final headerBox = tester.getRect(header);
-    expect(headerBox.top, lessThan(80));
+    expect(focusBox.top, lessThan(80), reason: '焦点卡应位于首屏顶部');
+    expect(headerBox.top, greaterThanOrEqualTo(focusBox.bottom - 0.5),
+        reason: '日期顶栏应排在焦点卡之后，不与其重叠');
     expect(headerBox.height, lessThan(340), reason: '顶栏应保持轻盈：菜单/状态/胶囊 + 日期/农历/问候 + 搜索/扫描');
 
     // 顶栏不再放天气 chip；天气升级为独立卡片：大号温度 + 中文描述 + 图标。
@@ -487,6 +492,14 @@ void main() {
     Navigator.of(tester.element(find.byKey(const ValueKey('feature_directory_search')))).pop();
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
+
+    // 没有焦点事项时焦点卡整块不占位，日期顶栏回到首屏顶部（高度 <80）。
+    await tester.pumpWidget(const SizedBox.shrink());
+    await _pump(tester, _shell(_fixture(attention: false, family: false, timeline: false)));
+    expect(tester.takeException(), isNull);
+    expect(find.byKey(const ValueKey('home_focus_card')), findsNothing);
+    expect(tester.getRect(find.byKey(const ValueKey('home_card_date'))).top, lessThan(80),
+        reason: '无焦点事项时顶栏仍直接位于首屏顶部');
   });
 
   testWidgets('预算卡默认 S 档：一行本月预算/剩 + 进度条 ≤96dp，待核对徽标保留', (tester) async {
@@ -495,6 +508,8 @@ void main() {
     await _pump(tester, _shell(state));
     expect(tester.takeException(), isNull);
 
+    // 焦点卡在顶部，预算卡位于其下，需滚动到可见（ListView 懒加载）。
+    await _reveal(tester, find.byKey(const ValueKey('home_card_metrics')));
     const heroKey = 'home_hero_card';
     expect(find.byKey(const ValueKey(heroKey)), findsOneWidget);
     expect(find.byKey(const ValueKey('home_card_metrics')), findsOneWidget);
@@ -549,6 +564,7 @@ void main() {
     final state = _fixture(budget: 20.0);
     await _pump(tester, _shell(state));
     expect(tester.takeException(), isNull);
+    await _reveal(tester, find.byKey(const ValueKey('home_card_metrics')));
     expect(tester.widget<Text>(find.byKey(const ValueKey('home_hero_amount'))).data, '¥5.00');
     expect(_inKey('home_hero_card', find.text('超支 ')), findsOneWidget);
     expect(_inKey('home_hero_card', find.text('125%')), findsOneWidget);
@@ -593,6 +609,7 @@ void main() {
     final state = _fixture(budget: null);
     await _pump(tester, _shell(state));
     expect(tester.takeException(), isNull);
+    await _reveal(tester, find.byKey(const ValueKey('home_card_metrics')));
     expect(find.byKey(const ValueKey('home_budget_empty_row')), findsOneWidget);
     expect(_inKey('home_card_metrics', find.text('设置本月预算 ›')), findsOneWidget);
     expect(find.byKey(const ValueKey('home_hero_progress')), findsNothing);
@@ -612,6 +629,7 @@ void main() {
     };
     await _pump(tester, _shell(lState));
     expect(tester.takeException(), isNull);
+    await _reveal(tester, find.byKey(const ValueKey('home_card_metrics')));
     expect(tester.widget<Text>(find.byKey(const ValueKey('home_hero_amount'))).data, '¥25.00');
     expect(_inKey('home_hero_card', find.text('本月已支出')), findsOneWidget);
     expect(_inKey('home_hero_card', find.text('还没有设置本月预算')), findsOneWidget);
@@ -648,6 +666,7 @@ void main() {
     await _pump(tester, _shell(state));
     expect(tester.takeException(), isNull);
 
+    await _reveal(tester, find.byKey(const ValueKey('home_card_today')));
     const cardKey = 'home_card_today';
     expect(find.byKey(const ValueKey(cardKey)), findsOneWidget);
     expect(_inKey(cardKey, find.text('接下来')), findsOneWidget);
@@ -736,6 +755,8 @@ void main() {
       await tester.pumpAndSettle();
     }
 
+    // 焦点卡插在顶部后，「我的常用」不在首屏，先滚动到编辑入口再点击。
+    await _reveal(tester, edit);
     await tap(edit);
     await tap(find.byIcon(Icons.remove_circle_outline).first);
     await tap(find.text('取消'));
@@ -750,6 +771,7 @@ void main() {
     expect(saved.first, 'ask_ai');
     await tester.pumpWidget(const SizedBox.shrink());
     await _pump(tester, _shell(state));
+    await _reveal(tester, find.byKey(const ValueKey('home_fav_ai')));
     expect(find.byKey(const ValueKey('home_quick_expense')), findsNothing);
     expect(find.byKey(const ValueKey('home_fav_ai')), findsOneWidget);
   });

@@ -102,10 +102,7 @@ class _FakeBannerStore extends AutoRecordBannerStore {
 
 Widget _guideApp(_FakeCaptureHealthService service, {DateTime? now}) {
   return MaterialApp(
-    home: AutoRecordGuidePage(
-      service: service,
-      now: () => now ?? _now,
-    ),
+    home: AutoRecordGuidePage(service: service, now: () => now ?? _now),
   );
 }
 
@@ -331,10 +328,7 @@ void main() {
       messenger.setMockMethodCallHandler(_channel, (call) async => null);
       expect((await CaptureHealthService().fetch()).available, isFalse);
 
-      messenger.setMockMethodCallHandler(
-        _channel,
-        (call) async => 'garbage',
-      );
+      messenger.setMockMethodCallHandler(_channel, (call) async => 'garbage');
       expect((await CaptureHealthService().fetch()).available, isFalse);
     });
 
@@ -354,14 +348,20 @@ void main() {
         expect(call.method, 'isIgnoringBatteryOptimizations');
         return reply;
       });
-      expect(await CaptureHealthService().isIgnoringBatteryOptimizations(), isTrue);
+      expect(
+        await CaptureHealthService().isIgnoringBatteryOptimizations(),
+        isTrue,
+      );
       reply = false;
       expect(
         await CaptureHealthService().isIgnoringBatteryOptimizations(),
         isFalse,
       );
       reply = 'true';
-      expect(await CaptureHealthService().isIgnoringBatteryOptimizations(), isTrue);
+      expect(
+        await CaptureHealthService().isIgnoringBatteryOptimizations(),
+        isTrue,
+      );
     });
 
     test('三个设置跳转方法分别调用对应原生方法并返回是否成功派发', () async {
@@ -536,19 +536,49 @@ void main() {
     test('formatCaptureAge', () {
       expect(formatCaptureAge(null, _now), '尚未捕获');
       expect(formatCaptureAge(_now, _now), '刚刚');
-      expect(formatCaptureAge(_now.subtract(const Duration(seconds: 40)), _now), '刚刚');
-      expect(formatCaptureAge(_now.subtract(const Duration(minutes: 5)), _now), '5 分钟前');
-      expect(formatCaptureAge(_now.subtract(const Duration(minutes: 59)), _now), '59 分钟前');
-      expect(formatCaptureAge(_now.subtract(const Duration(hours: 3)), _now), '3 小时前');
-      expect(formatCaptureAge(_now.subtract(const Duration(hours: 23, minutes: 59)), _now), '23 小时前');
-      expect(formatCaptureAge(_now.subtract(const Duration(hours: 24)), _now), '1 天前');
-      expect(formatCaptureAge(_now.subtract(const Duration(days: 3)), _now), '3 天前');
-      expect(formatCaptureAge(_now.add(const Duration(minutes: 5)), _now), '刚刚');
+      expect(
+        formatCaptureAge(_now.subtract(const Duration(seconds: 40)), _now),
+        '刚刚',
+      );
+      expect(
+        formatCaptureAge(_now.subtract(const Duration(minutes: 5)), _now),
+        '5 分钟前',
+      );
+      expect(
+        formatCaptureAge(_now.subtract(const Duration(minutes: 59)), _now),
+        '59 分钟前',
+      );
+      expect(
+        formatCaptureAge(_now.subtract(const Duration(hours: 3)), _now),
+        '3 小时前',
+      );
+      expect(
+        formatCaptureAge(
+          _now.subtract(const Duration(hours: 23, minutes: 59)),
+          _now,
+        ),
+        '23 小时前',
+      );
+      expect(
+        formatCaptureAge(_now.subtract(const Duration(hours: 24)), _now),
+        '1 天前',
+      );
+      expect(
+        formatCaptureAge(_now.subtract(const Duration(days: 3)), _now),
+        '3 天前',
+      );
+      expect(
+        formatCaptureAge(_now.add(const Duration(minutes: 5)), _now),
+        '刚刚',
+      );
     });
 
     test('formatCaptureTime', () {
       expect(formatCaptureTime(null), '');
-      expect(formatCaptureTime(DateTime(2026, 12, 20, 9, 5)), '2026-12-20 09:05');
+      expect(
+        formatCaptureTime(DateTime(2026, 12, 20, 9, 5)),
+        '2026-12-20 09:05',
+      );
       expect(formatCaptureAge(_now, _now), '刚刚');
     });
 
@@ -673,19 +703,22 @@ void main() {
       expect(find.byType(AlertDialog), findsNothing);
     });
 
-    testWidgets('超过 24 小时无捕获 → 提示可能被系统限制', (tester) async {
+    testWidgets('超过 24 小时无捕获 → 提示近期暂无新捕获，不判为掉线', (tester) async {
       final service = _FakeCaptureHealthService(
-        _health(
-          lastEventAt: _now.subtract(const Duration(hours: 25)),
-        ),
+        _health(lastEventAt: _now.subtract(const Duration(hours: 25))),
       );
       await tester.pumpWidget(_guideApp(service));
       await tester.pumpAndSettle();
 
-      expect(find.text('超过 24 小时未捕获到支付通知'), findsOneWidget);
-      expect(_inStep('guide_step_capture', '超过 24 小时'), findsOneWidget);
+      expect(find.text('已开启，超过 24 小时暂无新捕获'), findsOneWidget);
+      expect(_inStep('guide_step_capture', '近期暂无新捕获'), findsOneWidget);
       expect(find.textContaining('已超过 24 小时没有新的捕获'), findsOneWidget);
-      expect(find.textContaining('可能被系统省电或自启动策略限制'), findsOneWidget);
+      expect(find.textContaining('这不等于掉线'), findsWidgets);
+      expect(find.textContaining('可能被系统省电策略限制'), findsNothing);
+      expect(
+        find.byKey(const ValueKey('auto_record_status_issue')),
+        findsNothing,
+      );
     });
 
     testWidgets('已开启且有捕获但未加白名单 → 建议完成保活设置', (tester) async {
@@ -735,9 +768,7 @@ void main() {
       expect(button.onPressed, isNull);
     });
 
-    testWidgets('原生数据不可用（非 Android / 通道异常）→ 安全默认 UI，不误报未开启', (
-      tester,
-    ) async {
+    testWidgets('原生数据不可用（非 Android / 通道异常）→ 安全默认 UI，不误报未开启', (tester) async {
       final service = _FakeCaptureHealthService(CaptureHealth.unavailable());
       await tester.pumpWidget(_guideApp(service));
       await tester.pumpAndSettle();
@@ -760,8 +791,7 @@ void main() {
     });
 
     testWidgets('fetch 抛异常 → 页面回退到安全默认，不崩溃', (tester) async {
-      final service = _FakeCaptureHealthService(_health())
-        ..throwOnFetch = true;
+      final service = _FakeCaptureHealthService(_health())..throwOnFetch = true;
       await tester.pumpWidget(_guideApp(service));
       await tester.pumpAndSettle();
 
@@ -787,15 +817,24 @@ void main() {
       await tester.pumpAndSettle();
       expect(service.fetchCount, 1);
 
-      await _tapVisible(tester, find.byKey(const ValueKey('guide_action_notification')));
+      await _tapVisible(
+        tester,
+        find.byKey(const ValueKey('guide_action_notification')),
+      );
       expect(service.openNotificationCalls, 1);
       expect(service.openBatteryCalls, 0);
       expect(service.openAutostartCalls, 0);
 
-      await _tapVisible(tester, find.byKey(const ValueKey('guide_action_battery')));
+      await _tapVisible(
+        tester,
+        find.byKey(const ValueKey('guide_action_battery')),
+      );
       expect(service.openBatteryCalls, 1);
 
-      await _tapVisible(tester, find.byKey(const ValueKey('guide_action_autostart')));
+      await _tapVisible(
+        tester,
+        find.byKey(const ValueKey('guide_action_autostart')),
+      );
       expect(service.openAutostartCalls, 1);
 
       // 点设置按钮本身不弹窗、不主动 fetch（依赖回前台 resumed 刷新）
@@ -803,8 +842,13 @@ void main() {
       expect(service.fetchCount, 1);
 
       // 第 4 步「重新检测」触发 fetch 并刷新 UI
-      service.health = _health(lastEventAt: _now.subtract(const Duration(minutes: 1)));
-      await _tapVisible(tester, find.byKey(const ValueKey('guide_action_capture')));
+      service.health = _health(
+        lastEventAt: _now.subtract(const Duration(minutes: 1)),
+      );
+      await _tapVisible(
+        tester,
+        find.byKey(const ValueKey('guide_action_capture')),
+      );
       expect(service.fetchCount, 2);
       expect(find.text('自动记账运行正常'), findsOneWidget);
       expect(_inStep('guide_step_capture', '已捕获'), findsOneWidget);
@@ -886,7 +930,10 @@ void main() {
       await tester.pumpWidget(_guideApp(service));
       await tester.pumpAndSettle();
 
-      await _tapVisible(tester, find.byKey(const ValueKey('guide_action_notification')));
+      await _tapVisible(
+        tester,
+        find.byKey(const ValueKey('guide_action_notification')),
+      );
       expect(service.openNotificationCalls, 1);
       expect(find.textContaining('无法自动打开系统设置，请手动前往系统设置'), findsOneWidget);
       expect(find.byType(AlertDialog), findsNothing);
@@ -898,12 +945,14 @@ void main() {
     });
 
     testWidgets('跳转抛异常 → 同样只显示 SnackBar，不崩溃', (tester) async {
-      final service = _FakeCaptureHealthService(_health())
-        ..throwOnOpen = true;
+      final service = _FakeCaptureHealthService(_health())..throwOnOpen = true;
       await tester.pumpWidget(_guideApp(service));
       await tester.pumpAndSettle();
 
-      await _tapVisible(tester, find.byKey(const ValueKey('guide_action_battery')));
+      await _tapVisible(
+        tester,
+        find.byKey(const ValueKey('guide_action_battery')),
+      );
       expect(service.openBatteryCalls, 1);
       expect(find.textContaining('无法自动打开系统设置'), findsOneWidget);
       expect(find.byType(AlertDialog), findsNothing);
@@ -932,9 +981,8 @@ void main() {
       await tester.pumpWidget(
         MaterialApp(
           builder: (context, child) => MediaQuery(
-            data: MediaQuery.of(context).copyWith(
-              textScaler: const TextScaler.linear(1.5),
-            ),
+            data: MediaQuery.of(context)
+                .copyWith(textScaler: const TextScaler.linear(1.5)),
             child: child!,
           ),
           home: AutoRecordGuidePage(service: service, now: () => _now),
@@ -988,9 +1036,7 @@ void main() {
       expect(find.byType(AlertDialog), findsNothing);
     });
 
-    testWidgets('健康（已开启 + 最近有捕获）→ 不显示横幅；电池未加白名单也不打扰', (
-      tester,
-    ) async {
+    testWidgets('健康（已开启 + 最近有捕获）→ 不显示横幅；电池未加白名单也不打扰', (tester) async {
       final service = _FakeCaptureHealthService(
         _health(
           batteryIgnored: false,
@@ -1012,13 +1058,17 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byKey(_bannerKey), findsOneWidget);
-      expect(find.text('超过 24 小时未捕获到支付通知'), findsOneWidget);
+      expect(find.text('自动记账已开启，近期暂无新捕获'), findsOneWidget);
+      expect(find.textContaining('不等于掉线'), findsOneWidget);
       expect(find.text('查看保活设置'), findsOneWidget);
 
       await tester.tap(find.byKey(const ValueKey('auto_record_banner_action')));
       await tester.pumpAndSettle();
       expect(find.text('自动记账健康'), findsOneWidget);
-      expect(find.byKey(const ValueKey('guide_step_autostart')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('guide_step_autostart')),
+        findsOneWidget,
+      );
     });
 
     testWidgets('已开启但尚未捕获 → 显示等待第一条支付通知的提示', (tester) async {
@@ -1038,7 +1088,8 @@ void main() {
       expect(find.byKey(_bannerKey), findsNothing);
       expect(tester.takeException(), isNull);
 
-      final throwing = _FakeCaptureHealthService(_health())..throwOnFetch = true;
+      final throwing = _FakeCaptureHealthService(_health())
+        ..throwOnFetch = true;
       await tester.pumpWidget(
         _bannerHost(throwing, store: _FakeBannerStore(null)).copyWithKey(),
       );
@@ -1056,14 +1107,18 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(_bannerKey), findsOneWidget);
 
-      await tester.tap(find.byKey(const ValueKey('auto_record_banner_dismiss')));
+      await tester.tap(
+        find.byKey(const ValueKey('auto_record_banner_dismiss')),
+      );
       await tester.pumpAndSettle();
       expect(find.byKey(_bannerKey), findsNothing);
       expect(store.value, 'notificationOff');
       expect(store.writes, 1);
 
       // 重新进入（新的 State 读取同一存储）仍然隐藏。
-      await tester.pumpWidget(const MaterialApp(home: Scaffold(body: SizedBox())));
+      await tester.pumpWidget(
+        const MaterialApp(home: Scaffold(body: SizedBox())),
+      );
       await tester.pumpWidget(_bannerHost(service, store: store));
       await tester.pumpAndSettle();
       expect(find.byKey(_bannerKey), findsNothing);
@@ -1074,7 +1129,7 @@ void main() {
       );
       await _backgroundAndResume(tester);
       expect(find.byKey(_bannerKey), findsOneWidget);
-      expect(find.text('超过 24 小时未捕获到支付通知'), findsOneWidget);
+      expect(find.text('自动记账已开启，近期暂无新捕获'), findsOneWidget);
     });
 
     testWidgets('回前台自动刷新：开启通知后横幅自动消失', (tester) async {

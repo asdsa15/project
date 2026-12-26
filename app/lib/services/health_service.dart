@@ -14,7 +14,9 @@ import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
+import 'ai_boundary_guard.dart';
 import 'api_client.dart';
+import 'vision_preprocess_service.dart';
 
 /// 健康接口错误（保留服务端 error 代码，便于区分 503 llm_not_configured 等降级场景）。
 class HealthServiceException implements Exception {
@@ -25,7 +27,8 @@ class HealthServiceException implements Exception {
   const HealthServiceException(this.statusCode, this.code, this.message);
 
   /// 服务端未配置视觉大模型 → 识图不可用，应引导用户手动补录 / 导入 CSV。
-  bool get isLlmNotConfigured => statusCode == 503 && code == 'llm_not_configured';
+  bool get isLlmNotConfigured =>
+      statusCode == 503 && code == 'llm_not_configured';
 
   @override
   String toString() => message;
@@ -102,7 +105,10 @@ class HealthDay {
   }
 
   bool get hasAnyMetric =>
-      steps != null || restingHr != null || sleepScore != null || sleepMinutes != null;
+      steps != null ||
+      restingHr != null ||
+      sleepScore != null ||
+      sleepMinutes != null;
 }
 
 /// GET /api/health/daily 的响应：只含真实存在的行，缺失日不会出现。
@@ -127,9 +133,15 @@ class HealthSkippedRow {
   final String code;
   final String reason;
 
-  const HealthSkippedRow({required this.row, this.date, required this.code, required this.reason});
+  const HealthSkippedRow({
+    required this.row,
+    this.date,
+    required this.code,
+    required this.reason,
+  });
 
-  factory HealthSkippedRow.fromJson(Map<String, dynamic> json) => HealthSkippedRow(
+  factory HealthSkippedRow.fromJson(Map<String, dynamic> json) =>
+      HealthSkippedRow(
         row: _asInt(json['row']) ?? 0,
         date: _asString(json['date']),
         code: (json['code'] ?? 'skipped').toString(),
@@ -159,13 +171,16 @@ class HealthImportSummary {
     this.sourceLabel = 'CSV 导入',
   });
 
-  factory HealthImportSummary.fromJson(Map<String, dynamic> json) => HealthImportSummary(
+  factory HealthImportSummary.fromJson(Map<String, dynamic> json) =>
+      HealthImportSummary(
         total: _asInt(json['total']) ?? 0,
         inserted: _asInt(json['inserted']) ?? 0,
         updated: _asInt(json['updated']) ?? 0,
         merged: _asInt(json['merged']) ?? 0,
         skipped: _asInt(json['skipped']) ?? 0,
-        dates: (json['dates'] as List? ?? const []).map((e) => e.toString()).toList(),
+        dates: (json['dates'] as List? ?? const [])
+            .map((e) => e.toString())
+            .toList(),
         skippedRows: (json['skipped_rows'] as List? ?? const [])
             .whereType<Map>()
             .map((m) => HealthSkippedRow.fromJson(Map<String, dynamic>.from(m)))
@@ -174,7 +189,8 @@ class HealthImportSummary {
       );
 
   /// 一行中文摘要，用于结果弹窗/测试。
-  String get summaryLine => '共 $total 行：新增 $inserted、更新 $updated、合并补空 $merged、跳过 $skipped';
+  String get summaryLine =>
+      '共 $total 行：新增 $inserted、更新 $updated、合并补空 $merged、跳过 $skipped';
 }
 
 /// 截图识图只提取的 5 个白名单字段；不确定的一律为 null。
@@ -193,7 +209,8 @@ class HealthRecognizeFields {
     this.sleepMinutes,
   });
 
-  factory HealthRecognizeFields.fromJson(Map<String, dynamic> json) => HealthRecognizeFields(
+  factory HealthRecognizeFields.fromJson(Map<String, dynamic> json) =>
+      HealthRecognizeFields(
         date: _asString(json['date']),
         steps: _asInt(json['steps']),
         restingHr: _asInt(json['resting_hr']),
@@ -220,7 +237,9 @@ class HealthRecognizeResult {
     final usage = _asMap(json['usage']);
     return HealthRecognizeResult(
       fields: HealthRecognizeFields.fromJson(_asMap(json['fields'])),
-      warnings: (json['warnings'] as List? ?? const []).map((e) => e.toString()).toList(),
+      warnings: (json['warnings'] as List? ?? const [])
+          .map((e) => e.toString())
+          .toList(),
       model: (json['model'] ?? '').toString(),
       usageTotalTokens: _asInt(usage['total_tokens']),
     );
@@ -254,7 +273,9 @@ class HealthSaveResult {
       reason: _asString(outcome['reason']),
       source: (outcome['source'] ?? '').toString(),
       sourceLabel: _asString(outcome['source_label']) ?? '',
-      day: dayRaw is Map ? HealthDay.fromJson(Map<String, dynamic>.from(dayRaw)) : null,
+      day: dayRaw is Map
+          ? HealthDay.fromJson(Map<String, dynamic>.from(dayRaw))
+          : null,
     );
   }
 
@@ -282,7 +303,8 @@ class HealthSaveResult {
 String _two(int n) => n.toString().padLeft(2, '0');
 
 /// DateTime → YYYY-MM-DD（本地日历日，不含时间）。
-String formatYmd(DateTime d) => '${d.year.toString().padLeft(4, '0')}-${_two(d.month)}-${_two(d.day)}';
+String formatYmd(DateTime d) =>
+    '${d.year.toString().padLeft(4, '0')}-${_two(d.month)}-${_two(d.day)}';
 
 /// 只保留日期部分（本地时区）。
 DateTime healthDateOnly(DateTime d) => DateTime(d.year, d.month, d.day);
@@ -361,7 +383,13 @@ List<HealthTrendSlot> buildHealthTrendSlots({
   for (var i = 0; i < n; i++) {
     final dt = DateTime(first.year, first.month, first.day + i);
     final key = formatYmd(dt);
-    slots.add(HealthTrendSlot(date: key, label: '${_two(dt.month)}-${_two(dt.day)}', day: byDate[key]));
+    slots.add(
+      HealthTrendSlot(
+        date: key,
+        label: '${_two(dt.month)}-${_two(dt.day)}',
+        day: byDate[key],
+      ),
+    );
   }
   return slots;
 }
@@ -400,23 +428,30 @@ class HealthService {
   final LifeOsApiClient client;
   final http.Client _http;
   final Duration timeout;
+  final VisionPreprocessService _preprocess;
 
   HealthService(
     this.client, {
     http.Client? httpClient,
+    VisionPreprocessService? visionPreprocess,
     this.timeout = const Duration(seconds: 30),
-  }) : _http = httpClient ?? http.Client();
+  }) : _http = httpClient ?? http.Client(),
+       _preprocess = visionPreprocess ?? VisionPreprocessService();
 
   Map<String, String> get _jsonHeaders => {
-        'Content-Type': 'application/json; charset=utf-8',
-        ...client.authHeaders,
-      };
+    'Content-Type': 'application/json; charset=utf-8',
+    ...client.authHeaders,
+  };
 
   String get _base => client.baseUrl.trim().replaceAll(RegExp(r'/+$'), '');
 
   Uri _uri(String path, [Map<String, String>? query]) {
     if (_base.isEmpty) {
-      throw const HealthServiceException(0, 'not_configured', '尚未配置服务器地址，请先在设置中填写');
+      throw const HealthServiceException(
+        0,
+        'not_configured',
+        '尚未配置服务器地址，请先在设置中填写',
+      );
     }
     final uri = Uri.parse('$_base$path');
     if (query == null || query.isEmpty) return uri;
@@ -439,7 +474,9 @@ class HealthService {
     }
     if (res.statusCode < 200 || res.statusCode >= 300) {
       final code = (map['error'] ?? 'request_failed').toString();
-      final message = (map['message'] ?? map['error'] ?? '请求失败（HTTP ${res.statusCode}）').toString();
+      final message =
+          (map['message'] ?? map['error'] ?? '请求失败（HTTP ${res.statusCode}）')
+              .toString();
       throw HealthServiceException(res.statusCode, code, message);
     }
     if (!parsedOk) {
@@ -448,9 +485,14 @@ class HealthService {
     return map;
   }
 
-  Future<Map<String, dynamic>> _get(String path, {Map<String, String>? query}) async {
+  Future<Map<String, dynamic>> _get(
+    String path, {
+    Map<String, String>? query,
+  }) async {
     try {
-      final res = await _http.get(_uri(path, query), headers: client.authHeaders).timeout(timeout);
+      final res = await _http
+          .get(_uri(path, query), headers: client.authHeaders)
+          .timeout(timeout);
       return _decode(res);
     } on HealthServiceException {
       rethrow;
@@ -481,11 +523,16 @@ class HealthService {
   }
 
   /// 范围查询（默认近 7 天，含今天；服务端只返回真实存在的行）。
-  Future<HealthDailyResult> fetchDaily({int days = 7, String? from, String? to}) async {
+  Future<HealthDailyResult> fetchDaily({
+    int days = 7,
+    String? from,
+    String? to,
+  }) async {
     final query = <String, String>{
       if (from != null && from.isNotEmpty) 'from': from,
       if (to != null && to.isNotEmpty) 'to': to,
-      if ((from == null || from.isEmpty) && (to == null || to.isEmpty)) 'days': '$days',
+      if ((from == null || from.isEmpty) && (to == null || to.isEmpty))
+        'days': '$days',
     };
     final json = await _get('/api/health/daily', query: query);
     final list = (json['days'] as List? ?? const [])
@@ -504,10 +551,14 @@ class HealthService {
   Future<HealthDay?> fetchLatest({String? onOrBefore}) async {
     final json = await _get(
       '/api/health/latest',
-      query: (onOrBefore != null && onOrBefore.isNotEmpty) ? {'on_or_before': onOrBefore} : null,
+      query: (onOrBefore != null && onOrBefore.isNotEmpty)
+          ? {'on_or_before': onOrBefore}
+          : null,
     );
     final raw = json['latest'];
-    return raw is Map ? HealthDay.fromJson(Map<String, dynamic>.from(raw)) : null;
+    return raw is Map
+        ? HealthDay.fromJson(Map<String, dynamic>.from(raw))
+        : null;
   }
 
   /// 手动补录 / 截图确认后保存。未提供的指标不上送（服务端不覆盖已有值；空字段保持 null，不按 0 存）。
@@ -528,32 +579,62 @@ class HealthService {
       'resting_hr': ?restingHr,
       'sleep_score': ?sleepScore,
       'sleep_minutes': ?sleepMinutes,
-      if (sourceDevice != null && sourceDevice.trim().isNotEmpty) 'source_device': sourceDevice.trim(),
+      if (sourceDevice != null && sourceDevice.trim().isNotEmpty)
+        'source_device': sourceDevice.trim(),
     };
     final json = await _post('/api/health/records', body);
     return HealthSaveResult.fromJson(json);
   }
 
   /// CSV 导入（华为运动健康 / 通用列名），服务端按来源优先级 upsert 并返回统计与跳过原因。
-  Future<HealthImportSummary> importCsv(String csv, {String? filename, String? device}) async {
+  Future<HealthImportSummary> importCsv(
+    String csv, {
+    String? filename,
+    String? device,
+  }) async {
     final body = <String, dynamic>{
       'csv': csv,
-      if (filename != null && filename.trim().isNotEmpty) 'filename': filename.trim(),
+      if (filename != null && filename.trim().isNotEmpty)
+        'filename': filename.trim(),
       if (device != null && device.trim().isNotEmpty) 'device': device.trim(),
     };
-    final json = await _post('/api/health/import', body, timeoutOverride: const Duration(seconds: 60));
+    final json = await _post(
+      '/api/health/import',
+      body,
+      timeoutOverride: const Duration(seconds: 60),
+    );
     return HealthImportSummary.fromJson(json);
   }
 
   /// 截图识图：只提取 5 个白名单字段，不落库；用户确认后再调 [saveRecord]（source: screenshot_ai）。
-  Future<HealthRecognizeResult> recognizeImage(List<int> bytes, {String mime = 'image/jpeg'}) async {
+  Future<HealthRecognizeResult> recognizeImage(
+    List<int> bytes, {
+    String mime = 'image/jpeg',
+  }) async {
     final safeMime = mime == 'image/jpg' ? 'image/jpeg' : mime;
-    final b64 = base64Encode(bytes);
-    final json = await _post(
-      '/api/health/recognize',
-      {'image_base64': 'data:$safeMime;base64,$b64', 'mime': safeMime},
-      timeoutOverride: const Duration(seconds: 90),
+    final raw = bytes is Uint8List ? bytes : Uint8List.fromList(bytes);
+    // 先在本机 OCR 判定内容；失败/无法判定/命中健康等敏感内容都不上传云端。
+    final precheck = await precheckClientImageForCloud(
+      _preprocess,
+      raw,
+      kind: 'health',
+      name: 'health',
+      mimeType: safeMime,
     );
+    if (!precheck.allowed) {
+      throw HealthServiceException(
+        422,
+        precheck.boundary.reasonCode ?? 'client_boundary_blocked_image',
+        precheck.reason ?? '图片未通过本机安全预检，不会上传云端模型。请改用手动补录。',
+      );
+    }
+    final upload = precheck.preprocess!;
+    final b64 = base64Encode(upload.bytes);
+    final uploadMime = upload.mimeType;
+    final json = await _post('/api/health/recognize', {
+      'image_base64': 'data:$uploadMime;base64,$b64',
+      'mime': uploadMime,
+    }, timeoutOverride: const Duration(seconds: 90));
     return HealthRecognizeResult.fromJson(json);
   }
 }

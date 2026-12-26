@@ -214,10 +214,14 @@ export const RESOURCES: readonly ResourceDef[] = [
     table: 'inbox',
     visibility: 'private',
     writable: true,
-    fields: ['owner_id', 'content', 'source', 'kind', 'image_url', 'url', 'processed_at'],
+    fields: ['owner_id', 'content', 'source', 'kind', 'image_url', 'url', 'processed_at', 'organize_status'],
     orderBy: 'created_at DESC',
     required: ['content'],
-    enums: { source: ['share', 'manual'], kind: ['text', 'link', 'image_ref'] },
+    enums: {
+      source: ['share', 'manual'],
+      kind: ['text', 'link', 'image_ref'],
+      organize_status: ['pending', 'processing', 'done'],
+    },
   },
   {
     path: 'courses',

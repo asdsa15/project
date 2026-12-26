@@ -81,6 +81,13 @@ class _ElderHomeViewState extends State<ElderHomeView> {
   String _partial = '';
   String? _voiceNotice;
   VoiceInputStatus? _asyncFailure;
+  // 操作失败时固定在页面顶部的恢复卡：不自动消失，给「重试 / 稍后处理」。
+  String? _failureMessage;
+  Future<void> Function()? _failureRetry;
+  // 最近一次办结的待办：持久显示「已完成」反馈与撤销，而不是只靠几秒的提示条。
+  String? _doneMessage;
+  Map<String, dynamic>? _doneTodo;
+  int? _doneNextCompleted;
 
   ElderModeStore get _store => widget.store ?? ElderModeStore.instance;
 
@@ -139,6 +146,43 @@ class _ElderHomeViewState extends State<ElderHomeView> {
     messenger
       ..hideCurrentSnackBar()
       ..showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  /// 失败后显示持续可见的恢复卡，直到用户点「重试」成功或「稍后处理」。
+  void _showRecovery(String message, Future<void> Function() retry) {
+    if (!mounted) return;
+    setState(() {
+      _failureMessage = message;
+      _failureRetry = retry;
+    });
+  }
+
+  void _clearRecovery() {
+    if (_failureMessage == null && _failureRetry == null) return;
+    if (!mounted) {
+      _failureMessage = null;
+      _failureRetry = null;
+      return;
+    }
+    setState(() {
+      _failureMessage = null;
+      _failureRetry = null;
+    });
+  }
+
+  void _dismissFailure() {
+    _clearRecovery();
+  }
+
+  Future<void> _retryFailed() async {
+    final retry = _failureRetry;
+    if (!mounted) return;
+    setState(() {
+      _failureMessage = null;
+      _failureRetry = null;
+    });
+    if (retry == null) return;
+    await retry();
   }
 
   static bool _flagIsDone(Object? raw) {
@@ -242,15 +286,30 @@ class _ElderHomeViewState extends State<ElderHomeView> {
   // 动作
   // ---------------------------------------------------------------------------
 
-  Future<void> _restoreTodo(Map<String, dynamic> todo, int targetCompleted) async {
+  Future<void> _restoreTodo(
+    Map<String, dynamic> todo,
+    int targetCompleted,
+  ) async {
     try {
       await widget.state.toggleTodo(<String, dynamic>{
         ...todo,
         'is_completed': targetCompleted,
       });
-    } catch (e) {
-      _showMessage('撤销失败：$e');
+    } catch (_) {
+      _showRecovery(
+        '没有撤销成功，待办还没有恢复。可以重试。',
+        () => _restoreTodo(todo, targetCompleted),
+      );
+      return;
     }
+    if (!mounted) return;
+    setState(() {
+      _failureMessage = null;
+      _failureRetry = null;
+      _doneMessage = null;
+      _doneTodo = null;
+      _doneNextCompleted = null;
+    });
   }
 
   Future<void> _toggleTodo(Map<String, dynamic> todo) async {
@@ -259,24 +318,18 @@ class _ElderHomeViewState extends State<ElderHomeView> {
     final nextCompleted = wasDone ? 0 : 1;
     try {
       await widget.state.toggleTodo(todo);
-    } catch (e) {
-      _showMessage('操作失败：$e');
+    } catch (_) {
+      _showRecovery('没能办完「$title」，可以重试。', () => _toggleTodo(todo));
       return;
     }
     if (!mounted) return;
-    final messenger = ScaffoldMessenger.maybeOf(context);
-    if (messenger == null) return;
-    messenger
-      ..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(
-          content: Text(wasDone ? '已恢复：$title' : '已完成：$title'),
-          action: SnackBarAction(
-            label: '撤销',
-            onPressed: () => unawaited(_restoreTodo(todo, nextCompleted)),
-          ),
-        ),
-      );
+    setState(() {
+      _failureMessage = null;
+      _failureRetry = null;
+      _doneMessage = wasDone ? '已恢复：$title' : '已完成：$title';
+      _doneTodo = todo;
+      _doneNextCompleted = nextCompleted;
+    });
   }
 
   void _openChat() {
@@ -298,8 +351,16 @@ class _ElderHomeViewState extends State<ElderHomeView> {
     if (cb == null) return;
     try {
       await cb();
-    } catch (e) {
-      if (mounted) _showMessage('刷新失败：$e');
+    } catch (_) {
+      _showRecovery('没有刷新成功，请检查网络后再试。', _refresh);
+      return;
+    }
+    if (!mounted) return;
+    // 宿主通常把同步错误记在 state.syncErrors 里而不是抛出，这里一并给出恢复入口。
+    if (widget.state.syncErrors.isNotEmpty) {
+      _showRecovery('有些内容还没刷新成功，可以再试一次。', _refresh);
+    } else {
+      _clearRecovery();
     }
   }
 
@@ -311,8 +372,14 @@ class _ElderHomeViewState extends State<ElderHomeView> {
     } catch (_) {
       ok = false;
     }
-    if (!ok && mounted) {
-      _showMessage('没能打开拨号，请手动拨打 ${contact.phone}');
+    if (!mounted) return;
+    if (!ok) {
+      _showRecovery(
+        '没能打开拨号，请手动拨打 ${contact.phone}，或再试一次。',
+        () => _callContact(contact),
+      );
+    } else {
+      _clearRecovery();
     }
   }
 
@@ -348,7 +415,6 @@ class _ElderHomeViewState extends State<ElderHomeView> {
       _voiceStarting = false;
       _voiceNotice = message;
     });
-    _showMessage(message);
   }
 
   Future<void> _onVoiceTap() async {
@@ -443,13 +509,26 @@ class _ElderHomeViewState extends State<ElderHomeView> {
       );
       final title = result?.trim() ?? '';
       if (title.isEmpty) return;
-      await widget.state.addTodo(title);
-      if (mounted) _showMessage('已添加待办：$title');
-    } catch (e) {
-      if (mounted) _showMessage('添加待办失败：$e');
+      await _addVoiceTodo(title);
+    } catch (_) {
+      if (mounted) {
+        _showRecovery('没能打开确认面板，可以重试。', () => _showVoiceResult(text));
+      }
     } finally {
       _confirming = false;
     }
+  }
+
+  Future<void> _addVoiceTodo(String title) async {
+    try {
+      await widget.state.addTodo(title);
+    } catch (_) {
+      _showRecovery('待办没有添加成功，可以重试。', () => _addVoiceTodo(title));
+      return;
+    }
+    if (!mounted) return;
+    _clearRecovery();
+    _showMessage('已添加待办：$title');
   }
 
   // ---------------------------------------------------------------------------
@@ -461,6 +540,150 @@ class _ElderHomeViewState extends State<ElderHomeView> {
     borderRadius: BorderRadius.circular(18),
     border: Border.all(color: cs.outlineVariant, width: 1.2),
   );
+
+  /// 失败提示固定显示在页面顶部（不随内容滚动、不是一闪而过的提示条）：
+  /// 一直保留到重试成功或用户点「稍后处理」。
+  Widget _buildRecoveryCard(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Container(
+      key: const ValueKey('elder_failure_card'),
+      margin: const EdgeInsets.fromLTRB(20, 12, 20, 0),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: cs.errorContainer.withValues(alpha: 0.8),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: cs.error.withValues(alpha: 0.5), width: 1.2),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(
+                Icons.error_outline_rounded,
+                size: 26,
+                color: cs.onErrorContainer,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  _failureMessage!,
+                  key: const ValueKey('elder_failure_message'),
+                  style: TextStyle(
+                    fontSize: 18,
+                    height: 1.4,
+                    fontWeight: FontWeight.w700,
+                    color: cs.onErrorContainer,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            children: [
+              FilledButton(
+                key: const ValueKey('elder_failure_retry'),
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size(88, 52),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 10,
+                  ),
+                ),
+                onPressed: () => unawaited(_retryFailed()),
+                child: const Text(
+                  '重试',
+                  style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
+                ),
+              ),
+              OutlinedButton(
+                key: const ValueKey('elder_failure_later'),
+                style: OutlinedButton.styleFrom(
+                  minimumSize: const Size(108, 52),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 10,
+                  ),
+                ),
+                onPressed: _dismissFailure,
+                child: const Text(
+                  '稍后处理',
+                  style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 办完 / 撤销后的常驻反馈：不自动消失，带一个「撤销」按钮。
+  Widget _buildDoneNotice(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Container(
+      key: const ValueKey('elder_done_notice'),
+      margin: const EdgeInsets.fromLTRB(20, 12, 20, 0),
+      padding: const EdgeInsets.fromLTRB(16, 12, 12, 12),
+      decoration: BoxDecoration(
+        color: cs.primaryContainer.withValues(alpha: 0.7),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: cs.primary.withValues(alpha: 0.35)),
+      ),
+      child: Wrap(
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 10,
+        runSpacing: 8,
+        children: [
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.check_circle_outline_rounded,
+                size: 24,
+                color: cs.primary,
+              ),
+              const SizedBox(width: 8),
+              Flexible(
+                child: Text(
+                  _doneMessage!,
+                  key: const ValueKey('elder_done_message'),
+                  style: TextStyle(
+                    fontSize: 18,
+                    height: 1.35,
+                    fontWeight: FontWeight.w700,
+                    color: cs.onPrimaryContainer,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          OutlinedButton.icon(
+            key: const ValueKey('elder_done_undo'),
+            style: OutlinedButton.styleFrom(
+              minimumSize: const Size(88, 52),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            ),
+            onPressed: _doneTodo == null
+                ? null
+                : () => unawaited(
+                    _restoreTodo(_doneTodo!, _doneNextCompleted ?? 0),
+                  ),
+            icon: const Icon(Icons.undo_rounded, size: 22),
+            label: const Text(
+              '撤销',
+              style: TextStyle(fontSize: 19, fontWeight: FontWeight.w700),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 
   Widget _sectionTitle(BuildContext context, String text) {
     final cs = Theme.of(context).colorScheme;
@@ -511,8 +734,6 @@ class _ElderHomeViewState extends State<ElderHomeView> {
         Text(
           '$greeting，$displayName',
           key: const ValueKey('elder_home_greeting'),
-          maxLines: 2,
-          overflow: TextOverflow.ellipsis,
           style: TextStyle(
             fontSize: 28,
             height: 1.25,
@@ -524,8 +745,6 @@ class _ElderHomeViewState extends State<ElderHomeView> {
         Text(
           '今天 ${now.month}月${now.day}日 周$weekday',
           key: const ValueKey('elder_home_date'),
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
           style: TextStyle(
             fontSize: 20,
             height: 1.3,
@@ -539,8 +758,6 @@ class _ElderHomeViewState extends State<ElderHomeView> {
             child: Text(
               lunar,
               key: const ValueKey('elder_home_lunar'),
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 fontSize: 16,
                 height: 1.35,
@@ -554,8 +771,6 @@ class _ElderHomeViewState extends State<ElderHomeView> {
             child: Text(
               '地区：$region',
               key: const ValueKey('elder_home_region'),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 fontSize: 16,
                 height: 1.35,
@@ -614,8 +829,6 @@ class _ElderHomeViewState extends State<ElderHomeView> {
                 Expanded(
                   child: Text(
                     title,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       fontSize: 22,
                       height: 1.25,
@@ -648,8 +861,6 @@ class _ElderHomeViewState extends State<ElderHomeView> {
           if (author.isNotEmpty)
             Text(
               author,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 fontSize: 18,
                 fontWeight: FontWeight.w700,
@@ -659,13 +870,7 @@ class _ElderHomeViewState extends State<ElderHomeView> {
           if (author.isNotEmpty) const SizedBox(height: 4),
           Text(
             body,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: 20,
-              height: 1.35,
-              color: cs.onSurface,
-            ),
+            style: TextStyle(fontSize: 20, height: 1.35, color: cs.onSurface),
           ),
         ],
       ),
@@ -685,45 +890,46 @@ class _ElderHomeViewState extends State<ElderHomeView> {
     final fg = enabled ? cs.primary : cs.onSurfaceVariant;
     return SizedBox(
       width: width,
-      height: 96,
-      child: Material(
-        color: enabled
-            ? cs.primary.withValues(alpha: 0.08)
-            : cs.surfaceContainerHighest.withValues(alpha: 0.4),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(18),
-          side: BorderSide(
-            color: enabled
-                ? cs.primary.withValues(alpha: 0.45)
-                : cs.outlineVariant,
-            width: 1.4,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 104),
+        child: Material(
+          color: enabled
+              ? cs.primary.withValues(alpha: 0.08)
+              : cs.surfaceContainerHighest.withValues(alpha: 0.4),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(18),
+            side: BorderSide(
+              color: enabled
+                  ? cs.primary.withValues(alpha: 0.45)
+                  : cs.outlineVariant,
+              width: 1.4,
+            ),
           ),
-        ),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          key: ValueKey(tileKey),
-          onTap: onTap,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Icon(icon, size: 32, color: fg),
-                const SizedBox(height: 6),
-                FittedBox(
-                  fit: BoxFit.scaleDown,
-                  child: Text(
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            key: ValueKey(tileKey),
+            onTap: onTap,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 12),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(icon, size: 32, color: fg),
+                  const SizedBox(height: 6),
+                  // 大字模式不缩小、不截断：放不下就换行，卡片随内容长高。
+                  Text(
                     label,
-                    maxLines: 1,
+                    textAlign: TextAlign.center,
                     style: TextStyle(
                       fontSize: 20,
-                      height: 1.2,
+                      height: 1.25,
                       fontWeight: FontWeight.w700,
                       color: enabled ? cs.onSurface : cs.onSurfaceVariant,
                     ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
@@ -806,8 +1012,8 @@ class _ElderHomeViewState extends State<ElderHomeView> {
     ElderContact contact,
   ) {
     final cs = Theme.of(context).colorScheme;
-    return SizedBox(
-      height: 76,
+    return ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: 84),
       child: Material(
         color: cs.primary,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
@@ -816,7 +1022,7 @@ class _ElderHomeViewState extends State<ElderHomeView> {
           key: ValueKey('elder_contact_$index'),
           onTap: () => unawaited(_callContact(contact)),
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
             child: Row(
               children: [
                 Icon(
@@ -827,33 +1033,32 @@ class _ElderHomeViewState extends State<ElderHomeView> {
                 const SizedBox(width: 12),
                 Expanded(
                   child: Column(
+                    mainAxisSize: MainAxisSize.min,
                     mainAxisAlignment: MainAxisAlignment.center,
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
                         contact.name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                           fontSize: 22,
-                          height: 1.2,
+                          height: 1.25,
                           fontWeight: FontWeight.w800,
                           color: cs.onPrimary,
                         ),
                       ),
+                      const SizedBox(height: 2),
                       Text(
                         contact.phone,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                           fontSize: 16,
-                          height: 1.25,
+                          height: 1.3,
                           color: cs.onPrimary.withValues(alpha: 0.92),
                         ),
                       ),
                     ],
                   ),
                 ),
+                const SizedBox(width: 8),
                 Icon(Icons.call_rounded, size: 30, color: cs.onPrimary),
               ],
             ),
@@ -866,19 +1071,18 @@ class _ElderHomeViewState extends State<ElderHomeView> {
   Widget _buildVoiceSection(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final listening = _listening;
-    final label = listening
-        ? '正在听，请说话…'
-        : (_voiceStarting ? '正在准备…' : '说一句话');
+    final label = listening ? '正在听，请说话…' : (_voiceStarting ? '正在准备…' : '说一句话');
     final hint = listening ? '说完再点一下这个按钮' : '点一下，说出想记的事';
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _sectionTitle(context, '用嘴说，不用打字'),
-        SizedBox(
-          height: 96,
+        ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 96),
           child: FilledButton(
             key: const ValueKey('elder_voice_button'),
             style: FilledButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
               backgroundColor: listening ? cs.tertiary : cs.primary,
               foregroundColor: listening ? cs.onTertiary : cs.onPrimary,
               shape: RoundedRectangleBorder(
@@ -888,6 +1092,7 @@ class _ElderHomeViewState extends State<ElderHomeView> {
             // 不因确认面板打开而禁用按钮：面板由模态遮罩拦截；关闭后按钮立即恢复可点。
             onPressed: () => unawaited(_onVoiceTap()),
             child: Row(
+              mainAxisSize: MainAxisSize.min,
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
                 Icon(
@@ -896,15 +1101,13 @@ class _ElderHomeViewState extends State<ElderHomeView> {
                 ),
                 const SizedBox(width: 12),
                 Flexible(
-                  child: FittedBox(
-                    fit: BoxFit.scaleDown,
-                    child: Text(
-                      label,
-                      maxLines: 1,
-                      style: const TextStyle(
-                        fontSize: 24,
-                        fontWeight: FontWeight.w800,
-                      ),
+                  child: Text(
+                    label,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      fontSize: 24,
+                      height: 1.2,
+                      fontWeight: FontWeight.w800,
                     ),
                   ),
                 ),
@@ -925,8 +1128,6 @@ class _ElderHomeViewState extends State<ElderHomeView> {
               '“${_partial.trim()}”',
               key: const ValueKey('elder_voice_partial'),
               textAlign: TextAlign.center,
-              maxLines: 3,
-              overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 fontSize: 22,
                 height: 1.3,
@@ -944,14 +1145,65 @@ class _ElderHomeViewState extends State<ElderHomeView> {
               color: cs.errorContainer.withValues(alpha: 0.7),
               borderRadius: BorderRadius.circular(14),
             ),
-            child: Text(
-              _voiceNotice!,
-              style: TextStyle(
-                fontSize: 17,
-                height: 1.4,
-                fontWeight: FontWeight.w600,
-                color: cs.onErrorContainer,
-              ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  _voiceNotice!,
+                  style: TextStyle(
+                    fontSize: 17,
+                    height: 1.4,
+                    fontWeight: FontWeight.w600,
+                    color: cs.onErrorContainer,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
+                  children: [
+                    FilledButton(
+                      key: const ValueKey('elder_voice_retry'),
+                      style: FilledButton.styleFrom(
+                        minimumSize: const Size(88, 52),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 10,
+                        ),
+                      ),
+                      onPressed: () {
+                        setState(() => _voiceNotice = null);
+                        unawaited(_onVoiceTap());
+                      },
+                      child: const Text(
+                        '重试',
+                        style: TextStyle(
+                          fontSize: 19,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    OutlinedButton(
+                      key: const ValueKey('elder_voice_later'),
+                      style: OutlinedButton.styleFrom(
+                        minimumSize: const Size(108, 52),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 10,
+                        ),
+                      ),
+                      onPressed: () => setState(() => _voiceNotice = null),
+                      child: const Text(
+                        '稍后处理',
+                        style: TextStyle(
+                          fontSize: 19,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
             ),
           ),
       ],
@@ -968,44 +1220,62 @@ class _ElderHomeViewState extends State<ElderHomeView> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        SizedBox(
-          height: 64,
+        ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 64),
           child: FilledButton.tonalIcon(
             key: const ValueKey('elder_footer_chat'),
+            style: FilledButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            ),
             onPressed: _openChat,
             icon: const Icon(Icons.family_restroom_rounded, size: 28),
             label: const Text(
               '联系家人',
-              style: TextStyle(fontSize: 22, fontWeight: FontWeight.w700),
+              style: TextStyle(
+                fontSize: 22,
+                height: 1.2,
+                fontWeight: FontWeight.w700,
+              ),
             ),
           ),
         ),
         const SizedBox(height: 12),
         // v2.3 H2/H3：长辈版「更多工具」进同一份「全部功能」目录（个人/家庭/学习与工作/管理），
         // 不套用标准版的密集搜索顶栏；仍是大按钮、单一入口。
-        SizedBox(
-          height: 64,
+        ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 64),
           child: FilledButton.tonalIcon(
             key: const ValueKey('elder_footer_more_tools'),
+            style: FilledButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            ),
             onPressed: _openMoreTools,
             icon: const Icon(Icons.widgets_outlined, size: 28),
             label: const Text(
               '更多工具',
-              style: TextStyle(fontSize: 22, fontWeight: FontWeight.w700),
+              style: TextStyle(
+                fontSize: 22,
+                height: 1.2,
+                fontWeight: FontWeight.w700,
+              ),
             ),
           ),
         ),
         const SizedBox(height: 12),
-        SizedBox(
-          height: 60,
+        ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 60),
           child: OutlinedButton.icon(
             key: const ValueKey('elder_footer_settings'),
+            style: OutlinedButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            ),
             onPressed: widget.onOpenSettings,
             icon: Icon(Icons.settings_outlined, size: 26, color: cs.onSurface),
             label: Text(
               '去设置',
               style: TextStyle(
                 fontSize: 20,
+                height: 1.2,
                 fontWeight: FontWeight.w600,
                 color: cs.onSurface,
               ),
@@ -1019,7 +1289,10 @@ class _ElderHomeViewState extends State<ElderHomeView> {
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: Listenable.merge(<Listenable>[widget.state, HomeA11yPrefs.instance]),
+      listenable: Listenable.merge(<Listenable>[
+        widget.state,
+        HomeA11yPrefs.instance,
+      ]),
       builder: (context, _) {
         final cs = Theme.of(context).colorScheme;
         final now = widget.now ?? DateTime.now();
@@ -1032,165 +1305,191 @@ class _ElderHomeViewState extends State<ElderHomeView> {
           child: SafeArea(
             top: true,
             bottom: false,
-            child: SingleChildScrollView(
-              key: const ValueKey('elder_home_scroll'),
-              padding: const EdgeInsets.fromLTRB(20, 16, 20, 32),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  // a. 问候 + 日期 + 农历/节气 + 地区
-                  _buildHeader(context, now),
-                  const SizedBox(height: 24),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                // 失败时固定在顶部，不随内容滚走：始终能点「重试」或「稍后处理」。
+                if (_failureMessage != null && _failureRetry != null)
+                  _buildRecoveryCard(context),
+                // 办结/撤销反馈同样固定在顶部：滚到哪都看得到「已完成」和「撤销」。
+                if (_doneMessage != null) _buildDoneNotice(context),
+                Expanded(
+                  child: SingleChildScrollView(
+                    key: const ValueKey('elder_home_scroll'),
+                    padding: const EdgeInsets.fromLTRB(20, 16, 20, 32),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        // a. 问候 + 日期 + 农历/节气 + 地区
+                        _buildHeader(context, now),
+                        const SizedBox(height: 24),
 
-                  _buildVoiceSection(context),
-                  const SizedBox(height:12),
-                  LayoutBuilder(
-                    builder: (context, constraints) {
-                      final tileWidth = (constraints.maxWidth - 12) / 2;
-                      return Wrap(
-                        spacing: 12,
-                        runSpacing: 12,
-                        children: [
-                          _actionTile(
+                        _buildVoiceSection(context),
+                        const SizedBox(height: 12),
+                        LayoutBuilder(
+                          builder: (context, constraints) {
+                            final tileWidth = (constraints.maxWidth - 12) / 2;
+                            return Wrap(
+                              spacing: 12,
+                              runSpacing: 12,
+                              children: [
+                                _actionTile(
+                                  context,
+                                  tileKey: 'elder_action_expense',
+                                  icon: Icons.edit_note_rounded,
+                                  label: '记一笔',
+                                  onTap: widget.onQuickExpense,
+                                  width: tileWidth,
+                                ),
+                                _actionTile(
+                                  context,
+                                  tileKey: 'elder_action_todo',
+                                  icon: Icons.playlist_add_rounded,
+                                  label: '添待办',
+                                  onTap: widget.onQuickTodo,
+                                  width: tileWidth,
+                                ),
+                                _actionTile(
+                                  context,
+                                  tileKey: 'elder_action_scan',
+                                  icon: Icons.camera_alt_outlined,
+                                  label: '拍一拍 / 识图',
+                                  onTap: widget.onUniversalScan,
+                                  width: tileWidth,
+                                ),
+                                _actionTile(
+                                  context,
+                                  tileKey: 'elder_action_ai',
+                                  icon: Icons.smart_toy_outlined,
+                                  label: '问 AI',
+                                  onTap: widget.onOpenAi,
+                                  width: tileWidth,
+                                ),
+                              ],
+                            );
+                          },
+                        ),
+                        const SizedBox(height: 24),
+
+                        // b. 今天要做什么
+                        _sectionTitle(context, '今天要办'),
+                        if (pendingTodos.isEmpty)
+                          _emptyCard(
                             context,
-                            tileKey: 'elder_action_expense',
-                            icon: Icons.edit_note_rounded,
-                            label: '记一笔',
-                            onTap: widget.onQuickExpense,
-                            width: tileWidth,
-                          ),
-                          _actionTile(
+                            '今天没有待办，真好',
+                            key: const ValueKey('elder_todos_empty'),
+                          )
+                        else
+                          for (final t in pendingTodos.take(3))
+                            _buildTodoTile(context, t),
+                        const SizedBox(height: 20),
+
+                        // c. 家里消息
+                        _sectionTitle(context, '家里消息'),
+                        if (messages.isEmpty)
+                          _emptyCard(
                             context,
-                            tileKey: 'elder_action_todo',
-                            icon: Icons.playlist_add_rounded,
-                            label: '添待办',
-                            onTap: widget.onQuickTodo,
-                            width: tileWidth,
+                            '还没有家里消息，点下面按钮看看',
+                            key: const ValueKey('elder_messages_empty'),
+                          )
+                        else
+                          for (final m in messages)
+                            _buildMessageRow(context, m),
+                        const SizedBox(height: 4),
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(minHeight: 60),
+                          child: FilledButton.icon(
+                            key: const ValueKey('elder_open_chat'),
+                            style: FilledButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 16,
+                                vertical: 12,
+                              ),
+                            ),
+                            onPressed: _openChat,
+                            icon: const Icon(
+                              Icons.chat_bubble_outline_rounded,
+                              size: 26,
+                            ),
+                            label: const Text(
+                              '打开家人聊天',
+                              style: TextStyle(
+                                fontSize: 20,
+                                height: 1.25,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
                           ),
-                          _actionTile(
-                            context,
-                            tileKey: 'elder_action_scan',
-                            icon: Icons.camera_alt_outlined,
-                            label: '拍一拍 / 识图',
-                            onTap: widget.onUniversalScan,
-                            width: tileWidth,
+                        ),
+                        const SizedBox(height: 10),
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(minHeight: 56),
+                          child: OutlinedButton.icon(
+                            key: const ValueKey('elder_refresh'),
+                            style: OutlinedButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 16,
+                                vertical: 12,
+                              ),
+                            ),
+                            onPressed: widget.onRefresh == null
+                                ? null
+                                : () => unawaited(_refresh()),
+                            icon: const Icon(Icons.refresh_rounded, size: 24),
+                            label: const Text(
+                              '刷新',
+                              style: TextStyle(
+                                fontSize: 20,
+                                height: 1.25,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
                           ),
-                          _actionTile(
-                            context,
-                            tileKey: 'elder_action_ai',
-                            icon: Icons.smart_toy_outlined,
-                            label: '问 AI',
-                            onTap: widget.onOpenAi,
-                            width: tileWidth,
+                        ),
+                        const SizedBox(height: 24),
+
+                        // d. 本月花费 + 大按钮
+                        _sectionTitle(context, '这个月的花费'),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 16,
+                            vertical: 18,
                           ),
+                          decoration: _cardDecoration(cs),
+                          child: Text(
+                            '本月花了 ¥${spent.toStringAsFixed(2)}',
+                            key: const ValueKey('elder_month_spend'),
+                            style: TextStyle(
+                              fontSize: 28,
+                              height: 1.25,
+                              fontWeight: FontWeight.w800,
+                              color: cs.onSurface,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          '只是帮您记个数，不会自动扣款，也不会替您付款。',
+                          style: TextStyle(
+                            fontSize: 14,
+                            height: 1.4,
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        // e. 一键联系（v2.3 独立开关：关闭后隐藏拨号区，联系人仍保留）
+                        if (HomeA11yPrefs.instance.oneTapContacts) ...[
+                          _buildContactsSection(context),
+                          const SizedBox(height: 24),
                         ],
-                      );
-                    },
-                  ),
-                  const SizedBox(height: 24),
 
-                  // b. 今天要做什么
-                  _sectionTitle(context, '今天要做什么'),
-                  if (pendingTodos.isEmpty)
-                    _emptyCard(
-                      context,
-                      '今天没有待办，真好',
-                      key: const ValueKey('elder_todos_empty'),
-                    )
-                  else
-                    for (final t in pendingTodos.take(3))
-                      _buildTodoTile(context, t),
-                  const SizedBox(height: 20),
-
-                  // c. 家里消息
-                  _sectionTitle(context, '家里消息'),
-                  if (messages.isEmpty)
-                    _emptyCard(
-                      context,
-                      '还没有家里消息，点下面按钮看看',
-                      key: const ValueKey('elder_messages_empty'),
-                    )
-                  else
-                    for (final m in messages) _buildMessageRow(context, m),
-                  const SizedBox(height: 4),
-                  SizedBox(
-                    height: 60,
-                    child: FilledButton.icon(
-                      key: const ValueKey('elder_open_chat'),
-                      onPressed: _openChat,
-                      icon: const Icon(Icons.chat_bubble_outline_rounded, size: 26),
-                      label: const Text(
-                        '打开家人聊天',
-                        style: TextStyle(
-                          fontSize: 20,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
+                        // g. 底部求助
+                        _buildFooter(context),
+                      ],
                     ),
                   ),
-                  const SizedBox(height: 10),
-                  SizedBox(
-                    height: 56,
-                    child: OutlinedButton.icon(
-                      key: const ValueKey('elder_refresh'),
-                      onPressed: widget.onRefresh == null
-                          ? null
-                          : () => unawaited(_refresh()),
-                      icon: const Icon(Icons.refresh_rounded, size: 24),
-                      label: const Text(
-                        '刷新',
-                        style: TextStyle(
-                          fontSize: 20,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 24),
-
-                  // d. 本月花费 + 大按钮
-                  _sectionTitle(context, '这个月的花费'),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 18,
-                    ),
-                    decoration: _cardDecoration(cs),
-                    child: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      alignment: Alignment.centerLeft,
-                      child: Text(
-                        '本月花了 ¥${spent.toStringAsFixed(2)}',
-                        key: const ValueKey('elder_month_spend'),
-                        style: TextStyle(
-                          fontSize: 28,
-                          height: 1.2,
-                          fontWeight: FontWeight.w800,
-                          color: cs.onSurface,
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    '只是帮您记个数，不会自动扣款，也不会替您付款。',
-                    style: TextStyle(
-                      fontSize: 14,
-                      height: 1.4,
-                      color: cs.onSurfaceVariant,
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  // e. 一键联系（v2.3 独立开关：关闭后隐藏拨号区，联系人仍保留）
-                  if (HomeA11yPrefs.instance.oneTapContacts) ...[
-                    _buildContactsSection(context),
-                    const SizedBox(height: 24),
-                  ],
-
-                  // g. 底部求助
-                  _buildFooter(context),
-                ],
-              ),
+                ),
+              ],
             ),
           ),
         );
@@ -1207,7 +1506,8 @@ class _ElderVoiceConfirmSheet extends StatefulWidget {
   final String initialText;
 
   @override
-  State<_ElderVoiceConfirmSheet> createState() => _ElderVoiceConfirmSheetState();
+  State<_ElderVoiceConfirmSheet> createState() =>
+      _ElderVoiceConfirmSheetState();
 }
 
 class _ElderVoiceConfirmSheetState extends State<_ElderVoiceConfirmSheet> {
@@ -1272,27 +1572,47 @@ class _ElderVoiceConfirmSheetState extends State<_ElderVoiceConfirmSheet> {
                 ),
               ),
               const SizedBox(height: 16),
-              SizedBox(
-                height: 64,
+              ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 64),
                 child: FilledButton.icon(
                   key: const ValueKey('elder_voice_add_todo'),
+                  style: FilledButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 12,
+                    ),
+                  ),
                   onPressed: _submit,
                   icon: const Icon(Icons.check_circle_outline, size: 28),
                   label: const Text(
                     '加为待办',
-                    style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800),
+                    style: TextStyle(
+                      fontSize: 22,
+                      height: 1.2,
+                      fontWeight: FontWeight.w800,
+                    ),
                   ),
                 ),
               ),
               const SizedBox(height: 12),
-              SizedBox(
-                height: 60,
+              ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 60),
                 child: OutlinedButton(
                   key: const ValueKey('elder_voice_cancel'),
+                  style: OutlinedButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 12,
+                    ),
+                  ),
                   onPressed: () => Navigator.of(context).pop(),
                   child: const Text(
                     '取消',
-                    style: TextStyle(fontSize: 22, fontWeight: FontWeight.w600),
+                    style: TextStyle(
+                      fontSize: 22,
+                      height: 1.2,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
               ),

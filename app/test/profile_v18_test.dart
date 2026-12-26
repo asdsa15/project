@@ -104,7 +104,7 @@ void main() {
   });
 
   group('我的页 v1.8 瘦身 · 一级页', () {
-    testWidgets('仅 3 个区块：名片卡 + 4 行核心设置 + 3 行系统与数据，零内联表单与业务工具',
+    testWidgets('一级页 5 个区块：名片卡 + 个人工具 + 家庭协作与计划 + 4 行核心设置 + 3 行系统与数据，零内联表单与业务工具',
         (tester) async {
       _useSurface(tester, const Size(400, 800));
       final state = _memberState();
@@ -113,20 +113,23 @@ void main() {
       // AppBar 仍是「我的」。
       expect(find.text('我的'), findsOneWidget);
 
-      // v2.3 H2：恰好 4 个卡片区块（名片 / 个人工具 / 核心设置 / 系统与数据）。
-      expect(find.byType(Card), findsNWidgets(4));
+      // v2.3 H2：恰好 5 个卡片区块（名片 / 个人工具 / 家庭协作与计划 / 核心设置 / 系统与数据）。
+      expect(find.byType(Card), findsNWidgets(5));
       expect(find.byKey(const ValueKey('profile_v18_account_card')), findsOneWidget);
       expect(find.byKey(const ValueKey('profile_v18_core_section')), findsOneWidget);
       expect(find.byKey(const ValueKey('profile_v18_system_section')), findsOneWidget);
       expect(find.byKey(const ValueKey('profile_personal_tools_card')), findsOneWidget);
       expect(find.byKey(const ValueKey('profile_personal_tools_entry')), findsOneWidget);
+      expect(find.byKey(const ValueKey('profile_family_plan_card')), findsOneWidget);
+      expect(find.byKey(const ValueKey('profile_family_plan_entry')), findsOneWidget);
       expect(find.text('个人设置'), findsOneWidget);
       expect(find.text('系统与数据'), findsOneWidget);
 
-      // 个人工具 1 行（v2.3 H2）+ 核心个人设置 4 行 + 系统与数据 3 行 = 8 行，每行都是 SettingsRow。
-      expect(find.byType(SettingsRow), findsNWidgets(8));
+      // 个人工具 1 行（v2.3 H2）+ 家庭协作与计划 1 行 + 核心个人设置 4 行 + 系统与数据 3 行 = 9 行，每行都是 SettingsRow。
+      expect(find.byType(SettingsRow), findsNWidgets(9));
       const titles = <String>[
         '个人工具',
+        '家庭协作与计划',
         '外观与首页',
         '家庭共享与隐私',
         'AI 助手与记忆',

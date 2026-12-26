@@ -470,6 +470,10 @@ export function getDb(): Database.Database {
   if (!inboxCols.some((c) => c.name === 'url')) {
     db.exec(`ALTER TABLE inbox ADD COLUMN url TEXT`);
   }
+  if (!inboxCols.some((c) => c.name === 'organize_status')) {
+    // 旧行保持 NULL（由客户端按 processed_at 推导），不设默认值以免把历史已处理项误标为待整理。
+    db.exec(`ALTER TABLE inbox ADD COLUMN organize_status TEXT CHECK (organize_status IN ('pending','processing','done'))`);
+  }
 
   if (!(db.prepare('PRAGMA table_info(medications)').all() as {name:string}[]).some(c=>c.name==='taken_slots_json')) {
     db.exec('ALTER TABLE medications ADD COLUMN taken_slots_json TEXT');

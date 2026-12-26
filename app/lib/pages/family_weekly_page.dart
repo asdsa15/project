@@ -1,8 +1,14 @@
-﻿// 家庭公共周报页（v2.0）：按周（周一至周日，Asia/Shanghai）展示
+// ignore_for_file: deprecated_member_use
+// 说明：根壳与现有页面仍使用 flutter/material，本页须与它们保持同一套 Material
+// 类型（Theme / ScaffoldMessenger / Navigator 才能互通），故不改用 material_ui。
+//
+// 家庭公共周报页（v2.0）：按周（周一至周日，Asia/Shanghai）展示
 // 公共支出与分摊、家务交接完成率、共同足迹增量（行程 / 回忆 / 照片）与本周亮点。
 
 import 'package:flutter/material.dart';
 
+import '../features/weekly_decisions/weekly_decisions_models.dart';
+import '../features/weekly_decisions/weekly_decisions_page.dart';
 import '../services/app_state.dart';
 import '../services/v20_service.dart';
 import '../theme/tokens.dart';
@@ -174,6 +180,15 @@ class _FamilyWeeklyPageState extends State<FamilyWeeklyPage> {
                   child: const SizedBox.shrink(),
                 ),
               ),
+            // E3 · 周报末尾：家庭作用域的「本周还要决定什么」内嵌区块
+            // （原地处理 / 稍后提醒 / 本周忽略；不依赖 AI，不跳转到单独页面）。
+            const SizedBox(height: 8),
+            WeeklyDecisionsSection(
+              key: const ValueKey('weekly-decisions-section-family'),
+              state: widget.state,
+              scope: WeeklyScope.family,
+              now: widget.now,
+            ),
           ],
         ),
       ),
@@ -218,9 +233,7 @@ class _FamilyWeeklyPageState extends State<FamilyWeeklyPage> {
                       '$_weekLabel · 周一至周日（Asia/Shanghai）',
                       key: const ValueKey('weekly-week-label'),
                       textAlign: TextAlign.center,
-                      style: kCaptionStyle.copyWith(
-                        color: cs.onSurfaceVariant,
-                      ),
+                      style: kCaptionStyle.copyWith(color: cs.onSurfaceVariant),
                     ),
                   ],
                 ),
@@ -649,9 +662,7 @@ class _FamilyWeeklyPageState extends State<FamilyWeeklyPage> {
                   child: Text(
                     '${(ratio * 100).round()}%',
                     textAlign: TextAlign.right,
-                    style: kCaptionStyle.copyWith(
-                      color: cs.onSurfaceVariant,
-                    ),
+                    style: kCaptionStyle.copyWith(color: cs.onSurfaceVariant),
                   ),
                 ),
               ],
@@ -797,8 +808,7 @@ String _money(dynamic raw) {
   return '${v < 0 ? '-' : ''}¥$buf.${parts[1]}';
 }
 
-Color _mutedOf(ColorScheme cs) =>
-    cs.surfaceContainerHigh;
+Color _mutedOf(ColorScheme cs) => cs.surfaceContainerHigh;
 
 Color _dividerOf(ColorScheme cs) =>
     cs.brightness == Brightness.dark ? cs.outlineVariant : kDividerLight;

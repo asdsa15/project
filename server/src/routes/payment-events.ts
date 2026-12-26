@@ -37,6 +37,7 @@ import {
 } from '../lib/payment-text-parse.js';
 import { HttpError } from '../lib/sync.js';
 import { decodeBase64Image } from './media.js';
+import { checkRecognizeBoundary } from '../lib/ai-boundary.js';
 
 function objectBody(raw: unknown): Record<string, unknown> {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -50,6 +51,8 @@ const recognizeBody = z.object({
   mime: z.enum(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']).default('image/jpeg'),
   /** 给定则把识别结果回填到这个已存在的 pending 事件（不新建事件）；不给定则新建 pending 事件 */
   event_id: z.string().min(1).optional(),
+  /** 端侧 OCR 预提取文本（仅作为不可信提示参与发送前边界检查，不进入提示词） */
+  ocr_hint: z.string().max(20000).optional(),
 });
 
 const parseTextBody = z.object({
@@ -86,12 +89,18 @@ export function registerPaymentEventRoutes(app: FastifyInstance): void {
 
   // 截图识图 → payment_event（不自动入账）
   app.post('/api/payment-events/recognize-image', async (req) => {
-    if (!isLlmConfigured()) {
-      throw new HttpError(503, 'llm_not_configured', '服务端尚未配置大模型密钥，暂不可识图');
-    }
     const parsedBody = recognizeBody.safeParse(req.body ?? {});
     if (!parsedBody.success) {
       throw new HttpError(400, 'invalid_body', parsedBody.error.issues[0]?.message ?? '请求参数不合法');
+    }
+    // §2 发送前数据边界：支付截图/小票为允许型固定 kind=receipt，对可选 OCR 提示做敏感文本拦截，
+    // 命中时在调用模型前直接 403（服务端无法独立 OCR 验证图片像素内容）。
+    const boundary = checkRecognizeBoundary('receipt', parsedBody.data.ocr_hint);
+    if (boundary.blocked) {
+      throw new HttpError(403, boundary.reasonCode ?? 'boundary_blocked', boundary.reason ?? '受限内容禁止上传云端识别');
+    }
+    if (!isLlmConfigured()) {
+      throw new HttpError(503, 'llm_not_configured', '服务端尚未配置大模型密钥，暂不可识图');
     }
     const { image_base64, mime, event_id } = parsedBody.data;
     // 校验图片非空且不超过 2MB，不落盘；失败由 decodeBase64Image 抛 400/413

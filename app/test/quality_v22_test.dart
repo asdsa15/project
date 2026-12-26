@@ -222,8 +222,11 @@ Map<String, dynamic> _tx({
   String category = '餐饮',
   String note = '',
   String confirmStatus = 'confirmed',
-}) =>
-    <String, dynamic>{
+}) {
+  // 默认落在「今天」：记账页按天分组，非今天的日期分组默认折叠，
+  // 固定写死历史日期会让列表进入页面时看不到这些账目。
+  final now = DateTime.now().toUtc().toIso8601String();
+  return <String, dynamic>{
       'id': id,
       'amount': amount,
       'type': type,
@@ -232,9 +235,10 @@ Map<String, dynamic> _tx({
       'confirm_status': confirmStatus,
       'owner_id': 'm1',
       'source': 'manual',
-      'occurred_at': '2026-12-21T02:00:00.000Z',
-      'created_at': '2026-12-21T02:00:00.000Z',
+      'occurred_at': now,
+      'created_at': now,
     };
+}
 
 Map<String, dynamic> _pendingTx({String id = 'p1', double amount = 25.5}) => <String, dynamic>{
       'id': id,
@@ -451,15 +455,27 @@ void main() {
         'ledger-recurring',
         'ledger-aa',
         'ledger-payment-inbox-entry',
-        'ledger-bill-import-wizard',
         'ledger-budget-period',
         'ledger-life-planner',
         'reimburse_entry',
       ]) {
         expect(find.byKey(ValueKey(key)), findsOneWidget, reason: '工具面板不丢入口：$key');
+        expect(
+          tester.widget<InkWell>(find.byKey(ValueKey(key))).onTap,
+          isNotNull,
+          reason: '工具面板入口应可点击：$key',
+        );
       }
-      await tester.tapAt(const Offset(5, 5));
+      // 「导入账单」与「账单导入向导」已合并为同一个入口：面板中保留可点击的
+      // 「导入账单」，点开进入账单导入向导页（不再单独保留 wizard 快捷项）。
+      expect(find.text('导入账单'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('ledger-import')));
       await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('bill-import-page')), findsOneWidget);
+      expect(find.text('账单导入向导'), findsOneWidget);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('ledger-tools-button')), findsOneWidget);
     });
 
     testWidgets('记账搜索：与筛选同源，列表与汇总同步收敛；无匹配给出明确空态；可清空恢复', (tester) async {

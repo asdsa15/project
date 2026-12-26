@@ -309,7 +309,9 @@ extension on HomeTemplateStyle {
 
 /// 随听随读模板的居中书封 + 半露黑胶插画卡片。
 /// 无本地内容时不显示虚假进度，只提供真实「本地阅读 / 本地音乐 / 切回山水日常」操作。
-class LeisureContinueCard extends StatelessWidget {
+/// 读取中与读取失败各有独立文案，失败时由 [onRetry] 提供重试，不再伪装成空态。
+/// 空态的纯装饰插画可在本地折叠（默认展开），折叠后空态说明与全部操作仍然保留。
+class LeisureContinueCard extends StatefulWidget {
   const LeisureContinueCard({
     super.key,
     required this.backgroundColor,
@@ -320,6 +322,9 @@ class LeisureContinueCard extends StatelessWidget {
     this.title,
     this.subtitle,
     this.music = false,
+    this.isLoading = false,
+    this.errorText,
+    this.onRetry,
     required this.onOpenReader,
     required this.onOpenMusic,
     this.onSwitchToDaily,
@@ -333,13 +338,49 @@ class LeisureContinueCard extends StatelessWidget {
   final String? title;
   final String? subtitle;
   final bool music;
+  final bool isLoading;
+  final String? errorText;
+  final VoidCallback? onRetry;
   final VoidCallback onOpenReader;
   final VoidCallback onOpenMusic;
   final VoidCallback? onSwitchToDaily;
 
   @override
+  State<LeisureContinueCard> createState() => _LeisureContinueCardState();
+}
+
+class _LeisureContinueCardState extends State<LeisureContinueCard> {
+  bool _decorCollapsed = false;
+
+  @override
   Widget build(BuildContext context) {
-    final hasRecent = title != null && title!.trim().isNotEmpty;
+    final backgroundColor = widget.backgroundColor;
+    final borderColor = widget.borderColor;
+    final inkColor = widget.inkColor;
+    final secondaryInkColor = widget.secondaryInkColor;
+    final hasError =
+        !widget.isLoading &&
+        widget.errorText != null &&
+        widget.errorText!.trim().isNotEmpty;
+    final hasRecent =
+        !widget.isLoading &&
+        !hasError &&
+        widget.title != null &&
+        widget.title!.trim().isNotEmpty;
+    final isEmpty = !widget.isLoading && !hasError && !hasRecent;
+    final headline = widget.isLoading
+        ? '正在读取最近听读…'
+        : hasError
+        ? '最近听读读取失败'
+        : hasRecent
+        ? widget.title!
+        : '还没有正在听读的内容';
+    final sub = widget.isLoading
+        ? '请稍候'
+        : hasError
+        ? widget.errorText!.trim()
+        : (widget.subtitle ?? '从手机导入小说或音乐');
+    final showIllustration = !(isEmpty && _decorCollapsed);
     return Container(
       key: const ValueKey('home_leisure_continue_card'),
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
@@ -353,114 +394,118 @@ class LeisureContinueCard extends StatelessWidget {
         children: [
           Row(
             children: [
-              SizedBox(
-                width: 68,
-                height: 56,
-                child: FittedBox(
-                  child: SizedBox(
-                    width: 176,
-                    height: 122,
-                    child: Stack(
-                      alignment: Alignment.center,
-                      children: <Widget>[
-                        // 黑胶唱片（向右探出）
-                        Positioned(
-                          right: 12,
-                          child: Container(
-                            width: 102,
-                            height: 102,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              color: const Color(0xFF23222E),
-                              border: Border.all(
-                                color: const Color(0xFF3E3C4F),
-                                width: 2,
+              if (showIllustration)
+                SizedBox(
+                  key: const ValueKey('home_leisure_decor'),
+                  width: 68,
+                  height: 56,
+                  child: FittedBox(
+                    child: SizedBox(
+                      width: 176,
+                      height: 122,
+                      child: Stack(
+                        alignment: Alignment.center,
+                        children: <Widget>[
+                          // 黑胶唱片（向右探出）
+                          Positioned(
+                            right: 12,
+                            child: Container(
+                              width: 102,
+                              height: 102,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                color: const Color(0xFF23222E),
+                                border: Border.all(
+                                  color: const Color(0xFF3E3C4F),
+                                  width: 2,
+                                ),
                               ),
-                            ),
-                            child: Center(
-                              child: Container(
-                                width: 30,
-                                height: 30,
-                                decoration: const BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  color: Color(0xFFE7B37F),
+                              child: Center(
+                                child: Container(
+                                  width: 30,
+                                  height: 30,
+                                  decoration: const BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    color: Color(0xFFE7B37F),
+                                  ),
                                 ),
                               ),
                             ),
                           ),
-                        ),
-                        // 书封（左侧前景）
-                        Positioned(
-                          left: 16,
-                          child: ClipRRect(
-                            borderRadius: BorderRadius.circular(12),
-                            child: Container(
-                              width: 102,
-                              height: 118,
-                              decoration: const BoxDecoration(
-                                gradient: LinearGradient(
-                                  begin: Alignment.topCenter,
-                                  end: Alignment.bottomCenter,
-                                  colors: <Color>[
-                                    Color(0xFF6A6096),
-                                    Color(0xFFC09C9C),
+                          // 书封（左侧前景）
+                          Positioned(
+                            left: 16,
+                            child: ClipRRect(
+                              borderRadius: BorderRadius.circular(12),
+                              child: Container(
+                                width: 102,
+                                height: 118,
+                                decoration: const BoxDecoration(
+                                  gradient: LinearGradient(
+                                    begin: Alignment.topCenter,
+                                    end: Alignment.bottomCenter,
+                                    colors: <Color>[
+                                      Color(0xFF6A6096),
+                                      Color(0xFFC09C9C),
+                                    ],
+                                  ),
+                                ),
+                                child: Stack(
+                                  children: <Widget>[
+                                    // 封面小月亮
+                                    Positioned(
+                                      right: 16,
+                                      top: 28,
+                                      child: Container(
+                                        width: 22,
+                                        height: 22,
+                                        decoration: const BoxDecoration(
+                                          shape: BoxShape.circle,
+                                          color: Color(0xFFF6D69E),
+                                        ),
+                                      ),
+                                    ),
+                                    // 封面远山剪影
+                                    Positioned.fill(
+                                      child: CustomPaint(
+                                        painter: _CoverMountainPainter(),
+                                      ),
+                                    ),
+                                    Positioned(
+                                      left: 10,
+                                      top: 14,
+                                      right: 10,
+                                      child: Text(
+                                        hasRecent
+                                            ? widget.title!.trim()
+                                            : '随听随读',
+                                        maxLines: 2,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 13.5,
+                                          fontWeight: FontWeight.w600,
+                                          height: 1.25,
+                                        ),
+                                      ),
+                                    ),
                                   ],
                                 ),
                               ),
-                              child: Stack(
-                                children: <Widget>[
-                                  // 封面小月亮
-                                  Positioned(
-                                    right: 16,
-                                    top: 28,
-                                    child: Container(
-                                      width: 22,
-                                      height: 22,
-                                      decoration: const BoxDecoration(
-                                        shape: BoxShape.circle,
-                                        color: Color(0xFFF6D69E),
-                                      ),
-                                    ),
-                                  ),
-                                  // 封面远山剪影
-                                  Positioned.fill(
-                                    child: CustomPaint(
-                                      painter: _CoverMountainPainter(),
-                                    ),
-                                  ),
-                                  Positioned(
-                                    left: 10,
-                                    top: 14,
-                                    right: 10,
-                                    child: Text(
-                                      hasRecent ? title!.trim() : '随听随读',
-                                      maxLines: 2,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        color: Colors.white,
-                                        fontSize: 13.5,
-                                        fontWeight: FontWeight.w600,
-                                        height: 1.25,
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ),
                             ),
                           ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
                 ),
-              ),
-              const SizedBox(width: 8),
+              if (showIllustration) const SizedBox(width: 8),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      hasRecent ? title! : '还没有正在听读的内容',
+                      headline,
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
@@ -470,16 +515,16 @@ class LeisureContinueCard extends StatelessWidget {
                       ),
                     ),
                     Text(
-                      subtitle ?? '从手机导入小说或音乐',
+                      sub,
                       style: TextStyle(color: secondaryInkColor, fontSize: 12),
                     ),
                   ],
                 ),
               ),
-              if (!hasRecent && onSwitchToDaily != null)
+              if (isEmpty && widget.onSwitchToDaily != null)
                 IconButton(
                   tooltip: '切回山水日常',
-                  onPressed: onSwitchToDaily,
+                  onPressed: widget.onSwitchToDaily,
                   icon: const Icon(Icons.landscape_outlined),
                 ),
             ],
@@ -487,24 +532,53 @@ class LeisureContinueCard extends StatelessWidget {
           const SizedBox(height: 4),
           Wrap(
             spacing: 8,
+            runSpacing: 4,
             alignment: WrapAlignment.center,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               FilledButton.icon(
                 style: FilledButton.styleFrom(
                   padding: const EdgeInsets.symmetric(horizontal: 12),
                 ),
-                onPressed: onOpenReader,
+                onPressed: widget.onOpenReader,
                 icon: const Icon(Icons.menu_book_outlined, size: 17),
-                label: Text(hasRecent && !music ? '继续阅读' : '打开书架'),
+                label: Text(hasRecent && !widget.music ? '继续阅读' : '打开书架'),
               ),
               OutlinedButton.icon(
                 style: OutlinedButton.styleFrom(
                   padding: const EdgeInsets.symmetric(horizontal: 12),
                 ),
-                onPressed: onOpenMusic,
+                onPressed: widget.onOpenMusic,
                 icon: const Icon(Icons.headphones_outlined, size: 17),
-                label: Text(music ? '继续听歌' : '本地音乐'),
+                label: Text(widget.music ? '继续听歌' : '本地音乐'),
               ),
+              if (hasError && widget.onRetry != null)
+                FilledButton.tonalIcon(
+                  key: const ValueKey('home_leisure_retry'),
+                  style: FilledButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                  ),
+                  onPressed: widget.onRetry,
+                  icon: const Icon(Icons.refresh_rounded, size: 17),
+                  label: const Text('重试'),
+                ),
+              if (isEmpty)
+                TextButton.icon(
+                  key: const ValueKey('home_leisure_decor_toggle'),
+                  style: TextButton.styleFrom(
+                    foregroundColor: secondaryInkColor,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                  ),
+                  onPressed: () =>
+                      setState(() => _decorCollapsed = !_decorCollapsed),
+                  icon: Icon(
+                    _decorCollapsed
+                        ? Icons.expand_more_rounded
+                        : Icons.expand_less_rounded,
+                    size: 18,
+                  ),
+                  label: Text(_decorCollapsed ? '展开插画' : '收起插画'),
+                ),
             ],
           ),
         ],

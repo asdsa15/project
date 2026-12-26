@@ -343,8 +343,10 @@ void main() {
       expect(captured.url.toString(), 'https://example.test/api/payment-events/parse-text');
       expect(captured.headers['X-API-Key'], 'k-1');
       final body = jsonDecode(captured.body) as Map<String, dynamic>;
-      // 摘要已包含标题「张三」，不重复拼接标题
-      expect(body['text'], '[转账] 张三 向你转账 128.50 元 手机号 13800138000');
+      // 摘要已包含标题「张三」，不重复拼接标题；AI 出站前手机号在设备端脱敏，
+      // 原文不得离开设备（见 ai_boundary_guard.scrubClientPickupCredentials）。
+      expect(body['text'], '[转账] 张三 向你转账 128.50 元 手机号 [手机号已脱敏]');
+      expect(captured.body.contains('13800138000'), isFalse, reason: '手机号原文不得出站');
       expect(res.kind, 'transfer');
       expect(res.direction, 'income');
       expect(res.amountCents, 12850);
@@ -388,6 +390,25 @@ void main() {
         throwsA(isA<PaymentInboxApiException>().having((e) => e.statusCode, 'statusCode', 400)),
       );
       expect(calls, before, reason: '空文本不应发起请求');
+    });
+
+    test('aiParseReview：命中本机隐私边界直接拦截（422），不调用云端、不发起请求', () async {
+      var calls = 0;
+      final client = MockClient((req) async {
+        calls++;
+        return _jsonResponse({'ok': true, 'fields': 'oops'});
+      });
+      final svc = NativePaymentReviewService(
+        client: client,
+        configLoader: () async => (baseUrl: 'https://example.test', apiKey: 'k'),
+      );
+      await expectLater(
+        svc.aiParseReview(_reviewRow(rawSummary: '体检报告 血压 150/95 复诊')),
+        throwsA(isA<PaymentInboxApiException>()
+            .having((e) => e.statusCode, 'statusCode', 422)
+            .having((e) => e.code, 'code', 'client_boundary_blocked_health')),
+      );
+      expect(calls, 0, reason: '命中健康隐私边界时不得发起网络请求');
     });
 
     test('loadLocalReviews 合并缓存与原生队列并持久化；ackReview 调原生并移除缓存', () async {

@@ -4,21 +4,27 @@
 //   每步有状态、说明、操作按钮；回到前台自动刷新；只用 SnackBar 提示，不弹窗骚扰。
 // - [AutoRecordHealthBanner]：可嵌入记账页/自动记账入口的 primaryContainer 风格提醒横幅，
 //   仅在「通知使用权未开启 / 尚未捕获 / 超过 24 小时无捕获」时出现，可关闭且不阻塞操作。
+//   其中「超过 24 小时无捕获」只表示近期没有新捕获，不等于掉线或权限异常。
 //
 // 所有原生调用都经 [CaptureHealthService]；测试可注入 Fake 或 mock MethodChannel。
 
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+
 import 'reconcile_page.dart';
+
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../services/app_state.dart';
+import '../services/auto_record_status.dart';
 import '../services/capture_health.dart';
 import '../services/native_bridge.dart';
-import '../services/payment_inbox_service.dart' show maskPaymentSummary, paymentReviewIdOf;
+import '../services/payment_inbox_service.dart'
+    show maskPaymentSummary, paymentReviewIdOf;
 import '../theme/tokens.dart';
 import '../widgets/common/app_card.dart';
+import 'life_planner/bill_import_page.dart';
 
 /// 横幅关闭状态的持久化：只记录被关闭时的原因签名（如 `notificationOff`），
 /// 健康原因变化后会重新出现；插件不可用（如测试环境）时静默忽略。
@@ -53,6 +59,7 @@ class AutoRecordBannerStore {
 /// 自动记账健康提醒横幅（primaryContainer 风格、可关闭、不阻塞）。
 ///
 /// 展示条件见 [autoRecordBannerReason]：原生数据可用且（通知使用权未开启 / 尚未捕获 / 超过 24h 无捕获）。
+/// 超过 24h 无捕获只提示「近期暂无新捕获」，不宣称掉线；只有权限 / 监听中断等明确信号才视为异常。
 /// 点击操作按钮默认进入 [AutoRecordGuidePage]；回到前台自动重新检测。
 class AutoRecordHealthBanner extends StatefulWidget {
   const AutoRecordHealthBanner({
@@ -147,10 +154,8 @@ class _AutoRecordHealthBannerState extends State<AutoRecordHealthBanner>
       Navigator.of(context)
           .push<void>(
             MaterialPageRoute<void>(
-              builder: (_) => AutoRecordGuidePage(
-                service: _service,
-                now: widget.now,
-              ),
+              builder: (_) =>
+                  AutoRecordGuidePage(service: _service, now: widget.now),
             ),
           )
           .then((_) {
@@ -227,7 +232,9 @@ class _AutoRecordHealthBannerState extends State<AutoRecordHealthBanner>
                     onPressed: widget.onManualAdd,
                     icon: const Icon(Icons.edit_note_rounded, size: 16),
                     label: const Text('手动补一笔', style: TextStyle(fontSize: 12)),
-                    style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
+                    style: FilledButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                    ),
                   ),
                 if (widget.onImportBills != null)
                   OutlinedButton.icon(
@@ -235,12 +242,16 @@ class _AutoRecordHealthBannerState extends State<AutoRecordHealthBanner>
                     onPressed: widget.onImportBills,
                     icon: const Icon(Icons.picture_as_pdf_outlined, size: 16),
                     label: const Text('导入账单对账', style: TextStyle(fontSize: 12)),
-                    style: OutlinedButton.styleFrom(visualDensity: VisualDensity.compact),
+                    style: OutlinedButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                    ),
                   ),
                 TextButton(
                   key: const ValueKey('outage_ack_btn'),
                   onPressed: _ackOutage,
-                  style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                  ),
                   child: const Text('已核对', style: TextStyle(fontSize: 12)),
                 ),
               ],
@@ -308,10 +319,7 @@ class _AutoRecordHealthBannerState extends State<AutoRecordHealthBanner>
               children: [
                 Text(
                   copy.message,
-                  style: textTheme.bodySmall?.copyWith(
-                    color: fg,
-                    height: 1.4,
-                  ),
+                  style: textTheme.bodySmall?.copyWith(color: fg, height: 1.4),
                 ),
                 const SizedBox(height: 2),
                 TextButton.icon(
@@ -359,18 +367,13 @@ class _AutoRecordHealthBannerState extends State<AutoRecordHealthBanner>
       );
     case AutoRecordBannerReason.stale:
       return (
-        title: '超过 24 小时未捕获到支付通知',
-        message: '可能被系统省电策略限制，点此检查电池优化白名单与自启动设置。',
+        title: '自动记账已开启，近期暂无新捕获',
+        message: '不等于掉线：若这 24 小时没有用微信 / 支付宝 / 银行支付，可能只是没有支付通知。若近期确有支付却未捕获，再检查电池优化白名单与自启动设置。',
         action: '查看保活设置',
         icon: Icons.battery_alert_outlined,
       );
     case AutoRecordBannerReason.none:
-      return (
-        title: '',
-        message: '',
-        action: '',
-        icon: Icons.info_outline,
-      );
+      return (title: '', message: '', action: '', icon: Icons.info_outline);
   }
 }
 
@@ -418,6 +421,9 @@ class _AutoRecordGuidePageState extends State<AutoRecordGuidePage>
     WidgetsBinding.instance.addObserver(this);
     _state = widget.state ?? AppState.activeInstance;
     _state?.addListener(_onAppStateChanged);
+    // 离线写队列是独立的 ChangeNotifier，不经过 AppState.notifyListeners，
+    // 单独订阅才能在补导 / 同步后刷新「待上传」。
+    _state?.outbox.addListener(_onAppStateChanged);
     unawaited(_load());
   }
 
@@ -428,6 +434,7 @@ class _AutoRecordGuidePageState extends State<AutoRecordGuidePage>
   @override
   void dispose() {
     _state?.removeListener(_onAppStateChanged);
+    _state?.outbox.removeListener(_onAppStateChanged);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -485,7 +492,17 @@ class _AutoRecordGuidePageState extends State<AutoRecordGuidePage>
       appBar: AppBar(
         title: const Text('自动记账健康'),
         actions: [
-if(_state!=null)IconButton(tooltip:'待核对',icon:const Icon(Icons.fact_check_outlined,size:21),onPressed:()=>Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>ReconcilePage(state:_state!)))),
+          if (_state != null)
+            IconButton(
+              tooltip: '待核对',
+              icon: const Icon(Icons.fact_check_outlined, size: 21),
+              onPressed: () => Navigator.push(
+                context,
+                MaterialPageRoute<void>(
+                  builder: (_) => ReconcilePage(state: _state!),
+                ),
+              ),
+            ),
           IconButton(
             key: const ValueKey('guide_refresh'),
             tooltip: '重新检测',
@@ -505,10 +522,7 @@ if(_state!=null)IconButton(tooltip:'待核对',icon:const Icon(Icons.fact_check_
                 ],
               ),
             )
-          : RefreshIndicator(
-              onRefresh: _load,
-              child: _buildContent(context),
-            ),
+          : RefreshIndicator(onRefresh: _load, child: _buildContent(context)),
     );
   }
 
@@ -524,6 +538,7 @@ if(_state!=null)IconButton(tooltip:'待核对',icon:const Icon(Icons.fact_check_
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           _buildSummary(context, health, now),
+          _buildStatusOverview(context, health, now),
           const SizedBox(height: 2),
           _buildPrivacyNote(context),
           if (_state != null) ...[
@@ -535,9 +550,8 @@ if(_state!=null)IconButton(tooltip:'待核对',icon:const Icon(Icons.fact_check_
             padding: const EdgeInsets.only(left: 2, bottom: 8),
             child: Text(
               '按顺序完成下面 4 步',
-              style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                fontWeight: FontWeight.w600,
-              ),
+              style: Theme.of(context).textTheme.titleSmall
+                  ?.copyWith(fontWeight: FontWeight.w600),
             ),
           ),
           _buildNotificationStep(context, health),
@@ -557,7 +571,11 @@ if(_state!=null)IconButton(tooltip:'待核对',icon:const Icon(Icons.fact_check_
 
   // ---- 整体状态总结 -------------------------------------------------------
 
-  Widget _buildSummary(BuildContext context, CaptureHealth health, DateTime now) {
+  Widget _buildSummary(
+    BuildContext context,
+    CaptureHealth health,
+    DateTime now,
+  ) {
     final cs = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
     final overall = autoRecordOverall(health, now: now);
@@ -566,21 +584,25 @@ if(_state!=null)IconButton(tooltip:'待核对',icon:const Icon(Icons.fact_check_
     final Color? background = switch (overall) {
       AutoRecordOverall.healthy ||
       AutoRecordOverall.waitingFirstCapture ||
-      AutoRecordOverall.needsKeepAlive =>
-        cs.primaryContainer,
+      AutoRecordOverall.needsKeepAlive => cs.primaryContainer,
+      AutoRecordOverall.stale => cs.surfaceContainerHighest.withValues(
+        alpha: 0.6,
+      ),
       _ => null,
     };
-    final Color foreground = background != null
-        ? cs.onPrimaryContainer
-        : cs.onSurface;
-    final Color iconColor = background != null
-        ? cs.onPrimaryContainer
-        : switch (overall) {
-            AutoRecordOverall.notificationOff ||
-            AutoRecordOverall.stale =>
-              kWarning,
-            _ => cs.onSurfaceVariant,
-          };
+    final Color foreground = switch (overall) {
+      AutoRecordOverall.healthy ||
+      AutoRecordOverall.waitingFirstCapture ||
+      AutoRecordOverall.needsKeepAlive => cs.onPrimaryContainer,
+      _ => cs.onSurface,
+    };
+    final Color iconColor = switch (overall) {
+      AutoRecordOverall.healthy ||
+      AutoRecordOverall.waitingFirstCapture ||
+      AutoRecordOverall.needsKeepAlive => cs.onPrimaryContainer,
+      AutoRecordOverall.notificationOff => cs.error,
+      _ => cs.onSurfaceVariant,
+    };
 
     return AppCard(
       key: const ValueKey('guide_summary'),
@@ -621,6 +643,180 @@ if(_state!=null)IconButton(tooltip:'待核对',icon:const Icon(Icons.fact_check_
     );
   }
 
+  // ---- 记账可靠性 · 状态速览 A/B ------------------------------------------
+
+  /// 四项本机事实：通知权限 / 最近捕获 / 待上传 / 最近成功同步。
+  /// 均为只读投影，不依赖 AI 服务；长时间没有捕获不会显示成「掉线」或异常色。
+  Widget _buildStatusOverview(
+    BuildContext context,
+    CaptureHealth health,
+    DateTime now,
+  ) {
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    final state = _state;
+    final status = projectAutoRecordStatus(
+      health: health,
+      now: now,
+      pendingOutboxCount: state?.pendingOutboxCount ?? 0,
+      failedOutboxCount: state?.failedOutboxCount ?? 0,
+      lastSyncedAt: state?.lastSyncedAt,
+      lastSyncTime: state?.lastSyncTime,
+      hasLocalState: state != null,
+    );
+    return AppCard(
+      key: const ValueKey('guide_status_overview'),
+      padding: const EdgeInsets.all(14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.fact_check_outlined, size: 18, color: cs.primary),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '记账状态',
+                  style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w600),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 2),
+          Text(
+            '四项事实分开显示；本机状态独立读取，不依赖 AI 服务。',
+            style: tt.bodySmall?.copyWith(
+              color: cs.onSurfaceVariant,
+              height: 1.4,
+            ),
+          ),
+          if (status.explicitIssue != null) ...[
+            const SizedBox(height: 10),
+            Container(
+              key: const ValueKey('auto_record_status_issue'),
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: cs.errorContainer,
+                borderRadius: BorderRadius.circular(kRadiusControl),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(
+                    Icons.error_outline,
+                    size: 18,
+                    color: cs.onErrorContainer,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      status.explicitIssue!,
+                      style: tt.bodySmall?.copyWith(
+                        color: cs.onErrorContainer,
+                        height: 1.4,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          const SizedBox(height: 10),
+          for (var i = 0; i < status.facts.length; i++) ...[
+            if (i > 0)
+              Divider(
+                height: 16,
+                color: cs.outlineVariant.withValues(alpha: 0.6),
+              ),
+            _buildStatusFact(context, status.facts[i]),
+          ],
+          const SizedBox(height: 8),
+          SizedBox(
+            width: double.infinity,
+            child: FilledButton.tonalIcon(
+              key: const ValueKey('auto_record_import_bills_btn'),
+              onPressed: () => unawaited(_openBillImport()),
+              icon: const Icon(Icons.upload_file_outlined, size: 18),
+              label: const Text('补导账单'),
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            '没有捕获到或漏记的支付，可用微信 / 支付宝 / 银行账单文件补导，确认后才入账。',
+            style: tt.bodySmall?.copyWith(
+              color: cs.onSurfaceVariant,
+              height: 1.4,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildStatusFact(BuildContext context, AutoRecordStatusFact fact) {
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    final valueColor = fact.tone == AutoRecordFactTone.warn
+        ? cs.error
+        : cs.onSurface;
+    return Padding(
+      key: ValueKey('auto_record_status_${fact.key}'),
+      padding: const EdgeInsets.symmetric(vertical: 2),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            fact.label,
+            style: tt.labelMedium?.copyWith(
+              color: cs.onSurfaceVariant,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            fact.value,
+            key: ValueKey('auto_record_status_${fact.key}_value'),
+            style: tt.titleSmall?.copyWith(
+              color: valueColor,
+              fontWeight: FontWeight.w700,
+              height: 1.3,
+            ),
+          ),
+          if (fact.detail.isNotEmpty) ...[
+            const SizedBox(height: 2),
+            Text(
+              fact.detail,
+              key: ValueKey('auto_record_status_${fact.key}_detail'),
+              style: tt.bodySmall?.copyWith(
+                color: cs.onSurfaceVariant,
+                height: 1.4,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  /// 「补导账单」始终可达：即使从未捕获、通知权限未开启或 AI 服务关闭，
+  /// 也直接进入现有手动补导页面。未登录时只提示，不崩溃。
+  Future<void> _openBillImport() async {
+    final state = _state ?? AppState.activeInstance;
+    if (!mounted) return;
+    if (state == null) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(const SnackBar(content: Text('暂时无法打开账单补导，请先完成登录后重试')));
+      return;
+    }
+    await Navigator.push<void>(
+      context,
+      MaterialPageRoute<void>(builder: (_) => BillImportPage(state: state)),
+    );
+    if (mounted) unawaited(_load());
+  }
+
   ({String title, String subtitle, IconData icon}) _overallCopy(
     AutoRecordOverall overall,
     CaptureHealth health,
@@ -642,9 +838,7 @@ if(_state!=null)IconButton(tooltip:'待核对',icon:const Icon(Icons.fact_check_
       case AutoRecordOverall.needsKeepAlive:
         final last = health.lastEventAt;
         return (
-          title: last == null
-              ? '已开启通知使用权，建议完成保活设置'
-              : '自动记账已开启，建议完成保活设置',
+          title: last == null ? '已开启通知使用权，建议完成保活设置' : '自动记账已开启，建议完成保活设置',
           subtitle: last == null
               ? '继续完成电池优化白名单与自启动设置，再付款验证第一条捕获。'
               : '最近一次捕获在${formatCaptureAge(last, now)}；加入电池优化白名单可减少被系统限制的概率。',
@@ -658,9 +852,9 @@ if(_state!=null)IconButton(tooltip:'待核对',icon:const Icon(Icons.fact_check_
         );
       case AutoRecordOverall.stale:
         return (
-          title: '超过 24 小时未捕获到支付通知',
-          subtitle: '可能被系统省电策略限制，请检查电池优化白名单和自启动 / 后台运行设置。',
-          icon: Icons.warning_amber_rounded,
+          title: '已开启，超过 24 小时暂无新捕获',
+          subtitle: '这不等于掉线：若近期没有用微信 / 支付宝 / 银行支付，可能只是没有支付通知。若期间确实付过款却未捕获，再检查电池优化白名单与自启动 / 后台运行设置。',
+          icon: Icons.hourglass_bottom_rounded,
         );
       case AutoRecordOverall.healthy:
         return (
@@ -788,7 +982,11 @@ if(_state!=null)IconButton(tooltip:'待核对',icon:const Icon(Icons.fact_check_
           const SizedBox(height: 4),
           Text(
             '识别结果需人工确认后才入账；误判可点「这不是账单」，后续同类通知不再入账（自动确认规则保持不变）。',
-            style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant, height: 1.4),
+            style: TextStyle(
+              fontSize: 12,
+              color: cs.onSurfaceVariant,
+              height: 1.4,
+            ),
           ),
           if (total == 0)
             Padding(
@@ -827,7 +1025,9 @@ if(_state!=null)IconButton(tooltip:'待核对',icon:const Icon(Icons.fact_check_
     final amount = (tx['amount'] as num?)?.toDouble() ?? 0;
     final category = (tx['category'] ?? '').toString().trim();
     final note = (tx['note'] ?? '').toString().trim();
-    final title = note.isNotEmpty ? note : (category.isNotEmpty ? category : '自动记账');
+    final title = note.isNotEmpty
+        ? note
+        : (category.isNotEmpty ? category : '自动记账');
     return Padding(
       key: ValueKey('guide_recent_tx_$id'),
       padding: const EdgeInsets.only(top: 8),
@@ -841,7 +1041,10 @@ if(_state!=null)IconButton(tooltip:'待核对',icon:const Icon(Icons.fact_check_
                   '$title · ¥${amount.toStringAsFixed(2)}',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
                 Text(
                   '待确认自动记账${category.isNotEmpty ? ' · $category' : ''}',
@@ -858,7 +1061,9 @@ if(_state!=null)IconButton(tooltip:'待核对',icon:const Icon(Icons.fact_check_
               visualDensity: VisualDensity.compact,
               padding: const EdgeInsets.symmetric(horizontal: 8),
             ),
-            onPressed: id.isEmpty ? null : () => unawaited(_markTxNotBill(s, tx)),
+            onPressed: id.isEmpty
+                ? null
+                : () => unawaited(_markTxNotBill(s, tx)),
             child: const Text('非账单'),
           ),
           FilledButton.tonal(
@@ -867,7 +1072,9 @@ if(_state!=null)IconButton(tooltip:'待核对',icon:const Icon(Icons.fact_check_
               visualDensity: VisualDensity.compact,
               padding: const EdgeInsets.symmetric(horizontal: 10),
             ),
-            onPressed: id.isEmpty ? null : () => unawaited(_confirmPendingTx(s, tx)),
+            onPressed: id.isEmpty
+                ? null
+                : () => unawaited(_confirmPendingTx(s, tx)),
             child: const Text('确认'),
           ),
         ],
@@ -884,7 +1091,9 @@ if(_state!=null)IconButton(tooltip:'待核对',icon:const Icon(Icons.fact_check_
     final id = paymentReviewIdOf(r);
     final rawTitle = (r['title'] ?? '').toString().trim();
     final summary = maskPaymentSummary(r['raw_summary'] ?? r['summary']);
-    final title = rawTitle.isNotEmpty ? rawTitle : (summary.isNotEmpty ? summary : '本机通知');
+    final title = rawTitle.isNotEmpty
+        ? rawTitle
+        : (summary.isNotEmpty ? summary : '本机通知');
     return Padding(
       key: ValueKey('guide_recent_review_$id'),
       padding: const EdgeInsets.only(top: 8),
@@ -898,7 +1107,10 @@ if(_state!=null)IconButton(tooltip:'待核对',icon:const Icon(Icons.fact_check_
                   title,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
                 Text(
                   '本机通知待核对${summary.isNotEmpty ? ' · $summary' : ''}',
@@ -911,7 +1123,9 @@ if(_state!=null)IconButton(tooltip:'待核对',icon:const Icon(Icons.fact_check_
           ),
           TextButton(
             key: ValueKey('guide_not_bill_review_$id'),
-            onPressed: id.isEmpty ? null : () => unawaited(_markReviewNotBill(s, id, r)),
+            onPressed: id.isEmpty
+                ? null
+                : () => unawaited(_markReviewNotBill(s, id, r)),
             child: const Text('这不是账单'),
           ),
         ],
@@ -933,13 +1147,11 @@ if(_state!=null)IconButton(tooltip:'待核对',icon:const Icon(Icons.fact_check_
     } else if (enabled) {
       status = '已开启';
       tone = _PillTone.ok;
-      description =
-          'LifeOS 已获得通知使用权，可以读取微信、支付宝、银行等支付通知，并在本机解析金额、方向和时间。';
+      description = 'LifeOS 已获得通知使用权，可以读取微信、支付宝、银行等支付通知，并在本机解析金额、方向和时间。';
     } else {
       status = '未开启';
       tone = _PillTone.warn;
-      description =
-          '系统目前没有允许 LifeOS 读取通知。没有这项权限，自动记账不会捕获任何支付通知。点「去设置」后，在列表里找到 LifeOS 并允许通知使用权。';
+      description = '系统目前没有允许 LifeOS 读取通知。没有这项权限，自动记账不会捕获任何支付通知。点「去设置」后，在列表里找到 LifeOS 并允许通知使用权。';
     }
     return _StepCard(
       key: const ValueKey('guide_step_notification'),
@@ -951,9 +1163,8 @@ if(_state!=null)IconButton(tooltip:'待核对',icon:const Icon(Icons.fact_check_
       description: description,
       actionKey: const ValueKey('guide_action_notification'),
       actionLabel: '去设置',
-      onAction: () => unawaited(
-        _openSetting(_service.openNotificationSettings, '通知使用权'),
-      ),
+      onAction: () =>
+          unawaited(_openSetting(_service.openNotificationSettings, '通知使用权')),
     );
   }
 
@@ -978,8 +1189,7 @@ if(_state!=null)IconButton(tooltip:'待核对',icon:const Icon(Icons.fact_check_
     } else {
       status = '未加入白名单';
       tone = _PillTone.warn;
-      description =
-          '未加入白名单时，系统省电策略可能在后台停止监听，导致漏记支付通知。点「去设置」后选择「允许」或「不限制」；若未弹出系统请求，会在电池优化列表中手动找到 LifeOS。';
+      description = '未加入白名单时，系统省电策略可能在后台停止监听，导致漏记支付通知。点「去设置」后选择「允许」或「不限制」；若未弹出系统请求，会在电池优化列表中手动找到 LifeOS。';
     }
     return _StepCard(
       key: const ValueKey('guide_step_battery'),
@@ -1012,9 +1222,8 @@ if(_state!=null)IconButton(tooltip:'待核对',icon:const Icon(Icons.fact_check_
           '${autostartGuidance(health.manufacturer)}\n系统没有检测自启动状态的接口，完成设置后请以「最近捕获」是否持续更新为准。',
       actionKey: const ValueKey('guide_action_autostart'),
       actionLabel: '去设置',
-      onAction: () => unawaited(
-        _openSetting(_service.openAutoStartSettings, '自启动 / 后台运行'),
-      ),
+      onAction: () =>
+          unawaited(_openSetting(_service.openAutoStartSettings, '自启动 / 后台运行')),
     );
   }
 
@@ -1045,10 +1254,10 @@ if(_state!=null)IconButton(tooltip:'待核对',icon:const Icon(Icons.fact_check_
             '最近一次捕获：$age（${formatCaptureTime(health.lastEventAt)}）。自动记账正在正常接收支付通知。';
       case CaptureFreshness.stale:
         final age = formatCaptureAge(health.lastEventAt, now);
-        status = '超过 24 小时';
-        tone = _PillTone.warn;
+        status = '近期暂无新捕获';
+        tone = _PillTone.neutral;
         description =
-            '最近一次捕获是 $age（${formatCaptureTime(health.lastEventAt)}），已超过 24 小时没有新的捕获。可能被系统省电或自启动策略限制，请检查第 2、3 步；如果近期确实没有使用微信 / 支付宝 / 银行支付，可忽略此提示。';
+            '最近一次捕获是 $age（${formatCaptureTime(health.lastEventAt)}），已超过 24 小时没有新的捕获。这不等于掉线：若近期没有用微信 / 支付宝 / 银行支付，可能只是没有支付通知；若期间确实付过款却未捕获，再检查第 2、3 步的保活设置。';
     }
     final pendingNote = health.available
         ? '\n本机待确认 ${health.pendingPaymentCount} 笔，待人工核对 ${health.pendingReviewCount} 笔。'
@@ -1072,7 +1281,9 @@ if(_state!=null)IconButton(tooltip:'待核对',icon:const Icon(Icons.fact_check_
     final cs = Theme.of(context).colorScheme;
     final items = health.recentDiag.reversed.toList(growable: false);
     String fmtTs(dynamic raw) {
-      final ms = raw is num ? raw.toInt() : int.tryParse(raw?.toString() ?? '') ?? 0;
+      final ms = raw is num
+          ? raw.toInt()
+          : int.tryParse(raw?.toString() ?? '') ?? 0;
       if (ms <= 0) return '--:--';
       final dt = DateTime.fromMillisecondsSinceEpoch(ms).toLocal();
       String p2(int n) => n.toString().padLeft(2, '0');
@@ -1125,7 +1336,10 @@ if(_state!=null)IconButton(tooltip:'待核对',icon:const Icon(Icons.fact_check_
                           width: 72,
                           child: Text(
                             fmtTs(item['ts']),
-                            style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: cs.onSurfaceVariant,
+                            ),
                           ),
                         ),
                         Expanded(
@@ -1134,14 +1348,23 @@ if(_state!=null)IconButton(tooltip:'待核对',icon:const Icon(Icons.fact_check_
                             children: [
                               Text(
                                 '${item['channel'] ?? ''} · ${outcomeLabel((item['outcome'] ?? '').toString())}',
-                                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                ),
                               ),
-                              if ((item['summary'] ?? '').toString().trim().isNotEmpty)
+                              if ((item['summary'] ?? '')
+                                  .toString()
+                                  .trim()
+                                  .isNotEmpty)
                                 Text(
                                   item['summary'].toString(),
                                   maxLines: 2,
                                   overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    color: cs.onSurfaceVariant,
+                                  ),
                                 ),
                             ],
                           ),
@@ -1161,10 +1384,8 @@ if(_state!=null)IconButton(tooltip:'待核对',icon:const Icon(Icons.fact_check_
       padding: const EdgeInsets.fromLTRB(4, 2, 4, 0),
       child: Text(
         '说明：Android 没有查询自启动状态的公开接口，第 3 步需要你手动确认。不同品牌系统的设置入口和名称可能略有差异；从系统设置返回 LifeOS 时，本页会自动重新检测，也可以随时下拉刷新。',
-        style: Theme.of(context).textTheme.bodySmall?.copyWith(
-          color: cs.onSurfaceVariant,
-          height: 1.5,
-        ),
+        style: Theme.of(context).textTheme.bodySmall
+            ?.copyWith(color: cs.onSurfaceVariant, height: 1.5),
       ),
     );
   }
@@ -1207,10 +1428,8 @@ class _StatusPill extends StatelessWidget {
       ),
       child: Text(
         label,
-        style: Theme.of(context).textTheme.labelSmall?.copyWith(
-          color: fg,
-          fontWeight: FontWeight.w600,
-        ),
+        style: Theme.of(context).textTheme.labelSmall
+            ?.copyWith(color: fg, fontWeight: FontWeight.w600),
       ),
     );
   }

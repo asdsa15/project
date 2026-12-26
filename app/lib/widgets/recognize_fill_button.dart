@@ -1,9 +1,12 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 
+import '../services/ai_boundary_guard.dart';
 import '../services/api_client.dart';
+import '../services/vision_preprocess_service.dart';
 import '../utils/recognize_fields.dart';
 
 /// 图片原始字节上限，与服务端保持一致（2MB）。
@@ -39,6 +42,7 @@ class RecognizeFillButton extends StatefulWidget {
     this.label = 'AI 识图',
     this.recognizer,
     this.picker,
+    this.preprocessService,
   });
 
   /// 服务端识别类型：package / wishlist / shopping / medication / certificate / event / exam / grade。
@@ -56,12 +60,17 @@ class RecognizeFillButton extends StatefulWidget {
   /// 可选注入：测试替身；为空时用 ImagePicker 压缩选图（1600px / 质量 80）。
   final RecognizeImagePicker? picker;
 
+  /// 可选注入：测试替身；为空时使用本机 [VisionPreprocessService] 做 OCR 预检。
+  final VisionPreprocessService? preprocessService;
+
   @override
   State<RecognizeFillButton> createState() => _RecognizeFillButtonState();
 }
 
 class _RecognizeFillButtonState extends State<RecognizeFillButton> {
   final ImagePicker _imagePicker = ImagePicker();
+  late final VisionPreprocessService _preprocess =
+      widget.preprocessService ?? VisionPreprocessService();
   ScaffoldMessengerState? _messenger;
   bool _busy = false;
 
@@ -161,7 +170,7 @@ class _RecognizeFillButtonState extends State<RecognizeFillButton> {
       // 用户取消选图：静默返回，不清空任何已填内容
       if (file == null) return;
 
-      final List<int> bytes;
+      final Uint8List bytes;
       try {
         bytes = await file.readAsBytes();
       } catch (_) {
@@ -177,11 +186,27 @@ class _RecognizeFillButtonState extends State<RecognizeFillButton> {
         return;
       }
 
+      // 先在本机 OCR 判定内容；失败/无法判定/命中敏感内容都不上传云端。
+      final precheck = await precheckClientImageForCloud(
+        _preprocess,
+        bytes,
+        kind: widget.kind,
+        name: file.name,
+        mimeType: mimeForImagePath(file.path),
+        filePath: file.path,
+      );
+      if (!mounted) return;
+      if (!precheck.allowed) {
+        _toast('${precheck.reason ?? '图片未通过本机安全预检，不会上传云端。'}也可直接手动填写表单。');
+        return;
+      }
+      final upload = precheck.preprocess!;
+
       final RecognizeOutcome outcome;
       try {
         final res = await _recognize(
-          base64Encode(bytes),
-          mimeForImagePath(file.path),
+          base64Encode(upload.bytes),
+          upload.mimeType,
         );
         outcome = RecognizeOutcome.fromResponse(res);
       } on ApiException catch (e) {

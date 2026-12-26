@@ -284,6 +284,7 @@ CREATE TABLE IF NOT EXISTS inbox (
   image_url    TEXT,
   url          TEXT,
   processed_at TEXT,
+  organize_status TEXT CHECK (organize_status IN ('pending','processing','done')),
   created_at   TEXT NOT NULL,
   updated_at   TEXT NOT NULL,
   deleted_at   TEXT,

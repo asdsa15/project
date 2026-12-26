@@ -16,6 +16,7 @@ import 'dart:io' show SocketException;
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'ai_boundary_guard.dart';
 import 'native_bridge.dart';
 
 /// 支付事件场景（与 server/src/lib/payment-events.ts PAYMENT_EVENT_KINDS 对齐）。
@@ -29,7 +30,12 @@ const List<String> kPaymentEventKinds = [
 ];
 
 /// 支付事件状态：pending 待处理 / recorded 已记录（内部划转不计收支）/ resolved 已入账 / ignored 已忽略。
-const List<String> kPaymentEventStatuses = ['pending', 'recorded', 'resolved', 'ignored'];
+const List<String> kPaymentEventStatuses = [
+  'pending',
+  'recorded',
+  'resolved',
+  'ignored',
+];
 
 /// 服务端允许的最大金额：100_000_000_000 分（10 亿元）。
 const int kPaymentEventMaxCents = 100000000000;
@@ -183,12 +189,16 @@ bool shouldAutoConfirmAutoPayment({
   bool isRefund = false,
 }) {
   if (!enableAutoConfirm) return false;
-  if (amountCents == null || amountCents <= 0 || amountCents >= 5000) return false;
+  if (amountCents == null || amountCents <= 0 || amountCents >= 5000)
+    return false;
   if (!categoryConfidence.isFinite || categoryConfidence < 0.85) return false;
   if (isFirstMerchant) return false;
   if (isRefund) return false;
   final k = normalizePaymentKind(kind);
-  if (k == 'refund' || k == 'transfer' || k == 'red_packet' || k == 'internal_move') {
+  if (k == 'refund' ||
+      k == 'transfer' ||
+      k == 'red_packet' ||
+      k == 'internal_move') {
     return false;
   }
   return k == 'payment' || k == 'auto_debit';
@@ -431,7 +441,8 @@ class PaymentEventItem {
   }
 
   /// 已入账事件的关联交易提示。
-  String get linkedText => linkedTxnId == null || linkedTxnId!.isEmpty ? '' : '已生成账目 $linkedTxnId';
+  String get linkedText =>
+      linkedTxnId == null || linkedTxnId!.isEmpty ? '' : '已生成账目 $linkedTxnId';
 }
 
 /// 解析收件箱/通用列表响应：接受 `{items: [...]}` 或直接数组；非法条目跳过，不抛异常。
@@ -478,7 +489,10 @@ typedef PaymentInboxConfigLoader = Future<PaymentInboxConfig?> Function();
 Future<PaymentInboxConfig?> _loadConfigFromPrefs() async {
   try {
     final prefs = await SharedPreferences.getInstance();
-    final url = (prefs.getString('server_url') ?? '').trim().replaceAll(RegExp(r'/+$'), '');
+    final url = (prefs.getString('server_url') ?? '').trim().replaceAll(
+      RegExp(r'/+$'),
+      '',
+    );
     final key = (prefs.getString('api_key') ?? '').trim();
     if (url.isEmpty) return null;
     return (baseUrl: url, apiKey: key);
@@ -531,7 +545,11 @@ Future<Map<String, dynamic>> paymentInboxRequest(
         break;
       case 'POST':
         res = await client
-            .post(uri, headers: headers, body: jsonEncode(body ?? const <String, dynamic>{}))
+            .post(
+              uri,
+              headers: headers,
+              body: jsonEncode(body ?? const <String, dynamic>{}),
+            )
             .timeout(timeout);
         break;
       case 'DELETE':
@@ -557,7 +575,9 @@ Future<Map<String, dynamic>> paymentInboxRequest(
     }
   }
   if (res.statusCode < 200 || res.statusCode >= 300) {
-    final msg = (decoded['message'] ?? decoded['error'] ?? '').toString().trim();
+    final msg = (decoded['message'] ?? decoded['error'] ?? '')
+        .toString()
+        .trim();
     final code = decoded['code']?.toString();
     throw PaymentInboxApiException(
       res.statusCode,
@@ -572,7 +592,11 @@ Future<Map<String, dynamic>> paymentInboxRequest(
 abstract class PaymentInboxApi {
   /// 列出事件；[status] 取 pending / recorded / resolved / ignored / all（默认 pending），
   /// [kind] 可选六类场景过滤。
-  Future<List<PaymentEventItem>> listInbox({String status = 'pending', String? kind, int limit = 100});
+  Future<List<PaymentEventItem>> listInbox({
+    String status = 'pending',
+    String? kind,
+    int limit = 100,
+  });
 
   /// 补金额/确认入账。已 resolved 的事件重复调用由服务端幂等返回原结果，不会重复记账。
   /// [amountCents] 为 null 时表示按事件已有金额直接确认入账（缺金额会得到 400 amount_required）。
@@ -591,8 +615,8 @@ class PaymentInboxService implements PaymentInboxApi {
     http.Client? client,
     PaymentInboxConfigLoader? configLoader,
     this.timeout = const Duration(seconds: 15),
-  })  : _client = client ?? http.Client(),
-        _configLoader = configLoader ?? _loadConfigFromPrefs;
+  }) : _client = client ?? http.Client(),
+       _configLoader = configLoader ?? _loadConfigFromPrefs;
 
   static final PaymentInboxService instance = PaymentInboxService();
 
@@ -606,17 +630,33 @@ class PaymentInboxService implements PaymentInboxApi {
     Map<String, String>? query,
     Map<String, dynamic>? body,
   }) {
-    return paymentInboxRequest(_client, _configLoader, timeout, method, path, query: query, body: body);
+    return paymentInboxRequest(
+      _client,
+      _configLoader,
+      timeout,
+      method,
+      path,
+      query: query,
+      body: body,
+    );
   }
 
   @override
-  Future<List<PaymentEventItem>> listInbox({String status = 'pending', String? kind, int limit = 100}) async {
+  Future<List<PaymentEventItem>> listInbox({
+    String status = 'pending',
+    String? kind,
+    int limit = 100,
+  }) async {
     final query = <String, String>{
       'status': status,
       if (kind != null && kind.isNotEmpty) 'kind': kind,
       'limit': '$limit',
     };
-    final res = await _request('GET', '/api/payment-events/inbox', query: query);
+    final res = await _request(
+      'GET',
+      '/api/payment-events/inbox',
+      query: query,
+    );
     return parseInboxResponse(res);
   }
 
@@ -627,7 +667,11 @@ class PaymentInboxService implements PaymentInboxApi {
     final body = <String, dynamic>{
       if (amountCents != null) 'amount_cents': amountCents,
     };
-    final res = await _request('POST', '/api/payment-events/${Uri.encodeComponent(cleanId)}/resolve', body: body);
+    final res = await _request(
+      'POST',
+      '/api/payment-events/${Uri.encodeComponent(cleanId)}/resolve',
+      body: body,
+    );
     final event = parseEventEnvelope(res);
     if (event == null) throw PaymentInboxApiException(502, '服务器返回的支付事件无法解析');
     return event;
@@ -637,7 +681,11 @@ class PaymentInboxService implements PaymentInboxApi {
   Future<PaymentEventItem> ignoreEvent(String id) async {
     final cleanId = id.trim();
     if (cleanId.isEmpty) throw PaymentInboxApiException(400, '缺少支付事件编号');
-    final res = await _request('POST', '/api/payment-events/${Uri.encodeComponent(cleanId)}/ignore', body: const {});
+    final res = await _request(
+      'POST',
+      '/api/payment-events/${Uri.encodeComponent(cleanId)}/ignore',
+      body: const {},
+    );
     final event = parseEventEnvelope(res);
     if (event == null) throw PaymentInboxApiException(502, '服务器返回的支付事件无法解析');
     return event;
@@ -647,7 +695,10 @@ class PaymentInboxService implements PaymentInboxApi {
   Future<bool> deleteEvent(String id) async {
     final cleanId = id.trim();
     if (cleanId.isEmpty) throw PaymentInboxApiException(400, '缺少支付事件编号');
-    final res = await _request('DELETE', '/api/payment-events/${Uri.encodeComponent(cleanId)}');
+    final res = await _request(
+      'DELETE',
+      '/api/payment-events/${Uri.encodeComponent(cleanId)}',
+    );
     return res['deleted'] == true || res['already_deleted'] == true;
   }
 }
@@ -732,7 +783,11 @@ List<Map<String, dynamic>> mergePaymentReviews(
   for (final e in incoming) {
     final id = paymentReviewIdOf(e);
     if (id.isEmpty || seen.contains(id)) continue;
-    out.add({...?cachedById[id], ...Map<String, dynamic>.from(e), 'review_id': id});
+    out.add({
+      ...?cachedById[id],
+      ...Map<String, dynamic>.from(e),
+      'review_id': id,
+    });
     seen.add(id);
   }
   for (final e in cached) {
@@ -840,7 +895,9 @@ Future<void> markPendingReviewAck(
   );
   final idx = entries.indexWhere((e) => (e['review_id'] ?? '') == id);
   if (idx >= 0) {
-    if (txnId != null && txnId.isNotEmpty && (entries[idx]['txn_id'] ?? '') == '') {
+    if (txnId != null &&
+        txnId.isNotEmpty &&
+        (entries[idx]['txn_id'] ?? '') == '') {
       entries[idx]['txn_id'] = txnId;
     }
     if (eventId != null &&
@@ -873,7 +930,9 @@ Future<void> removePendingReviewAck(String reviewId) async {
 /// 构造发给服务端 /api/payment-events/parse-text 的文本：标题 + 脱敏摘要（标题已含在摘要里不重复），≤800 字。
 String buildPaymentReviewParseText(Map<String, dynamic> review) {
   final title = (review['title'] ?? '').toString().trim();
-  final summary = (review['raw_summary'] ?? review['summary'] ?? '').toString().trim();
+  final summary = (review['raw_summary'] ?? review['summary'] ?? '')
+      .toString()
+      .trim();
   final parts = <String>[];
   if (summary.isNotEmpty) {
     if (title.isNotEmpty && !summary.contains(title)) parts.add(title);
@@ -946,7 +1005,9 @@ class PaymentAiParseResult {
     final f = Map<String, dynamic>.from(fieldsRaw);
     final kind = normalizePaymentKind(f['kind']);
     final dirRaw = (f['direction'] ?? '').toString().trim().toLowerCase();
-    final direction = (dirRaw == 'expense' || dirRaw == 'income') ? dirRaw : 'unknown';
+    final direction = (dirRaw == 'expense' || dirRaw == 'income')
+        ? dirRaw
+        : 'unknown';
     int? amount;
     final a = f['amount_cents'];
     if (a is num && a.isFinite && a >= 0) {
@@ -964,9 +1025,13 @@ class PaymentAiParseResult {
     final warnings = warnsRaw is List
         ? warnsRaw.map((e) => e.toString()).where((e) => e.isNotEmpty).toList()
         : const <String>[];
-    final candRaw = decoded['candidate_categories'] ?? f['candidate_categories'];
+    final candRaw =
+        decoded['candidate_categories'] ?? f['candidate_categories'];
     final candidates = candRaw is List
-        ? candRaw.map((e) => e.toString().trim()).where((e) => e.isNotEmpty).toList()
+        ? candRaw
+              .map((e) => e.toString().trim())
+              .where((e) => e.isNotEmpty)
+              .toList()
         : const <String>[];
     String? nullableStr(dynamic v) {
       final s = v?.toString().trim() ?? '';
@@ -988,7 +1053,8 @@ class PaymentAiParseResult {
       source: (decoded['source'] ?? 'llm').toString().trim().isEmpty
           ? 'llm'
           : (decoded['source'] ?? 'llm').toString().trim(),
-      categorySource: (decoded['category_source'] ?? 'llm').toString().trim().isEmpty
+      categorySource:
+          (decoded['category_source'] ?? 'llm').toString().trim().isEmpty
           ? 'llm'
           : (decoded['category_source'] ?? 'llm').toString().trim(),
       candidateCategories: candidates,
@@ -1026,12 +1092,13 @@ class NativePaymentReviewService
     Future<List<Map<String, dynamic>>> Function()? drain,
     Future<void> Function(String reviewId)? ack,
     this.timeout = const Duration(seconds: 65),
-  })  : _client = client ?? http.Client(),
-        _configLoader = configLoader ?? _loadConfigFromPrefs,
-        _drain = drain ?? NativeBridge.drainPendingPaymentReviews,
-        _ack = ack ?? NativeBridge.ackPaymentReviewStrict;
+  }) : _client = client ?? http.Client(),
+       _configLoader = configLoader ?? _loadConfigFromPrefs,
+       _drain = drain ?? NativeBridge.drainPendingPaymentReviews,
+       _ack = ack ?? NativeBridge.ackPaymentReviewStrict;
 
-  static final NativePaymentReviewService instance = NativePaymentReviewService();
+  static final NativePaymentReviewService instance =
+      NativePaymentReviewService();
 
   final http.Client _client;
   final PaymentInboxConfigLoader _configLoader;
@@ -1059,13 +1126,13 @@ class NativePaymentReviewService
     final filteredDrained = pendingAck.isEmpty
         ? drained
         : drained
-            .where((e) => !pendingAck.contains(paymentReviewIdOf(e)))
-            .toList(growable: false);
+              .where((e) => !pendingAck.contains(paymentReviewIdOf(e)))
+              .toList(growable: false);
     final filteredCached = pendingAck.isEmpty
         ? cached
         : cached
-            .where((e) => !pendingAck.contains(paymentReviewIdOf(e)))
-            .toList(growable: false);
+              .where((e) => !pendingAck.contains(paymentReviewIdOf(e)))
+              .toList(growable: false);
     final merged = mergePaymentReviews(filteredCached, filteredDrained);
     if (filteredDrained.isNotEmpty ||
         merged.length != cached.length ||
@@ -1112,18 +1179,32 @@ class NativePaymentReviewService
   }
 
   @override
-  Future<PaymentAiParseResult> aiParseReview(Map<String, dynamic> review) async {
+  Future<PaymentAiParseResult> aiParseReview(
+    Map<String, dynamic> review,
+  ) async {
     final text = buildPaymentReviewParseText(review);
     if (text.isEmpty) {
       throw PaymentInboxApiException(400, '通知内容为空，无法识别');
     }
+    // 方案 §6.2：通知正文会发往云端大模型做字段解析，必须在最终请求体之前做隐私边界
+    // 检查（命中医药/证件/敏感保单等直接拦截，不发起请求）；取件码、手机号等取件凭据
+    // 在发送前脱敏，避免离开设备。拦截后通知仍保留在本机待核对列表，可手动入账。
+    final guard = checkClientOutboundBoundary(text);
+    if (guard.blocked) {
+      throw PaymentInboxApiException(
+        422,
+        guard.reason ?? '通知内容未通过本机隐私预检，不会发送给云端模型。',
+        code: guard.reasonCode,
+      );
+    }
+    final safeText = scrubClientPickupCredentials(text);
     final res = await paymentInboxRequest(
       _client,
       _configLoader,
       timeout,
       'POST',
       '/api/payment-events/parse-text',
-      body: <String, dynamic>{'text': text},
+      body: <String, dynamic>{'text': safeText},
     );
     final parsed = PaymentAiParseResult.tryFromResponse(res);
     if (parsed == null) {

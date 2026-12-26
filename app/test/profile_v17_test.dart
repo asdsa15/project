@@ -107,20 +107,25 @@ double _dy(WidgetTester tester, String key) =>
 
 void main() {
   group('我的页 v1.7 入口', () {
-    testWidgets('v2.3：一级页 4 个区块（新增个人工具行）；首页、外观与 AI 入口移入二级页，业务工具不再出现', (tester) async {
+    testWidgets('v2.3：一级页 5 个区块（个人工具 + 家庭协作与计划）；首页、外观与 AI 入口移入二级页，业务工具不再出现', (tester) async {
       _useView(tester, const Size(500, 4200));
       await _pumpProfile(tester);
 
-      // 一级页只有 4 个卡片区块：个人名片卡、个人工具卡（v2.3 H2，1 行）、4 行核心设置、3 行系统与数据。
+      // 一级页只有 5 个卡片区块：个人名片卡、个人工具卡（v2.3 H2，1 行）、
+      // 家庭协作与计划（1 行）、4 行核心设置、3 行系统与数据。
       expect(find.byKey(const ValueKey('profile_v18_account_card')), findsOneWidget);
       expect(find.byKey(const ValueKey('profile_v18_core_section')), findsOneWidget);
       expect(find.byKey(const ValueKey('profile_v18_system_section')), findsOneWidget);
       expect(find.byKey(const ValueKey('profile_personal_tools_card')), findsOneWidget);
       expect(find.byKey(const ValueKey('profile_personal_tools_entry')), findsOneWidget);
-      expect(find.byType(Card), findsNWidgets(4));
+      expect(find.byKey(const ValueKey('profile_family_plan_card')), findsOneWidget);
+      expect(find.byKey(const ValueKey('profile_family_plan_entry')), findsOneWidget);
+      expect(find.text('家庭协作与计划'), findsOneWidget);
+      expect(find.byType(Card), findsNWidgets(5));
       expect(find.text('个人工具'), findsOneWidget);
       for (final key in const [
         'profile_personal_tools_entry',
+        'profile_family_plan_entry',
         'profile_v18_appearance_row',
         'profile_v18_privacy_row',
         'profile_v18_ai_row',
@@ -131,7 +136,16 @@ void main() {
       ]) {
         expect(find.byKey(ValueKey(key)), findsOneWidget, reason: '一级页应有入口行 $key');
       }
-      expect(find.byType(SettingsRow), findsNWidgets(8));
+      expect(find.byType(SettingsRow), findsNWidgets(9));
+      // 家庭协作入口位于个人工具之后、核心个人设置之前。
+      expect(
+        _dy(tester, 'profile_personal_tools_card'),
+        lessThan(_dy(tester, 'profile_family_plan_card')),
+      );
+      expect(
+        _dy(tester, 'profile_family_plan_card'),
+        lessThan(_dy(tester, 'profile_v18_core_section')),
+      );
       // 内联长表单与业务工具不再出现在「我的」一级页（由二级页 / 全局侧栏与首页全部功能承载）。
       expect(find.byType(TextField), findsNothing);
       expect(find.byType(ListTile), findsNothing);

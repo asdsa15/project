@@ -9,6 +9,8 @@ import 'package:lifeos_app/services/api_client.dart';
 import 'package:lifeos_app/utils/recognize_fields.dart';
 import 'package:lifeos_app/widgets/recognize_fill_button.dart';
 
+import 'ai_boundary_test_helpers.dart';
+
 /// 测试用客户端：识别请求全部通过注入的 recognizer 替身完成，不会真正发网络请求。
 LifeOsApiClient _dummyClient() =>
     LifeOsApiClient(baseUrl: 'http://127.0.0.1:1', apiKey: 'test');
@@ -65,7 +67,15 @@ void main() {
           'list': [1, 2],
         },
         'items': 'not-a-list',
-        'warnings': ['  安全提示  ', '', null, 123, false, {'x': 1}, '另一条'],
+        'warnings': [
+          '  安全提示  ',
+          '',
+          null,
+          123,
+          false,
+          {'x': 1},
+          '另一条',
+        ],
       });
       expect(o.fields['current_price'], '299.5');
       expect(o.fields['target_price'], '199');
@@ -163,10 +173,7 @@ void main() {
       expect(mergePickupCode('放门口', ''), '放门口');
       expect(mergePickupCode('', '3-2-1004'), '取件码：3-2-1004');
       expect(mergePickupCode('放门口', '3-2-1004'), '放门口；取件码：3-2-1004');
-      expect(
-        mergePickupCode('放门口；取件码：旧码；已付费', '新码'),
-        '放门口；取件码：新码；已付费',
-      );
+      expect(mergePickupCode('放门口；取件码：旧码；已付费', '新码'), '放门口；取件码：新码；已付费');
       expect(mergePickupCode('取件码:旧码', '新码'), '取件码：新码');
     });
 
@@ -191,14 +198,24 @@ void main() {
             'credit': '',
             'semester': '2026秋',
           }, // 缺学分 → 跳过
-          {'course_name': '  ', 'score': '90', 'credit': '2', 'semester': '2026秋'},
+          {
+            'course_name': '  ',
+            'score': '90',
+            'credit': '2',
+            'semester': '2026秋',
+          },
           {
             'course_name': '线性代数',
             'score': '88',
             'credit': '3',
             'semester': '',
           }, // 学期为空 → 用 fallback
-          {'course_name': '大学物理', 'score': '79.5', 'credit': '3.5', 'semester': '2025春'},
+          {
+            'course_name': '大学物理',
+            'score': '79.5',
+            'credit': '3.5',
+            'semester': '2025春',
+          },
         ],
       });
       final rows = validGradeRows(o, fallbackSemester: '2026秋');
@@ -221,7 +238,10 @@ void main() {
       });
       final rows = validGradeRows(o, fallbackSemester: '   ');
       expect(rows.single.semester, '2026秋');
-      expect(validGradeRows(const RecognizeOutcome(), fallbackSemester: '2026秋'), isEmpty);
+      expect(
+        validGradeRows(const RecognizeOutcome(), fallbackSemester: '2026秋'),
+        isEmpty,
+      );
     });
   });
 
@@ -240,6 +260,7 @@ void main() {
             body: RecognizeFillButton(
               kind: 'wishlist',
               client: _dummyClient(),
+              preprocessService: allowedVisionPreprocess(),
               picker: (source) async {
                 pickerSources.add(source);
                 if (source == ImageSource.camera) {
@@ -312,6 +333,7 @@ void main() {
             body: RecognizeFillButton(
               kind: 'package',
               client: _dummyClient(),
+              preprocessService: allowedVisionPreprocess(),
               picker: (_) async => null,
               recognizer: (_, _, _) async {
                 called = true;
@@ -339,6 +361,7 @@ void main() {
             body: RecognizeFillButton(
               kind: 'package',
               client: _dummyClient(),
+              preprocessService: allowedVisionPreprocess(),
               picker: (_) async =>
                   _fakeImage(Uint8List(kRecognizeMaxImageBytes + 1), 'big.jpg'),
               recognizer: (_, _, _) async {
@@ -369,6 +392,7 @@ void main() {
             body: RecognizeFillButton(
               kind: 'shopping',
               client: _dummyClient(),
+              preprocessService: allowedVisionPreprocess(),
               picker: (_) async => _fakeImage([1, 2, 3], 'a.jpg'),
               recognizer: (_, _, _) async {
                 if (mode == 0) throw ApiException(429, '今日识图次数已用完');
@@ -415,6 +439,7 @@ void main() {
                       content: RecognizeFillButton(
                         kind: 'exam',
                         client: _dummyClient(),
+                        preprocessService: allowedVisionPreprocess(),
                         picker: (_) async => _fakeImage([1, 2, 3], 'a.jpg'),
                         recognizer: (_, _, _) => completer.future,
                         onFilled: (_) async => filled = true,
@@ -485,6 +510,7 @@ void main() {
                                 button: RecognizeFillButton(
                                   kind: 'exam',
                                   client: _dummyClient(),
+                                  preprocessService: allowedVisionPreprocess(),
                                   picker: (_) async =>
                                       _fakeImage([1, 2, 3], 'ticket.jpg'),
                                   recognizer: (kind, b64, mime) async => {
@@ -499,8 +525,14 @@ void main() {
                                   onFilled: (outcome) async {
                                     if (!dctx.mounted) return;
                                     final f = outcome.fields;
-                                    fillTextIfPresent(nameCtrl, pickField(f, 'name'));
-                                    fillTextIfPresent(dateCtrl, pickField(f, 'exam_date'));
+                                    fillTextIfPresent(
+                                      nameCtrl,
+                                      pickField(f, 'name'),
+                                    );
+                                    fillTextIfPresent(
+                                      dateCtrl,
+                                      pickField(f, 'exam_date'),
+                                    );
                                     setS(() {
                                       aiWarnings
                                         ..clear()
@@ -601,6 +633,7 @@ void main() {
                                 button: RecognizeFillButton(
                                   kind: 'grade',
                                   client: _dummyClient(),
+                                  preprocessService: allowedVisionPreprocess(),
                                   onFilled: (_) async {},
                                 ),
                               ),

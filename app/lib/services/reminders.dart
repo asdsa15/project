@@ -38,9 +38,11 @@ List<Map<String, dynamic>> planReminders(
       if (row['is_active'] == 0 || row['is_completed'] == 1) continue;
       void add(DateTime at, String body) {
         final h = at.hour;
+        var shifted = false;
         if (start < end
             ? h >= start && h < end
             : start > end && (h >= start || h < end)) {
+          shifted = true;
           at = DateTime(
             at.year,
             at.month,
@@ -54,6 +56,8 @@ List<Map<String, dynamic>> planReminders(
           'title': reminderLabels[kind],
           'body': body,
           'key': "$kind-${row['id']}-${day(at)}",
+          // 提醒中心只读展示「因安静时段顺延」；原生排程忽略额外字段。
+          if (shifted) 'shifted_by_quiet_hours': true,
         });
       }
 
@@ -130,7 +134,9 @@ List<Map<String, dynamic>> planReminders(
     for (int i = 0; i < 7; i++) {
       var at = DateTime(now.year, now.month, now.day + i, 20, 30);
       final h = at.hour;
+      var shifted = false;
       if (start < end ? h >= start && h < end : start > end && (h >= start || h < end)) {
+        shifted = true;
         at = DateTime(at.year, at.month, at.day + (start > end && h >= start ? 1 : 0), end);
       }
       if (!at.isAfter(now)) continue;
@@ -140,6 +146,7 @@ List<Map<String, dynamic>> planReminders(
         'body': body,
         'key': 'pending-review-${day(at)}',
         'overdue': overdue > 0,
+        if (shifted) 'shifted_by_quiet_hours': true,
       });
     }
   }

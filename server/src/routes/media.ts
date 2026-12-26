@@ -14,6 +14,7 @@ import { env } from '../config.js';
 import { getDb } from '../db/index.js';
 import { extractJsonObject, isLlmConfigured } from '../lib/llm.js';
 import { HttpError } from '../lib/sync.js';
+import { checkRecognizeBoundary } from '../lib/ai-boundary.js';
 import { decideUploadAccess, isValidUploadFilename, recordUploadOwner } from '../lib/upload-access.js';
 
 const MAX_IMAGE_BYTES = 2 * 1024 * 1024; // 2MB 上限（客户端已压至 ~100KB）
@@ -173,18 +174,26 @@ export async function registerMediaRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/api/transactions/recognize-image', async (req) => {
-    if (!isLlmConfigured()) {
-      throw new HttpError(503, 'llm_not_configured', '未配置大模型 API Key，无法识图记账');
-    }
-
     const body = z
       .object({
         image_base64: z.string().min(16),
         mime: z.enum(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']).default('image/jpeg'),
+        /** 端侧 OCR 预提取文本（仅作为不可信提示参与发送前边界检查，不进入提示词） */
+        ocr_hint: z.string().max(20000).optional(),
       })
       .safeParse(req.body);
     if (!body.success) {
       throw new HttpError(400, 'invalid_body', body.error.message);
+    }
+
+    // §2 发送前数据边界：小票/账单识别为允许型固定 kind=receipt，对可选 OCR 提示做敏感文本拦截，
+    // 命中时在调用模型前直接 403（服务端无法独立 OCR 验证图片像素内容）。
+    const boundary = checkRecognizeBoundary('receipt', body.data.ocr_hint);
+    if (boundary.blocked) {
+      throw new HttpError(403, boundary.reasonCode ?? 'boundary_blocked', boundary.reason ?? '受限内容禁止上传云端识别');
+    }
+    if (!isLlmConfigured()) {
+      throw new HttpError(503, 'llm_not_configured', '未配置大模型 API Key，无法识图记账');
     }
 
     // 校验合法大小，但不落盘，节省服务器磁盘空间
@@ -239,18 +248,26 @@ export async function registerMediaRoutes(app: FastifyInstance): Promise<void> {
 
   // 课表截图多模态 AI 识别导入（图片不落盘，仅返回结构化课程数组供前端确认批量导入）
   app.post('/api/courses/recognize-image', async (req) => {
-    if (!isLlmConfigured()) {
-      throw new HttpError(503, 'llm_not_configured', '未配置大模型 API Key，无法识别课表图片');
-    }
-
     const body = z
       .object({
         image_base64: z.string().min(16),
         mime: z.enum(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']).default('image/jpeg'),
+        /** 端侧 OCR 预提取文本（仅作为不可信提示参与发送前边界检查，不进入提示词） */
+        ocr_hint: z.string().max(20000).optional(),
       })
       .safeParse(req.body);
     if (!body.success) {
       throw new HttpError(400, 'invalid_body', body.error.message);
+    }
+
+    // §2 发送前数据边界：课表截图为允许型固定 kind=timetable，对可选 OCR 提示做敏感文本拦截，
+    // 命中时在调用模型前直接 403（服务端无法独立 OCR 验证图片像素内容）。
+    const boundary = checkRecognizeBoundary('timetable', body.data.ocr_hint);
+    if (boundary.blocked) {
+      throw new HttpError(403, boundary.reasonCode ?? 'boundary_blocked', boundary.reason ?? '受限内容禁止上传云端识别');
+    }
+    if (!isLlmConfigured()) {
+      throw new HttpError(503, 'llm_not_configured', '未配置大模型 API Key，无法识别课表图片');
     }
 
     decodeBase64Image(body.data.image_base64);

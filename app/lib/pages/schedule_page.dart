@@ -1,8 +1,14 @@
-﻿import 'dart:convert';
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
+
 import 'life_planner/course_materials_page.dart';
+
 import 'package:image_picker/image_picker.dart';
+
+import '../services/ai_boundary_guard.dart';
 import '../services/app_state.dart';
+import '../services/vision_preprocess_service.dart';
 import '../utils/course_time.dart';
 import '../utils/homework_model.dart';
 import '../utils/recognize_fields.dart';
@@ -32,9 +38,11 @@ List<HomeworkItem> scheduleUpcomingHomework(
     if (item.status != kHomeworkStatusPending) continue;
     final due = item.dueAt;
     if (due == null) continue;
-    final diff = DateTime.utc(due.year, due.month, due.day)
-        .difference(today)
-        .inDays;
+    final diff = DateTime.utc(
+      due.year,
+      due.month,
+      due.day,
+    ).difference(today).inDays;
     if (diff < 0 || diff > days) continue;
     result.add(item);
   }
@@ -74,7 +82,15 @@ String examNodeTypeLabel(dynamic raw) {
 class SchedulePage extends StatefulWidget {
   final AppState state;
   final int initialTab;
-  const SchedulePage({super.key, required this.state, this.initialTab = 0});
+
+  /// 仅测试注入：本机 OCR 预检替身；为空时使用真实端侧 OCR。
+  final VisionPreprocessService? preprocessService;
+  const SchedulePage({
+    super.key,
+    required this.state,
+    this.initialTab = 0,
+    this.preprocessService,
+  });
 
   @override
   State<SchedulePage> createState() => _SchedulePageState();
@@ -82,12 +98,21 @@ class SchedulePage extends StatefulWidget {
 
 class _SchedulePageState extends State<SchedulePage> {
   final ImagePicker _picker = ImagePicker();
+  late final VisionPreprocessService _preprocess =
+      widget.preprocessService ?? VisionPreprocessService();
   int _tab = 0; // 0=课表 1=考试倒计时/节点
   late int _viewWeek;
   bool _recognizing = false;
 
   static const _weekdays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
-  static const _colors = ['#1E6F5C', '#2E7D32', '#1565C0', '#6A1B9A', '#D84315', '#00838F'];
+  static const _colors = [
+    '#1E6F5C',
+    '#2E7D32',
+    '#1565C0',
+    '#6A1B9A',
+    '#D84315',
+    '#00838F',
+  ];
 
   @override
   void initState() {
@@ -120,11 +145,17 @@ class _SchedulePageState extends State<SchedulePage> {
   /// 且当前时刻落在「起始节开始 ~ 结束节结束」内（左闭右开，到点即切换；
   /// 连堂课中间课间仍算上课中）。缺作息时 CourseSlot 无法判定，不会误标。
   /// 独立按现有字段判断，不依赖 app_state 新增 getter。
-  bool _isOngoing(AppState s, Map<String, dynamic> c, DateTime now, {required bool eligible}) {
+  bool _isOngoing(
+    AppState s,
+    Map<String, dynamic> c,
+    DateTime now, {
+    required bool eligible,
+  }) {
     if (!eligible || s.isTodayHoliday) return false;
     if (_viewWeek != s.currentWeekNumber) return false;
     if (parsePeriod(c['weekday']) != now.weekday) return false;
-    return CourseSlot.fromCourse(c).statusAt(minuteOfDay(now)) == CourseTiming.ongoing;
+    return CourseSlot.fromCourse(c).statusAt(minuteOfDay(now)) ==
+        CourseTiming.ongoing;
   }
 
   @override
@@ -136,14 +167,29 @@ class _SchedulePageState extends State<SchedulePage> {
         appBar: AppBar(
           title: Text(_tab == 0 ? '课表 · 第 $_viewWeek 周' : '考试倒计时'),
           actions: [
-IconButton(tooltip:'课程资料',icon:const Icon(Icons.folder_open_outlined,size:21),onPressed:()=>Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>CourseMaterialsPage(state:s)))),
+            IconButton(
+              tooltip: '课程资料',
+              icon: const Icon(Icons.folder_open_outlined, size: 21),
+              onPressed: () => Navigator.push(
+                context,
+                MaterialPageRoute<void>(
+                  builder: (_) => CourseMaterialsPage(state: s),
+                ),
+              ),
+            ),
             if (_tab == 0)
               IconButton(
                 tooltip: '图片 AI 识别导入课表',
                 icon: _recognizing
-                    ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                    ? const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
                     : const Icon(Icons.document_scanner_outlined),
-                onPressed: _recognizing || !s.isConfigured ? null : _pickAndImportCourseImage,
+                onPressed: _recognizing || !s.isConfigured
+                    ? null
+                    : _pickAndImportCourseImage,
               ),
             if (_tab == 0)
               IconButton(
@@ -164,8 +210,16 @@ IconButton(tooltip:'课程资料',icon:const Icon(Icons.folder_open_outlined,siz
               padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
               child: SegmentedButton<int>(
                 segments: const [
-                  ButtonSegment(value: 0, icon: Icon(Icons.calendar_view_week), label: Text('课表周视图')),
-                  ButtonSegment(value: 1, icon: Icon(Icons.timer_outlined), label: Text('考试倒计时')),
+                  ButtonSegment(
+                    value: 0,
+                    icon: Icon(Icons.calendar_view_week),
+                    label: Text('课表周视图'),
+                  ),
+                  ButtonSegment(
+                    value: 1,
+                    icon: Icon(Icons.timer_outlined),
+                    label: Text('考试倒计时'),
+                  ),
                 ],
                 selected: {_tab},
                 onSelectionChanged: (v) => setState(() => _tab = v.first),
@@ -184,13 +238,21 @@ IconButton(tooltip:'课程资料',icon:const Icon(Icons.folder_open_outlined,siz
     final myId = s.currentMember?['id']?.toString();
     // v1.7：只展示本人 owner_id 的课程，不混入家人的课程。
     final weekCourses = s.courses
-        .where((c) => _courseInWeek(c, _viewWeek) && scheduleIsMyCourse(c, myId))
+        .where(
+          (c) => _courseInWeek(c, _viewWeek) && scheduleIsMyCourse(c, myId),
+        )
         .toList();
     final byDay = <int, List<Map<String, dynamic>>>{};
     for (int d = 1; d <= 7; d++) {
-      byDay[d] = weekCourses.where((c) => (c['weekday'] as num?)?.toInt() == d).toList()
-        ..sort((a, b) => ((a['start_period'] as num?)?.toInt() ?? 0)
-            .compareTo((b['start_period'] as num?)?.toInt() ?? 0));
+      byDay[d] =
+          weekCourses
+              .where((c) => (c['weekday'] as num?)?.toInt() == d)
+              .toList()
+            ..sort(
+              (a, b) => ((a['start_period'] as num?)?.toInt() ?? 0).compareTo(
+                (b['start_period'] as num?)?.toInt() ?? 0,
+              ),
+            );
     }
 
     final dueSoon = scheduleUpcomingHomework(s.homework, now: now);
@@ -203,7 +265,9 @@ IconButton(tooltip:'课程资料',icon:const Icon(Icons.folder_open_outlined,siz
           children: [
             IconButton(
               icon: const Icon(Icons.chevron_left),
-              onPressed: _viewWeek > 1 ? () => setState(() => _viewWeek--) : null,
+              onPressed: _viewWeek > 1
+                  ? () => setState(() => _viewWeek--)
+                  : null,
             ),
             Expanded(
               child: Center(
@@ -224,7 +288,9 @@ IconButton(tooltip:'课程资料',icon:const Icon(Icons.folder_open_outlined,siz
             ),
             IconButton(
               icon: const Icon(Icons.chevron_right),
-              onPressed: _viewWeek < 24 ? () => setState(() => _viewWeek++) : null,
+              onPressed: _viewWeek < 24
+                  ? () => setState(() => _viewWeek++)
+                  : null,
             ),
           ],
         ),
@@ -277,12 +343,16 @@ IconButton(tooltip:'课程资料',icon:const Icon(Icons.folder_open_outlined,siz
                   children: [
                     Text(
                       _weekdays[d - 1],
-                      style: Theme.of(context).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.bold),
+                      style: Theme.of(context).textTheme.titleSmall
+                          ?.copyWith(fontWeight: FontWeight.bold),
                     ),
                     if (_viewWeek == curWeek && now.weekday == d) ...[
                       const SizedBox(width: 6),
                       Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
                         decoration: BoxDecoration(
                           color: Theme.of(context).colorScheme.primaryContainer,
                           borderRadius: BorderRadius.circular(8),
@@ -309,7 +379,9 @@ IconButton(tooltip:'课程资料',icon:const Icon(Icons.folder_open_outlined,siz
                   eligible: scheduleIsMyCourse(c, myId),
                 );
                 final parity = (c['parity'] ?? 'all').toString();
-                final parityLabel = parity == 'odd' ? ' · 单周' : (parity == 'even' ? ' · 双周' : '');
+                final parityLabel = parity == 'odd'
+                    ? ' · 单周'
+                    : (parity == 'even' ? ' · 双周' : '');
                 final accent = _parseColor(c['color']?.toString());
                 final cs = Theme.of(context).colorScheme;
                 final location = (c['location'] ?? '').toString().trim();
@@ -319,7 +391,9 @@ IconButton(tooltip:'课程资料',icon:const Icon(Icons.folder_open_outlined,siz
 
                 return Card(
                   key: ValueKey('schedule-course-${c['id']}'),
-                  color: isOngoing ? cs.primaryContainer.withValues(alpha: 0.55) : null,
+                  color: isOngoing
+                      ? cs.primaryContainer.withValues(alpha: 0.55)
+                      : null,
                   shape: isOngoing
                       ? RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(12),
@@ -367,7 +441,9 @@ IconButton(tooltip:'课程资料',icon:const Icon(Icons.folder_open_outlined,siz
                                         ),
                                         decoration: BoxDecoration(
                                           color: cs.primary,
-                                          borderRadius: BorderRadius.circular(8),
+                                          borderRadius: BorderRadius.circular(
+                                            8,
+                                          ),
                                         ),
                                         child: Text(
                                           '上课中',
@@ -396,7 +472,9 @@ IconButton(tooltip:'课程资料',icon:const Icon(Icons.folder_open_outlined,siz
                                   Icons.place_outlined,
                                   location.isEmpty ? '未填教室' : location,
                                 ),
-                                if (startWeek != null || endWeek != null || teacher.isNotEmpty) ...[
+                                if (startWeek != null ||
+                                    endWeek != null ||
+                                    teacher.isNotEmpty) ...[
                                   const SizedBox(height: 4),
                                   _courseInfoRow(
                                     context,
@@ -449,11 +527,7 @@ IconButton(tooltip:'课程资料',icon:const Icon(Icons.folder_open_outlined,siz
         Expanded(
           child: Text(
             text,
-            style: TextStyle(
-              fontSize: 12.5,
-              height: 1.3,
-              color: color,
-            ),
+            style: TextStyle(fontSize: 12.5, height: 1.3, color: color),
           ),
         ),
       ],
@@ -569,6 +643,7 @@ IconButton(tooltip:'课程资料',icon:const Icon(Icons.folder_open_outlined,siz
       ),
     );
   }
+
   Widget _buildExams(AppState s) {
     final exams = s.exams;
     if (exams.isEmpty) {
@@ -586,10 +661,15 @@ IconButton(tooltip:'课程资料',icon:const Icon(Icons.folder_open_outlined,siz
         final days = d == null ? 0 : d.difference(today).inDays;
         final badgeColor = days < 0
             ? Colors.grey
-            : (days <= 7 ? Colors.red : (days <= 21 ? Colors.orange : Colors.teal));
+            : (days <= 7
+                  ? Colors.red
+                  : (days <= 21 ? Colors.orange : Colors.teal));
         final badgeText = days < 0 ? '已结束' : (days == 0 ? '就是今天' : '剩 $days 天');
         final nodeLabel = examNodeTypeLabel(e['node_type']);
-        final nodeType = kExamNodeTypeLabels.containsKey((e['node_type'] ?? '').toString().trim())
+        final nodeType =
+            kExamNodeTypeLabels.containsKey(
+              (e['node_type'] ?? '').toString().trim(),
+            )
             ? (e['node_type'] ?? '').toString().trim()
             : 'exam';
 
@@ -602,10 +682,10 @@ IconButton(tooltip:'课程资料',icon:const Icon(Icons.folder_open_outlined,siz
                 nodeType == 'registration'
                     ? Icons.app_registration_rounded
                     : (nodeType == 'payment'
-                        ? Icons.payments_outlined
-                        : (nodeType == 'admission_ticket'
-                            ? Icons.confirmation_number_outlined
-                            : Icons.school_outlined)),
+                          ? Icons.payments_outlined
+                          : (nodeType == 'admission_ticket'
+                                ? Icons.confirmation_number_outlined
+                                : Icons.school_outlined)),
                 color: badgeColor,
               ),
             ),
@@ -614,7 +694,10 @@ IconButton(tooltip:'课程资料',icon:const Icon(Icons.folder_open_outlined,siz
                 Expanded(child: Text((e['name'] ?? '').toString())),
                 Container(
                   key: ValueKey('schedule-exam-node-${e['id']}'),
-                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 2,
+                  ),
                   decoration: BoxDecoration(
                     color: badgeColor.withValues(alpha: 0.12),
                     borderRadius: BorderRadius.circular(999),
@@ -637,12 +720,22 @@ IconButton(tooltip:'课程资料',icon:const Icon(Icons.folder_open_outlined,siz
               mainAxisSize: MainAxisSize.min,
               children: [
                 Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
                   decoration: BoxDecoration(
                     color: badgeColor.withValues(alpha: 0.14),
                     borderRadius: BorderRadius.circular(10),
                   ),
-                  child: Text(badgeText, style: TextStyle(color: badgeColor, fontWeight: FontWeight.bold, fontSize: 12)),
+                  child: Text(
+                    badgeText,
+                    style: TextStyle(
+                      color: badgeColor,
+                      fontWeight: FontWeight.bold,
+                      fontSize: 12,
+                    ),
+                  ),
                 ),
                 IconButton(
                   icon: const Icon(Icons.delete_outline, size: 20),
@@ -680,16 +773,46 @@ IconButton(tooltip:'课程资料',icon:const Icon(Icons.folder_open_outlined,siz
     );
     if (source == null) return;
 
-    final file = await _picker.pickImage(source: source, maxWidth: 1600, maxHeight: 1600, imageQuality: 80);
+    final file = await _picker.pickImage(
+      source: source,
+      maxWidth: 1600,
+      maxHeight: 1600,
+      imageQuality: 80,
+    );
     if (file == null) return;
 
     setState(() => _recognizing = true);
     try {
       final bytes = await file.readAsBytes();
-      final recognized = await widget.state.client.recognizeCoursesImage(base64Encode(bytes));
+      // 先在本机 OCR 判定内容；失败/无法判定/命中敏感内容都不上传云端。
+      final precheck = await precheckClientImageForCloud(
+        _preprocess,
+        bytes,
+        name: file.name,
+        mimeType: mimeForImagePath(file.path),
+        filePath: file.path,
+      );
+      if (!mounted) return;
+      if (!precheck.allowed) {
+        final msg = precheck.reason ?? '图片未通过本机安全预检，不会上传云端模型。';
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(msg),
+            action: SnackBarAction(label: '手动添加', onPressed: _addCourseDialog),
+          ),
+        );
+        return;
+      }
+      final upload = precheck.preprocess!;
+      final recognized = await widget.state.client.recognizeCoursesImage(
+        base64Encode(upload.bytes),
+        mime: upload.mimeType,
+      );
       if (!mounted) return;
       if (recognized.isEmpty) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('未从图片中识别到课程，请换一张清晰截图重试')));
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('未从图片中识别到课程，请换一张清晰截图重试')));
         return;
       }
 
@@ -720,8 +843,14 @@ IconButton(tooltip:'课程资料',icon:const Icon(Icons.folder_open_outlined,siz
               ),
             ),
             actions: [
-              TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
-              FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('批量导入')),
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('批量导入'),
+              ),
             ],
           ),
         ),
@@ -733,12 +862,14 @@ IconButton(tooltip:'课程资料',icon:const Icon(Icons.folder_open_outlined,siz
         }
         final count = await widget.state.importRecognizedCourses(toImport);
         if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('已成功导入 $count 门课程')));
+          ScaffoldMessenger.of(context)
+              .showSnackBar(SnackBar(content: Text('已成功导入 $count 门课程')));
         }
       }
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('课表识图失败：$e')));
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('课表识图失败：$e')));
       }
     } finally {
       if (mounted) setState(() => _recognizing = false);
@@ -753,16 +884,27 @@ IconButton(tooltip:'课程资料',icon:const Icon(Icons.folder_open_outlined,siz
         title: const Text('设置学期第 1 周周一'),
         content: TextField(
           controller: ctrl,
-          decoration: const InputDecoration(labelText: '日期（YYYY-MM-DD）', hintText: '2026-09-07'),
+          decoration: const InputDecoration(
+            labelText: '日期（YYYY-MM-DD）',
+            hintText: '2026-09-07',
+          ),
         ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('保存并同步')),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('保存并同步'),
+          ),
         ],
       ),
     );
     if (ok == true && DateTime.tryParse(ctrl.text.trim()) != null) {
-      await widget.state.saveMemberSettings(nextTermStartDate: ctrl.text.trim());
+      await widget.state.saveMemberSettings(
+        nextTermStartDate: ctrl.text.trim(),
+      );
       if (mounted) {
         setState(() => _viewWeek = widget.state.currentWeekNumber.clamp(1, 24));
       }
@@ -791,13 +933,25 @@ IconButton(tooltip:'课程资料',icon:const Icon(Icons.folder_open_outlined,siz
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                TextField(controller: nameCtrl, decoration: const InputDecoration(labelText: '课程名称（如：高等数学）')),
+                TextField(
+                  controller: nameCtrl,
+                  decoration: const InputDecoration(labelText: '课程名称（如：高等数学）'),
+                ),
                 const SizedBox(height: 12),
-                TextField(controller: locCtrl, decoration: const InputDecoration(labelText: '教室地点（选填）')),
+                TextField(
+                  controller: locCtrl,
+                  decoration: const InputDecoration(labelText: '教室地点（选填）'),
+                ),
                 const SizedBox(height: 12),
-                TextField(controller: teacherCtrl, decoration: const InputDecoration(labelText: '任课老师（选填）')),
+                TextField(
+                  controller: teacherCtrl,
+                  decoration: const InputDecoration(labelText: '任课老师（选填）'),
+                ),
                 const SizedBox(height: 10),
-                const Text('星期', style: TextStyle(fontSize: 12, color: Colors.grey)),
+                const Text(
+                  '星期',
+                  style: TextStyle(fontSize: 12, color: Colors.grey),
+                ),
                 const SizedBox(height: 4),
                 Wrap(
                   spacing: 6,
@@ -818,7 +972,10 @@ IconButton(tooltip:'课程资料',icon:const Icon(Icons.folder_open_outlined,siz
                       child: DropdownButtonFormField<int>(
                         value: startP,
                         decoration: const InputDecoration(labelText: '开始节次'),
-                        items: [for (int p = 1; p <= 12; p++) DropdownMenuItem(value: p, child: Text('第 $p 节'))],
+                        items: [
+                          for (int p = 1; p <= 12; p++)
+                            DropdownMenuItem(value: p, child: Text('第 $p 节')),
+                        ],
                         onChanged: (v) => setS(() {
                           startP = v ?? 1;
                           if (endP < startP) endP = startP;
@@ -830,7 +987,10 @@ IconButton(tooltip:'课程资料',icon:const Icon(Icons.folder_open_outlined,siz
                       child: DropdownButtonFormField<int>(
                         value: endP,
                         decoration: const InputDecoration(labelText: '结束节次'),
-                        items: [for (int p = startP; p <= 12; p++) DropdownMenuItem(value: p, child: Text('第 $p 节'))],
+                        items: [
+                          for (int p = startP; p <= 12; p++)
+                            DropdownMenuItem(value: p, child: Text('第 $p 节')),
+                        ],
                         onChanged: (v) => setS(() => endP = v ?? startP),
                       ),
                     ),
@@ -860,7 +1020,11 @@ IconButton(tooltip:'课程资料',icon:const Icon(Icons.folder_open_outlined,siz
                 Wrap(
                   spacing: 6,
                   children: [
-                    for (final item in [('all', '全周'), ('odd', '仅单周'), ('even', '仅双周')])
+                    for (final item in [
+                      ('all', '全周'),
+                      ('odd', '仅单周'),
+                      ('even', '仅双周'),
+                    ])
                       ChoiceChip(
                         label: Text(item.$2),
                         selected: parity == item.$1,
@@ -878,7 +1042,13 @@ IconButton(tooltip:'课程资料',icon:const Icon(Icons.folder_open_outlined,siz
                         child: CircleAvatar(
                           radius: 13,
                           backgroundColor: _parseColor(hex),
-                          child: color == hex ? const Icon(Icons.check, size: 15, color: Colors.white) : null,
+                          child: color == hex
+                              ? const Icon(
+                                  Icons.check,
+                                  size: 15,
+                                  color: Colors.white,
+                                )
+                              : null,
                         ),
                       ),
                   ],
@@ -887,8 +1057,14 @@ IconButton(tooltip:'课程资料',icon:const Icon(Icons.folder_open_outlined,siz
             ),
           ),
           actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
-            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('保存')),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('保存'),
+            ),
           ],
         ),
       ),
@@ -912,7 +1088,10 @@ IconButton(tooltip:'课程资料',icon:const Icon(Icons.folder_open_outlined,siz
   Future<void> _addExamDialog() async {
     final nameCtrl = TextEditingController();
     final dateCtrl = TextEditingController(
-      text: DateTime.now().add(const Duration(days: 14)).toIso8601String().substring(0, 10),
+      text: DateTime.now()
+          .add(const Duration(days: 14))
+          .toIso8601String()
+          .substring(0, 10),
     );
     final notesCtrl = TextEditingController();
     final aiWarnings = <String>[];
@@ -948,7 +1127,10 @@ IconButton(tooltip:'课程资料',icon:const Icon(Icons.folder_open_outlined,siz
                   ),
                 ),
                 const SizedBox(height: 8),
-                TextField(controller: nameCtrl, decoration: const InputDecoration(labelText: '考试名称（如：高数期末）')),
+                TextField(
+                  controller: nameCtrl,
+                  decoration: const InputDecoration(labelText: '考试名称（如：高数期末）'),
+                ),
                 const SizedBox(height: 12),
                 DropdownButtonFormField<String>(
                   key: const ValueKey('exam-form-node-type'),
@@ -956,25 +1138,44 @@ IconButton(tooltip:'课程资料',icon:const Icon(Icons.folder_open_outlined,siz
                   decoration: const InputDecoration(labelText: '节点类型'),
                   items: [
                     for (final e in kExamNodeTypeLabels.entries)
-                      DropdownMenuItem<String>(value: e.key, child: Text(e.value)),
+                      DropdownMenuItem<String>(
+                        value: e.key,
+                        child: Text(e.value),
+                      ),
                   ],
                   onChanged: (v) => setS(() => nodeType = v ?? 'exam'),
                 ),
                 const SizedBox(height: 12),
-                TextField(controller: dateCtrl, decoration: const InputDecoration(labelText: '考试日期（YYYY-MM-DD）')),
+                TextField(
+                  controller: dateCtrl,
+                  decoration: const InputDecoration(
+                    labelText: '考试日期（YYYY-MM-DD）',
+                  ),
+                ),
                 const SizedBox(height: 12),
-                TextField(controller: notesCtrl, decoration: const InputDecoration(labelText: '复习重点/计划（选填）')),
+                TextField(
+                  controller: notesCtrl,
+                  decoration: const InputDecoration(labelText: '复习重点/计划（选填）'),
+                ),
               ],
             ),
           ),
           actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
-            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('保存')),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('保存'),
+            ),
           ],
         ),
       ),
     );
-    if (ok == true && nameCtrl.text.trim().isNotEmpty && dateCtrl.text.trim().isNotEmpty) {
+    if (ok == true &&
+        nameCtrl.text.trim().isNotEmpty &&
+        dateCtrl.text.trim().isNotEmpty) {
       final me = (widget.state.currentMember?['id'] ?? '').toString().trim();
       final row = <String, dynamic>{
         'id': 'exam-${DateTime.now().microsecondsSinceEpoch}',

@@ -28,6 +28,7 @@ import { registerPlaceRoutes } from './routes/places.js';
 import { registerRecognizeRoutes } from './routes/recognize.js';
 import { registerHealthRoutes } from './routes/health.js';
 import { registerKitchenRoutes } from './routes/kitchen.js';
+import { registerPurchaseFlowRoutes } from './routes/purchase-flow.js';
 import { registerImportRoutes } from './routes/import.js';
 import { registerPaymentEventRoutes } from './routes/payment-events.js';
 import { registerRecurringRoutes } from './routes/recurring.js';
@@ -55,6 +56,15 @@ import { registerSourceRoutes } from './routes/sources.js';
 import { registerLeisureRoutes } from './routes/leisure.js';
 import { registerAdminOpsRoutes } from './routes/admin-ops.js';
 import { registerV19FinanceRoutes } from './routes/v19-finance.js';
+import { ensureAfterSalesSchema } from './lib/after-sales.js';
+import { registerAfterSalesRoutes } from './routes/after-sales.js';
+import { ensureWeeklyDecisionsSchema } from './lib/weekly-decisions.js';
+import { registerWeeklyDecisionsRoutes } from './routes/weekly-decisions.js';
+import { registerFamilyAvailabilityRoutes } from './routes/family-availability.js';
+import { registerTripPrepRoutes } from './routes/trip-prep.js';
+import { registerFinanceCalendarRoutes } from './routes/finance-calendar.js';
+import { registerPickupCardsRoutes } from './routes/pickup-cards.js';
+import { registerFamilyTasksRoutes } from './routes/family-tasks.js';
 import { logAdminAudit } from './lib/audit.js';
 import { buildAdminDiagnostics } from './lib/admin-diagnostics.js';
 import { z } from 'zod';
@@ -65,7 +75,7 @@ import { getTelemetry } from './lib/telemetry.js';
 import { scrubText, scrubUrl } from './lib/redact.js';
 
 /** 服务端与客户端对齐版本（不在此处改版本号；版本升级另行走版本流程） */
-const APP_VERSION = '2.5.16';
+const APP_VERSION = '2.5.17';
 
 /** 请求起始时间（performance.now）——用于 x-processing-ms */
 const REQUEST_START = Symbol('lifeosRequestStart');
@@ -305,10 +315,10 @@ export async function buildApp(
   });
 
   // 客户端自托管版本检查（免鉴权，方便家人检查更新）
-  app.get('/api/app/version', async () => ({
-    version: APP_VERSION,
-    build_date: '2026-12-23',
-    changelog: '2.5.1 首页恢复自定义卡片和常用排序，直达本周日程、行程编辑及车票导入。支持精简首页、目标模板、里程碑关联待办、收集箱转记账草稿或行程预览，优化油价和离线显示。',
+app.get('/api/app/version', async () => ({
+  version: APP_VERSION,
+  build_date: '2026-12-27',
+  changelog: '2.5.17 首页焦点与家庭协作入口、家庭任务交接与闲置流转、采购决策与收据、售后跟进、资金日历、周决策、行前清单、提醒中心、收件箱整理与 AI 出站边界。',
     download_hint: '请联系管理员获取最新安装包，或在正式服启用自托管下载',
   }));
 
@@ -1329,6 +1339,7 @@ export async function buildApp(
   await registerRecognizeRoutes(app);
   registerHealthRoutes(app);
   registerKitchenRoutes(app);
+  registerPurchaseFlowRoutes(app);
   registerKitchenInsightsRoutes(app);
   registerMedicationV16Routes(app);
   registerAnniversaryRoutes(app);
@@ -1352,6 +1363,15 @@ registerExportRoutes(app);
   await registerFamilyChatRoutes(app);
   await registerSummarizeRoutes(app);
   registerV19FinanceRoutes(app);
+  ensureAfterSalesSchema(getDb());
+  registerAfterSalesRoutes(app);
+  ensureWeeklyDecisionsSchema(getDb());
+  registerWeeklyDecisionsRoutes(app);
+  registerFamilyAvailabilityRoutes(app);
+  registerTripPrepRoutes(app);
+  registerFinanceCalendarRoutes(app);
+  registerPickupCardsRoutes(app);
+  registerFamilyTasksRoutes(app);
   registerV20Routes(app);
   registerSearchRoutes(app);
   registerSourceRoutes(app);

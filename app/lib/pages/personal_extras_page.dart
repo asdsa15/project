@@ -7,9 +7,11 @@ import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../services/ai_boundary_guard.dart';
 import '../services/api_client.dart' show ApiException;
 import '../services/app_state.dart';
 import '../services/package_service.dart';
+import '../services/vision_preprocess_service.dart';
 import '../utils/carrier_detect.dart';
 import '../utils/grade_parse.dart';
 import '../utils/life_planner_utils.dart';
@@ -26,11 +28,15 @@ class PersonalExtrasPage extends StatefulWidget {
 
   /// 可选注入：默认 [PackageService.instance]，单测可传入 fake。
   final PackageService? packageService;
+
+  /// 仅测试注入：本机 OCR 预检替身；为空时使用真实端侧 OCR。
+  final VisionPreprocessService? preprocessService;
   const PersonalExtrasPage({
     super.key,
     required this.state,
     this.initialTab = 0,
     this.packageService,
+    this.preprocessService,
   });
 
   @override
@@ -38,28 +44,73 @@ class PersonalExtrasPage extends StatefulWidget {
 }
 
 class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
-  bool _sendingPickup=false;
-  Future<void> _delegate(Map<String,dynamic> p)async{
-    if(_sendingPickup)return;
-    final state=widget.state;
-    final scope=state.accountScopeId;
-    final station=(p['pickup_station']??'').toString().trim();
-    final code=(p['pickup_code']??'').toString().trim();
-    bool include=false;
-    String message()=>'谁方便帮我取一下快递？${station.isEmpty?'':' 地点：$station'}${include?' 取件码：$code':''}';
-    final result=await showDialog<String>(context:context,builder:(ctx)=>StatefulBuilder(builder:(ctx,refresh)=>AlertDialog(
-      scrollable:true,title:const Text('发到家庭群'),content:Column(mainAxisSize:MainAxisSize.min,children:[
-        Text(message()),if(code.isNotEmpty)CheckboxListTile(contentPadding:EdgeInsets.zero,value:include,title:const Text('附上取件码'),onChanged:(v)=>refresh(()=>include=v==true)),
-        const Text('全体家庭成员可见。发送后仍需确认签收。',style:TextStyle(fontSize:12))]),
-      actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('取消')),FilledButton(onPressed:()=>Navigator.pop(ctx,message()),child:const Text('确认发送'))])));
-    if(!mounted||result==null||scope!=state.accountScopeId||!state.packages.any((e)=>e['id']==p['id']&&e['status']=='pickup'))return;
-    _sendingPickup=true;
-    try{
+  late final VisionPreprocessService _preprocess =
+      widget.preprocessService ?? VisionPreprocessService();
+  bool _sendingPickup = false;
+  Future<void> _delegate(Map<String, dynamic> p) async {
+    if (_sendingPickup) return;
+    final state = widget.state;
+    final scope = state.accountScopeId;
+    final station = (p['pickup_station'] ?? '').toString().trim();
+    final code = (p['pickup_code'] ?? '').toString().trim();
+    bool include = false;
+    String message() =>
+        '谁方便帮我取一下快递？${station.isEmpty ? '' : ' 地点：$station'}${include ? ' 取件码：$code' : ''}';
+    final result = await showDialog<String>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, refresh) => AlertDialog(
+          scrollable: true,
+          title: const Text('发到家庭群'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(message()),
+              if (code.isNotEmpty)
+                CheckboxListTile(
+                  contentPadding: EdgeInsets.zero,
+                  value: include,
+                  title: const Text('附上取件码'),
+                  onChanged: (v) => refresh(() => include = v == true),
+                ),
+              const Text('全体家庭成员可见。发送后仍需确认签收。', style: TextStyle(fontSize: 12)),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, message()),
+              child: const Text('确认发送'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted ||
+        result == null ||
+        scope != state.accountScopeId ||
+        !state.packages.any(
+          (e) => e['id'] == p['id'] && e['status'] == 'pickup',
+        ))
+      return;
+    _sendingPickup = true;
+    try {
       await state.postFamilyMessage(result);
-      if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('代取请求已加入家庭聊天')));
-    }catch(_){if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('发送失败，请检查家庭聊天')));}
-    finally{_sendingPickup=false;}
+      if (mounted)
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('代取请求已加入家庭聊天')));
+    } catch (_) {
+      if (mounted)
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('发送失败，请检查家庭聊天')));
+    } finally {
+      _sendingPickup = false;
+    }
   }
+
   /// GPA 目标配置（prefs `gpa_goal_v1`）。
   static const String kGpaGoalPrefsKey = 'gpa_goal_v1';
 
@@ -142,7 +193,9 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
           title: Text(
             _tab == 0
                 ? '个人心愿单'
-                : (_tab == 1 ? '成绩与 GPA（仅自己）' : (_tab == 3 ? '服药打卡' : '快递包裹追踪')),
+                : (_tab == 1
+                      ? '成绩与 GPA（仅自己）'
+                      : (_tab == 3 ? '服药打卡' : '快递包裹追踪')),
           ),
         ),
         floatingActionButton: _tab == 3
@@ -164,7 +217,9 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
                   showSelectedIcon: false,
                   style: const ButtonStyle(
                     visualDensity: VisualDensity.compact,
-                    padding: WidgetStatePropertyAll(EdgeInsets.symmetric(horizontal: 10)),
+                    padding: WidgetStatePropertyAll(
+                      EdgeInsets.symmetric(horizontal: 10),
+                    ),
                   ),
                   segments: const [
                     ButtonSegment(value: 0, label: Text('心愿单')),
@@ -374,14 +429,18 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
           children: [
             OutlinedButton.icon(
               key: const ValueKey('gpa-paste-import'),
-              style: OutlinedButton.styleFrom(visualDensity: VisualDensity.compact),
+              style: OutlinedButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+              ),
               onPressed: _openGradePasteImport,
               icon: const Icon(Icons.content_paste_go_rounded, size: 16),
               label: const Text('粘贴导入成绩'),
             ),
             OutlinedButton.icon(
               key: const ValueKey('gpa-goal-edit'),
-              style: OutlinedButton.styleFrom(visualDensity: VisualDensity.compact),
+              style: OutlinedButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+              ),
               onPressed: _openGpaGoalDialog,
               icon: const Icon(Icons.flag_outlined, size: 16),
               label: const Text('设置 GPA 目标'),
@@ -523,7 +582,9 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
                 ),
                 TextButton(
                   key: const ValueKey('gpa-goal-card-edit'),
-                  style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                  ),
                   onPressed: _openGpaGoalDialog,
                   child: const Text('调整'),
                 ),
@@ -542,7 +603,11 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
               allSummary.hasData
                   ? '当前 GPA ${progress.currentGpa.toStringAsFixed(2)} · 进度 ${(progress.progress * 100).toStringAsFixed(0)}%'
                   : '暂无成绩数据',
-              style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: cs.onSurface),
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: cs.onSurface,
+              ),
             ),
             const SizedBox(height: 3),
             Text(
@@ -561,8 +626,12 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
   }
 
   Future<void> _openGpaGoalDialog() async {
-    final targetCtrl = TextEditingController(text: _gpaTarget.toStringAsFixed(2));
-    final creditsCtrl = TextEditingController(text: _gpaTotalCredits.toStringAsFixed(0));
+    final targetCtrl = TextEditingController(
+      text: _gpaTarget.toStringAsFixed(2),
+    );
+    final creditsCtrl = TextEditingController(
+      text: _gpaTotalCredits.toStringAsFixed(0),
+    );
     final lineCtrl = TextEditingController(text: _gpaLineName);
     var error = '';
     final ok = await showDialog<bool>(
@@ -598,35 +667,47 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
                 TextField(
                   key: const ValueKey('gpa-goal-target'),
                   controller: targetCtrl,
-                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
                   decoration: const InputDecoration(labelText: '目标 GPA（0–4.0）'),
                 ),
                 const SizedBox(height: 10),
                 TextField(
                   key: const ValueKey('gpa-goal-credits'),
                   controller: creditsCtrl,
-                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
                   decoration: const InputDecoration(labelText: '毕业/目标总学分'),
                 ),
                 const SizedBox(height: 10),
                 TextField(
                   key: const ValueKey('gpa-goal-line-name'),
                   controller: lineCtrl,
-                  decoration: const InputDecoration(labelText: '目标线名称（如 保研线 / 奖学金线）'),
+                  decoration: const InputDecoration(
+                    labelText: '目标线名称（如 保研线 / 奖学金线）',
+                  ),
                 ),
                 if (error.isNotEmpty)
                   Padding(
                     padding: const EdgeInsets.only(top: 8),
                     child: Text(
                       error,
-                      style: TextStyle(color: Theme.of(ctx).colorScheme.error, fontSize: 12.5),
+                      style: TextStyle(
+                        color: Theme.of(ctx).colorScheme.error,
+                        fontSize: 12.5,
+                      ),
                     ),
                   ),
               ],
             ),
           ),
           actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
+            ),
             FilledButton(
               key: const ValueKey('gpa-goal-save'),
               onPressed: () {
@@ -660,9 +741,8 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
     });
     await _saveGpaGoal();
     if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('已保存 GPA 目标')),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('已保存 GPA 目标')));
     }
   }
 
@@ -675,7 +755,9 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
         builder: (ctx, setS) {
           final parsed = parseGradeText(
             textCtrl.text,
-            fallbackSemester: semCtrl.text.trim().isEmpty ? '2026秋' : semCtrl.text.trim(),
+            fallbackSemester: semCtrl.text.trim().isEmpty
+                ? '2026秋'
+                : semCtrl.text.trim(),
           );
           return AlertDialog(
             title: const Text('粘贴导入成绩'),
@@ -731,7 +813,10 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
                         padding: const EdgeInsets.only(top: 3),
                         child: Text(
                           '· $e',
-                          style: TextStyle(fontSize: 11.5, color: Theme.of(ctx).colorScheme.error),
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: Theme.of(ctx).colorScheme.error,
+                          ),
                         ),
                       ),
                   ],
@@ -739,10 +824,15 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
               ),
             ),
             actions: [
-              TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('取消'),
+              ),
               FilledButton(
                 key: const ValueKey('grade-import-confirm'),
-                onPressed: parsed.rows.isEmpty ? null : () => Navigator.pop(ctx, true),
+                onPressed: parsed.rows.isEmpty
+                    ? null
+                    : () => Navigator.pop(ctx, true),
                 child: const Text('导入'),
               ),
             ],
@@ -753,7 +843,9 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
     if (ok != true) return;
     final parsed = parseGradeText(
       textCtrl.text,
-      fallbackSemester: semCtrl.text.trim().isEmpty ? '2026秋' : semCtrl.text.trim(),
+      fallbackSemester: semCtrl.text.trim().isEmpty
+          ? '2026秋'
+          : semCtrl.text.trim(),
     );
     var imported = 0;
     var failed = 0;
@@ -804,10 +896,7 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
                       final f = outcome.fields;
                       fillTextIfPresent(titleCtrl, pickField(f, 'title'));
                       fillTextIfPresent(platCtrl, pickField(f, 'platform'));
-                      fillTextIfPresent(
-                        curCtrl,
-                        pickField(f, 'current_price'),
-                      );
+                      fillTextIfPresent(curCtrl, pickField(f, 'current_price'));
                       fillTextIfPresent(
                         targetCtrl,
                         pickField(f, 'target_price'),
@@ -958,7 +1047,10 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
         .where((p) => (p['status'] ?? '').toString() == 'delivered')
         .length;
 
-    final sorted=[...s.packages.where((p)=>p['status']=='pickup'),...s.packages.where((p)=>p['status']!='pickup')];
+    final sorted = [
+      ...s.packages.where((p) => p['status'] == 'pickup'),
+      ...s.packages.where((p) => p['status'] != 'pickup'),
+    ];
     return ListView.builder(
       padding: const EdgeInsets.fromLTRB(12, 6, 12, 92),
       itemCount: s.packages.length + 1,
@@ -980,16 +1072,17 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
         final p = sorted[index - 1];
         final id = p['id']?.toString() ?? '';
         final st = (p['status'] ?? 'in_transit').toString();
-        final meta = statusMap[st] ??
+        final meta =
+            statusMap[st] ??
             ('运输中', const Color(0xFF2563EB), Icons.local_shipping_outlined);
         final no = (p['tracking_no'] ?? '').toString().trim();
         final cached = _pkgTrackCache[id];
-        final carrierText =
-            ((cached?['carrier'] ?? p['carrier']) ?? '').toString().trim();
-        final latestInfo =
-            ((cached?['latest_info'] ?? p['latest_info']) ?? '')
-                .toString()
-                .trim();
+        final carrierText = ((cached?['carrier'] ?? p['carrier']) ?? '')
+            .toString()
+            .trim();
+        final latestInfo = ((cached?['latest_info'] ?? p['latest_info']) ?? '')
+            .toString()
+            .trim();
         final cachedSource = (cached?['source'] ?? '').toString().trim();
         final notes = (p['notes'] ?? '').toString().trim();
         final pickupCode = (p['pickup_code'] ?? '').toString().trim();
@@ -1031,7 +1124,11 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              title.isNotEmpty ? title : (carrierText.isNotEmpty ? '$carrierText包裹' : '快递包裹'),
+                              title.isNotEmpty
+                                  ? title
+                                  : (carrierText.isNotEmpty
+                                        ? '$carrierText包裹'
+                                        : '快递包裹'),
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: const TextStyle(
@@ -1108,7 +1205,9 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
                             vertical: 4,
                           ),
                           decoration: BoxDecoration(
-                            color: cs.surfaceContainerHighest.withValues(alpha: 0.65),
+                            color: cs.surfaceContainerHighest.withValues(
+                              alpha: 0.65,
+                            ),
                             borderRadius: BorderRadius.circular(8),
                           ),
                           child: Row(
@@ -1143,7 +1242,8 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
                           decoration: BoxDecoration(
                             color: phoneTail.isNotEmpty
                                 ? cs.primaryContainer.withValues(alpha: 0.55)
-                                : const Color(0xFFD97706).withValues(alpha: 0.12),
+                                : const Color(0xFFD97706)
+                                      .withValues(alpha: 0.12),
                             borderRadius: BorderRadius.circular(8),
                           ),
                           child: Row(
@@ -1198,7 +1298,12 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
                         },
                       ),
                     ),
-                  if(st=='pickup'&&s.isConfigured)TextButton.icon(icon:const Icon(Icons.family_restroom),label:const Text('请家人代取'),onPressed:()=>_delegate(p)),
+                  if (st == 'pickup' && s.isConfigured)
+                    TextButton.icon(
+                      icon: const Icon(Icons.family_restroom),
+                      label: const Text('请家人代取'),
+                      onPressed: () => _delegate(p),
+                    ),
                   if (latestInfo.isNotEmpty || notes.isNotEmpty) ...[
                     const SizedBox(height: 10),
                     Container(
@@ -1247,7 +1352,9 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
                                     borderRadius: BorderRadius.circular(4),
                                   ),
                                   child: Text(
-                                    cachedSource == 'alicloud' ? '官方物流' : '网页兜底',
+                                    cachedSource == 'alicloud'
+                                        ? '官方物流'
+                                        : '网页兜底',
                                     style: TextStyle(
                                       fontSize: 10,
                                       fontWeight: FontWeight.w600,
@@ -1285,7 +1392,10 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
                         ),
                         onPressed: () => _trackAndShowDetail(p),
                         icon: const Icon(Icons.search_rounded, size: 16),
-                        label: const Text('查物流', style: TextStyle(fontSize: 12.5)),
+                        label: const Text(
+                          '查物流',
+                          style: TextStyle(fontSize: 12.5),
+                        ),
                       ),
                       const SizedBox(width: 6),
                       TextButton.icon(
@@ -1294,7 +1404,10 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
                           padding: const EdgeInsets.symmetric(horizontal: 8),
                         ),
                         onPressed: () => _editPackagePhoneAndTrack(p),
-                        icon: const Icon(Icons.phone_android_outlined, size: 16),
+                        icon: const Icon(
+                          Icons.phone_android_outlined,
+                          size: 16,
+                        ),
                         label: Text(
                           phoneTail.isEmpty ? '填手机号' : '改手机号',
                           style: const TextStyle(fontSize: 12.5),
@@ -1394,16 +1507,17 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
     );
     if (phone == null || phone.isEmpty || !mounted) return;
     if (phone.length < 4) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('请至少输入 4 位手机尾号')),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('请至少输入 4 位手机尾号')));
       return;
     }
     await widget.state.updatePackagePhoneTail(pkg, phone);
     if (!mounted) return;
     final updatedPkg = <String, dynamic>{
       ...pkg,
-      'phone_tail': phone.length > 4 ? phone.substring(phone.length - 4) : phone,
+      'phone_tail': phone.length > 4
+          ? phone.substring(phone.length - 4)
+          : phone,
     };
     await _trackAndShowDetail(updatedPkg, mobileOverride: phone);
   }
@@ -1449,9 +1563,13 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
         showDragHandle: true,
         builder: (ctx) {
           final cs = Theme.of(ctx).colorScheme;
-          final carrierLabel = (res['carrier'] ?? pkg['carrier'] ?? '').toString().trim();
+          final carrierLabel = (res['carrier'] ?? pkg['carrier'] ?? '')
+              .toString()
+              .trim();
           final showFallbackAdminHint =
-              widget.state.isAdmin && source == 'kuaidi100' && adminAlert.isEmpty;
+              widget.state.isAdmin &&
+              source == 'kuaidi100' &&
+              adminAlert.isEmpty;
           return SafeArea(
             child: ConstrainedBox(
               constraints: BoxConstraints(
@@ -1641,9 +1759,7 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
                             const SizedBox(width: 8),
                             Expanded(
                               child: Text(
-                                adminAlert.isNotEmpty
-                                    ? '管理员提醒：$adminAlert'
-                                    : '管理员提醒：当前使用网页兜底，请确认服务端容器已注入 EXPRESS_API_APPCODE 并重启',
+                                adminAlert.isNotEmpty ? '管理员提醒：$adminAlert' : '管理员提醒：当前使用网页兜底，请确认服务端容器已注入 EXPRESS_API_APPCODE 并重启',
                                 style: TextStyle(
                                   fontSize: 12,
                                   height: 1.4,
@@ -1664,7 +1780,9 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
                         width: double.infinity,
                         padding: const EdgeInsets.all(14),
                         decoration: BoxDecoration(
-                          color: cs.surfaceContainerHighest.withValues(alpha: 0.4),
+                          color: cs.surfaceContainerHighest.withValues(
+                            alpha: 0.4,
+                          ),
                           borderRadius: BorderRadius.circular(12),
                         ),
                         child: Text(
@@ -1685,8 +1803,12 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
                             final t = traces[idx];
                             final isFirst = idx == 0;
                             final isLast = idx == traces.length - 1;
-                            final timeText = (t['time'] ?? '').toString().trim();
-                            final ctxText = (t['context'] ?? '').toString().trim();
+                            final timeText = (t['time'] ?? '')
+                                .toString()
+                                .trim();
+                            final ctxText = (t['context'] ?? '')
+                                .toString()
+                                .trim();
                             return IntrinsicHeight(
                               child: Row(
                                 crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1710,9 +1832,10 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
                                           Expanded(
                                             child: Container(
                                               width: 1.5,
-                                              margin: const EdgeInsets.symmetric(
-                                                vertical: 3,
-                                              ),
+                                              margin:
+                                                  const EdgeInsets.symmetric(
+                                                    vertical: 3,
+                                                  ),
                                               color: cs.outlineVariant
                                                   .withValues(alpha: 0.55),
                                             ),
@@ -1723,7 +1846,9 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
                                   const SizedBox(width: 6),
                                   Expanded(
                                     child: Padding(
-                                      padding: const EdgeInsets.only(bottom: 12),
+                                      padding: const EdgeInsets.only(
+                                        bottom: 12,
+                                      ),
                                       child: Column(
                                         crossAxisAlignment:
                                             CrossAxisAlignment.start,
@@ -1743,7 +1868,9 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
                                             ),
                                           if (ctxText.isNotEmpty)
                                             Padding(
-                                              padding: const EdgeInsets.only(top: 2),
+                                              padding: const EdgeInsets.only(
+                                                top: 2,
+                                              ),
                                               child: Text(
                                                 ctxText,
                                                 style: TextStyle(
@@ -1790,9 +1917,7 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
                             _editPackagePhoneAndTrack(pkg);
                           },
                           icon: const Icon(Icons.phone_android, size: 16),
-                          label: Text(
-                            phoneTail.isEmpty ? '填手机号重查' : '改手机号重查',
-                          ),
+                          label: Text(phoneTail.isEmpty ? '填手机号重查' : '改手机号重查'),
                         ),
                         OutlinedButton.icon(
                           onPressed: () {
@@ -1999,10 +2124,29 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
                 }
                 return;
               }
+              // 先在本机 OCR 判定内容；失败/无法判定/命中敏感内容都不上传云端。
+              final precheck = await precheckClientImageForCloud(
+                _preprocess,
+                bytes,
+                kind: 'package',
+                name: file.name,
+                mimeType: mimeForImagePath(file.path),
+                filePath: file.path,
+              );
+              if (!ctx.mounted) return;
+              if (!precheck.allowed) {
+                setS(() {
+                  ocrBusy = false;
+                  inlineError =
+                      '${precheck.reason ?? '图片未通过本机安全预检，不会上传云端模型。'}也可手动填写或扫码。';
+                });
+                return;
+              }
+              final upload = precheck.preprocess!;
               final res = await widget.state.client.recognizeFormImage(
                 'package',
-                base64Encode(bytes),
-                mime: mimeForImagePath(file.path),
+                base64Encode(upload.bytes),
+                mime: upload.mimeType,
               );
               final outcome = RecognizeOutcome.fromResponse(res);
               final f = outcome.fields;
@@ -2048,15 +2192,20 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
             }
           }
 
-          Widget smallIcon(Key key, String tooltip, IconData icon, VoidCallback? onPressed) => IconButton(
-                key: key,
-                tooltip: tooltip,
-                icon: Icon(icon, size: 20),
-                onPressed: onPressed,
-                padding: EdgeInsets.zero,
-                visualDensity: VisualDensity.compact,
-                constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
-              );
+          Widget smallIcon(
+            Key key,
+            String tooltip,
+            IconData icon,
+            VoidCallback? onPressed,
+          ) => IconButton(
+            key: key,
+            tooltip: tooltip,
+            icon: Icon(icon, size: 20),
+            onPressed: onPressed,
+            padding: EdgeInsets.zero,
+            visualDensity: VisualDensity.compact,
+            constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+          );
 
           return AlertDialog(
             title: const Text('记录快递包裹（单号驱动）'),
@@ -2242,7 +2391,8 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
                     return;
                   }
                   final tail = phoneTailCtrl.text.trim();
-                  if (tail.isNotEmpty && !RegExp(r'^\d{4,11}$').hasMatch(tail)) {
+                  if (tail.isNotEmpty &&
+                      !RegExp(r'^\d{4,11}$').hasMatch(tail)) {
                     setS(() => inlineError = '请输入 4 位手机尾号或 11 位完整手机号');
                     return;
                   }
@@ -2351,9 +2501,7 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
                 TextField(
                   controller: scoreCtrl,
                   keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(
-                    labelText: '百分制成绩（如 92）',
-                  ),
+                  decoration: const InputDecoration(labelText: '百分制成绩（如 92）'),
                 ),
                 const SizedBox(height: 12),
                 TextField(
@@ -2364,9 +2512,7 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
                 const SizedBox(height: 12),
                 TextField(
                   controller: semCtrl,
-                  decoration: const InputDecoration(
-                    labelText: '学期（如 2026秋）',
-                  ),
+                  decoration: const InputDecoration(labelText: '学期（如 2026秋）'),
                 ),
               ],
             ),
@@ -2421,9 +2567,8 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
           msg = '已导入 $imported 门，${invalid + failed} 门未导入（缺少分数/学分或保存失败）';
         }
         if (mounted) {
-          ScaffoldMessenger.of(
-            context,
-          ).showSnackBar(SnackBar(content: Text(msg)));
+          ScaffoldMessenger.of(context)
+              .showSnackBar(SnackBar(content: Text(msg)));
         }
         return;
       }
@@ -2432,9 +2577,7 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
 
     final sc = double.tryParse(scoreCtrl.text.trim());
     final cr = double.tryParse(creditCtrl.text.trim());
-    if (nameCtrl.text.trim().isNotEmpty &&
-        sc != null &&
-        cr != null) {
+    if (nameCtrl.text.trim().isNotEmpty && sc != null && cr != null) {
       await widget.state.addGrade(
         courseName: nameCtrl.text,
         score: sc,

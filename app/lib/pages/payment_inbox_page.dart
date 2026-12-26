@@ -12,6 +12,8 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../features/after_sales/after_sales_create_page.dart';
+import '../features/after_sales/after_sales_models.dart';
 import '../services/app_state.dart';
 import '../services/payment_inbox_service.dart';
 import '../utils/payment_review_ui.dart';
@@ -48,7 +50,13 @@ class PaymentInboxPage extends StatefulWidget {
 }
 
 class _PaymentInboxPageState extends State<PaymentInboxPage> {
-  static const List<String> _statusTabs = ['pending', 'recorded', 'resolved', 'ignored', 'all'];
+  static const List<String> _statusTabs = [
+    'pending',
+    'recorded',
+    'resolved',
+    'ignored',
+    'all',
+  ];
 
   late final PaymentInboxApi _api;
   late String _status;
@@ -81,7 +89,9 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
     _api = widget.service ?? PaymentInboxService.instance;
     _reviewApi = widget.reviewApi ?? NativePaymentReviewService.instance;
     _state = widget.state ?? AppState.activeInstance;
-    _status = _statusTabs.contains(widget.initialStatus) ? widget.initialStatus : 'pending';
+    _status = _statusTabs.contains(widget.initialStatus)
+        ? widget.initialStatus
+        : 'pending';
     _state?.addListener(_onAppStateChanged);
     _applyLocalReviews(_state?.paymentReviews ?? const [], initial: true);
     _load();
@@ -128,7 +138,10 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
     return null;
   }
 
-  void _applyLocalReviews(List<Map<String, dynamic>> items, {bool initial = false}) {
+  void _applyLocalReviews(
+    List<Map<String, dynamic>> items, {
+    bool initial = false,
+  }) {
     final normalized = normalizePaymentReviews(items);
     final liveIds = <String>{};
     for (final r in normalized) {
@@ -146,7 +159,9 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
       });
       _reviewKinds.putIfAbsent(
         id,
-        () => (r['kind'] ?? '').toString().trim().toLowerCase() == 'transfer' ? 'transfer' : 'payment',
+        () => (r['kind'] ?? '').toString().trim().toLowerCase() == 'transfer'
+            ? 'transfer'
+            : 'payment',
       );
       _reviewLearn.putIfAbsent(id, () => true);
     }
@@ -171,7 +186,9 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
   }
 
   void _removeLocalReviewItem(String id) {
-    final next = _localReviews.where((r) => paymentReviewIdOf(r) != id).toList();
+    final next = _localReviews
+        .where((r) => paymentReviewIdOf(r) != id)
+        .toList();
     final ctrl = _reviewAmountCtrls.remove(id);
     _reviewDirections.remove(id);
     _reviewKinds.remove(id);
@@ -202,7 +219,8 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
   }
 
   String _reviewTimeText(Map<String, dynamic> r) {
-    DateTime? dt = DateTime.tryParse((r['occurred_at'] ?? '').toString().trim())?.toLocal();
+    DateTime? dt = DateTime.tryParse((r['occurred_at'] ?? '').toString().trim())
+        ?.toLocal();
     if (dt == null) {
       final post = r['post_time'];
       if (post is num && post > 0) {
@@ -222,12 +240,17 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
     if (kind == 'refund') return Icons.assignment_return_outlined;
     if (kind == 'auto_debit') return Icons.autorenew;
     if (kind == 'internal_move') return Icons.sync_alt;
-    final pkg = '${r['package_name'] ?? ''} ${r['channel'] ?? ''}'.toLowerCase();
-    if (pkg.contains('tencent.mm') || pkg.contains('wechat') || pkg.contains('微信')) {
+    final pkg = '${r['package_name'] ?? ''} ${r['channel'] ?? ''}'
+        .toLowerCase();
+    if (pkg.contains('tencent.mm') ||
+        pkg.contains('wechat') ||
+        pkg.contains('微信')) {
       return Icons.chat_bubble_outline;
     }
-    if (pkg.contains('alipay') || pkg.contains('支付宝')) return Icons.account_balance_wallet_outlined;
-    if (pkg.contains('bank') || pkg.contains('银行')) return Icons.account_balance_outlined;
+    if (pkg.contains('alipay') || pkg.contains('支付宝'))
+      return Icons.account_balance_wallet_outlined;
+    if (pkg.contains('bank') || pkg.contains('银行'))
+      return Icons.account_balance_outlined;
     return Icons.notifications_outlined;
   }
 
@@ -247,7 +270,9 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
     String? err;
     try {
       final st = _state;
-      result = st != null ? await st.aiParsePaymentReview(review) : await _reviewApi.aiParseReview(review);
+      result = st != null
+          ? await st.aiParsePaymentReview(review)
+          : await _reviewApi.aiParseReview(review);
     } catch (e) {
       err = _friendly(e);
     }
@@ -296,7 +321,8 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
     var ok = false;
     final transfer = (_reviewKinds[id] ?? 'payment') == 'transfer';
     // v2.3 B2：提交最终类型（消费/收入 ↔ 内部互转）与方向，不再沿用原通知里的旧 kind。
-    final finalKind = paymentReviewFinalKind(direction: dir, transfer: transfer) ?? 'payment';
+    final finalKind =
+        paymentReviewFinalKind(direction: dir, transfer: transfer) ?? 'payment';
     final category = _reviewCategories[id] ?? (transfer ? '转账' : '其他');
     final aiUsed = _reviewAiResults.containsKey(id);
     try {
@@ -321,7 +347,9 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
         await st.learnTxnRule(
           counterparty: review?['counterparty']?.toString(),
           merchant: review?['merchant']?.toString(),
-          note: buildPaymentReviewParseText(review ?? const <String, dynamic>{}),
+          note: buildPaymentReviewParseText(
+            review ?? const <String, dynamic>{},
+          ),
           category: category.trim(),
         );
       } catch (_) {
@@ -363,7 +391,13 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
   Future<void> _confirmAllServerEvents() async {
     if (_confirmAllServerBusy) return;
     final targets = _items
-        .where((e) => e.isOpen && e.kind != 'internal_move' && e.amountCents != null && !e.awaitingAmount)
+        .where(
+          (e) =>
+              e.isOpen &&
+              e.kind != 'internal_move' &&
+              e.amountCents != null &&
+              !e.awaitingAmount,
+        )
         .toList();
     if (targets.isEmpty) {
       _showPageSnack('没有可直接确认的事件（缺金额事件请逐条补金额）');
@@ -461,6 +495,26 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
     _load();
   }
 
+  /// 仅当该支付事件已关联到「本人、已确认」的真实流水时才允许跟踪售后；
+  /// 复用售后模块的来源校验，非本人/未确认/转账流水一律不显示入口。
+  bool _canTrackAfterSales(PaymentEventItem item) {
+    final st = _state;
+    final id = item.linkedTxnId?.trim() ?? '';
+    if (st == null || id.isEmpty) return false;
+    return afterSalesSourceTxns(st).any((tx) => tx['id']?.toString() == id);
+  }
+
+  void _openAfterSales(PaymentEventItem item) {
+    final st = _state;
+    final id = item.linkedTxnId?.trim() ?? '';
+    if (st == null || id.isEmpty) return;
+    Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => AfterSalesCreatePage(state: st, initialSourceTxnId: id),
+      ),
+    );
+  }
+
   /// 执行一个会改动事件的异步操作：单条互斥、显示结果 SnackBar、随后静默刷新列表。
   Future<void> _perform(String id, Future<String> Function() action) async {
     if (_busy.contains(id)) return;
@@ -484,15 +538,25 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
     }
   }
 
-  Future<bool?> _confirm({required String title, required String content, String actionLabel = '确认'}) {
+  Future<bool?> _confirm({
+    required String title,
+    required String content,
+    String actionLabel = '确认',
+  }) {
     return showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text(title),
         content: Text(content),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(actionLabel)),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(actionLabel),
+          ),
         ],
       ),
     );
@@ -500,7 +564,10 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
 
   /// 补金额弹窗：返回用户确认的金额（分），取消返回 null。
   Future<int?> _showAmountDialog(PaymentEventItem item) {
-    return showDialog<int>(context: context, builder: (_) => _AmountInputDialog(item: item));
+    return showDialog<int>(
+      context: context,
+      builder: (_) => _AmountInputDialog(item: item),
+    );
   }
 
   /// 单条互斥：确认弹窗 / 补金额弹窗打开期间也视为处理中，连点不产生第二次提交。
@@ -514,11 +581,14 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
     }
   }
 
-  Future<void> _resolve(PaymentEventItem item) => _runFlow(item.id, () => _resolveFlow(item));
+  Future<void> _resolve(PaymentEventItem item) =>
+      _runFlow(item.id, () => _resolveFlow(item));
 
-  Future<void> _ignore(PaymentEventItem item) => _runFlow(item.id, () => _ignoreFlow(item));
+  Future<void> _ignore(PaymentEventItem item) =>
+      _runFlow(item.id, () => _ignoreFlow(item));
 
-  Future<void> _delete(PaymentEventItem item) => _runFlow(item.id, () => _deleteFlow(item));
+  Future<void> _delete(PaymentEventItem item) =>
+      _runFlow(item.id, () => _deleteFlow(item));
 
   Future<void> _resolveFlow(PaymentEventItem item) async {
     if (item.awaitingAmount) {
@@ -623,21 +693,33 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
         children: [
           Row(
             children: [
-              Icon(Icons.notifications_active_outlined, size: 16, color: scheme.primary),
+              Icon(
+                Icons.notifications_active_outlined,
+                size: 16,
+                color: scheme.primary,
+              ),
               const SizedBox(width: 6),
               Expanded(
                 child: Text(
                   '本机待核对通知',
-                  style: Theme.of(context).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+                  style: Theme.of(context).textTheme.titleSmall
+                      ?.copyWith(fontWeight: FontWeight.w700),
                 ),
               ),
               Container(
                 key: const Key('local-review-count'),
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                decoration: BoxDecoration(color: scheme.errorContainer, borderRadius: BorderRadius.circular(10)),
+                decoration: BoxDecoration(
+                  color: scheme.errorContainer,
+                  borderRadius: BorderRadius.circular(10),
+                ),
                 child: Text(
                   '${_localReviews.length}',
-                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: scheme.onErrorContainer),
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: scheme.onErrorContainer,
+                  ),
                 ),
               ),
             ],
@@ -650,7 +732,8 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
               padding: EdgeInsets.zero,
               itemCount: _localReviews.length,
               separatorBuilder: (_, _) => const SizedBox(height: 8),
-              itemBuilder: (_, i) => _buildLocalReviewCard(context, _localReviews[i]),
+              itemBuilder: (_, i) =>
+                  _buildLocalReviewCard(context, _localReviews[i]),
             ),
           ),
         ],
@@ -684,17 +767,25 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
         : (confRaw is String ? double.tryParse(confRaw.trim()) : null);
     final candRaw = review['candidate_categories'];
     final candidates = candRaw is List
-        ? candRaw.map((e) => e.toString().trim()).where((e) => e.isNotEmpty).toList()
+        ? candRaw
+              .map((e) => e.toString().trim())
+              .where((e) => e.isNotEmpty)
+              .toList()
         : const <String>[];
     final parts = <String>[];
-    if (channel.isNotEmpty) parts.add('来源 ${channel.isNotEmpty ? channel : channelRaw}');
+    if (channel.isNotEmpty)
+      parts.add('来源 ${channel.isNotEmpty ? channel : channelRaw}');
     if (rule.isNotEmpty) parts.add('规则 $rule');
-    if (conf != null && conf.isFinite) parts.add('置信度 ${(conf.clamp(0.0, 1.0) * 100).round()}%');
+    if (conf != null && conf.isFinite)
+      parts.add('置信度 ${(conf.clamp(0.0, 1.0) * 100).round()}%');
     if (candidates.isNotEmpty) parts.add('候选 ${candidates.join('/')}');
     return parts.join(' · ');
   }
 
-  Widget _buildLocalReviewCard(BuildContext context, Map<String, dynamic> review) {
+  Widget _buildLocalReviewCard(
+    BuildContext context,
+    Map<String, dynamic> review,
+  ) {
     final scheme = Theme.of(context).colorScheme;
     final id = paymentReviewIdOf(review);
     final busy = _reviewBusy.contains(id);
@@ -702,7 +793,9 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
     final aiResult = _reviewAiResults[id];
     final title = _reviewTitleOf(review);
     final timeText = _reviewTimeText(review);
-    final summary = maskPaymentSummary(review['raw_summary'] ?? review['summary']);
+    final summary = maskPaymentSummary(
+      review['raw_summary'] ?? review['summary'],
+    );
     final reasonLabel = localPaymentReviewReasonLabel(review['reason']);
     final direction = _reviewDirections[id] ?? '';
     final kind = _reviewKinds[id] ?? 'payment';
@@ -744,13 +837,19 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
                       if (timeText.isNotEmpty)
                         Text(
                           timeText,
-                          style: Theme.of(context).textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                          style: Theme.of(context).textTheme.bodySmall
+                              ?.copyWith(color: scheme.onSurfaceVariant),
                         ),
                     ],
                   ),
                 ),
                 const SizedBox(width: 6),
-                _badge(context, reasonLabel, bg: scheme.errorContainer, fg: scheme.onErrorContainer),
+                _badge(
+                  context,
+                  reasonLabel,
+                  bg: scheme.errorContainer,
+                  fg: scheme.onErrorContainer,
+                ),
               ],
             ),
             const SizedBox(height: 6),
@@ -758,7 +857,8 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
               summary.isEmpty ? '（无通知摘要）' : '通知摘要：$summary',
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+              style: Theme.of(context).textTheme.bodySmall
+                  ?.copyWith(color: scheme.onSurfaceVariant),
             ),
             if (metaLine.isNotEmpty) ...[
               const SizedBox(height: 4),
@@ -775,7 +875,9 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
               key: ValueKey('local-review-amount-$id'),
               controller: _reviewAmountCtrls[id],
               enabled: !busy,
-              keyboardType: const TextInputType.numberWithOptions(decimal: true),
+              keyboardType: const TextInputType.numberWithOptions(
+                decimal: true,
+              ),
               decoration: const InputDecoration(
                 labelText: '金额（元）',
                 prefixText: '¥ ',
@@ -794,13 +896,17 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
                   key: ValueKey('local-review-direction-expense-$id'),
                   label: '支出',
                   selected: direction == 'expense',
-                  onTap: busy ? null : () => setState(() => _reviewDirections[id] = 'expense'),
+                  onTap: busy
+                      ? null
+                      : () => setState(() => _reviewDirections[id] = 'expense'),
                 ),
                 _reviewChoiceChip(
                   key: ValueKey('local-review-direction-income-$id'),
                   label: '收入',
                   selected: direction == 'income',
-                  onTap: busy ? null : () => setState(() => _reviewDirections[id] = 'income'),
+                  onTap: busy
+                      ? null
+                      : () => setState(() => _reviewDirections[id] = 'income'),
                 ),
                 const SizedBox(width: 4),
                 Text('类型', style: Theme.of(context).textTheme.labelMedium),
@@ -808,13 +914,17 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
                   key: ValueKey('local-review-kind-transfer-$id'),
                   label: '转账',
                   selected: kind == 'transfer',
-                  onTap: busy ? null : () => setState(() => _reviewKinds[id] = 'transfer'),
+                  onTap: busy
+                      ? null
+                      : () => setState(() => _reviewKinds[id] = 'transfer'),
                 ),
                 _reviewChoiceChip(
                   key: ValueKey('local-review-kind-payment-$id'),
                   label: '支付',
                   selected: kind != 'transfer',
-                  onTap: busy ? null : () => setState(() => _reviewKinds[id] = 'payment'),
+                  onTap: busy
+                      ? null
+                      : () => setState(() => _reviewKinds[id] = 'payment'),
                 ),
               ],
             ),
@@ -849,13 +959,21 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Icon(Icons.auto_awesome, size: 14, color: scheme.onTertiaryContainer),
+                    Icon(
+                      Icons.auto_awesome,
+                      size: 14,
+                      color: scheme.onTertiaryContainer,
+                    ),
                     const SizedBox(width: 4),
                     Flexible(
                       child: Text(
                         'AI 建议·请确认 · 置信度 ${aiResult.confidencePercent}%'
                         '${aiResult.counterparty != null ? ' · ${aiResult.counterparty}' : ''}',
-                        style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: scheme.onTertiaryContainer),
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: scheme.onTertiaryContainer,
+                        ),
                       ),
                     ),
                   ],
@@ -873,14 +991,19 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
                     value: learnChecked,
                     visualDensity: VisualDensity.compact,
                     materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    onChanged: busy ? null : (v) => setState(() => _reviewLearn[id] = v ?? true),
+                    onChanged: busy
+                        ? null
+                        : (v) => setState(() => _reviewLearn[id] = v ?? true),
                   ),
                 ),
                 const SizedBox(width: 6),
                 Expanded(
                   child: Text(
                     '以后同类自动归为该分类（保存后写入分类规则）',
-                    style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant),
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: scheme.onSurfaceVariant,
+                    ),
                   ),
                 ),
               ],
@@ -894,17 +1017,35 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
                 OutlinedButton(
                   key: ValueKey('local-review-ai-$id'),
                   onPressed: (busy || aiBusy) ? null : () => _aiParseReview(id),
-                  style: OutlinedButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4)),
+                  style: OutlinedButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 4,
+                    ),
+                  ),
                   child: aiBusy
-                      ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
                       : const Text('AI 识别'),
                 ),
                 FilledButton(
                   key: ValueKey('local-review-confirm-$id'),
                   onPressed: busy ? null : () => _confirmReview(id),
-                  style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4)),
+                  style: FilledButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 4,
+                    ),
+                  ),
                   child: busy
-                      ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
                       : const Text('确认入账'),
                 ),
                 TextButton(
@@ -950,13 +1091,19 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
       width: double.infinity,
       margin: const EdgeInsets.fromLTRB(12, 0, 12, 6),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-      decoration: BoxDecoration(color: scheme.errorContainer, borderRadius: BorderRadius.circular(8)),
+      decoration: BoxDecoration(
+        color: scheme.errorContainer,
+        borderRadius: BorderRadius.circular(8),
+      ),
       child: Row(
         children: [
           Icon(Icons.error_outline, size: 18, color: scheme.onErrorContainer),
           const SizedBox(width: 8),
           Expanded(
-            child: Text('刷新失败：$_error', style: TextStyle(color: scheme.onErrorContainer, fontSize: 12)),
+            child: Text(
+              '刷新失败：$_error',
+              style: TextStyle(color: scheme.onErrorContainer, fontSize: 12),
+            ),
           ),
           TextButton(onPressed: () => _load(), child: const Text('重试')),
         ],
@@ -989,7 +1136,11 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
               const SizedBox(height: 12),
               Text('加载失败', style: Theme.of(context).textTheme.titleMedium),
               const SizedBox(height: 6),
-              Text(_error!, textAlign: TextAlign.center, style: TextStyle(color: scheme.onSurfaceVariant)),
+              Text(
+                _error!,
+                textAlign: TextAlign.center,
+                style: TextStyle(color: scheme.onSurfaceVariant),
+              ),
               const SizedBox(height: 16),
               FilledButton.tonalIcon(
                 onPressed: () => _load(),
@@ -1020,7 +1171,11 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
                 const SizedBox(height: 12),
                 Text('收件箱是空的', style: Theme.of(context).textTheme.titleMedium),
                 const SizedBox(height: 6),
-                Text(hint, textAlign: TextAlign.center, style: TextStyle(color: scheme.onSurfaceVariant)),
+                Text(
+                  hint,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: scheme.onSurfaceVariant),
+                ),
               ],
             ),
           ),
@@ -1091,7 +1246,11 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
     );
   }
 
-  Widget _summaryPill(BuildContext context, PaymentActionGroup group, String text) {
+  Widget _summaryPill(
+    BuildContext context,
+    PaymentActionGroup group,
+    String text,
+  ) {
     final accent = paymentActionGroupColor(group);
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
@@ -1105,7 +1264,14 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
         children: [
           Icon(paymentActionGroupIcon(group), size: 14, color: accent),
           const SizedBox(width: 5),
-          Text(text, style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: accent)),
+          Text(
+            text,
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+              color: accent,
+            ),
+          ),
         ],
       ),
     );
@@ -1130,7 +1296,8 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
   }
 
   String _statusText(PaymentEventItem item) {
-    if (item.kind == 'internal_move' && item.status == 'resolved') return '已确认（不计收支）';
+    if (item.kind == 'internal_move' && item.status == 'resolved')
+      return '已确认（不计收支）';
     return paymentStatusLabel(item.status);
   }
 
@@ -1141,7 +1308,9 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
     }
     final t = item.occurredAt.replaceFirst('T', ' ');
     if (t.isNotEmpty) parts.add(t.length > 16 ? t.substring(0, 16) : t);
-    final ch = paymentChannelLabel(item.channel.isNotEmpty ? item.channel : item.source);
+    final ch = paymentChannelLabel(
+      item.channel.isNotEmpty ? item.channel : item.source,
+    );
     if (ch.isNotEmpty) parts.add(ch);
     return parts.join(' · ');
   }
@@ -1154,7 +1323,11 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
         color: bg ?? scheme.surfaceContainerHighest,
         borderRadius: BorderRadius.circular(6),
       ),
-      child: Text(text, style: Theme.of(context).textTheme.labelSmall?.copyWith(color: fg ?? scheme.onSurfaceVariant)),
+      child: Text(
+        text,
+        style: Theme.of(context).textTheme.labelSmall
+            ?.copyWith(color: fg ?? scheme.onSurfaceVariant),
+      ),
     );
   }
 
@@ -1165,14 +1338,40 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
     final group = paymentActionGroup(item);
     final groupAccent = paymentActionGroupColor(group);
     final statusColors = paymentStatusColors(item.status);
-    final showGroupBanner = group == PaymentActionGroup.needsMe || group == PaymentActionGroup.systemRetrying;
+    final showGroupBanner =
+        group == PaymentActionGroup.needsMe ||
+        group == PaymentActionGroup.systemRetrying;
     final badges = <Widget>[
-      _badge(context, paymentKindLabel(item.kind), bg: scheme.primaryContainer, fg: scheme.onPrimaryContainer),
-      _badge(context, _statusText(item), bg: statusColors.bg, fg: statusColors.fg),
-      if (item.excludeFromLedger) _badge(context, '不计收支', bg: scheme.tertiaryContainer, fg: scheme.onTertiaryContainer),
-      if (item.needsAmount && item.isOpen) _badge(context, '待补金额', bg: scheme.errorContainer, fg: scheme.onErrorContainer),
-      if (item.counterparty != null && item.counterparty != item.displayTitle) _badge(context, '对方 ${item.counterparty}'),
-      if (item.merchant != null && item.merchant != item.displayTitle) _badge(context, item.merchant!),
+      _badge(
+        context,
+        paymentKindLabel(item.kind),
+        bg: scheme.primaryContainer,
+        fg: scheme.onPrimaryContainer,
+      ),
+      _badge(
+        context,
+        _statusText(item),
+        bg: statusColors.bg,
+        fg: statusColors.fg,
+      ),
+      if (item.excludeFromLedger)
+        _badge(
+          context,
+          '不计收支',
+          bg: scheme.tertiaryContainer,
+          fg: scheme.onTertiaryContainer,
+        ),
+      if (item.needsAmount && item.isOpen)
+        _badge(
+          context,
+          '待补金额',
+          bg: scheme.errorContainer,
+          fg: scheme.onErrorContainer,
+        ),
+      if (item.counterparty != null && item.counterparty != item.displayTitle)
+        _badge(context, '对方 ${item.counterparty}'),
+      if (item.merchant != null && item.merchant != item.displayTitle)
+        _badge(context, item.merchant!),
     ];
 
     return Card(
@@ -1182,7 +1381,9 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(12),
         side: BorderSide(
-          color: showGroupBanner ? groupAccent.withValues(alpha: 0.45) : scheme.outlineVariant.withValues(alpha: 0.6),
+          color: showGroupBanner
+              ? groupAccent.withValues(alpha: 0.45)
+              : scheme.outlineVariant.withValues(alpha: 0.6),
         ),
       ),
       child: Column(
@@ -1196,11 +1397,19 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
               child: Row(
                 children: [
-                  Icon(paymentActionGroupIcon(group), size: 14, color: groupAccent),
+                  Icon(
+                    paymentActionGroupIcon(group),
+                    size: 14,
+                    color: groupAccent,
+                  ),
                   const SizedBox(width: 5),
                   Text(
                     paymentActionGroupLabel(group),
-                    style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: groupAccent),
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                      color: groupAccent,
+                    ),
                   ),
                   const SizedBox(width: 8),
                   Expanded(
@@ -1208,154 +1417,188 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
                       paymentActionGroupHint(group, item),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 11, color: groupAccent.withValues(alpha: 0.9)),
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: groupAccent.withValues(alpha: 0.9),
+                      ),
                     ),
                   ),
                 ],
               ),
             ),
           Padding(
-        padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
+            padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                CircleAvatar(
-                  radius: 18,
-                  backgroundColor: scheme.primaryContainer,
-                  foregroundColor: scheme.onPrimaryContainer,
-                  child: Icon(_kindIcon(item.kind), size: 18),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        item.displayTitle,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: Theme.of(context).textTheme.titleMedium,
+                Row(
+                  children: [
+                    CircleAvatar(
+                      radius: 18,
+                      backgroundColor: scheme.primaryContainer,
+                      foregroundColor: scheme.onPrimaryContainer,
+                      child: Icon(_kindIcon(item.kind), size: 18),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            item.displayTitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context).textTheme.titleMedium,
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            _subtitle(item),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context).textTheme.bodySmall
+                                ?.copyWith(color: scheme.onSurfaceVariant),
+                          ),
+                        ],
                       ),
-                      const SizedBox(height: 2),
-                      Text(
-                        _subtitle(item),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: Theme.of(context).textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                    ),
+                    const SizedBox(width: 8),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 132),
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: Alignment.centerRight,
+                        child: Text(
+                          item.amountText,
+                          style: Theme.of(context).textTheme.titleMedium
+                              ?.copyWith(
+                                fontWeight: FontWeight.w700,
+                                color: missing ? scheme.error : scheme.primary,
+                              ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Wrap(spacing: 6, runSpacing: 4, children: badges),
+                if (item.note != null && item.note != item.displayTitle)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Text(
+                      '备注：${item.note}',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ),
+                if (item.transactionNo != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(
+                      '交易单号：${item.transactionNo}${item.relatedTxnNo != null ? '（原单 ${item.relatedTxnNo}）' : ''}',
+                      style: Theme.of(context).textTheme.bodySmall
+                          ?.copyWith(color: scheme.onSurfaceVariant),
+                    ),
+                  ),
+                if (item.linkedTxnId != null && item.linkedTxnId!.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.receipt_long_outlined,
+                          size: 14,
+                          color: scheme.primary,
+                        ),
+                        const SizedBox(width: 4),
+                        Expanded(
+                          child: Text(
+                            item.linkedText,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context).textTheme.bodySmall
+                                ?.copyWith(color: scheme.primary),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                const SizedBox(height: 4),
+                if (item.isOpen)
+                  Row(
+                    children: [
+                      if (item.canResolve)
+                        FilledButton.tonal(
+                          onPressed: busy ? null : () => _resolve(item),
+                          child: Text(
+                            item.awaitingAmount
+                                ? '补金额'
+                                : (item.kind == 'internal_move'
+                                      ? '确认记录'
+                                      : '确认入账'),
+                          ),
+                        ),
+                      const SizedBox(width: 8),
+                      if (item.canIgnore)
+                        OutlinedButton(
+                          onPressed: busy ? null : () => _ignore(item),
+                          child: const Text('忽略'),
+                        ),
+                      const Spacer(),
+                      IconButton(
+                        tooltip: '删除',
+                        onPressed: busy ? null : () => _delete(item),
+                        icon: const Icon(Icons.delete_outline),
                       ),
                     ],
-                  ),
-                ),
-                const SizedBox(width: 8),
-                ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 132),
-                  child: FittedBox(
-                    fit: BoxFit.scaleDown,
+                  )
+                else
+                  Align(
                     alignment: Alignment.centerRight,
-                    child: Text(
-                      item.amountText,
-                      style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                            fontWeight: FontWeight.w700,
-                            color: missing ? scheme.error : scheme.primary,
+                    child: Wrap(
+                      alignment: WrapAlignment.end,
+                      spacing: 4,
+                      children: [
+                        if (_canTrackAfterSales(item))
+                          TextButton.icon(
+                            key: ValueKey('inbox-track-after-sales-${item.id}'),
+                            onPressed: busy
+                                ? null
+                                : () => _openAfterSales(item),
+                            icon: const Icon(Icons.support_agent, size: 18),
+                            label: const Text('跟踪售后'),
                           ),
+                        TextButton.icon(
+                          onPressed: busy ? null : () => _delete(item),
+                          icon: const Icon(Icons.delete_outline, size: 18),
+                          label: const Text('删除'),
+                        ),
+                      ],
                     ),
                   ),
-                ),
+                if (busy)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 4, top: 2),
+                    child: Row(
+                      children: [
+                        const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          '处理中…',
+                          style: Theme.of(context).textTheme.bodySmall
+                              ?.copyWith(
+                                color: scheme.primary,
+                                fontWeight: FontWeight.w600,
+                              ),
+                        ),
+                      ],
+                    ),
+                  ),
               ],
             ),
-            const SizedBox(height: 8),
-            Wrap(spacing: 6, runSpacing: 4, children: badges),
-            if (item.note != null && item.note != item.displayTitle)
-              Padding(
-                padding: const EdgeInsets.only(top: 6),
-                child: Text('备注：${item.note}', style: Theme.of(context).textTheme.bodySmall),
-              ),
-            if (item.transactionNo != null)
-              Padding(
-                padding: const EdgeInsets.only(top: 4),
-                child: Text(
-                  '交易单号：${item.transactionNo}${item.relatedTxnNo != null ? '（原单 ${item.relatedTxnNo}）' : ''}',
-                  style: Theme.of(context).textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
-                ),
-              ),
-            if (item.linkedTxnId != null && item.linkedTxnId!.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.only(top: 4),
-                child: Row(
-                  children: [
-                    Icon(Icons.receipt_long_outlined, size: 14, color: scheme.primary),
-                    const SizedBox(width: 4),
-                    Expanded(
-                      child: Text(
-                        item.linkedText,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: Theme.of(context).textTheme.bodySmall?.copyWith(color: scheme.primary),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            const SizedBox(height: 4),
-            if (item.isOpen)
-              Row(
-                children: [
-                  if (item.canResolve)
-                    FilledButton.tonal(
-                      onPressed: busy ? null : () => _resolve(item),
-                      child: Text(
-                        item.awaitingAmount
-                            ? '补金额'
-                            : (item.kind == 'internal_move' ? '确认记录' : '确认入账'),
-                      ),
-                    ),
-                  const SizedBox(width: 8),
-                  if (item.canIgnore)
-                    OutlinedButton(
-                      onPressed: busy ? null : () => _ignore(item),
-                      child: const Text('忽略'),
-                    ),
-                  const Spacer(),
-                  IconButton(
-                    tooltip: '删除',
-                    onPressed: busy ? null : () => _delete(item),
-                    icon: const Icon(Icons.delete_outline),
-                  ),
-                ],
-              )
-            else
-              Row(
-                children: [
-                  const Spacer(),
-                  TextButton.icon(
-                    onPressed: busy ? null : () => _delete(item),
-                    icon: const Icon(Icons.delete_outline, size: 18),
-                    label: const Text('删除'),
-                  ),
-                ],
-              ),
-            if (busy)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 4, top: 2),
-                child: Row(
-                  children: [
-                    const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2)),
-                    const SizedBox(width: 8),
-                    Text(
-                      '处理中…',
-                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                            color: scheme.primary,
-                            fontWeight: FontWeight.w600,
-                          ),
-                    ),
-                  ],
-                ),
-              ),
-          ],
-        ),
-      ),
+          ),
         ],
       ),
     );
@@ -1385,7 +1628,9 @@ class _AmountInputDialogState extends State<_AmountInputDialog> {
   void initState() {
     super.initState();
     final cents = widget.item.amountCents;
-    _ctrl = TextEditingController(text: cents == null ? '' : formatYuanFromCents(cents));
+    _ctrl = TextEditingController(
+      text: cents == null ? '' : formatYuanFromCents(cents),
+    );
   }
 
   @override
@@ -1431,7 +1676,10 @@ class _AmountInputDialogState extends State<_AmountInputDialog> {
         ],
       ),
       actions: [
-        TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
         FilledButton(
           onPressed: _submit,
           child: Text(_isRedPacket && _isIncome ? '计入收入' : '确认入账'),

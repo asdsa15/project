@@ -76,9 +76,13 @@ const BANK_CARD_RE = /(?<!\d)(?:62\d{14,17}|4\d{15}|5[1-5]\d{14})(?!\d)/;
 /** 护照号（在证件上下文附近） */
 const PASSPORT_WITH_CTX_RE = /(?:护照|passport)[^A-Za-z0-9]{0,8}[EGDSP]\d{8}(?!\d)/i;
 
-/** 快递取件码/取件凭证（§7：不将取件凭证发给模型） */
+/**
+ * 快递取件码/取件凭证/取件密码/取货号等（§7：不将取件凭证发给模型）。
+ * 允许“取件码为：A1-2”“取件密码是 123456”“取货号: 88-9”等常见口语/标点写法，
+ * 否则一旦多一个“为”或冒号就会漏发给云端。
+ */
 const PICKUP_CREDENTIAL_RE =
-  /(?:取件码|提货码|取货码|凭码|取件凭证|验证码)\s*[:：为是]?\s*[A-Za-z0-9-]{3,16}/gi;
+  /(?:取件码|取件密码|取件凭证|取货码|取货号|取货密码|提货码|提货号|提货密码|凭码|验证码)[\s:：为是叫-]{0,8}[A-Za-z0-9-]{3,16}/gi;
 
 /** 私人记录/家庭内部标识（禁止带入公开网页检索） */
 const PRIVATE_SEARCH_LEAK_RE =
@@ -207,7 +211,8 @@ export function checkRecognizeBoundary(kind: string, ocrHint?: string | null): B
     };
   }
   if (ocrHint) {
-    const hintCheck = checkOutboundBoundary(ocrHint);
+    // 端侧 OCR 提示属于不可信输入：取件凭证/取件码同样不得随截图进入云端识别（§2/§7）。
+    const hintCheck = checkOutboundBoundary(ocrHint, { checkPickupCode: true });
     if (hintCheck.blocked) return hintCheck;
   }
   return { allowed: true, blocked: false, reasonCode: null, reason: null, matchedCategories: [] };

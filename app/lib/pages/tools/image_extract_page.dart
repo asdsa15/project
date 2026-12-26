@@ -1,4 +1,4 @@
-// LifeOS v2.4 · M3 本机截图取字与识码（离线优先，不请求云端识图）。
+// LifeOS v2.4 · M3 本机截图取字与识码（纯本机，不请求云端识图）。
 //
 // 复用已安装依赖：
 //  - `google_mlkit_text_recognition`（中文脚本）
@@ -6,17 +6,12 @@
 //  - `image_picker`（相册 / 相机）
 //
 // 安全原则：扫码结果绝不自动支付或自动跳转陌生网址，必须由用户点击确认。
-import 'dart:convert';
-import 'dart:io';
-
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:url_launcher/url_launcher.dart';
-
-import '../../services/app_state.dart';
 
 class ImageExtractPage extends StatefulWidget {
   const ImageExtractPage({super.key, this.initialImagePath});
@@ -79,7 +74,9 @@ class _ImageExtractPageState extends State<ImageExtractPage> {
     String fullText = '';
     final foundCodes = <String>[];
 
-    // 1) 双兜底文字识别：优先本机离线 ML Kit 中文 OCR；若本机引擎不可用或无文字，自动降级云端日日新 6.9 Flash 识图
+    // 1) 本机离线 ML Kit 中文 OCR。按方案 §6.2，图片文字提取不得上传云端模型：
+    //    本机引擎不可用或未识别到文字时只提示重试，不再降级到云端识图（避免用药、证件、
+    //    体检、敏感保单等图片离开设备）。
     TextRecognizer? recognizer;
     try {
       recognizer = TextRecognizer(script: TextRecognitionScript.chinese);
@@ -91,37 +88,11 @@ class _ImageExtractPageState extends State<ImageExtractPage> {
         if (t.isNotEmpty) blocks.add(t);
       }
     } catch (_) {
-      // 本机 OCR 不可用时静默走下方云端兜底
+      // 本机 OCR 不可用时不阻断下方本机扫码结果，也不得降级为云端识图。
     } finally {
       try {
         await recognizer?.close();
       } catch (_) {}
-    }
-
-    if (fullText.isEmpty) {
-      try {
-        final state = AppState.activeInstance;
-        if (state != null && state.isConfigured) {
-          final bytes = await File(path).readAsBytes();
-          final res = await state.client.recognizeFormImage(
-            'note',
-            base64Encode(bytes),
-            mime: 'image/jpeg',
-          );
-          final raw = (res['text'] ?? res['summary'] ?? res['note'] ?? res['content'] ?? '')
-              .toString()
-              .trim();
-          if (raw.isNotEmpty) {
-            fullText = raw;
-            for (final line in raw.split(RegExp(r'\r?\n'))) {
-              final t = line.trim();
-              if (t.isNotEmpty) blocks.add(t);
-            }
-          }
-        }
-      } catch (_) {
-        // 未联网或云端识图失败时不阻断本机扫码结果。
-      }
     }
 
     // 2) 本机扫码识别（支持多码）
@@ -174,9 +145,7 @@ class _ImageExtractPageState extends State<ImageExtractPage> {
       builder: (ctx) => AlertDialog(
         title: const Text('确认打开链接？'),
         content: Text(
-          isWeb
-              ? '此二维码包含外部网址，请确认安全后再打开：\n$raw'
-              : '检测到应用协议链接，确认后交由系统处理：\n$raw',
+          isWeb ? '此二维码包含外部网址，请确认安全后再打开：\n$raw' : '检测到应用协议链接，确认后交由系统处理：\n$raw',
         ),
         actions: <Widget>[
           TextButton(
@@ -228,7 +197,9 @@ class _ImageExtractPageState extends State<ImageExtractPage> {
               Expanded(
                 child: FilledButton.icon(
                   key: const ValueKey('extract_pick_gallery'),
-                  onPressed: _busy ? null : () => _pickAndProcess(ImageSource.gallery),
+                  onPressed: _busy
+                      ? null
+                      : () => _pickAndProcess(ImageSource.gallery),
                   icon: const Icon(Icons.photo_library_outlined, size: 18),
                   label: const Text('相册选图'),
                 ),
@@ -237,7 +208,9 @@ class _ImageExtractPageState extends State<ImageExtractPage> {
               Expanded(
                 child: OutlinedButton.icon(
                   key: const ValueKey('extract_pick_camera'),
-                  onPressed: _busy ? null : () => _pickAndProcess(ImageSource.camera),
+                  onPressed: _busy
+                      ? null
+                      : () => _pickAndProcess(ImageSource.camera),
                   icon: const Icon(Icons.camera_alt_outlined, size: 18),
                   label: const Text('拍照识别'),
                 ),
@@ -321,7 +294,9 @@ class _ImageExtractPageState extends State<ImageExtractPage> {
               decoration: BoxDecoration(
                 color: cs.surfaceContainerLowest,
                 borderRadius: BorderRadius.circular(14),
-                border: Border.all(color: cs.outlineVariant.withValues(alpha: 0.6)),
+                border: Border.all(
+                  color: cs.outlineVariant.withValues(alpha: 0.6),
+                ),
               ),
               child: SelectableText(
                 _extractedText,

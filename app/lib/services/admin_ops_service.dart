@@ -43,6 +43,7 @@ import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'ai_boundary_guard.dart';
 import 'app_state.dart';
 
 /// 管理员运维接口错误：message 永远是可展示给用户的中文文案，不携带请求头/密钥。
@@ -71,7 +72,10 @@ AdminOpsConfigLoader _fixedConfigLoader(String baseUrl, String apiKey) {
 Future<AdminOpsConfig?> _loadConfigFromPrefs() async {
   try {
     final prefs = await SharedPreferences.getInstance();
-    final url = (prefs.getString('server_url') ?? '').trim().replaceAll(RegExp(r'/+$'), '');
+    final url = (prefs.getString('server_url') ?? '').trim().replaceAll(
+      RegExp(r'/+$'),
+      '',
+    );
     final key = (prefs.getString('api_key') ?? '').trim();
     if (url.isEmpty) return null;
     return (baseUrl: url, apiKey: key);
@@ -155,7 +159,10 @@ List<Map<String, dynamic>> _mapList(dynamic v) {
 }
 
 /// 从若干候选键里取第一个非空列表（均为 Map 数组）。
-List<Map<String, dynamic>> _pickList(Map<String, dynamic> json, List<String> keys) {
+List<Map<String, dynamic>> _pickList(
+  Map<String, dynamic> json,
+  List<String> keys,
+) {
   for (final k in keys) {
     final raw = json[k];
     if (raw is List) {
@@ -191,7 +198,16 @@ String _describeValue(dynamic v) {
   if (v is Map) {
     // 有条目化字段时优先拼成可读短语。
     final m = Map<String, dynamic>.from(v);
-    for (final pick in const ['text', 'summary', 'label', 'title', 'name', 'value', 'message', 'detail']) {
+    for (final pick in const [
+      'text',
+      'summary',
+      'label',
+      'title',
+      'name',
+      'value',
+      'message',
+      'detail',
+    ]) {
       final s = _strOrNull(m[pick]);
       if (s != null) return s;
     }
@@ -291,7 +307,8 @@ class ElevationScopes {
     'module': '自定义范围',
   };
 
-  static String labelOf(String code) => labels[code] ?? (code.isEmpty ? '全部范围（all）' : code);
+  static String labelOf(String code) =>
+      labels[code] ?? (code.isEmpty ? '全部范围（all）' : code);
 
   /// 各用途的默认目标范围（与服务端敏感接口要求的 target 对齐）：
   /// 审计导出 target=audit（模块时为 audit.<module>），诊断=diagnostics，每周维护=weekly。
@@ -314,19 +331,24 @@ class ElevationScopes {
     if (scope.isEmpty || scope == 'all') return true;
     final target = (requestTarget ?? '').trim().toLowerCase();
     if (target.isEmpty) return false;
-    final tokens = scope.split(',').map((t) => t.trim()).where((t) => t.isNotEmpty);
+    final tokens = scope
+        .split(',')
+        .map((t) => t.trim())
+        .where((t) => t.isNotEmpty);
     for (final token in tokens) {
       if (token == 'all') return true;
       if (token == target) return true;
       if (token == '*') return true;
       if (token.endsWith('.*')) {
         final prefix = token.substring(0, token.length - 1); // 保留结尾的点
-        if (target == token.substring(0, token.length - 2) || target.startsWith(prefix)) {
+        if (target == token.substring(0, token.length - 2) ||
+            target.startsWith(prefix)) {
           return true;
         }
         continue;
       }
-      if (target.startsWith('$token.') || target.startsWith('$token:')) return true;
+      if (target.startsWith('$token.') || target.startsWith('$token:'))
+        return true;
     }
     return false;
   }
@@ -363,7 +385,10 @@ class AdminElevationSession {
   }
 
   bool isActiveAt(DateTime now) =>
-      status != 'revoked' && status != 'expired' && status != 'ended' && !isExpiredAt(now);
+      status != 'revoked' &&
+      status != 'expired' &&
+      status != 'ended' &&
+      !isExpiredAt(now);
 
   Duration remainingAt(DateTime now) {
     final e = expiresAt;
@@ -389,19 +414,28 @@ class AdminElevationSession {
     final raw = res['elevation'] is Map
         ? _mapOf(res['elevation'])
         : res['session'] is Map
-            ? _mapOf(res['session'])
-            : res;
+        ? _mapOf(res['session'])
+        : res;
     final id = _str(
-      raw['id'] ?? raw['elevation_id'] ?? raw['session_id'] ?? raw['elevationId'],
+      raw['id'] ??
+          raw['elevation_id'] ??
+          raw['session_id'] ??
+          raw['elevationId'],
     );
     final ttl = _asInt(raw['ttl_minutes'], ttlMinutes);
     final ref = (now ?? DateTime.now()).toUtc();
     var created = _parseTime(
-      raw['issued_at'] ?? raw['created_at'] ?? raw['started_at'] ?? raw['createdAt'],
+      raw['issued_at'] ??
+          raw['created_at'] ??
+          raw['started_at'] ??
+          raw['createdAt'],
     );
     created ??= ref;
     var expires = _parseTime(
-      raw['expires_at'] ?? raw['expiresAt'] ?? raw['valid_until'] ?? raw['expiry'],
+      raw['expires_at'] ??
+          raw['expiresAt'] ??
+          raw['valid_until'] ??
+          raw['expiry'],
     );
     expires ??= created.add(Duration(minutes: ttl));
     return AdminElevationSession(
@@ -422,7 +456,8 @@ class AdminElevationSession {
 
 /// 内存提权会话存储：不落盘；到期自动清除，撤销/结束立即清除。
 class AdminElevationStore extends ChangeNotifier {
-  AdminElevationStore({DateTime Function()? clock}) : _clock = clock ?? DateTime.now;
+  AdminElevationStore({DateTime Function()? clock})
+    : _clock = clock ?? DateTime.now;
 
   static final AdminElevationStore instance = AdminElevationStore();
 
@@ -520,15 +555,23 @@ class AdminAuditEntry {
 
   bool get isFailure {
     final r = result.toLowerCase();
-    return r.contains('fail') || r.contains('error') || r.contains('deny') ||
-        r.contains('失败') || r.contains('拒绝') || r.contains('错误');
+    return r.contains('fail') ||
+        r.contains('error') ||
+        r.contains('deny') ||
+        r.contains('失败') ||
+        r.contains('拒绝') ||
+        r.contains('错误');
   }
 
   bool get isSuccess {
     if (isFailure) return false;
     final r = result.toLowerCase();
-    return r.contains('ok') || r.contains('success') || r.contains('成功') ||
-        r.contains('allowed') || r.contains('完成') || r.isEmpty;
+    return r.contains('ok') ||
+        r.contains('success') ||
+        r.contains('成功') ||
+        r.contains('allowed') ||
+        r.contains('完成') ||
+        r.isEmpty;
   }
 
   String get resultLabel {
@@ -542,7 +585,11 @@ class AdminAuditEntry {
     return AdminAuditEntry(
       id: _str(json['id'] ?? json['audit_id'] ?? json['seq']),
       at: _str(
-        json['created_at'] ?? json['at'] ?? json['time'] ?? json['timestamp'] ?? json['ts'],
+        json['created_at'] ??
+            json['at'] ??
+            json['time'] ??
+            json['timestamp'] ??
+            json['ts'],
       ),
       operator: _str(
         json['operator_name'] ??
@@ -551,8 +598,15 @@ class AdminAuditEntry {
             json['member_name'] ??
             json['member_id'],
       ),
-      operatorId: _str(json['operator_id'] ?? json['actor_id'] ?? json['member_id']),
-      module: _str(json['module'] ?? json['target_module'] ?? json['resource'] ?? json['category']),
+      operatorId: _str(
+        json['operator_id'] ?? json['actor_id'] ?? json['member_id'],
+      ),
+      module: _str(
+        json['module'] ??
+            json['target_module'] ??
+            json['resource'] ??
+            json['category'],
+      ),
       purpose: _str(json['purpose'] ?? json['action'] ?? json['kind']),
       scope: _str(
         json['target_scope'] ??
@@ -561,10 +615,20 @@ class AdminAuditEntry {
             json['target_member_id'] ??
             json['resource_scope'],
       ),
-      summary: _str(json['summary'] ?? json['detail'] ?? json['description'] ?? json['message']),
+      summary: _str(
+        json['summary'] ??
+            json['detail'] ??
+            json['description'] ??
+            json['message'],
+      ),
       result: _str(json['result'] ?? json['status'] ?? json['outcome']),
       aiBasis: _str(json['ai_basis'] ?? json['ai'] ?? json['ai_basis_text']),
-      actions: _str(json['change_summary'] ?? json['actions'] ?? json['changes'] ?? json['mutation']),
+      actions: _str(
+        json['change_summary'] ??
+            json['actions'] ??
+            json['changes'] ??
+            json['mutation'],
+      ),
       todo: _str(json['todo'] ?? json['follow_up'] ?? json['next_steps']),
       raw: json,
     );
@@ -572,7 +636,11 @@ class AdminAuditEntry {
 }
 
 class AdminAuditResult {
-  const AdminAuditResult({required this.entries, this.total, this.hasMore = false});
+  const AdminAuditResult({
+    required this.entries,
+    this.total,
+    this.hasMore = false,
+  });
 
   final List<AdminAuditEntry> entries;
   final int? total;
@@ -614,22 +682,29 @@ class AdminSlowRoute {
   }
 
   factory AdminSlowRoute.fromJson(Map<String, dynamic> json) => AdminSlowRoute(
-        method: _str(json['method']).toUpperCase(),
-        path: _str(json['path'] ?? json['route'] ?? json['path_template'] ?? json['url']),
-        avgMs: _asNumOrNull(json['avg_ms'] ?? json['average_ms'] ?? json['mean_ms'] ?? json['avg']),
-        maxMs: _asNumOrNull(
-          json['max_ms'] ??
-              json['p95_ms_approx'] ??
-              json['p95_ms'] ??
-              json['duration_ms'] ??
-              json['p95'] ??
-              json['max'],
-        ),
-        count: _asIntOrNull(json['count'] ?? json['requests'] ?? json['calls']),
-        errors: _asIntOrNull(
-          json['errors'] ?? json['errors_5xx'] ?? json['error_count'] ?? json['failures'],
-        ),
-      );
+    method: _str(json['method']).toUpperCase(),
+    path: _str(
+      json['path'] ?? json['route'] ?? json['path_template'] ?? json['url'],
+    ),
+    avgMs: _asNumOrNull(
+      json['avg_ms'] ?? json['average_ms'] ?? json['mean_ms'] ?? json['avg'],
+    ),
+    maxMs: _asNumOrNull(
+      json['max_ms'] ??
+          json['p95_ms_approx'] ??
+          json['p95_ms'] ??
+          json['duration_ms'] ??
+          json['p95'] ??
+          json['max'],
+    ),
+    count: _asIntOrNull(json['count'] ?? json['requests'] ?? json['calls']),
+    errors: _asIntOrNull(
+      json['errors'] ??
+          json['errors_5xx'] ??
+          json['error_count'] ??
+          json['failures'],
+    ),
+  );
 }
 
 /// 管理员诊断快照（`/api/diagnostics/health` + `/api/admin/overview` 附加字段，全部可选）。
@@ -711,13 +786,16 @@ class AdminDiagnosticsSnapshot {
       uploadsSizeBytes: uploadsSizeBytes ?? other.uploadsSizeBytes,
       diskFreeBytes: diskFreeBytes ?? other.diskFreeBytes,
       diskTotalBytes: diskTotalBytes ?? other.diskTotalBytes,
-      failedResources: failedResources.isNotEmpty ? failedResources : other.failedResources,
+      failedResources: failedResources.isNotEmpty
+          ? failedResources
+          : other.failedResources,
       slowRoutes: slowRoutes.isNotEmpty ? slowRoutes : other.slowRoutes,
       errorCount: errorCount ?? other.errorCount,
       paymentFailed: paymentFailed ?? other.paymentFailed,
       paymentTotal: paymentTotal ?? other.paymentTotal,
       paymentParseFailed: paymentParseFailed ?? other.paymentParseFailed,
-      paymentParseFailureRate: paymentParseFailureRate ?? other.paymentParseFailureRate,
+      paymentParseFailureRate:
+          paymentParseFailureRate ?? other.paymentParseFailureRate,
       aiTokens7d: aiTokens7d ?? other.aiTokens7d,
       aiCalls7d: aiCalls7d ?? other.aiCalls7d,
       aiDegradations: aiDegradations ?? other.aiDegradations,
@@ -726,7 +804,9 @@ class AdminDiagnosticsSnapshot {
       feedbackByCategory: feedbackByCategory.isNotEmpty
           ? feedbackByCategory
           : other.feedbackByCategory,
-      scheduledJobs: scheduledJobs.isNotEmpty ? scheduledJobs : other.scheduledJobs,
+      scheduledJobs: scheduledJobs.isNotEmpty
+          ? scheduledJobs
+          : other.scheduledJobs,
       backup: backup ?? other.backup,
       lastBackup: lastBackup ?? other.lastBackup,
       extra: <String, dynamic>{...other.extra, ...extra},
@@ -739,7 +819,13 @@ class AdminDiagnosticsSnapshot {
         for (final e in raw)
           if (e != null && _describeValue(e) != '—')
             e is Map
-                ? _str(e['name'] ?? e['id'] ?? e['resource'] ?? e['message'] ?? '未知资源')
+                ? _str(
+                    e['name'] ??
+                        e['id'] ??
+                        e['resource'] ??
+                        e['message'] ??
+                        '未知资源',
+                  )
                 : e.toString(),
       ];
     }
@@ -764,9 +850,8 @@ class AdminDiagnosticsSnapshot {
     return out;
   }
 
-  static ({int? total, int? failed, int? parseFailed, num? rate}) _paymentFields(
-    Map<String, dynamic> payment,
-  ) {
+  static ({int? total, int? failed, int? parseFailed, num? rate})
+  _paymentFields(Map<String, dynamic> payment) {
     final total = _asIntOrNull(payment['total'] ?? payment['count']);
     final failed = _asIntOrNull(
       payment['failed'] ?? payment['failure_count'] ?? payment['pending'],
@@ -778,7 +863,9 @@ class AdminDiagnosticsSnapshot {
           payment['pending_needs_amount'],
     );
     var rate = _asNumOrNull(
-      payment['parse_failure_rate'] ?? payment['failure_rate'] ?? payment['parse_failed_rate'],
+      payment['parse_failure_rate'] ??
+          payment['failure_rate'] ??
+          payment['parse_failed_rate'],
     );
     if (rate == null && parseFailed != null && total != null && total > 0) {
       rate = parseFailed / total;
@@ -792,7 +879,10 @@ class AdminDiagnosticsSnapshot {
   ) {
     return (
       tokens7d: _asIntOrNull(
-        ai['tokens_7d'] ?? ai['ai_messages_tokens_7d'] ?? ai['tokens'] ?? root['ai_tokens_7d'],
+        ai['tokens_7d'] ??
+            ai['ai_messages_tokens_7d'] ??
+            ai['tokens'] ??
+            root['ai_tokens_7d'],
       ),
       calls7d: _asIntOrNull(
         ai['llm_calls_7d'] ??
@@ -824,21 +914,34 @@ class AdminDiagnosticsSnapshot {
     final diagWindow = _mapOf(diagMetrics['window']);
     final topMetrics = _mapOf(json['metrics']); // 旧版顶层 metrics（如 /metrics 端点说明）
     final slowSource = diagMetrics.isNotEmpty
-        ? (diagMetrics['slowest'] ?? diagMetrics['slowest_routes'] ?? diagMetrics['routes'])
+        ? (diagMetrics['slowest'] ??
+              diagMetrics['slowest_routes'] ??
+              diagMetrics['routes'])
         : (json['slowest_routes'] ?? json['slow_routes'] ?? json['slowest']);
-    final failedRaw = json['failed_resources'] ?? json['failed'] ?? json['failing'];
+    final failedRaw =
+        json['failed_resources'] ?? json['failed'] ?? json['failing'];
     final paymentMap = _mapOf(
-      diag['payments'] ?? json['payment'] ?? json['payments'] ?? json['payment_stats'],
+      diag['payments'] ??
+          json['payment'] ??
+          json['payments'] ??
+          json['payment_stats'],
     );
-    final aiMap = _mapOf(diag['ai'] ?? json['ai'] ?? json['ai_usage'] ?? json['ai_stats']);
+    final aiMap = _mapOf(
+      diag['ai'] ?? json['ai'] ?? json['ai_usage'] ?? json['ai_stats'],
+    );
     final feedbackMap = _mapOf(
-      diag['feedback'] ?? json['feedback'] ?? json['feedback_counts'] ?? json['inbox'],
+      diag['feedback'] ??
+          json['feedback'] ??
+          json['feedback_counts'] ??
+          json['inbox'],
     );
     final storage = _mapOf(diag['storage']);
     final backupRaw = json['backup'] is Map ? json['backup'] : diag['backup'];
     ServerBackupStatus? backup;
     if (backupRaw is Map) {
-      backup = ServerBackupStatus.fromJson(Map<String, dynamic>.from(backupRaw));
+      backup = ServerBackupStatus.fromJson(
+        Map<String, dynamic>.from(backupRaw),
+      );
     }
     final lastRaw = json['last_backup'];
     ServerBackupInfo? last;
@@ -848,7 +951,8 @@ class AdminDiagnosticsSnapshot {
       last = backup!.lastBackup;
     }
     final jobsRaw = json['scheduled_jobs'] ?? json['jobs'] ?? json['cron'];
-    final errorsRaw = json['error_count'] ?? json['errors_count'] ?? json['errors'];
+    final errorsRaw =
+        json['error_count'] ?? json['errors_count'] ?? json['errors'];
     int? errorCount;
     if (errorsRaw is List) {
       errorCount = errorsRaw.length;
@@ -869,21 +973,31 @@ class AdminDiagnosticsSnapshot {
       version: _str(json['version']),
       instance: _str(json['instance']),
       members: _asIntOrNull(json['members'] ?? json['member_count']),
-      uptimeMs: _asIntOrNull(json['uptime_ms'] ?? json['uptime'] ?? diagWindow['uptime_ms']),
+      uptimeMs: _asIntOrNull(
+        json['uptime_ms'] ?? json['uptime'] ?? diagWindow['uptime_ms'],
+      ),
       dbSizeBytes: _asIntOrNull(
         json['db_size_bytes'] ?? json['db_size'] ?? storage['db_size_bytes'],
       ),
       uploadsSizeBytes: _asIntOrNull(
-        json['uploads_size_bytes'] ?? json['uploads_size'] ?? storage['uploads_size_bytes'],
+        json['uploads_size_bytes'] ??
+            json['uploads_size'] ??
+            storage['uploads_size_bytes'],
       ),
       diskFreeBytes: _asIntOrNull(
-        json['disk_free_bytes'] ?? json['disk_free'] ?? storage['disk_free_bytes'],
+        json['disk_free_bytes'] ??
+            json['disk_free'] ??
+            storage['disk_free_bytes'],
       ),
       diskTotalBytes: _asIntOrNull(
-        json['disk_total_bytes'] ?? json['disk_total'] ?? storage['disk_total_bytes'],
+        json['disk_total_bytes'] ??
+            json['disk_total'] ??
+            storage['disk_total_bytes'],
       ),
       failedResources: _parseFailedResources(failedRaw),
-      slowRoutes: _mapList(slowSource).map(AdminSlowRoute.fromJson).toList(growable: false),
+      slowRoutes: _mapList(slowSource)
+          .map(AdminSlowRoute.fromJson)
+          .toList(growable: false),
       errorCount: errorCount,
       paymentFailed: pay.failed,
       paymentTotal: pay.total,
@@ -894,13 +1008,16 @@ class AdminDiagnosticsSnapshot {
       aiDegradations: ai.degradations,
       feedbackTotal: fb.total,
       feedbackPending: fb.pending,
-      feedbackByCategory: _parseFeedbackCounts(feedbackMap['by_category'] ?? feedbackMap),
+      feedbackByCategory: _parseFeedbackCounts(
+        feedbackMap['by_category'] ?? feedbackMap,
+      ),
       scheduledJobs: _stringList(jobsRaw),
       backup: backup,
       lastBackup: last,
       extra: <String, dynamic>{
         if (json['telemetry'] != null) 'telemetry': json['telemetry'],
-        if (diag['telemetry_flags'] != null) 'telemetry_flags': diag['telemetry_flags'],
+        if (diag['telemetry_flags'] != null)
+          'telemetry_flags': diag['telemetry_flags'],
         if (diag['express'] != null) 'express': diag['express'],
         if (json['generation'] != null) 'generation': json['generation'],
         if (topMetrics.isNotEmpty) 'metrics': topMetrics,
@@ -914,19 +1031,30 @@ class AdminDiagnosticsSnapshot {
     final diag = _mapOf(json['diagnostics']);
     final diagMetrics = _mapOf(diag['metrics']);
     final topMetrics = _mapOf(json['metrics']);
-    final failedRaw = json['failed_resources'] ?? json['failed'] ?? json['failing'];
+    final failedRaw =
+        json['failed_resources'] ?? json['failed'] ?? json['failing'];
     final slowSource = diagMetrics.isNotEmpty
-        ? (diagMetrics['slowest'] ?? diagMetrics['slowest_routes'] ?? diagMetrics['routes'])
+        ? (diagMetrics['slowest'] ??
+              diagMetrics['slowest_routes'] ??
+              diagMetrics['routes'])
         : (json['slowest_routes'] ??
-            json['slow_routes'] ??
-            topMetrics['slowest_routes'] ??
-            json['slowest']);
+              json['slow_routes'] ??
+              topMetrics['slowest_routes'] ??
+              json['slowest']);
     final paymentMap = _mapOf(
-      diag['payments'] ?? json['payment'] ?? json['payments'] ?? json['payment_stats'],
+      diag['payments'] ??
+          json['payment'] ??
+          json['payments'] ??
+          json['payment_stats'],
     );
-    final aiMap = _mapOf(diag['ai'] ?? json['ai'] ?? json['ai_usage'] ?? json['ai_stats']);
+    final aiMap = _mapOf(
+      diag['ai'] ?? json['ai'] ?? json['ai_usage'] ?? json['ai_stats'],
+    );
     final feedbackMap = _mapOf(
-      diag['feedback'] ?? json['feedback'] ?? json['feedback_counts'] ?? json['inbox'],
+      diag['feedback'] ??
+          json['feedback'] ??
+          json['feedback_counts'] ??
+          json['inbox'],
     );
     final storage = _mapOf(diag['storage']);
     final jobsRaw = json['scheduled_jobs'] ?? json['jobs'] ?? json['cron'];
@@ -942,7 +1070,9 @@ class AdminDiagnosticsSnapshot {
     final last = lastMap != null ? ServerBackupInfo.fromJson(lastMap) : null;
     ServerBackupStatus? backup;
     if (diag['backup'] is Map) {
-      backup = ServerBackupStatus.fromJson(Map<String, dynamic>.from(diag['backup'] as Map));
+      backup = ServerBackupStatus.fromJson(
+        Map<String, dynamic>.from(diag['backup'] as Map),
+      );
     }
     final membersRaw = json['members'];
     int? members;
@@ -954,7 +1084,8 @@ class AdminDiagnosticsSnapshot {
     final pay = _paymentFields(paymentMap);
     final ai = _aiFields(aiMap, json);
     final fb = _feedbackFields(feedbackMap);
-    final errorCount = _asIntOrNull(json['error_count'] ?? json['errors_count']) ??
+    final errorCount =
+        _asIntOrNull(json['error_count'] ?? json['errors_count']) ??
         _asIntOrNull(diagMetrics['errors_5xx_total']);
     return AdminDiagnosticsSnapshot(
       available: true,
@@ -964,12 +1095,22 @@ class AdminDiagnosticsSnapshot {
       version: _str(json['version']),
       instance: _str(json['instance']),
       members: members,
-      dbSizeBytes: _asIntOrNull(json['db_size_bytes'] ?? storage['db_size_bytes']),
-      uploadsSizeBytes: _asIntOrNull(json['uploads_size_bytes'] ?? storage['uploads_size_bytes']),
-      diskFreeBytes: _asIntOrNull(json['disk_free_bytes'] ?? storage['disk_free_bytes']),
-      diskTotalBytes: _asIntOrNull(json['disk_total_bytes'] ?? storage['disk_total_bytes']),
+      dbSizeBytes: _asIntOrNull(
+        json['db_size_bytes'] ?? storage['db_size_bytes'],
+      ),
+      uploadsSizeBytes: _asIntOrNull(
+        json['uploads_size_bytes'] ?? storage['uploads_size_bytes'],
+      ),
+      diskFreeBytes: _asIntOrNull(
+        json['disk_free_bytes'] ?? storage['disk_free_bytes'],
+      ),
+      diskTotalBytes: _asIntOrNull(
+        json['disk_total_bytes'] ?? storage['disk_total_bytes'],
+      ),
       failedResources: _parseFailedResources(failedRaw),
-      slowRoutes: _mapList(slowSource).map(AdminSlowRoute.fromJson).toList(growable: false),
+      slowRoutes: _mapList(slowSource)
+          .map(AdminSlowRoute.fromJson)
+          .toList(growable: false),
       errorCount: errorCount,
       paymentFailed: pay.failed,
       paymentTotal: pay.total,
@@ -980,7 +1121,9 @@ class AdminDiagnosticsSnapshot {
       aiDegradations: ai.degradations,
       feedbackTotal: fb.total,
       feedbackPending: fb.pending,
-      feedbackByCategory: _parseFeedbackCounts(feedbackMap['by_category'] ?? feedbackMap),
+      feedbackByCategory: _parseFeedbackCounts(
+        feedbackMap['by_category'] ?? feedbackMap,
+      ),
       scheduledJobs: _stringList(jobsRaw),
       backup: backup,
       lastBackup: last,
@@ -1023,19 +1166,31 @@ class AdminDiagnosticAnswer {
   final bool aiUsed;
   final String aiError;
 
-  factory AdminDiagnosticAnswer.fromJson(Map<String, dynamic> json, {String question = ''}) {
-    final answerRaw = json['answer'] ?? json['reply'] ?? json['text'] ?? json['message'];
-    final evidenceRaw = json['evidence'] ?? json['citations'] ?? json['sources'];
+  factory AdminDiagnosticAnswer.fromJson(
+    Map<String, dynamic> json, {
+    String question = '',
+  }) {
+    final answerRaw =
+        json['answer'] ?? json['reply'] ?? json['text'] ?? json['message'];
+    final evidenceRaw =
+        json['evidence'] ?? json['citations'] ?? json['sources'];
     final evidenceStatus = _str(json['evidence_status']).toLowerCase();
     final supported = _asBoolOrNull(json['supported']);
-    final insufficient = _asBool(
-          json['insufficient_evidence'] ?? json['insufficient'] ?? json['no_data'] ?? json['unknown'],
+    final insufficient =
+        _asBool(
+          json['insufficient_evidence'] ??
+              json['insufficient'] ??
+              json['no_data'] ??
+              json['unknown'],
         ) ||
         evidenceStatus == 'insufficient' ||
         evidenceStatus == 'unsupported' ||
         supported == false;
     var uncertainty = _str(
-      json['uncertainty'] ?? json['uncertain'] ?? json['confidence_note'] ?? json['caveat'],
+      json['uncertainty'] ??
+          json['uncertain'] ??
+          json['confidence_note'] ??
+          json['caveat'],
     );
     if (uncertainty.isEmpty) {
       if (evidenceStatus == 'insufficient') {
@@ -1047,7 +1202,9 @@ class AdminDiagnosticAnswer {
     final aiError = _str(json['ai_error']);
     final aiSummary = _str(json['ai_summary']);
     final aiBasis = _str(
-      json['ai_basis'] ?? json['basis'] ?? (aiSummary.isNotEmpty ? aiSummary : json['model']),
+      json['ai_basis'] ??
+          json['basis'] ??
+          (aiSummary.isNotEmpty ? aiSummary : json['model']),
     );
     return AdminDiagnosticAnswer(
       question: _str(json['question'], question),
@@ -1231,10 +1388,22 @@ class FamilyFeedbackItem {
     final statusRaw = _str(json['status'] ?? json['state']);
     return FamilyFeedbackItem(
       id: _str(json['id'] ?? json['feedback_id'] ?? json['_id']),
-      ownerId: _str(json['owner_id'] ?? json['member_id'] ?? json['author_id'] ?? json['created_by']),
-      ownerName: _str(json['owner_name'] ?? json['member_name'] ?? json['author_name'] ?? json['name']),
+      ownerId: _str(
+        json['owner_id'] ??
+            json['member_id'] ??
+            json['author_id'] ??
+            json['created_by'],
+      ),
+      ownerName: _str(
+        json['owner_name'] ??
+            json['member_name'] ??
+            json['author_name'] ??
+            json['name'],
+      ),
       category: FamilyFeedbackCategories.codeOf(categoryRaw),
-      text: _str(json['text'] ?? json['content'] ?? json['body'] ?? json['message']),
+      text: _str(
+        json['text'] ?? json['content'] ?? json['body'] ?? json['message'],
+      ),
       status: FamilyFeedbackStatuses.codeOf(statusRaw),
       createdAt: _str(json['created_at'] ?? json['at'] ?? json['time']),
       updatedAt: _str(json['updated_at']),
@@ -1287,16 +1456,24 @@ class WeeklyMaintenanceStats {
     final a = json['anomalies'];
     if (a is Map) {
       final m = Map<String, dynamic>.from(a);
-      final count = _asIntOrNull(m['count']) ?? _asIntOrNull(m['http_5xx_process']) ?? 0;
+      final count =
+          _asIntOrNull(m['count']) ?? _asIntOrNull(m['http_5xx_process']) ?? 0;
       final details = <String>[
         if (m['http_5xx_process'] != null) '进程 5xx ${m['http_5xx_process']}',
-        if (m['audit_failures_week'] != null) '审计失败 ${m['audit_failures_week']}',
-        if (m['payment_pending_needs_amount'] != null) '支付待补 ${m['payment_pending_needs_amount']}',
+        if (m['audit_failures_week'] != null)
+          '审计失败 ${m['audit_failures_week']}',
+        if (m['payment_pending_needs_amount'] != null)
+          '支付待补 ${m['payment_pending_needs_amount']}',
         if (m['backup_last_status'] != null) '备份 ${m['backup_last_status']}',
       ];
       return details.isEmpty ? '$count' : '$count（${details.join('，')}）';
     }
-    return _pick(json, const ['anomaly_count', 'anomalies', 'anomaly', 'errors']);
+    return _pick(json, const [
+      'anomaly_count',
+      'anomalies',
+      'anomaly',
+      'errors',
+    ]);
   }
 
   static String _slowestText(Map<String, dynamic> json) {
@@ -1326,7 +1503,12 @@ class WeeklyMaintenanceStats {
       }
       if (parts.isNotEmpty) return parts.join('；');
     }
-    return _pick(json, const ['slowest_sample', 'slowest_request', 'slowest_route', 'slowest']);
+    return _pick(json, const [
+      'slowest_sample',
+      'slowest_request',
+      'slowest_route',
+      'slowest',
+    ]);
   }
 
   static String _backlogText(Map<String, dynamic> json) {
@@ -1335,10 +1517,12 @@ class WeeklyMaintenanceStats {
       final m = Map<String, dynamic>.from(b);
       final parts = <String>[
         if (m['payment_pending'] != null) '待处理支付 ${m['payment_pending']}',
-        if (m['payment_pending_needs_amount'] != null) '待补金额 ${m['payment_pending_needs_amount']}',
+        if (m['payment_pending_needs_amount'] != null)
+          '待补金额 ${m['payment_pending_needs_amount']}',
         if (m['feedback_open'] != null) '意见待处理 ${m['feedback_open']}',
         if (m['feedback_triaged'] != null) '意见已归类 ${m['feedback_triaged']}',
-        if (m['backup_last_failed'] != null) '备份失败 ${_asBool(m['backup_last_failed']) ? '是' : '否'}',
+        if (m['backup_last_failed'] != null)
+          '备份失败 ${_asBool(m['backup_last_failed']) ? '是' : '否'}',
         if (m['backup_overdue'] != null)
           '备份超时 ${m['backup_overdue'] is bool ? (_asBool(m['backup_overdue']) ? '是' : '否') : m['backup_overdue']}',
       ];
@@ -1352,8 +1536,10 @@ class WeeklyMaintenanceStats {
     if (c is Map) {
       final m = Map<String, dynamic>.from(c);
       final parts = <String>[
-        if (m['db_size_bytes'] != null) '数据库 ${formatOpsBytes(_asIntOrNull(m['db_size_bytes']))}',
-        if (m['uploads_size_bytes'] != null) '附件 ${formatOpsBytes(_asIntOrNull(m['uploads_size_bytes']))}',
+        if (m['db_size_bytes'] != null)
+          '数据库 ${formatOpsBytes(_asIntOrNull(m['db_size_bytes']))}',
+        if (m['uploads_size_bytes'] != null)
+          '附件 ${formatOpsBytes(_asIntOrNull(m['uploads_size_bytes']))}',
         if (m['disk_used_pct'] != null) '磁盘已用 ${m['disk_used_pct']}%',
         if (m['backup_count'] != null || m['backup_effective_keep'] != null)
           '备份 ${m['backup_count'] ?? '—'} 份（有效保留 ${m['backup_effective_keep'] ?? '—'} 份）',
@@ -1396,23 +1582,34 @@ class WeeklyMaintenanceStats {
         for (final r in repeated.take(5)) {
           if (r is Map) {
             final m = Map<String, dynamic>.from(r);
-            parts.add('[${m['category'] ?? '—'}] ×${m['count'] ?? 0}：${m['text_sample'] ?? ''}');
+            parts.add(
+              '[${m['category'] ?? '—'}] ×${m['count'] ?? 0}：${m['text_sample'] ?? ''}',
+            );
           }
         }
         if (parts.isNotEmpty) return parts.join('；');
       }
     }
-    return _pick(json, const ['duplicate_feedback', 'duplicates', 'duplicate', 'repeated_feedback']);
+    return _pick(json, const [
+      'duplicate_feedback',
+      'duplicates',
+      'duplicate',
+      'repeated_feedback',
+    ]);
   }
 
   factory WeeklyMaintenanceStats.fromJson(Map<String, dynamic> json) {
     final sample = _mapOf(json['sample']);
-    final sufficientRaw = json['sufficient'] ??
+    final sufficientRaw =
+        json['sufficient'] ??
         json['has_enough_sample'] ??
         json['sample_sufficient'] ??
         (sample.isNotEmpty ? sample['sufficient'] : null);
-    final insufficient = _asBool(json['insufficient'] ?? json['sample_insufficient']) ||
-        (sample.isNotEmpty && sample['sufficient'] != null && !_asBool(sample['sufficient'], true));
+    final insufficient =
+        _asBool(json['insufficient'] ?? json['sample_insufficient']) ||
+        (sample.isNotEmpty &&
+            sample['sufficient'] != null &&
+            !_asBool(sample['sufficient'], true));
     return WeeklyMaintenanceStats(
       anomalies: _anomaliesText(json),
       slowestSample: _slowestText(json),
@@ -1420,7 +1617,9 @@ class WeeklyMaintenanceStats {
       capacity: _capacityText(json),
       cost: _costText(json),
       duplicateFeedback: _duplicateFeedbackText(json),
-      sufficient: sufficientRaw == null ? !insufficient : (_asBool(sufficientRaw) && !insufficient),
+      sufficient: sufficientRaw == null
+          ? !insufficient
+          : (_asBool(sufficientRaw) && !insufficient),
       sampleCount: _asIntOrNull(
         sample['feedback_week_count'] ??
             json['sample_count'] ??
@@ -1473,7 +1672,12 @@ class WeeklyAiAdvice {
   factory WeeklyAiAdvice.fromJson(Map<String, dynamic> json) {
     return WeeklyAiAdvice(
       summary: _str(json['summary'] ?? json['overview']),
-      hypotheses: _pickList(json, const ['causes', 'hypotheses', 'hypothesis', 'possible_causes']),
+      hypotheses: _pickList(json, const [
+        'causes',
+        'hypotheses',
+        'hypothesis',
+        'possible_causes',
+      ]),
       evidence: _pickList(json, const ['evidence', 'evidences', 'facts']),
       minimalVerification: _pickList(json, const [
         'minimal_validation',
@@ -1553,7 +1757,8 @@ class WeeklyMaintenanceReport {
   }
 
   factory WeeklyMaintenanceReport.fromJson(Map<String, dynamic> json) {
-    final statsRaw = json['stats'] ?? json['statistics'] ?? json['deterministic'];
+    final statsRaw =
+        json['stats'] ?? json['statistics'] ?? json['deterministic'];
     final stats = statsRaw is Map
         ? WeeklyMaintenanceStats.fromJson(Map<String, dynamic>.from(statsRaw))
         : null;
@@ -1564,7 +1769,9 @@ class WeeklyMaintenanceReport {
       json['ai_error'] ??
           json['ai_fallback'] ??
           aiMap?['error'] ??
-          (json['ai_failed'] != null && _asBool(json['ai_failed']) ? 'AI 生成失败' : ''),
+          (json['ai_failed'] != null && _asBool(json['ai_failed'])
+              ? 'AI 生成失败'
+              : ''),
     );
     final sufficientRaw = json['sufficient'] ?? json['stats_sufficient'];
     var sufficient = stats?.sufficient ?? true;
@@ -1578,15 +1785,27 @@ class WeeklyMaintenanceReport {
     ).toLowerCase();
     final reviewStatus = statusRaw == 'reviewed'
         ? 'reviewed'
-        : (statusRaw.isEmpty || statusRaw == 'draft' || statusRaw == 'pending' ? 'pending' : statusRaw);
+        : (statusRaw.isEmpty || statusRaw == 'draft' || statusRaw == 'pending'
+              ? 'pending'
+              : statusRaw);
     return WeeklyMaintenanceReport(
       id: _str(json['id'] ?? json['report_id']),
-      periodStart: _str(json['week_start'] ?? json['period_start'] ?? json['from'] ?? json['period']),
+      periodStart: _str(
+        json['week_start'] ??
+            json['period_start'] ??
+            json['from'] ??
+            json['period'],
+      ),
       periodEnd: _str(json['week_end'] ?? json['period_end'] ?? json['to']),
       createdAt: _str(json['generated_at'] ?? json['created_at'] ?? json['at']),
       reviewStatus: reviewStatus,
       reviewNote: _str(json['notes'] ?? json['review_note'] ?? json['note']),
-      useAi: _asBool(json['ai_used'] ?? json['use_ai'] ?? json['ai_enabled'] ?? json['with_ai']),
+      useAi: _asBool(
+        json['ai_used'] ??
+            json['use_ai'] ??
+            json['ai_enabled'] ??
+            json['with_ai'],
+      ),
       sufficient: sufficient,
       stats: stats,
       ai: ai,
@@ -1616,9 +1835,13 @@ String buildWeeklyReportMarkdown(WeeklyMaintenanceReport r) {
   final b = StringBuffer()
     ..writeln('# 每周维护报告${r.id.isEmpty ? '' : '（${r.id}）'}')
     ..writeln()
-    ..writeln('- 周期：${r.periodStart.isEmpty ? '—' : r.periodStart} ~ ${r.periodEnd.isEmpty ? '—' : r.periodEnd}')
+    ..writeln(
+      '- 周期：${r.periodStart.isEmpty ? '—' : r.periodStart} ~ ${r.periodEnd.isEmpty ? '—' : r.periodEnd}',
+    )
     ..writeln('- 生成时间：${r.createdAt.isEmpty ? '—' : r.createdAt}')
-    ..writeln('- 人工审阅：${_reviewStatusLabel(r.reviewStatus)}${r.reviewNote.isEmpty ? '' : ' · 备注：${r.reviewNote}'}')
+    ..writeln(
+      '- 人工审阅：${_reviewStatusLabel(r.reviewStatus)}${r.reviewNote.isEmpty ? '' : ' · 备注：${r.reviewNote}'}',
+    )
     ..writeln()
     ..writeln('## 确定性统计');
   if (!r.sufficient) {
@@ -1760,25 +1983,37 @@ class FeatureExperiment {
     }
   }
 
-  FeatureExperiment copyWith({String? scope, List<String>? memberIds, bool? configured}) =>
-      FeatureExperiment(
-        id: id,
-        label: label,
-        scope: scope ?? this.scope,
-        memberIds: memberIds ?? this.memberIds,
-        updatedAt: updatedAt,
-        description: description,
-        configured: configured ?? this.configured,
-      );
+  FeatureExperiment copyWith({
+    String? scope,
+    List<String>? memberIds,
+    bool? configured,
+  }) => FeatureExperiment(
+    id: id,
+    label: label,
+    scope: scope ?? this.scope,
+    memberIds: memberIds ?? this.memberIds,
+    updatedAt: updatedAt,
+    description: description,
+    configured: configured ?? this.configured,
+  );
 
-  factory FeatureExperiment.fromJson(Map<String, dynamic> json, {String fallbackId = ''}) {
-    final id = _str(json['id'] ?? json['feature_id'] ?? json['key'] ?? json['feature'], fallbackId);
-    final scopeRaw = json['scope'] ?? json['experiment_scope'] ?? json['rollout'];
-    final membersRaw = json['member_ids'] ?? json['members'] ?? json['target_member_ids'];
+  factory FeatureExperiment.fromJson(
+    Map<String, dynamic> json, {
+    String fallbackId = '',
+  }) {
+    final id = _str(
+      json['id'] ?? json['feature_id'] ?? json['key'] ?? json['feature'],
+      fallbackId,
+    );
+    final scopeRaw =
+        json['scope'] ?? json['experiment_scope'] ?? json['rollout'];
+    final membersRaw =
+        json['member_ids'] ?? json['members'] ?? json['target_member_ids'];
     final memberIds = membersRaw is List
         ? <String>[
             for (final e in membersRaw)
-              if (e != null && e.toString().trim().isNotEmpty) e.toString().trim(),
+              if (e != null && e.toString().trim().isNotEmpty)
+                e.toString().trim(),
           ]
         : const <String>[];
     return FeatureExperiment(
@@ -1788,7 +2023,9 @@ class FeatureExperiment {
       memberIds: memberIds,
       updatedAt: _str(json['updated_at'] ?? json['updatedAt']),
       description: _str(json['description'] ?? json['summary']),
-      configured: json['configured'] == null ? true : _asBool(json['configured'], true),
+      configured: json['configured'] == null
+          ? true
+          : _asBool(json['configured'], true),
     );
   }
 }
@@ -1822,15 +2059,20 @@ class ServerBackupInfo {
 
   bool get isVerified => verified == true || validManifest == true;
 
-  factory ServerBackupInfo.fromJson(Map<String, dynamic> json) => ServerBackupInfo(
+  factory ServerBackupInfo.fromJson(Map<String, dynamic> json) =>
+      ServerBackupInfo(
         name: _str(json['name'] ?? json['batch'] ?? json['file']),
         batch: _str(json['batch'] ?? json['name']),
         createdAt: _str(json['created_at'] ?? json['at'] ?? json['time']),
         verified: _asBoolOrNull(json['verified']),
         validManifest: _asBoolOrNull(json['valid_manifest'] ?? json['ok']),
         sizeBytes: _asInt(json['size_bytes']),
-        uploadsFiles: _asIntOrNull(json['uploads_files'] ?? json['uploads_file_count']),
-        uploadsBytes: _asIntOrNull(json['uploads_bytes'] ?? json['uploads_total_bytes']),
+        uploadsFiles: _asIntOrNull(
+          json['uploads_files'] ?? json['uploads_file_count'],
+        ),
+        uploadsBytes: _asIntOrNull(
+          json['uploads_bytes'] ?? json['uploads_total_bytes'],
+        ),
         path: _str(json['path'] ?? json['dir']),
       );
 }
@@ -1852,7 +2094,8 @@ class ServerBackupAttempt {
   final int? successCount;
   final int? errorCount;
 
-  factory ServerBackupAttempt.fromJson(Map<String, dynamic> json) => ServerBackupAttempt(
+  factory ServerBackupAttempt.fromJson(Map<String, dynamic> json) =>
+      ServerBackupAttempt(
         status: _str(json['status']),
         at: _str(json['at'] ?? json['last_run_at']),
         successAt: _str(json['success_at'] ?? json['last_success_at']),
@@ -1921,14 +2164,17 @@ class ServerBackupStatus {
 
   factory ServerBackupStatus.fromJson(Map<String, dynamic> json) {
     ServerBackupInfo? last;
-    final lastRaw = json['last_backup'] ?? json['latest_backup'] ?? json['latest'];
+    final lastRaw =
+        json['last_backup'] ?? json['latest_backup'] ?? json['latest'];
     if (lastRaw is Map) {
       last = ServerBackupInfo.fromJson(Map<String, dynamic>.from(lastRaw));
     }
     ServerBackupAttempt? attempt;
     final attemptRaw = json['last_attempt'] ?? json['attempt'];
     if (attemptRaw is Map) {
-      attempt = ServerBackupAttempt.fromJson(Map<String, dynamic>.from(attemptRaw));
+      attempt = ServerBackupAttempt.fromJson(
+        Map<String, dynamic>.from(attemptRaw),
+      );
     }
     return ServerBackupStatus(
       timezone: _str(json['timezone'] ?? json['tz'], 'Asia/Shanghai'),
@@ -1957,7 +2203,8 @@ String formatOpsBytes(int? bytes) {
   final b = bytes.toDouble();
   if (b < 1024) return '$bytes B';
   if (b < 1024 * 1024) return '${(b / 1024).toStringAsFixed(1)} KB';
-  if (b < 1024 * 1024 * 1024) return '${(b / (1024 * 1024)).toStringAsFixed(1)} MB';
+  if (b < 1024 * 1024 * 1024)
+    return '${(b / (1024 * 1024)).toStringAsFixed(1)} MB';
   return '${(b / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
 }
 
@@ -1973,18 +2220,18 @@ class AdminOpsService {
     String? baseUrl,
     String? apiKey,
     this.timeout = const Duration(seconds: 15),
-  })  : _client = client ?? http.Client(),
-        _ownsClient = client == null,
-        _configLoader = baseUrl != null
-            ? _fixedConfigLoader(baseUrl, apiKey ?? '')
-            : (configLoader ?? _loadConfigFromPrefs);
+  }) : _client = client ?? http.Client(),
+       _ownsClient = client == null,
+       _configLoader = baseUrl != null
+           ? _fixedConfigLoader(baseUrl, apiKey ?? '')
+           : (configLoader ?? _loadConfigFromPrefs);
 
   /// 从 AppState 现读服务器地址与访问密钥（不注入 client 时不主动关闭外部 client）。
   factory AdminOpsService.fromState(AppState state, {http.Client? client}) {
     Future<AdminOpsConfig?> loader() async => (
-          baseUrl: state.serverUrl.trim().replaceAll(RegExp(r'/+$'), ''),
-          apiKey: state.apiKey.trim(),
-        );
+      baseUrl: state.serverUrl.trim().replaceAll(RegExp(r'/+$'), ''),
+      apiKey: state.apiKey.trim(),
+    );
     return AdminOpsService(client: client, configLoader: loader);
   }
 
@@ -2013,7 +2260,8 @@ class AdminOpsService {
       'Accept': 'application/json',
       if (body != null) 'Content-Type': 'application/json',
       if (cfg.apiKey.isNotEmpty) 'X-API-Key': cfg.apiKey,
-      if (elevationId != null && elevationId.isNotEmpty) 'X-Elevation-Id': elevationId,
+      if (elevationId != null && elevationId.isNotEmpty)
+        'X-Elevation-Id': elevationId,
     };
     try {
       switch (method) {
@@ -2021,15 +2269,27 @@ class AdminOpsService {
           return await _client.get(uri, headers: headers).timeout(timeout);
         case 'POST':
           return await _client
-              .post(uri, headers: headers, body: jsonEncode(body ?? const <String, dynamic>{}))
+              .post(
+                uri,
+                headers: headers,
+                body: jsonEncode(body ?? const <String, dynamic>{}),
+              )
               .timeout(timeout);
         case 'PUT':
           return await _client
-              .put(uri, headers: headers, body: jsonEncode(body ?? const <String, dynamic>{}))
+              .put(
+                uri,
+                headers: headers,
+                body: jsonEncode(body ?? const <String, dynamic>{}),
+              )
               .timeout(timeout);
         case 'PATCH':
           return await _client
-              .patch(uri, headers: headers, body: jsonEncode(body ?? const <String, dynamic>{}))
+              .patch(
+                uri,
+                headers: headers,
+                body: jsonEncode(body ?? const <String, dynamic>{}),
+              )
               .timeout(timeout);
         case 'DELETE':
           return await _client.delete(uri, headers: headers).timeout(timeout);
@@ -2059,12 +2319,21 @@ class AdminOpsService {
     }
   }
 
-  Never _throwFor(http.Response res, Map<String, dynamic> decoded, [String? confirmSecret]) {
+  Never _throwFor(
+    http.Response res,
+    Map<String, dynamic> decoded, [
+    String? confirmSecret,
+  ]) {
     final code = _str(decoded['error'] ?? decoded['code']);
-    final msg = _str(decoded['message'] ?? decoded['error'] ?? decoded['detail']);
+    final msg = _str(
+      decoded['message'] ?? decoded['error'] ?? decoded['detail'],
+    );
     throw AdminOpsApiException(
       res.statusCode,
-      _sanitizeMessage(msg.isNotEmpty ? msg : _defaultErrorForStatus(res.statusCode), confirmSecret),
+      _sanitizeMessage(
+        msg.isNotEmpty ? msg : _defaultErrorForStatus(res.statusCode),
+        confirmSecret,
+      ),
       code: code,
     );
   }
@@ -2119,8 +2388,10 @@ class AdminOpsService {
   }) async {
     final cleanReason = reason.trim();
     if (cleanReason.isEmpty) throw AdminOpsApiException(400, '请填写提权原因');
-    if (confirmApiKey.trim().isEmpty) throw AdminOpsApiException(400, '请重新输入 API Key 完成二次校验');
-    if (!ElevationPurposes.all.contains(purpose)) throw AdminOpsApiException(400, '请选择提权用途');
+    if (confirmApiKey.trim().isEmpty)
+      throw AdminOpsApiException(400, '请重新输入 API Key 完成二次校验');
+    if (!ElevationPurposes.all.contains(purpose))
+      throw AdminOpsApiException(400, '请选择提权用途');
     final ttl = ttlMinutes.clamp(1, 30);
     final scope = targetScope.trim().toLowerCase().isEmpty
         ? ElevationScopes.all
@@ -2158,7 +2429,8 @@ class AdminOpsService {
     int ttlMinutes = 30,
     AdminElevationSession? current,
   }) async {
-    if (confirmApiKey.trim().isEmpty) throw AdminOpsApiException(400, '请重新输入 API Key 完成二次校验');
+    if (confirmApiKey.trim().isEmpty)
+      throw AdminOpsApiException(400, '请重新输入 API Key 完成二次校验');
     final ttl = ttlMinutes.clamp(1, 30);
     final res = await _json(
       'POST',
@@ -2178,7 +2450,9 @@ class AdminOpsService {
     );
     return AdminElevationSession(
       id: parsed.id.isEmpty ? id : parsed.id,
-      purpose: parsed.purpose.isEmpty ? (current?.purpose ?? '') : parsed.purpose,
+      purpose: parsed.purpose.isEmpty
+          ? (current?.purpose ?? '')
+          : parsed.purpose,
       targetScope: parsed.targetScope.isEmpty
           ? (current?.targetScope ?? ElevationScopes.all)
           : parsed.targetScope,
@@ -2223,7 +2497,13 @@ class AdminOpsService {
       if (raw is String && raw.trim().isNotEmpty) return raw.trim();
       if (raw is Map) {
         final m = Map<String, dynamic>.from(raw);
-        for (final k2 in const ['markdown', 'summary_markdown', 'summary_md', 'text', 'content']) {
+        for (final k2 in const [
+          'markdown',
+          'summary_markdown',
+          'summary_md',
+          'text',
+          'content',
+        ]) {
           final s = _strOrNull(m[k2]);
           if (s != null) return s;
         }
@@ -2259,7 +2539,10 @@ class AdminOpsService {
       '/api/admin/elevation/${Uri.encodeComponent(id)}',
     );
     final markdown = _extractSummaryMarkdown(res);
-    return ElevationEndResult(markdown: markdown, fromServer: markdown.isNotEmpty);
+    return ElevationEndResult(
+      markdown: markdown,
+      fromServer: markdown.isNotEmpty,
+    );
   }
 
   // ----- 审计 -----
@@ -2284,13 +2567,29 @@ class AdminOpsService {
       if (offset > 0) 'offset': '$offset',
     };
     final query = q.entries
-        .map((e) => '${Uri.encodeQueryComponent(e.key)}=${Uri.encodeQueryComponent(e.value)}')
+        .map(
+          (e) =>
+              '${Uri.encodeQueryComponent(e.key)}=${Uri.encodeQueryComponent(e.value)}',
+        )
         .join('&');
-    final res = await _json('GET', '/api/admin/audit?$query', elevationId: elevationId);
-    final raw = _pickList(res, const ['entries', 'audit', 'items', 'logs', 'records', 'data']);
+    final res = await _json(
+      'GET',
+      '/api/admin/audit?$query',
+      elevationId: elevationId,
+    );
+    final raw = _pickList(res, const [
+      'entries',
+      'audit',
+      'items',
+      'logs',
+      'records',
+      'data',
+    ]);
     final entries = raw
         .map(AdminAuditEntry.fromJson)
-        .where((e) => e.id.isNotEmpty || e.summary.isNotEmpty || e.at.isNotEmpty)
+        .where(
+          (e) => e.id.isNotEmpty || e.summary.isNotEmpty || e.at.isNotEmpty,
+        )
         .toList(growable: false);
     return AdminAuditResult(
       entries: entries,
@@ -2323,7 +2622,10 @@ class AdminOpsService {
       if (action != null && action.trim().isNotEmpty) 'action': action.trim(),
     };
     final query = q.entries
-        .map((e) => '${Uri.encodeQueryComponent(e.key)}=${Uri.encodeQueryComponent(e.value)}')
+        .map(
+          (e) =>
+              '${Uri.encodeQueryComponent(e.key)}=${Uri.encodeQueryComponent(e.value)}',
+        )
         .join('&');
     final raw = await _text(
       'GET',
@@ -2337,7 +2639,8 @@ class AdminOpsService {
           final m = Map<String, dynamic>.from(decoded);
           return const JsonEncoder.withIndent('  ').convert(m);
         }
-        if (decoded is List) return const JsonEncoder.withIndent('  ').convert(decoded);
+        if (decoded is List)
+          return const JsonEncoder.withIndent('  ').convert(decoded);
       } catch (_) {
         // 非 JSON 时原样返回
       }
@@ -2351,17 +2654,27 @@ class AdminOpsService {
 
   /// 获取管理员诊断快照：先 `/api/diagnostics/health`，再合并 `/api/admin/overview` 附加字段。
   /// 旧服务端 404/403 时优雅降级（两个都失败才抛出首个错误）。
-  Future<AdminDiagnosticsSnapshot> fetchDiagnostics({String? elevationId}) async {
+  Future<AdminDiagnosticsSnapshot> fetchDiagnostics({
+    String? elevationId,
+  }) async {
     AdminDiagnosticsSnapshot? snap;
     AdminOpsApiException? firstError;
     try {
-      final health = await _json('GET', '/api/diagnostics/health', elevationId: elevationId);
+      final health = await _json(
+        'GET',
+        '/api/diagnostics/health',
+        elevationId: elevationId,
+      );
       snap = AdminDiagnosticsSnapshot.fromHealthJson(health);
     } on AdminOpsApiException catch (e) {
       firstError = e;
     }
     try {
-      final overview = await _json('GET', '/api/admin/overview', elevationId: elevationId);
+      final overview = await _json(
+        'GET',
+        '/api/admin/overview',
+        elevationId: elevationId,
+      );
       final add = AdminDiagnosticsSnapshot.fromOverviewJson(overview);
       snap = snap == null ? add : snap.mergedWith(add);
     } on AdminOpsApiException catch (e) {
@@ -2385,11 +2698,23 @@ class AdminOpsService {
     if (elevationId.trim().isEmpty) {
       throw AdminOpsApiException(403, 'AI 诊断需要先开启用途为「诊断」的临时提权');
     }
+    // 方案 §6.2：带 useAi 的诊断问答会进入云端大模型；在最终请求体之前检查敏感内容，
+    // 命中则直接拒绝（不发起请求），并脱敏取件码/手机号。拦截只影响 AI 问答，不影响
+    // 常规诊断及其他提权操作。
+    final guard = checkClientOutboundBoundary(q);
+    if (guard.blocked) {
+      throw AdminOpsApiException(
+        422,
+        guard.reason ?? '问题包含受限内容，不会发送给云端模型；已拦截。',
+        code: guard.reasonCode ?? '',
+      );
+    }
+    final safeQuestion = scrubClientPickupCredentials(q);
     final res = await _json(
       'POST',
       '/api/admin/diagnostics/ask',
       body: <String, dynamic>{
-        'question': q,
+        'question': safeQuestion,
         if (useAi) 'useAi': true,
       },
       elevationId: elevationId,
@@ -2424,8 +2749,8 @@ class AdminOpsService {
     final raw = res['item'] is Map
         ? _mapOf(res['item'])
         : res['feedback'] is Map
-            ? _mapOf(res['feedback'])
-            : res;
+        ? _mapOf(res['feedback'])
+        : res;
     return FamilyFeedbackItem.fromJson({
       ...raw,
       'id': raw['id'] ?? res['id'] ?? res['feedback_id'] ?? '',
@@ -2451,11 +2776,21 @@ class AdminOpsService {
       if (all) 'all': '1',
     };
     final query = q.entries
-        .map((e) => '${Uri.encodeQueryComponent(e.key)}=${Uri.encodeQueryComponent(e.value)}')
+        .map(
+          (e) =>
+              '${Uri.encodeQueryComponent(e.key)}=${Uri.encodeQueryComponent(e.value)}',
+        )
         .join('&');
     final path = query.isEmpty ? '/api/feedback' : '/api/feedback?$query';
     final res = await _json('GET', path);
-    final raw = _pickList(res, const ['feedback', 'items', 'list', 'submissions', 'entries', 'data']);
+    final raw = _pickList(res, const [
+      'feedback',
+      'items',
+      'list',
+      'submissions',
+      'entries',
+      'data',
+    ]);
     return raw
         .map(FamilyFeedbackItem.fromJson)
         .where((e) => e.id.isNotEmpty || e.text.isNotEmpty)
@@ -2477,11 +2812,13 @@ class AdminOpsService {
     final raw = res['item'] is Map
         ? _mapOf(res['item'])
         : res['feedback'] is Map
-            ? _mapOf(res['feedback'])
-            : res;
+        ? _mapOf(res['feedback'])
+        : res;
     if (raw.isEmpty) return null;
     final item = FamilyFeedbackItem.fromJson({...raw, 'id': raw['id'] ?? id});
-    return item.id.isEmpty && item.status == FamilyFeedbackStatuses.open && item.text.isEmpty
+    return item.id.isEmpty &&
+            item.status == FamilyFeedbackStatuses.open &&
+            item.text.isEmpty
         ? null
         : item;
   }
@@ -2491,13 +2828,22 @@ class AdminOpsService {
   /// GET /api/admin/maintenance/weekly → {settings:{paused, updated_by, updated_at}, reports:[views]}。
   Future<WeeklyMaintenanceList> listWeeklyReports() async {
     final res = await _json('GET', '/api/admin/maintenance/weekly');
-    final raw = _pickList(res, const ['reports', 'items', 'weekly', 'list', 'data']);
+    final raw = _pickList(res, const [
+      'reports',
+      'items',
+      'weekly',
+      'list',
+      'data',
+    ]);
     final reports = raw
         .map(WeeklyMaintenanceReport.fromJson)
-        .where((r) => r.id.isNotEmpty || r.createdAt.isNotEmpty || r.stats != null)
+        .where(
+          (r) => r.id.isNotEmpty || r.createdAt.isNotEmpty || r.stats != null,
+        )
         .toList(growable: false);
     final settings = _mapOf(res['settings']);
-    final pausedRaw = settings['paused'] ??
+    final pausedRaw =
+        settings['paused'] ??
         res['paused'] ??
         res['is_paused'] ??
         res['schedule_paused'] ??
@@ -2513,8 +2859,13 @@ class AdminOpsService {
     return WeeklyMaintenanceList(
       reports: reports,
       paused: paused,
-      nextRunAt: _str(settings['next_run_at'] ?? res['next_run_at'] ?? res['nextRunAt']),
-      timezone: _str(settings['timezone'] ?? res['timezone'] ?? res['tz'], 'Asia/Shanghai'),
+      nextRunAt: _str(
+        settings['next_run_at'] ?? res['next_run_at'] ?? res['nextRunAt'],
+      ),
+      timezone: _str(
+        settings['timezone'] ?? res['timezone'] ?? res['tz'],
+        'Asia/Shanghai',
+      ),
     );
   }
 
@@ -2537,15 +2888,17 @@ class AdminOpsService {
     final raw = res['report'] is Map
         ? _mapOf(res['report'])
         : res['weekly'] is Map
-            ? _mapOf(res['weekly'])
-            : res;
+        ? _mapOf(res['weekly'])
+        : res;
     if (raw.isEmpty) return null;
     final report = WeeklyMaintenanceReport.fromJson({
       ...raw,
       if (raw['stats'] == null && res['stats'] is Map) 'stats': res['stats'],
       if (raw['ai'] == null && res['ai'] is Map) 'ai': res['ai'],
-      if (raw['sufficient'] == null && res['sufficient'] != null) 'sufficient': res['sufficient'],
-      if (raw['ai_error'] == null && res['ai_error'] != null) 'ai_error': res['ai_error'],
+      if (raw['sufficient'] == null && res['sufficient'] != null)
+        'sufficient': res['sufficient'],
+      if (raw['ai_error'] == null && res['ai_error'] != null)
+        'ai_error': res['ai_error'],
     });
     return report;
   }
@@ -2558,8 +2911,11 @@ class AdminOpsService {
   }) async {
     final body = <String, dynamic>{
       if (reviewStatus != null)
-        'status': reviewStatus.trim().toLowerCase() == 'reviewed' ? 'reviewed' : 'draft',
-      if (reviewNote != null) 'notes': reviewNote.trim().isEmpty ? null : reviewNote.trim(),
+        'status': reviewStatus.trim().toLowerCase() == 'reviewed'
+            ? 'reviewed'
+            : 'draft',
+      if (reviewNote != null)
+        'notes': reviewNote.trim().isEmpty ? null : reviewNote.trim(),
     };
     final res = await _json(
       'POST',
@@ -2579,7 +2935,8 @@ class AdminOpsService {
       body: <String, dynamic>{'paused': paused},
     );
     final settings = _mapOf(res['settings']);
-    final raw = settings['paused'] ??
+    final raw =
+        settings['paused'] ??
         res['paused'] ??
         res['is_paused'] ??
         res['schedule_paused'];
@@ -2601,9 +2958,11 @@ class AdminOpsService {
       try {
         final decoded = jsonDecode(raw);
         if (decoded is Map) {
-          return const JsonEncoder.withIndent('  ').convert(Map<String, dynamic>.from(decoded));
+          return const JsonEncoder.withIndent('  ')
+              .convert(Map<String, dynamic>.from(decoded));
         }
-        if (decoded is List) return const JsonEncoder.withIndent('  ').convert(decoded);
+        if (decoded is List)
+          return const JsonEncoder.withIndent('  ').convert(decoded);
       } catch (_) {
         // 非 JSON 时原样返回
       }
@@ -2636,12 +2995,16 @@ class AdminOpsService {
         if (f is String && f.trim().isNotEmpty) {
           final id = f.trim();
           if (existing.contains(id)) continue;
-          final enabled = effective.containsKey(id) ? _asBool(effective[id], true) : true;
-          out.add(FeatureExperiment(
-            id: id,
-            scope: enabled ? 'family' : 'off',
-            configured: false,
-          ));
+          final enabled = effective.containsKey(id)
+              ? _asBool(effective[id], true)
+              : true;
+          out.add(
+            FeatureExperiment(
+              id: id,
+              scope: enabled ? 'family' : 'off',
+              configured: false,
+            ),
+          );
           existing.add(id);
         } else if (f is Map) {
           final exp = FeatureExperiment.fromJson(Map<String, dynamic>.from(f));
@@ -2658,7 +3021,9 @@ class AdminOpsService {
       if (container is List) {
         for (final e in container) {
           if (e is Map) {
-            final exp = FeatureExperiment.fromJson(Map<String, dynamic>.from(e));
+            final exp = FeatureExperiment.fromJson(
+              Map<String, dynamic>.from(e),
+            );
             if (exp.id.isNotEmpty) out.add(exp);
           } else if (e is String && e.trim().isNotEmpty) {
             out.add(FeatureExperiment(id: e.trim()));
@@ -2667,9 +3032,19 @@ class AdminOpsService {
       } else if (container is Map) {
         Map<String, dynamic>.from(container).forEach((id, v) {
           if (v is Map) {
-            out.add(FeatureExperiment.fromJson(Map<String, dynamic>.from(v), fallbackId: id));
+            out.add(
+              FeatureExperiment.fromJson(
+                Map<String, dynamic>.from(v),
+                fallbackId: id,
+              ),
+            );
           } else if (v is String) {
-            out.add(FeatureExperiment(id: id, scope: FeatureExperiment.normalizeScope(v)));
+            out.add(
+              FeatureExperiment(
+                id: id,
+                scope: FeatureExperiment.normalizeScope(v),
+              ),
+            );
           }
         });
       }
@@ -2701,17 +3076,14 @@ class AdminOpsService {
     final raw = res['experiment'] is Map
         ? _mapOf(res['experiment'])
         : res['feature'] is Map
-            ? _mapOf(res['feature'])
-            : res;
-    return FeatureExperiment.fromJson(
-      {
-        ...raw,
-        'scope': raw['scope'] ?? normalized,
-        if (raw['member_ids'] == null && normalized == 'selected')
-          'member_ids': body['member_ids'],
-      },
-      fallbackId: featureId,
-    );
+        ? _mapOf(res['feature'])
+        : res;
+    return FeatureExperiment.fromJson({
+      ...raw,
+      'scope': raw['scope'] ?? normalized,
+      if (raw['member_ids'] == null && normalized == 'selected')
+        'member_ids': body['member_ids'],
+    }, fallbackId: featureId);
   }
 
   // ----- 服务端备份状态 -----

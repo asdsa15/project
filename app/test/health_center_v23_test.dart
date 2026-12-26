@@ -537,9 +537,10 @@ void main() {
 
       expect(find.byKey(const ValueKey('profile_v23_health_entry')), findsOneWidget);
       // v2.3 H2 新增独立的「个人工具」入口卡；系统健康仍只在顶栏，
-      // 没有为自己新增卡片/行，因此总卡数为原有的 3 + 个人工具 1 = 4。
+      // 没有为自己新增卡片/行；后续家庭协作规划卡为独立入口，不计入健康改动。
+      expect(find.byKey(const ValueKey('profile_family_plan_card')), findsOneWidget);
       expect(find.byKey(const ValueKey('profile_personal_tools_entry')), findsOneWidget);
-      expect(find.byType(Card), findsNWidgets(4));
+      expect(find.byType(Card), findsNWidgets(5));
       await tester.tap(find.byKey(const ValueKey('profile_v23_health_entry')));
       await tester.pumpAndSettle();
       expect(find.text('系统健康与数据体检'), findsOneWidget);

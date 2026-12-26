@@ -24,6 +24,7 @@ import { meteredCompletion } from '../lib/quota.js';
 import { parseOilPrice } from '../lib/briefing.js';
 import { getOilPriceCached } from '../lib/oil-price-cache.js';
 import { decodeBase64Image } from './media.js';
+import { checkRecognizeBoundary } from '../lib/ai-boundary.js';
 import {
   PRICE_SOURCES,
   PriceError,
@@ -94,6 +95,8 @@ const alertsQuerySchema = z.object({
 const recognizeBodySchema = z.object({
   image_base64: z.string().min(16),
   mime: z.enum(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']).default('image/jpeg'),
+  /** 端侧 OCR 预提取文本（仅作为不可信提示参与发送前边界检查，不进入提示词） */
+  ocr_hint: z.string().max(20000).optional(),
 });
 
 /** v1.9 独立油价接口查询参数（province/city 均可选；refresh=1/true 跳过新鲜缓存） */
@@ -364,12 +367,18 @@ export async function registerPriceRoutes(app: FastifyInstance): Promise<void> {
 
   // 截图识价：只识别并返回字段（不扣款/不落库），由客户端确认后调用 /api/prices/record。
   app.post('/api/prices/recognize', async (req) => {
-    if (!isLlmConfigured()) {
-      throw new HttpError(503, 'llm_not_configured', '服务端尚未配置大模型密钥，暂不可识图');
-    }
     const parsed = recognizeBodySchema.safeParse(req.body ?? {});
     if (!parsed.success) {
       throw new HttpError(400, 'invalid_body', parsed.error.issues[0]?.message ?? '请求参数不合法');
+    }
+    // §2 发送前数据边界：价签/小票识图为允许型固定 kind=receipt，对可选 OCR 提示做敏感文本拦截，
+    // 命中时在调用模型前直接 403（服务端无法独立 OCR 验证图片像素内容）。
+    const boundary = checkRecognizeBoundary('receipt', parsed.data.ocr_hint);
+    if (boundary.blocked) {
+      throw new HttpError(403, boundary.reasonCode ?? 'boundary_blocked', boundary.reason ?? '受限内容禁止上传云端识别');
+    }
+    if (!isLlmConfigured()) {
+      throw new HttpError(503, 'llm_not_configured', '服务端尚未配置大模型密钥，暂不可识图');
     }
     const { image_base64, mime } = parsed.data;
     decodeBase64Image(image_base64);

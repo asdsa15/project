@@ -296,8 +296,12 @@ void main() {
       expect(bottomPad, actionListBottomPadding(safeAreaBottom: safeBottom));
 
       // 滚到底，确认最后一条的「转待办/转目标」按钮完整位于 FAB 之上（未被悬浮按钮压住）。
-      await tester.drag(listFinder, const Offset(0, -6000));
-      await tester.pumpAndSettle();
+      // 列表按需构建、高度估算会在后续条目构建后修正：一次超长拖动可能停在估算的最大值，
+      // 再拖一次才会到达真实底部（顶部筛选栏固定占位后尤其如此）。
+      for (var k = 0; k < 2; k++) {
+        await tester.drag(listFinder, const Offset(0, -6000));
+        await tester.pumpAndSettle();
+      }
       expect(tester.takeException(), isNull);
 
       final lastItem = find.byKey(const ValueKey('inbox-item-in17'));
@@ -342,14 +346,26 @@ void main() {
       expect(linkChipText.overflow, TextOverflow.ellipsis);
       expect(tester.takeException(), isNull);
 
-      // 列表按需构建：被长文本推下去的「已转化」条目需要滚到可见后再断言。
-      final inboxScroll = find.descendant(of: find.byKey(const Key('inbox-list')), matching: find.byType(Scrollable));
-      expect(inboxScroll, findsOneWidget);
-      await tester.scrollUntilVisible(find.text('已转化条目'), 240, scrollable: inboxScroll);
+      // 默认停在「待整理」：带 processed_at 的旧数据归「已处理」，不在当前桶里。
+      expect(find.text('已转化条目'), findsNothing);
+      expect(find.byKey(const ValueKey('inbox-item-c')), findsNothing);
+      expect(find.text('待整理 3'), findsOneWidget);
+      expect(find.text('处理中 0'), findsOneWidget);
+      expect(find.text('已处理 1'), findsOneWidget);
+
+      // 切到「已处理」：旧数据按 processed_at 推导为已处理，并带状态徽标。
+      await tester.tap(find.byKey(const ValueKey('inbox-filter-done')));
       await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('inbox-item-c')), findsOneWidget);
       expect(find.text('已转化条目'), findsOneWidget);
-      // 已转化条目仍保留状态标记（内容本身不含「· 已转化」）。
-      expect(find.textContaining('· 已转化'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('inbox-item-c')),
+          matching: find.byKey(const ValueKey('inbox-status-c')),
+        ),
+        findsOneWidget,
+      );
+      expect(find.textContaining('· 已转化'), findsNothing);
       expect(find.textContaining('2026-12-20T'), findsNothing);
       expect(tester.takeException(), isNull);
     });
@@ -466,18 +482,19 @@ void main() {
       expect(find.text('¥0.00'), findsWidgets);
     });
 
-    testWidgets('筛选后列表/累计/本月总览同源对齐，金额千分位，编辑/删除按钮可见可点', (tester) async {
+    testWidgets('筛选后列表/周期累计同源对齐，金额千分位，编辑/删除按钮可见可点', (tester) async {
       final state = await _freshState();
       final now = DateTime.now();
-      final thisMonth = DateTime(now.year, now.month, 15, 12);
+      // 记账列表按天分组折叠：当日组默认展开，因此「本月」取今天而不是固定 15 号。
+      final thisMonth = DateTime(now.year, now.month, now.day, 12);
       final lastMonth = DateTime(now.year, now.month - 1, 10, 12);
       state.transactions = [
         _tx(id: 'tx1', amount: 1234.5, type: 'expense', category: '餐饮', note: '年终聚餐', occurredAt: thisMonth),
         _tx(id: 'tx2', amount: 20000, type: 'income', category: '工资', note: '本月工资', occurredAt: thisMonth),
         _tx(id: 'tx3', amount: 5000, type: 'expense', category: '住房', note: '上月房租', occurredAt: lastMonth),
       ];
-      // 加高视口：列表是懒构建的，保证「全部」时三条账单都已被构建可见。
-      await _pumpAction(tester, state, logicalHeight: 1600);
+      // 加高视口：列表是懒构建的，保证「全部」时两条日期分组与汇总卡片同时构建可见。
+      await _pumpAction(tester, state, logicalHeight: 4000);
       await tester.tap(find.text('记账'));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
@@ -486,19 +503,24 @@ void main() {
       Finder rowAmount(String txId, String text) =>
           find.descendant(of: find.byKey(ValueKey('ledger-tx-$txId')), matching: find.text(text));
 
+      // 记账默认按月，先切到「全部」周期，累计口径才能覆盖上月账单。
+      await tester.tap(find.byKey(const ValueKey('ledger-period-all')));
+      await tester.pumpAndSettle();
       expect(find.text('全部 3'), findsOneWidget);
       expect(find.text('支出 2'), findsOneWidget);
       expect(find.text('收入 1'), findsOneWidget);
-      // 全部：列表金额带千分位；累计与本月总览用同一份 confirmed 数据。
+      // 上月分组默认折叠，展开后再校验三条账单。
+      final lastMonthKey =
+          '${lastMonth.year}-${_two(lastMonth.month)}-${_two(lastMonth.day)}';
+      await tester.tap(find.byKey(ValueKey('ledger-day-$lastMonthKey')));
+      await tester.pumpAndSettle();
+      // 全部：列表金额带千分位；周期累计用同一份 confirmed 数据。
       expect(rowAmount('tx1', '-¥1,234.50'), findsOneWidget);
       expect(rowAmount('tx2', '+¥20,000.00'), findsOneWidget);
       expect(rowAmount('tx3', '-¥5,000.00'), findsOneWidget);
       expect(keyed('ledger-total-expense'), '¥6,234.50');
       expect(keyed('ledger-total-income'), '¥20,000.00');
       expect(keyed('ledger-total-balance'), '+¥13,765.50');
-      expect(keyed('ledger-month-income'), '¥20,000.00');
-      expect(keyed('ledger-month-expense'), '¥1,234.50');
-      expect(keyed('ledger-month-balance'), '¥18,765.50');
 
       // 编辑/删除按钮始终有文字标签且可点：滚到第一条账单，点击编辑弹出对话框。
       final editBtn = find.byKey(const ValueKey('ledger-edit-tx1'));
@@ -531,9 +553,6 @@ void main() {
       expect(keyed('ledger-total-expense'), '¥0.00'); // 累计支出
       expect(keyed('ledger-total-income'), '¥20,000.00'); // 累计收入 = 列表唯一一条
       expect(keyed('ledger-total-balance'), '+¥20,000.00'); // 账面结余
-      expect(keyed('ledger-month-income'), '¥20,000.00');
-      expect(keyed('ledger-month-expense'), '¥0.00');
-      expect(keyed('ledger-month-balance'), '¥20,000.00');
 
       // 切到「支出」：列表剩两条支出，收入条目/收入汇总消失。
       final expenseChip = find.byKey(const ValueKey('ledger-filter-expense'));
@@ -552,9 +571,6 @@ void main() {
       expect(keyed('ledger-total-expense'), '¥6,234.50'); // 累计支出
       expect(keyed('ledger-total-income'), '¥0.00'); // 累计收入
       expect(keyed('ledger-total-balance'), '-¥6,234.50'); // 账面结余
-      expect(keyed('ledger-month-income'), '¥0.00');
-      expect(keyed('ledger-month-expense'), '¥1,234.50');
-      expect(keyed('ledger-month-balance'), '-¥1,234.50');
       expect(deleteBtn, findsOneWidget);
     });
 
@@ -589,7 +605,8 @@ void main() {
             type: i % 5 == 0 ? 'income' : 'expense',
             category: i % 5 == 0 ? '工资' : '餐饮',
             note: i == 15 ? '最后一条超长备注：${'家庭聚餐与采购清单' * 12}' : '账单 $i',
-            occurredAt: now.subtract(Duration(days: i)),
+            // 记账按天折叠且默认只展开当日组；压测统一放在今天，保持多行懒构建可见。
+            occurredAt: now,
           ),
       ];
       await _pumpAction(tester, state);

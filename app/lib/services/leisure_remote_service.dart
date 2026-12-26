@@ -1,10 +1,13 @@
 // 路线 D · 音乐与阅读外部源客户端（对接服务端 /api/leisure/*）。
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
+import 'ai_boundary_guard.dart';
 import 'api_client.dart';
+import 'vision_preprocess_service.dart';
 
 class LeisureRemoteTrack {
   const LeisureRemoteTrack({
@@ -151,11 +154,16 @@ class LeisureSearchResult<T> {
 }
 
 class LeisureRemoteService {
-  LeisureRemoteService(this.apiClient, {http.Client? httpClient})
-    : _http = httpClient ?? http.Client();
+  LeisureRemoteService(
+    this.apiClient, {
+    http.Client? httpClient,
+    VisionPreprocessService? visionPreprocess,
+  }) : _http = httpClient ?? http.Client(),
+       _preprocess = visionPreprocess ?? VisionPreprocessService();
 
   final LifeOsApiClient apiClient;
   final http.Client _http;
+  final VisionPreprocessService _preprocess;
 
   String get serverOrigin {
     final base = apiClient.baseUrl.trim().replaceAll(RegExp(r'/+$'), '');
@@ -206,7 +214,9 @@ class LeisureRemoteService {
     int limit = 30,
   }) async {
     final q = Uri.encodeQueryComponent(query.trim());
-    final data = await _getJson('/api/leisure/music/search?q=$q&page=$page&limit=$limit');
+    final data = await _getJson(
+      '/api/leisure/music/search?q=$q&page=$page&limit=$limit',
+    );
     final status = data['status'] is Map
         ? Map<String, dynamic>.from(data['status'] as Map)
         : const <String, dynamic>{};
@@ -227,27 +237,53 @@ class LeisureRemoteService {
   }
 
   /// v2.5.2：通过歌单文本/链接或 AI 识图批量识别歌曲，返回候选曲目列表（可含在线音源匹配结果）。
-  Future<List<({String title, String artist, LeisureRemoteTrack? matched})>> importPlaylist({
-    String? text,
-    String? imageBase64,
-    String? imageMime,
-  }) async {
+  Future<List<({String title, String artist, LeisureRemoteTrack? matched})>>
+  importPlaylist({String? text, String? imageBase64, String? imageMime}) async {
     final origin = serverOrigin;
     if (origin.isEmpty) {
       throw Exception('尚未配置服务器地址');
+    }
+    var outboundImageB64 = imageBase64?.trim();
+    var outboundImageMime = imageMime?.trim();
+    if (outboundImageB64 != null && outboundImageB64.isNotEmpty) {
+      // 歌单识图会送云端视觉模型：上传前必须在本机 OCR 判定内容并满足隐私门禁。
+      final plain = outboundImageB64.replaceFirst(
+        RegExp(r'^data:image/[a-zA-Z0-9+.-]+;base64,'),
+        '',
+      );
+      final Uint8List bytes;
+      try {
+        bytes = base64Decode(plain);
+      } on FormatException {
+        throw Exception('图片内容无法解析，不会上传云端模型。请换一张图片或改用文字粘贴歌单。');
+      }
+      if (bytes.isEmpty) {
+        throw Exception('未读取到图片内容，不会上传云端模型。请换一张图片或改用文字粘贴歌单。');
+      }
+      final precheck = await precheckClientImageForCloud(
+        _preprocess,
+        bytes,
+        name: 'playlist',
+        mimeType: outboundImageMime,
+      );
+      if (!precheck.allowed) {
+        throw Exception(precheck.reason ?? '图片未通过本机安全预检，不会上传云端模型。请改用文字粘贴歌单。');
+      }
+      final upload = precheck.preprocess!;
+      outboundImageB64 = base64Encode(upload.bytes);
+      outboundImageMime = upload.mimeType;
     }
     final uri = Uri.parse('$origin/api/leisure/music/import-playlist');
     final res = await _http
         .post(
           uri,
-          headers: {
-            ...authHeaders,
-            'Content-Type': 'application/json',
-          },
+          headers: {...authHeaders, 'Content-Type': 'application/json'},
           body: jsonEncode({
             if (text != null && text.trim().isNotEmpty) 'text': text.trim(),
-            if (imageBase64 != null && imageBase64.trim().isNotEmpty) 'image_base64': imageBase64.trim(),
-            if (imageMime != null && imageMime.trim().isNotEmpty) 'image_mime': imageMime.trim(),
+            if (outboundImageB64 != null && outboundImageB64.isNotEmpty)
+              'image_base64': outboundImageB64,
+            if (outboundImageMime != null && outboundImageMime.isNotEmpty)
+              'image_mime': outboundImageMime,
           }),
         )
         .timeout(const Duration(seconds: 60));
@@ -261,18 +297,24 @@ class LeisureRemoteService {
     final tracks = (decoded is Map && decoded['tracks'] is List)
         ? decoded['tracks'] as List
         : const [];
-    return tracks.whereType<Map>().map((raw) {
-      final m = Map<String, dynamic>.from(raw);
-      final matchedRaw = m['matched'];
-      final matched = matchedRaw is Map
-          ? LeisureRemoteTrack.fromJson(Map<String, dynamic>.from(matchedRaw))
-          : null;
-      return (
-        title: (m['title'] ?? '').toString().trim(),
-        artist: (m['artist'] ?? '').toString().trim(),
-        matched: matched,
-      );
-    }).where((e) => e.title.isNotEmpty).toList();
+    return tracks
+        .whereType<Map>()
+        .map((raw) {
+          final m = Map<String, dynamic>.from(raw);
+          final matchedRaw = m['matched'];
+          final matched = matchedRaw is Map
+              ? LeisureRemoteTrack.fromJson(
+                  Map<String, dynamic>.from(matchedRaw),
+                )
+              : null;
+          return (
+            title: (m['title'] ?? '').toString().trim(),
+            artist: (m['artist'] ?? '').toString().trim(),
+            matched: matched,
+          );
+        })
+        .where((e) => e.title.isNotEmpty)
+        .toList();
   }
 
   // ===== v2.5.3 酷狗扫码登录、本人歌单同步、直连播放链接 =====
@@ -292,14 +334,24 @@ class LeisureRemoteService {
     final http.Response res;
     if (method == 'POST') {
       res = await _http
-          .post(uri, headers: headers, body: body != null ? jsonEncode(body) : null)
+          .post(
+            uri,
+            headers: headers,
+            body: body != null ? jsonEncode(body) : null,
+          )
           .timeout(const Duration(seconds: 20));
     } else if (method == 'PATCH') {
       res = await _http
-          .patch(uri, headers: headers, body: body != null ? jsonEncode(body) : null)
+          .patch(
+            uri,
+            headers: headers,
+            body: body != null ? jsonEncode(body) : null,
+          )
           .timeout(const Duration(seconds: 20));
     } else {
-      res = await _http.get(uri, headers: headers).timeout(const Duration(seconds: 20));
+      res = await _http
+          .get(uri, headers: headers)
+          .timeout(const Duration(seconds: 20));
     }
     final decoded = jsonDecode(utf8.decode(res.bodyBytes));
     if (res.statusCode < 200 || res.statusCode >= 300) {
@@ -308,7 +360,9 @@ class LeisureRemoteService {
           : 'HTTP ${res.statusCode}';
       throw Exception(msg);
     }
-    return decoded is Map ? Map<String, dynamic>.from(decoded) : <String, dynamic>{};
+    return decoded is Map
+        ? Map<String, dynamic>.from(decoded)
+        : <String, dynamic>{};
   }
 
   Future<KugouStatus> getKugouStatus() async =>
@@ -323,9 +377,8 @@ class LeisureRemoteService {
     );
   }
 
-  Future<({int status, String message, bool loggedIn, String? nickname})> checkKugouQr(
-    String key,
-  ) async {
+  Future<({int status, String message, bool loggedIn, String? nickname})>
+  checkKugouQr(String key) async {
     final data = await _getJson(
       '/api/leisure/kugou/qr/check?key=${Uri.encodeQueryComponent(key)}',
     );
@@ -366,7 +419,9 @@ class LeisureRemoteService {
         .toList();
   }
 
-  Future<List<LeisureRemoteTrack>> listKugouPlaylistTracks(String playlistId) async {
+  Future<List<LeisureRemoteTrack>> listKugouPlaylistTracks(
+    String playlistId,
+  ) async {
     final data = await _getJson(
       '/api/leisure/kugou/playlists/${Uri.encodeComponent(playlistId)}/tracks',
     );
@@ -378,9 +433,15 @@ class LeisureRemoteService {
   }
 
   /// 换取酷狗直连播放地址（手机直连酷狗 CDN，省服务器流量；失败时用 proxyUrl 兜底）。
-  Future<({String directUrl, String proxyUrl})> resolveKugouPlayUrl(String hash) async {
-    final clean = hash.replaceFirst(RegExp(r'^kugou:', caseSensitive: false), '').trim();
-    final data = await _getJson('/api/leisure/kugou/play/${Uri.encodeComponent(clean)}');
+  Future<({String directUrl, String proxyUrl})> resolveKugouPlayUrl(
+    String hash,
+  ) async {
+    final clean = hash
+        .replaceFirst(RegExp(r'^kugou:', caseSensitive: false), '')
+        .trim();
+    final data = await _getJson(
+      '/api/leisure/kugou/play/${Uri.encodeComponent(clean)}',
+    );
     return (
       directUrl: (data['direct_url'] ?? '').toString().trim(),
       proxyUrl: resolveStreamUrl((data['proxy_url'] ?? '').toString().trim()),
@@ -388,7 +449,8 @@ class LeisureRemoteService {
   }
 
   /// v2.5.5：拉取歌词（服务端自动按 酷狗 -> LRCLIB 同步歌词库 匹配）。
-  Future<({String source, String lrc, String plain, String coverUrl})> fetchMusicLyrics({
+  Future<({String source, String lrc, String plain, String coverUrl})>
+  fetchMusicLyrics({
     String? hash,
     String? title,
     String? artist,
@@ -410,7 +472,9 @@ class LeisureRemoteService {
     if (params.isEmpty) {
       return (source: 'none', lrc: '', plain: '', coverUrl: '');
     }
-    final data = await _getJson('/api/leisure/music/lyrics?${params.join('&')}');
+    final data = await _getJson(
+      '/api/leisure/music/lyrics?${params.join('&')}',
+    );
     return (
       source: (data['source'] ?? 'none').toString(),
       lrc: (data['lrc'] ?? '').toString(),
@@ -419,7 +483,9 @@ class LeisureRemoteService {
     );
   }
 
-  Future<LeisureSearchResult<LeisureRemoteBook>> searchBooks(String query) async {
+  Future<LeisureSearchResult<LeisureRemoteBook>> searchBooks(
+    String query,
+  ) async {
     final q = Uri.encodeQueryComponent(query.trim());
     final data = await _getJson('/api/leisure/books/search?q=$q&limit=20');
     final status = data['status'] is Map

@@ -17,6 +17,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:lifeos_app/pages/ai_chat_page.dart';
 import 'package:lifeos_app/services/api_client.dart';
 import 'package:lifeos_app/services/app_state.dart';
+import 'package:lifeos_app/services/vision_preprocess_service.dart';
 import 'package:lifeos_app/widgets/chat/chat_composer.dart';
 import 'package:lifeos_app/widgets/chat/chat_empty_state.dart';
 
@@ -257,7 +258,18 @@ Future<void> _pumpChat(
   }
   SharedPreferences.setMockInitialValues(prefs);
   final state = _FakeA1A2State(api);
-  await tester.pumpWidget(MaterialApp(home: AiChatPage(state: state)));
+  await tester.pumpWidget(
+    MaterialApp(
+      home: AiChatPage(
+        state: state,
+        // §6.2：聊天图片先经端侧 OCR 隐私预检才允许上传；测试环境无 ML Kit，
+        // 注入「正常购物小票」的本机 OCR 结果，保持图片附件流程可回归。
+        visionPreprocessService: VisionPreprocessService(
+          ocrFn: (bytes, path) async => '永辉超市 购物小票 牛奶 12.50 合计 12.50',
+        ),
+      ),
+    ),
+  );
   await tester.pumpAndSettle();
 }
 

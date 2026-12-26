@@ -14,7 +14,9 @@
 //  4) 近 7 天趋势（CustomPaint 柱状图，可切换步数/静息心率/睡眠评分/睡眠时长；缺失日留空显示「—」）。
 
 import 'package:flutter/material.dart';
+
 import 'medication_page.dart';
+
 import 'package:image_picker/image_picker.dart';
 
 import '../services/app_state.dart';
@@ -35,7 +37,13 @@ class HealthPage extends StatefulWidget {
   /// 当前时间来源；默认 DateTime.now。测试可固定日期。
   final DateTime Function()? now;
 
-  const HealthPage({super.key, this.state, this.service, this.imagePicker, this.now});
+  const HealthPage({
+    super.key,
+    this.state,
+    this.service,
+    this.imagePicker,
+    this.now,
+  });
 
   @override
   State<HealthPage> createState() => _HealthPageState();
@@ -60,7 +68,9 @@ class _HealthPageState extends State<HealthPage> {
   }
 
   void _resolveService() {
-    _service = widget.service ?? (widget.state != null ? HealthService(widget.state!.client) : null);
+    _service =
+        widget.service ??
+        (widget.state != null ? HealthService(widget.state!.client) : null);
   }
 
   DateTime _now() => widget.now?.call() ?? DateTime.now();
@@ -85,7 +95,10 @@ class _HealthPageState extends State<HealthPage> {
       });
     }
     try {
-      final results = await Future.wait<Object?>([svc.fetchDaily(days: 7), svc.fetchLatest()]);
+      final results = await Future.wait<Object?>([
+        svc.fetchDaily(days: 7),
+        svc.fetchLatest(),
+      ]);
       if (!mounted) return;
       final daily = results[0] as HealthDailyResult;
       final latest = results[1] as HealthDay?;
@@ -145,7 +158,10 @@ class _HealthPageState extends State<HealthPage> {
     await _load();
   }
 
-  Future<void> _openRecordDialog({String source = 'manual', HealthRecognizeResult? recognized}) async {
+  Future<void> _openRecordDialog({
+    String source = 'manual',
+    HealthRecognizeResult? recognized,
+  }) async {
     final svc = _service;
     if (svc == null) {
       _snack('未配置服务器，无法保存');
@@ -153,7 +169,12 @@ class _HealthPageState extends State<HealthPage> {
     }
     final result = await showDialog<HealthSaveResult>(
       context: context,
-      builder: (_) => _RecordDialog(service: svc, now: _now(), source: source, recognized: recognized),
+      builder: (_) => _RecordDialog(
+        service: svc,
+        now: _now(),
+        source: source,
+        recognized: recognized,
+      ),
     );
     if (result == null || !mounted) return;
     _snack(result.message);
@@ -193,7 +214,9 @@ class _HealthPageState extends State<HealthPage> {
     final bytes = await file.readAsBytes();
     if (bytes.isEmpty) throw StateError('图片为空');
     final name = file.name.toLowerCase();
-    final mime = name.endsWith('.png') ? 'image/png' : (name.endsWith('.webp') ? 'image/webp' : 'image/jpeg');
+    final mime = name.endsWith('.png')
+        ? 'image/png'
+        : (name.endsWith('.webp') ? 'image/webp' : 'image/jpeg');
     return HealthPickedImage(bytes, mime);
   }
 
@@ -221,10 +244,14 @@ class _HealthPageState extends State<HealthPage> {
     } on HealthServiceException catch (e) {
       if (!mounted) return;
       setState(() => _recognizing = false);
-      if (e.isLlmNotConfigured) {
+      if (e.isLlmNotConfigured ||
+          e.code.startsWith('client_boundary_blocked_')) {
         _snack(
           e.message,
-          action: SnackBarAction(label: '手动补录', onPressed: () => _openRecordDialog(source: 'manual')),
+          action: SnackBarAction(
+            label: '手动补录',
+            onPressed: () => _openRecordDialog(source: 'manual'),
+          ),
         );
       } else {
         _snack('识图失败：${e.message}');
@@ -247,7 +274,17 @@ class _HealthPageState extends State<HealthPage> {
       appBar: AppBar(
         title: const Text('健康数据'),
         actions: [
-if(widget.state!=null)IconButton(tooltip:'服药打卡',icon:const Icon(Icons.medication_outlined,size:21),onPressed:()=>Navigator.push(context,MaterialPageRoute<void>(builder:(_)=>MedicationPage(state:widget.state!)))),
+          if (widget.state != null)
+            IconButton(
+              tooltip: '服药打卡',
+              icon: const Icon(Icons.medication_outlined, size: 21),
+              onPressed: () => Navigator.push(
+                context,
+                MaterialPageRoute<void>(
+                  builder: (_) => MedicationPage(state: widget.state!),
+                ),
+              ),
+            ),
           IconButton(
             key: const Key('health-refresh'),
             tooltip: '刷新',
@@ -288,10 +325,12 @@ if(widget.state!=null)IconButton(tooltip:'服药打卡',icon:const Icon(Icons.me
 
     final children = <Widget>[];
     if (_loading) {
-      children.add(const Padding(
-        padding: EdgeInsets.only(bottom: 8),
-        child: LinearProgressIndicator(minHeight: 2),
-      ));
+      children.add(
+        const Padding(
+          padding: EdgeInsets.only(bottom: 8),
+          child: LinearProgressIndicator(minHeight: 2),
+        ),
+      );
     }
     if (_error != null) children.add(_errorBanner(cs));
     children.add(_latestHeader(context));
@@ -337,7 +376,9 @@ if(widget.state!=null)IconButton(tooltip:'服药打卡',icon:const Icon(Icons.me
                 value: score == null ? null : formatSleepScoreValue(score),
                 unit: '分',
                 secondaryLabel: '时长',
-                secondaryValue: sleepMinutes == null ? null : formatSleepMinutes(sleepMinutes),
+                secondaryValue: sleepMinutes == null
+                    ? null
+                    : formatSleepMinutes(sleepMinutes),
                 accent: const Color(0xFF7C5CE6),
               ),
             ),
@@ -372,7 +413,11 @@ if(widget.state!=null)IconButton(tooltip:'服药打卡',icon:const Icon(Icons.me
           Expanded(
             child: Text(
               _error!,
-              style: TextStyle(fontSize: 12.5, height: 1.4, color: cs.onErrorContainer),
+              style: TextStyle(
+                fontSize: 12.5,
+                height: 1.4,
+                color: cs.onErrorContainer,
+              ),
             ),
           ),
           TextButton(
@@ -400,7 +445,10 @@ if(widget.state!=null)IconButton(tooltip:'服药打卡',icon:const Icon(Icons.me
           ),
           Text(
             _loading ? '同步中…' : (_error == null ? '已同步' : '同步失败'),
-            style: TextStyle(fontSize: 11.5, color: theme.colorScheme.onSurfaceVariant),
+            style: TextStyle(
+              fontSize: 11.5,
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
           ),
         ],
       ),
@@ -408,29 +456,53 @@ if(widget.state!=null)IconButton(tooltip:'服药打卡',icon:const Icon(Icons.me
   }
 
   Widget _sourceLine(HealthDay? latest, ColorScheme cs) {
-    final style = TextStyle(fontSize: 12, height: 1.45, color: cs.onSurfaceVariant);
+    final style = TextStyle(
+      fontSize: 12,
+      height: 1.45,
+      color: cs.onSurfaceVariant,
+    );
     if (latest == null) {
       return Row(
         children: [
           Icon(Icons.source_outlined, size: 14, color: cs.onSurfaceVariant),
           const SizedBox(width: 4),
-          Expanded(child: Text('来源：暂无数据', key: const Key('health-source-line'), style: style)),
+          Expanded(
+            child: Text(
+              '来源：暂无数据',
+              key: const Key('health-source-line'),
+              style: style,
+            ),
+          ),
         ],
       );
     }
-    final buf = StringBuffer('来源：${latest.sourceLabel.isEmpty ? latest.source : latest.sourceLabel}');
+    final buf = StringBuffer(
+      '来源：${latest.sourceLabel.isEmpty ? latest.source : latest.sourceLabel}',
+    );
     if (latest.sourceDevice != null) buf.write(' · ${latest.sourceDevice}');
-    final updatedRaw = latest.updatedAt.isNotEmpty ? latest.updatedAt : latest.recordedAt;
+    final updatedRaw = latest.updatedAt.isNotEmpty
+        ? latest.updatedAt
+        : latest.recordedAt;
     buf.write(' · 更新于 ${formatHealthDateTime(updatedRaw)}');
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Padding(
           padding: const EdgeInsets.only(top: 2),
-          child: Icon(Icons.source_outlined, size: 14, color: cs.onSurfaceVariant),
+          child: Icon(
+            Icons.source_outlined,
+            size: 14,
+            color: cs.onSurfaceVariant,
+          ),
         ),
         const SizedBox(width: 4),
-        Expanded(child: Text(buf.toString(), key: const Key('health-source-line'), style: style)),
+        Expanded(
+          child: Text(
+            buf.toString(),
+            key: const Key('health-source-line'),
+            style: style,
+          ),
+        ),
       ],
     );
   }
@@ -458,7 +530,11 @@ if(widget.state!=null)IconButton(tooltip:'服药打卡',icon:const Icon(Icons.me
           style: outlined,
           onPressed: busy ? null : _recognizeFromScreenshot,
           icon: _recognizing
-              ? const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2))
+              ? const SizedBox(
+                  width: 15,
+                  height: 15,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
               : const Icon(Icons.document_scanner_outlined, size: 17),
           label: Text(_recognizing ? '识别中…' : '截图识图'),
         ),
@@ -479,7 +555,9 @@ if(widget.state!=null)IconButton(tooltip:'服药打卡',icon:const Icon(Icons.me
 
   Widget _trendCard(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final slots = _slots.isNotEmpty ? _slots : buildHealthTrendSlots(days: const [], today: _now());
+    final slots = _slots.isNotEmpty
+        ? _slots
+        : buildHealthTrendSlots(days: const [], today: _now());
     return Card(
       margin: EdgeInsets.zero,
       elevation: 0,
@@ -569,7 +647,11 @@ class _RecordDialogState extends State<_RecordDialog> {
     if (date == null) errors.add('日期格式不正确，请填写如 2026-12-20 的有效日期');
 
     int? readInt(TextEditingController c, String label, int min, int max) {
-      final raw = c.text.trim().replaceAll(',', '').replaceAll('，', '').replaceAll(' ', '');
+      final raw = c.text
+          .trim()
+          .replaceAll(',', '')
+          .replaceAll('，', '')
+          .replaceAll(' ', '');
       if (raw.isEmpty) return null;
       final v = int.tryParse(raw);
       if (v == null) {
@@ -587,7 +669,11 @@ class _RecordDialogState extends State<_RecordDialog> {
     final hr = readInt(_hr, '静息心率', 20, 250);
     final score = readInt(_score, '睡眠评分', 0, 100);
     final sleep = readInt(_sleep, '睡眠时长（分钟）', 0, 1440);
-    if (errors.isEmpty && steps == null && hr == null && score == null && sleep == null) {
+    if (errors.isEmpty &&
+        steps == null &&
+        hr == null &&
+        score == null &&
+        sleep == null) {
       errors.add('至少填写一项健康指标（留空表示未记录，不会按 0 保存）');
     }
     if (errors.isNotEmpty) {
@@ -642,7 +728,11 @@ class _RecordDialogState extends State<_RecordDialog> {
                 _isRecognized
                     ? '来源：截图识图（优先于手动补录，低于 CSV 与设备同步）。识别结果仅供参考，请核对后保存。'
                     : '来源：手动补录（优先级最低：不会覆盖已有更高优先级来源的数据，只补充缺失字段）。',
-                style: TextStyle(fontSize: 11.5, height: 1.5, color: cs.onSurfaceVariant),
+                style: TextStyle(
+                  fontSize: 11.5,
+                  height: 1.5,
+                  color: cs.onSurfaceVariant,
+                ),
               ),
               if (warnings.isNotEmpty) ...[
                 const SizedBox(height: 8),
@@ -656,7 +746,11 @@ class _RecordDialogState extends State<_RecordDialog> {
                   child: Text(
                     warnings.join('\n'),
                     key: const Key('health-record-warnings'),
-                    style: TextStyle(fontSize: 11.5, height: 1.45, color: cs.onTertiaryContainer),
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      height: 1.45,
+                      color: cs.onTertiaryContainer,
+                    ),
                   ),
                 ),
               ],
@@ -792,7 +886,10 @@ class _ImportDialogState extends State<_ImportDialog> {
     });
     try {
       final device = _device.text.trim();
-      final summary = await widget.service.importCsv(csv, device: device.isEmpty ? null : device);
+      final summary = await widget.service.importCsv(
+        csv,
+        device: device.isEmpty ? null : device,
+      );
       if (!mounted) return;
       Navigator.of(context).pop(summary);
     } on HealthServiceException catch (e) {
@@ -826,7 +923,11 @@ class _ImportDialogState extends State<_ImportDialog> {
                 '把华为运动健康导出的 CSV（或通用表格，逗号/制表符/分号分隔）粘贴到下面。'
                 '支持中英文列名：日期、步数、静息心率、睡眠评分、睡眠时长（分钟 / 小时 / 7小时25分）、设备、更新时间；'
                 '带 BOM、多种日期格式均可识别。点击「开始导入」后由服务端按来源优先级写入，并返回统计与跳过原因。',
-                style: TextStyle(fontSize: 12, height: 1.5, color: cs.onSurfaceVariant),
+                style: TextStyle(
+                  fontSize: 12,
+                  height: 1.5,
+                  color: cs.onSurfaceVariant,
+                ),
               ),
               const SizedBox(height: 10),
               TextField(
@@ -834,7 +935,11 @@ class _ImportDialogState extends State<_ImportDialog> {
                 controller: _csv,
                 minLines: 6,
                 maxLines: 10,
-                style: const TextStyle(fontSize: 12.5, height: 1.4, fontFamily: 'monospace'),
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  height: 1.4,
+                  fontFamily: 'monospace',
+                ),
                 decoration: const InputDecoration(
                   hintText: '日期,步数,静息心率,睡眠评分,睡眠时长\n2026-12-18,8532,61,88,445',
                   hintStyle: TextStyle(fontSize: 12),
@@ -902,21 +1007,33 @@ class _ImportResultDialog extends StatelessWidget {
               Text(
                 summary.summaryLine,
                 key: const Key('health-import-stats'),
-                style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, height: 1.45),
+                style: const TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w600,
+                  height: 1.45,
+                ),
               ),
               if (summary.dates.isNotEmpty)
                 Padding(
                   padding: const EdgeInsets.only(top: 4),
                   child: Text(
                     '涉及日期：${summary.dates.join('、')}',
-                    style: TextStyle(fontSize: 12, height: 1.45, color: cs.onSurfaceVariant),
+                    style: TextStyle(
+                      fontSize: 12,
+                      height: 1.45,
+                      color: cs.onSurfaceVariant,
+                    ),
                   ),
                 ),
               if (skipped.isNotEmpty) ...[
                 const SizedBox(height: 10),
                 Text(
                   '跳过原因（${skipped.length} 条）',
-                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: cs.onSurfaceVariant),
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: cs.onSurfaceVariant,
+                  ),
                 ),
                 const SizedBox(height: 4),
                 for (final r in skipped)
@@ -924,7 +1041,11 @@ class _ImportResultDialog extends StatelessWidget {
                     padding: const EdgeInsets.only(bottom: 4),
                     child: Text(
                       '第 ${r.row} 行${r.date == null ? '' : '（${r.date}）'}：${r.reason}',
-                      style: TextStyle(fontSize: 12, height: 1.4, color: cs.onSurfaceVariant),
+                      style: TextStyle(
+                        fontSize: 12,
+                        height: 1.4,
+                        color: cs.onSurfaceVariant,
+                      ),
                     ),
                   ),
               ],

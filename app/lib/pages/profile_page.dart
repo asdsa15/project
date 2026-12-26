@@ -24,6 +24,7 @@ import '../utils/personal_tool_tip.dart';
 import '../widgets/home/home_sheets.dart';
 import '../widgets/member_avatar.dart';
 import 'admin_console_page.dart';
+import 'family_plan_hub_page.dart';
 import 'home_preferences_page.dart' show AppStateRegistry;
 import 'settings/ai_assistant_settings_page.dart';
 import 'settings/appearance_home_settings_page.dart';
@@ -284,6 +285,21 @@ IconButton(tooltip:'消息中心',icon:const Icon(Icons.notifications_outlined,s
                     ),
                   ],
                 ),
+
+              // ── 家庭协作与计划：采购/取件、空闲/任务/出行、财务与售后统一入口 ──
+              SettingsCard(
+                key: const ValueKey('profile_family_plan_card'),
+                children: [
+                  SettingsRow(
+                    key: const ValueKey('profile_family_plan_entry'),
+                    compact: true,
+                    icon: Icons.family_restroom_outlined,
+                    title: '家庭协作与计划',
+                    summary: '采购 · 空闲 · 任务 · 出行 · 财务与售后',
+                    onTap: () => _open(FamilyPlanHubPage(state: s)),
+                  ),
+                ],
+              ),
 
               // ── 区块 2：核心个人设置（4 行）────────────────────
               const SettingsSectionLabel('个人设置', compact: true),

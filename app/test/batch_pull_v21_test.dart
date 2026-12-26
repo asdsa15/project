@@ -72,6 +72,8 @@ class _FakeServer {
     '/api/perm-versions',
     '/api/app/version',
     '/api/healthz',
+    // v2.5.15 新增的疑似重复忽略指纹专用接口（附属读，非 legacy 单资源回退）。
+    '/api/reconcile/duplicate-ignores',
   };
 
   void seed(String resource, Map<String, dynamic> row) {

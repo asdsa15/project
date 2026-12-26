@@ -28,6 +28,7 @@ const {
   collectReconcileItems,
   duplicateContentFingerprint,
   addIgnoredDuplicateFingerprints,
+  removeIgnoredDuplicateFingerprints,
 } = await import('../src/modules/v17/reconcile.js');
 const { importTransactions } = await import('../src/lib/import-csv.js');
 const { batchResolvePendingPaymentEvents } = await import('../src/lib/payment-events.js');
@@ -121,6 +122,131 @@ test('v2.5.15 疑似重复忽略：写入指纹后过滤该组，同金额不同
   // 验证幂等写入
   const dupAdded = addIgnoredDuplicateFingerprints(db, admin.id, [fpA2]);
   assert.equal(dupAdded, 0);
+});
+
+test('v2.5.15 取消疑似重复忽略：DELETE 按成员作用域幂等恢复，不影响其他成员或同额另一组', async () => {
+  const { db, admin, app } = await setupEnv();
+  const ts = '2026-12-26T09:00:00.000Z';
+
+  // 另一成员（不同 owner 的相同内容不会与管理员共用一个忽略指纹）。
+  db.prepare(
+    `INSERT INTO members (id, name, api_key_hash, role, joined_at, is_active, created_at, updated_at)
+     VALUES ('m-other', '另一成员', 'hash-other', 'member', ?, 1, ?, ?)`,
+  ).run(ts, ts, ts);
+  const insertTxn = db.prepare(
+    `INSERT INTO transactions
+       (id, owner_id, amount, type, category, note, counterparty, source, confirm_status, occurred_at, created_at, updated_at)
+     VALUES (?, ?, 25, 'expense', '餐饮', ?, ?, 'manual', 'confirmed', ?, ?, ?)`,
+  );
+  const idA1 = randomUUID();
+  const idA2 = randomUUID();
+  const idB1 = randomUUID();
+  const idB2 = randomUUID();
+  insertTxn.run(idA1, admin.id, '瑞幸咖啡', '瑞幸咖啡', '2026-12-26T08:00:00.000Z', ts, ts);
+  insertTxn.run(idA2, admin.id, '瑞幸咖啡', '瑞幸咖啡', '2026-12-26T08:03:00.000Z', ts, ts);
+  // 第 2 组：同额不同商户/时间，单独一组，忽略第 1 组不应影响它。
+  insertTxn.run(idB1, admin.id, '星巴克', '星巴克', '2026-12-26T14:00:00.000Z', ts, ts);
+  insertTxn.run(idB2, admin.id, '星巴克', '星巴克', '2026-12-26T14:04:00.000Z', ts, ts);
+  insertTxn.run('o-1', 'm-other', '瑞幸咖啡', '瑞幸咖啡', '2026-12-26T08:00:00.000Z', ts, ts);
+  insertTxn.run('o-2', 'm-other', '瑞幸咖啡', '瑞幸咖啡', '2026-12-26T08:03:00.000Z', ts, ts);
+
+  const fpA2 = duplicateContentFingerprint(admin.id, {
+    type: 'expense',
+    amount: 25,
+    occurred_at: '2026-12-26T08:03:00.000Z',
+    counterparty: '瑞幸咖啡',
+    note: '瑞幸咖啡',
+  });
+  const fpB2 = duplicateContentFingerprint(admin.id, {
+    type: 'expense',
+    amount: 25,
+    occurred_at: '2026-12-26T14:04:00.000Z',
+    counterparty: '星巴克',
+    note: '星巴克',
+  });
+  const fpO2 = duplicateContentFingerprint('m-other', {
+    type: 'expense',
+    amount: 25,
+    occurred_at: '2026-12-26T08:03:00.000Z',
+    counterparty: '瑞幸咖啡',
+    note: '瑞幸咖啡',
+  });
+  const auth = { 'x-api-key': ADMIN_KEY };
+  const postRes = await app.inject({
+    method: 'POST',
+    url: '/api/reconcile/duplicate-ignores',
+    headers: auth,
+    payload: { fingerprints: [fpA2, fpB2] },
+  });
+  assert.equal(postRes.statusCode, 200);
+  assert.equal(postRes.json().added, 2);
+  // 另一成员自己的忽略记录（只属于 m-other）
+  addIgnoredDuplicateFingerprints(db, 'm-other', [fpO2]);
+  const dupsBefore = collectReconcileItems(db, admin.id).filter((i) => i.kind === 'duplicate_suspect');
+  assert.deepEqual(dupsBefore.map((i) => i.source_id).sort(), []);
+
+  // 管理员尝试一起取消「别的成员」的指纹：只删自己的 fpA2，fpO2 不动；同额另一组 fpB2 保留。
+  const del1 = await app.inject({
+    method: 'DELETE',
+    url: `/api/reconcile/duplicate-ignores?fingerprints=${encodeURIComponent(fpA2)}&fingerprints=${encodeURIComponent(fpO2)}`,
+    headers: auth,
+  });
+  assert.equal(del1.statusCode, 200);
+  assert.equal(del1.json().removed, 1);
+  assert.deepEqual(del1.json().fingerprints, [fpB2]);
+
+  const dupsAfter = collectReconcileItems(db, admin.id).filter((i) => i.kind === 'duplicate_suspect');
+  assert.deepEqual(dupsAfter.map((i) => i.source_id), [idA2], '取消忽略的第 1 组后笔恢复提示，仍忽略的第 2 组不恢复');
+  const otherRow = db
+    .prepare(`SELECT COUNT(*) AS n FROM duplicate_ignore WHERE owner_id = 'm-other' AND fingerprint = ?`)
+    .get(fpO2) as { n: number };
+  assert.equal(otherRow.n, 1, '其他成员的忽略记录不能被管理员删除');
+  const otherDups = collectReconcileItems(db, 'm-other').filter((i) => i.kind === 'duplicate_suspect');
+  assert.deepEqual(otherDups.map((i) => i.source_id), []);
+
+  // 幂等：再次取消同一指纹，removed=0 且不报错。
+  const del2 = await app.inject({
+    method: 'DELETE',
+    url: `/api/reconcile/duplicate-ignores?fingerprints=${encodeURIComponent(fpA2)}`,
+    headers: auth,
+  });
+  assert.equal(del2.statusCode, 200);
+  assert.equal(del2.json().removed, 0);
+  assert.deepEqual(del2.json().fingerprints, [fpB2]);
+
+  // 空参数不误删任何记录。
+  const delEmpty = await app.inject({
+    method: 'DELETE',
+    url: '/api/reconcile/duplicate-ignores',
+    headers: auth,
+  });
+  assert.equal(delEmpty.statusCode, 200);
+  assert.equal(delEmpty.json().removed, 0);
+  assert.deepEqual(delEmpty.json().fingerprints, [fpB2]);
+
+  // 取消最后一个忽略后列表清空：两组都重新提示。
+  const del3 = await app.inject({
+    method: 'DELETE',
+    url: `/api/reconcile/duplicate-ignores?fp=${encodeURIComponent(fpB2)}`,
+    headers: auth,
+  });
+  assert.equal(del3.statusCode, 200);
+  assert.equal(del3.json().removed, 0, '未知 query 参数不会删除记录');
+  const del4 = await app.inject({
+    method: 'DELETE',
+    url: `/api/reconcile/duplicate-ignores?fingerprints=${encodeURIComponent(fpB2)}`,
+    headers: auth,
+  });
+  assert.equal(del4.statusCode, 200);
+  assert.equal(del4.json().removed, 1);
+  assert.deepEqual(del4.json().fingerprints, []);
+  const finalDups = collectReconcileItems(db, admin.id).filter((i) => i.kind === 'duplicate_suspect');
+  assert.deepEqual(finalDups.map((i) => i.source_id).sort(), [idA2, idB2].sort());
+
+  // 另一成员自己的指纹可被自己作用域取消（辅助函数直测）。
+  assert.equal(removeIgnoredDuplicateFingerprints(db, 'm-other', [fpO2]), 1);
+  const restoredOther = collectReconcileItems(db, 'm-other').filter((i) => i.kind === 'duplicate_suspect');
+  assert.deepEqual(restoredOther.map((i) => i.source_id), ['o-2']);
 });
 
 test('v2.5.15 账单导入直入：四类明确行直接 confirmed 入账，仅缺金额/方向不明进 pending，重复导入跳过', async () => {

@@ -28,10 +28,7 @@ void main() {
     });
 
     test('无字有图时使用友好文案，有字有图时保留原文', () {
-      expect(
-        aiChatMessageText('', const ['/api/uploads/a.jpg']),
-        '请看看这张图片',
-      );
+      expect(aiChatMessageText('', const ['/api/uploads/a.jpg']), '请看看这张图片');
       expect(
         aiChatMessageText('  这是什么？ ', const ['/api/uploads/a.jpg']),
         '这是什么？',
@@ -99,7 +96,12 @@ void main() {
     test('没有数据来源时不显示参考文案', () {
       expect(aiChatReferenceText(null), '');
       expect(aiChatReferenceText(const []), '');
-      expect(aiChatReferenceText([{'key': 'x', 'label': ''}]), '');
+      expect(
+        aiChatReferenceText([
+          {'key': 'x', 'label': ''},
+        ]),
+        '',
+      );
       expect(aiChatDomainLabels('bad'), isEmpty);
     });
 
@@ -135,10 +137,7 @@ void main() {
       final decoded = (jsonDecode(jsonEncode(messages)) as List<dynamic>)
           .cast<Map<String, dynamic>>();
       expect(aiChatMessageImages(decoded[0]['images']), ['/api/uploads/a.jpg']);
-      expect(
-        aiChatReferenceText(decoded[1]['data_domains']),
-        '已参考：本月账本',
-      );
+      expect(aiChatReferenceText(decoded[1]['data_domains']), '已参考：本月账本');
     });
   });
 
@@ -180,6 +179,10 @@ void main() {
         baseUrl: 'https://life.example.com',
         apiKey: 'k',
       );
+      // §6.2：图片必须先在本机通过 OCR 隐私判定并登记后，streamAiChat 才会放行。
+      for (final url in images ?? const <String>[]) {
+        api.markChatImageLocallyVerified(url);
+      }
       final events = await api
           .streamAiChat(
             transport: mock,
@@ -214,8 +217,10 @@ void main() {
       // meta / done 事件完整透传，页面据此写入 data_domains。
       expect(result.events.length, 2);
       expect(result.events.first['type'], 'meta');
-      expect(aiChatReferenceText(result.events.last['data_domains']),
-          '已参考：本月账本 · 待办');
+      expect(
+        aiChatReferenceText(result.events.last['data_domains']),
+        '已参考：本月账本 · 待办',
+      );
     });
 
     test('images 为 null 或空列表时不发送该字段', () async {
@@ -239,9 +244,7 @@ void main() {
         baseUrl: 'https://life.example.com',
         apiKey: 'k',
       );
-      await api
-          .streamAiChat(transport: mock, message: 'hello')
-          .toList();
+      await api.streamAiChat(transport: mock, message: 'hello').toList();
       final body = jsonDecode(captured.body) as Map<String, dynamic>;
       expect(body['use_personal_data'], isTrue);
       expect(body['web_search'], isTrue);

@@ -6,18 +6,23 @@ import 'package:http/http.dart' as http;
 
 import 'api_metrics.dart';
 import 'api_request_policy.dart';
+import 'ai_boundary_guard.dart';
 import 'operation_trace.dart';
 import 'sync_toggles.dart';
 
 class ApiException implements Exception {
   final int statusCode;
   final String message;
+
   /// 服务端结构化错误码（响应体 `error` 字段，如 `version_conflict` / `duplicate`）。
   final String? code;
+
   /// 409 冲突响应携带的最新服务端行（响应体 `row` 字段），其他错误为 null。
   final Map<String, dynamic>? row;
+
   /// 完整的错误响应体（供页面/调用方按需读取额外字段）。
   final Map<String, dynamic>? body;
+
   /// 429 响应携带的 `Retry-After` 建议等待时长（秒数或 HTTP-date 解析结果），其他错误为 null。
   final Duration? retryAfter;
   ApiException(
@@ -34,6 +39,26 @@ class ApiException implements Exception {
       'HTTP $statusCode${code != null ? ' ($code)' : ''}: $message';
 }
 
+/// 云端模型请求在离开设备前的最后一道边界检查。
+///
+/// 聊天、文档直读和识图共用同一规则；命中健康/证件/敏感保单时直接拒绝，
+/// 快递凭证与手机号在发送前脱敏。服务端仍会独立复查，不能只依赖这里。
+void _assertCloudTextAllowed(String text) {
+  final check = checkClientOutboundBoundary(text);
+  if (check.blocked) {
+    throw ApiException(
+      422,
+      check.reason ?? '检测到受限内容，已在设备端拦截。',
+      code: check.reasonCode ?? 'client_boundary_blocked',
+    );
+  }
+}
+
+String _scrubCloudText(String text) {
+  _assertCloudTextAllowed(text);
+  return scrubClientPickupCredentials(text);
+}
+
 /// 把非 2xx 响应体解析成结构化 [ApiException]（v1.7 交接版本冲突/重复需要 error+row）。
 ApiException apiExceptionFromResponse(
   int statusCode,
@@ -47,9 +72,7 @@ ApiException apiExceptionFromResponse(
       : null;
   final message = (rawMessage ?? rawError ?? '请求失败').toString();
   final rawRow = decoded['row'];
-  final row = rawRow is Map
-      ? Map<String, dynamic>.from(rawRow)
-      : null;
+  final row = rawRow is Map ? Map<String, dynamic>.from(rawRow) : null;
   return ApiException(
     statusCode,
     message,
@@ -219,6 +242,34 @@ class LifeOsApiClient {
     required ApiRequestPolicy policy,
   }) async {
     // 先校验方法，保持原有「不支持的方法抛 ArgumentError」且不产生网络请求/指标。
+    // §6.2 设备端最后一道发送前检查：凡携带用户内容发往云端模型的请求，
+    // 在真正编码/打开网络之前统一拦截受限文本，并剥离取件凭证/手机号。
+    Map<String, dynamic>? outboundBody = body;
+    if (method != 'GET' &&
+        method != 'DELETE' &&
+        body != null &&
+        isCloudModelOutboundPath(path)) {
+      if (path.contains('/recognize')) {
+        final kind = body['kind'];
+        if (kind is String && !isRecognizeKindAllowedForCloud(kind)) {
+          throw ApiException(
+            422,
+            '药品/证件图片只在本机处理，不会上传云端模型。',
+            code: 'client_boundary_blocked_recognize_kind',
+          );
+        }
+      }
+      final payloadCheck = checkClientCloudPayload(body);
+      if (payloadCheck.blocked) {
+        throw ApiException(
+          422,
+          payloadCheck.reason ?? '检测到受限内容，已在设备端拦截，不会发往云端模型。',
+          code: payloadCheck.reasonCode ?? 'client_boundary_blocked',
+        );
+      }
+      final scrubbed = scrubClientCloudPayload(body);
+      if (scrubbed is Map<String, dynamic>) outboundBody = scrubbed;
+    }
     final String? encodedBody;
     final Map<String, String> baseHeaders;
     final uri = Uri.parse('$_cleanBase$path');
@@ -237,12 +288,12 @@ class LifeOsApiClient {
         };
         break;
       case 'POST':
-        encodedBody = body != null ? jsonEncode(body) : '{}';
+        encodedBody = outboundBody != null ? jsonEncode(outboundBody) : '{}';
         baseHeaders = _headers;
         break;
       case 'PUT':
       case 'PATCH':
-        encodedBody = jsonEncode(body ?? {});
+        encodedBody = jsonEncode(outboundBody ?? {});
         baseHeaders = _headers;
         break;
       case 'DELETE':
@@ -255,7 +306,9 @@ class LifeOsApiClient {
     }
 
     final requestId = _nextRequestId();
-    final requestBytes = encodedBody == null ? 0 : utf8.encode(encodedBody).length;
+    final requestBytes = encodedBody == null
+        ? 0
+        : utf8.encode(encodedBody).length;
     // 逻辑操作号：开启用户动作/手动刷新时由 OperationTraceStore 提供，未开启时为空（不发头）。
     final operationId = currentOperationId;
     final headers = <String, String>{
@@ -327,13 +380,12 @@ class LifeOsApiClient {
           timeout: attemptTimeout,
         );
       } catch (e, st) {
-        if (e is! TimeoutException && e is! SocketException &&
-            e is! http.ClientException && e is! HandshakeException &&
+        if (e is! TimeoutException &&
+            e is! SocketException &&
+            e is! http.ClientException &&
+            e is! HandshakeException &&
             e is! HttpException) {
-          record(
-            'network_error',
-            errorCode: e.runtimeType.toString(),
-          );
+          record('network_error', errorCode: e.runtimeType.toString());
           rethrow;
         }
         netError = e;
@@ -374,9 +426,7 @@ class LifeOsApiClient {
 
       // 429：仅在策略允许且 Retry-After 等待时间塞得进剩余预算时重试一次。
       if (status == 429) {
-        final retryAfter = _parseRetryAfter(
-          response.headers['retry-after'],
-        );
+        final retryAfter = _parseRetryAfter(response.headers['retry-after']);
         if (policy.honorRetryAfter && attempts <= policy.maxRetries) {
           final wait = retryAfter ?? Duration.zero;
           final remNow = remaining();
@@ -390,16 +440,8 @@ class LifeOsApiClient {
         }
         final decoded = _decodeErrorBody(response);
         final err = decoded.isEmpty
-            ? ApiException(
-                429,
-                '请求过于频繁，请稍后重试',
-                retryAfter: retryAfter,
-              )
-            : apiExceptionFromResponse(
-                status,
-                decoded,
-                retryAfter: retryAfter,
-              );
+            ? ApiException(429, '请求过于频繁，请稍后重试', retryAfter: retryAfter)
+            : apiExceptionFromResponse(status, decoded, retryAfter: retryAfter);
         record(
           'rate_limited',
           statusCode: status,
@@ -522,6 +564,14 @@ class LifeOsApiClient {
 
   Future<Map<String, dynamic>> me() => _request('GET', '/api/me');
 
+  /// 新功能模块的通用 JSON 请求入口（沿用鉴权、超时、重试与错误归一化）。
+  /// 页面/模块各自封装路径和返回类型，避免把业务细节继续堆进本文件。
+  Future<Map<String, dynamic>> requestJson(
+    String method,
+    String path, {
+    Map<String, dynamic>? body,
+  }) => _request(method, path, body: body);
+
   /// v2.5.2：更新当前成员自定义昵称与头像（所有已认证成员可用）。
   Future<Map<String, dynamic>> updateMyProfile({
     String? name,
@@ -542,7 +592,10 @@ class LifeOsApiClient {
 
   /// v2.2 P0：读取单个资源行（`GET /api/:resource/:id`，服务端返回 `{row}`）。
   /// 404 视为行不存在（已删除）返回 null；403/409 等其他非 2xx 仍抛 [ApiException]。
-  Future<Map<String, dynamic>?> getResourceRow(String resource, String id) async {
+  Future<Map<String, dynamic>?> getResourceRow(
+    String resource,
+    String id,
+  ) async {
     try {
       final res = await _request(
         'GET',
@@ -859,7 +912,10 @@ class LifeOsApiClient {
         'tracking_no': trackingNo.trim(),
         'package_id': ?packageId,
         if (RegExp(r'^\d{4}$').hasMatch(tail)) 'phone_tail': tail,
-        if (mob.isNotEmpty) 'mobile': mob else if (tail.isNotEmpty) 'mobile': tail,
+        if (mob.isNotEmpty)
+          'mobile': mob
+        else if (tail.isNotEmpty)
+          'mobile': tail,
         if (exp.isNotEmpty) 'express_code': exp,
       },
       timeout: const Duration(seconds: 20),
@@ -949,19 +1005,25 @@ class LifeOsApiClient {
     String? filename,
     String? mime,
     String? base64,
-  }) => _request(
-    'POST',
-    '/api/ai/extract',
-    body: {
-      if (url != null && url.trim().isNotEmpty) 'url': url.trim(),
-      if (text != null && text.isNotEmpty) 'text': text,
-      if (filename != null && filename.trim().isNotEmpty)
-        'filename': filename.trim(),
-      if (mime != null && mime.trim().isNotEmpty) 'mime': mime.trim(),
-      if (base64 != null && base64.isNotEmpty) 'base64': base64,
-    },
-    timeout: const Duration(seconds: 45),
-  );
+  }) async {
+    if (text != null && text.trim().isNotEmpty) {
+      _assertCloudTextAllowed(text);
+    }
+    return _request(
+      'POST',
+      '/api/ai/extract',
+      body: {
+        if (url != null && url.trim().isNotEmpty) 'url': url.trim(),
+        if (text != null && text.isNotEmpty)
+          'text': scrubClientPickupCredentials(text),
+        if (filename != null && filename.trim().isNotEmpty)
+          'filename': filename.trim(),
+        if (mime != null && mime.trim().isNotEmpty) 'mime': mime.trim(),
+        if (base64 != null && base64.isNotEmpty) 'base64': base64,
+      },
+      timeout: const Duration(seconds: 45),
+    );
+  }
 
   /// §10.3：本轮追加字段（constraint_level / context_tier）。由 [streamAiChatWithTurn]
   /// 在调用 [streamAiChat] 前置入、流结束后清空；不改动既有 [streamAiChat] 签名，
@@ -971,6 +1033,18 @@ class LifeOsApiClient {
   /// 当前 pending 的 §10.3 追加请求字段（便于测试替身在不覆写新方法时断言）。
   Map<String, dynamic> get aiTurnExtraBody =>
       Map<String, dynamic>.unmodifiable(_aiTurnExtra);
+
+  /// 已通过本机 OCR 隐私判定、由上传接口返回的聊天图片地址。
+  ///
+  /// [streamAiChat] 只放行这里登记过的图片；未经 [markChatImageLocallyVerified]
+  /// 的地址一律拒绝发送，避免绕过「先本机 OCR、再上传」的门禁。
+  final Set<String> _locallyVerifiedChatImages = <String>{};
+
+  /// 登记一张已通过 [checkClientImageForCloud] 本机判定的聊天图片地址。
+  void markChatImageLocallyVerified(String imageUrl) {
+    final url = imageUrl.trim();
+    if (url.isNotEmpty) _locallyVerifiedChatImages.add(url);
+  }
 
   /// SSE 流式对话，逐条 yield 解析后的 JSON 事件：meta / status / reasoning /
   /// delta / replace / tool_call / tool_result / done / error
@@ -990,6 +1064,31 @@ class LifeOsApiClient {
     int? historyRounds,
   }) {
     final extra = _aiTurnExtra;
+    if (images != null && images.isNotEmpty) {
+      final unverified = images.where(
+        (u) => !_locallyVerifiedChatImages.contains(u.trim()),
+      );
+      if (unverified.isNotEmpty) {
+        throw ApiException(
+          422,
+          '图片尚未通过本机 OCR 隐私检查，不会发送到云端模型。请移除图片后手动描述内容，或重新选择图片。',
+          code: 'client_boundary_blocked_image_unverified',
+        );
+      }
+    }
+    final safeMessage = _scrubCloudText(message);
+    final safeDocuments = documents == null
+        ? null
+        : documents
+              .map((d) {
+                final copy = Map<String, dynamic>.from(d);
+                final rawText = copy['text'];
+                if (rawText is String) {
+                  copy['text'] = _scrubCloudText(rawText);
+                }
+                return copy;
+              })
+              .toList(growable: false);
     return _streamAiSse(
       transport: transport,
       path: '/api/ai/chat',
@@ -997,7 +1096,7 @@ class LifeOsApiClient {
       body: {
         if (conversationId != null && conversationId.isNotEmpty)
           'conversation_id': conversationId,
-        'message': message,
+        'message': safeMessage,
         'stream': true,
         'web_search': webSearch,
         'use_personal_data': usePersonalData,
@@ -1010,7 +1109,8 @@ class LifeOsApiClient {
         if (profileId != null && profileId.trim().isNotEmpty)
           'profile_id': profileId.trim(),
         if (mode != null && mode.trim().isNotEmpty) 'mode': mode.trim(),
-        if (documents != null && documents.isNotEmpty) 'documents': documents,
+        if (safeDocuments != null && safeDocuments.isNotEmpty)
+          'documents': safeDocuments,
         // v1.8.1 会话参数：温度与上下文轮数（省略 = 服务端默认）。
         'temperature': ?temperature,
         'history_rounds': ?historyRounds,
@@ -1077,12 +1177,13 @@ class LifeOsApiClient {
     String scene = 'auto',
     String? conversationId,
   }) {
+    final safeGoal = _scrubCloudText(goal);
     return _streamAiSse(
       transport: transport,
       path: '/api/ai/plan',
       fallbackErrorMessage: 'AI 规划请求失败',
       body: {
-        'goal': goal,
+        'goal': safeGoal,
         'scene': scene,
         'stream': true,
         if (conversationId != null && conversationId.isNotEmpty)
@@ -1099,10 +1200,21 @@ class LifeOsApiClient {
     required Map<String, dynamic> body,
     required String fallbackErrorMessage,
   }) async* {
+    // 最后一道兜底：即使某个调用方绕过了上游检查，也不把受限文本或
+    // 未脱敏的取件凭证/手机号编码进真正发送的请求体。
+    final payloadCheck = checkClientCloudPayload(body);
+    if (payloadCheck.blocked) {
+      throw ApiException(
+        422,
+        payloadCheck.reason ?? '检测到受限内容，已在设备端拦截，不会发往云端模型。',
+        code: payloadCheck.reasonCode ?? 'client_boundary_blocked',
+      );
+    }
+    final outboundBody = scrubClientCloudPayload(body);
     final uri = Uri.parse('$_cleanBase$path');
     final req = http.Request('POST', uri)
       ..headers.addAll(_headers)
-      ..body = jsonEncode(body);
+      ..body = jsonEncode(outboundBody);
 
     final streamed = await transport
         .send(req)
@@ -1246,12 +1358,21 @@ class LifeOsApiClient {
     String kind,
     String base64Data, {
     String mime = 'image/jpeg',
-  }) => _request(
-    'POST',
-    '/api/recognize-image',
-    body: {'kind': kind, 'image_base64': base64Data, 'mime': mime},
-    timeout: const Duration(seconds: 75),
-  );
+  }) {
+    if (!isRecognizeKindAllowedForCloud(kind)) {
+      throw ApiException(
+        422,
+        '该图片类型只在本机处理，不会上传云端模型。',
+        code: 'client_boundary_blocked_recognize_kind',
+      );
+    }
+    return _request(
+      'POST',
+      '/api/recognize-image',
+      body: {'kind': kind, 'image_base64': base64Data, 'mime': mime},
+      timeout: const Duration(seconds: 75),
+    );
+  }
 
   // ===== 1.4.9：家庭厨房（菜谱缺料分析 / 缺料转购物清单 / 库存批量入库） =====
 
@@ -1445,9 +1566,7 @@ class LifeOsApiClient {
   }) => _request(
     'POST',
     '/api/payment-events/${Uri.encodeComponent(id)}/resolve',
-    body: <String, dynamic>{
-      'amount_cents': ?amountCents,
-    },
+    body: <String, dynamic>{'amount_cents': ?amountCents},
   );
 
   /// 支付事件：忽略（不记账、不生成流水；`POST /api/payment-events/:id/ignore`，幂等）。
@@ -1471,7 +1590,10 @@ class LifeOsApiClient {
     final res = await _request('GET', '/api/reconcile/duplicate-ignores');
     final raw = res['fingerprints'];
     if (raw is! List) return const <String>[];
-    return raw.map((e) => e.toString()).where((e) => e.isNotEmpty).toList(growable: false);
+    return raw
+        .map((e) => e.toString())
+        .where((e) => e.isNotEmpty)
+        .toList(growable: false);
   }
 
   /// v2.5.15：写入疑似重复账单忽略指纹到服务端（幂等批量）。
@@ -1484,7 +1606,39 @@ class LifeOsApiClient {
     );
     final raw = res['fingerprints'];
     if (raw is! List) return fingerprints;
-    return raw.map((e) => e.toString()).where((e) => e.isNotEmpty).toList(growable: false);
+    return raw
+        .map((e) => e.toString())
+        .where((e) => e.isNotEmpty)
+        .toList(growable: false);
+  }
+
+  /// v2.5.15：取消疑似重复账单忽略（幂等）。
+  ///
+  /// `DELETE` 不携带请求体（见 `_performRequest`），指纹放 query；返回服务端最新
+  /// 的剩余忽略指纹列表。服务端只删除当前成员自己的记录。
+  Future<List<String>> removeDuplicateIgnores(List<String> fingerprints) async {
+    final cleaned = fingerprints
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toSet()
+        .toList(growable: false);
+    if (cleaned.isEmpty) return const <String>[];
+    final query = cleaned
+        .map((e) => 'fingerprints=${Uri.encodeQueryComponent(e)}')
+        .join('&');
+    final res = await _request(
+      'DELETE',
+      '/api/reconcile/duplicate-ignores?$query',
+    );
+    final raw = res['fingerprints'];
+    if (raw is! List) {
+      // 不把响应缺失当成「全部取消成功」；保留本地状态并让界面提示重试。
+      throw StateError('服务端未返回最新忽略列表，请稍后重试');
+    }
+    return raw
+        .map((e) => e.toString())
+        .where((e) => e.isNotEmpty)
+        .toList(growable: false);
   }
 
   /// 确认一笔「待确认账单」（自动记账生成的 `confirm_status='pending'` 流水）。

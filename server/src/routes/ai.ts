@@ -63,7 +63,11 @@ import { resolveLlmConfig, resolveMemberLlmOverride } from '../lib/ai-credential
 import { extractHtmlTitle, extractPdfText, htmlToText } from '../lib/text-extract.js';
 import { getMemberCapabilities } from '../lib/persona.js';
 import { verifyAndFetchSource } from '../lib/ai-read-tools.js';
-import { getAllAiFeatureFlags } from '../lib/ai-boundary.js';
+import {
+  checkOutboundBoundary,
+  getAllAiFeatureFlags,
+  scrubPickupCredentialsForModel,
+} from '../lib/ai-boundary.js';
 import {
   PLAN_ALLOWED_ACTIONS,
   PLAN_INSTRUCTIONS,
@@ -1035,6 +1039,10 @@ async function buildChatDocumentBlock(
   const blocks: string[] = [];
   for (let i = 0; i < docs.length; i += 1) {
     const doc = docs[i]!;
+    const labelCheck = checkOutboundBoundary(`${doc.name} ${doc.url ?? ''}`);
+    if (labelCheck.blocked) {
+      throw new HttpError(403, labelCheck.reasonCode ?? 'boundary_blocked', labelCheck.reason ?? '受限文档禁止发送给云端模型');
+    }
     let text = typeof doc.text === 'string' ? doc.text : '';
     let sourceLabel = '';
     if (!text.trim() && typeof doc.url === 'string' && doc.url.trim()) {
@@ -1072,8 +1080,15 @@ async function buildChatDocumentBlock(
     }
     const truncated = text.length > MAX_CHAT_DOC_CHARS;
     const clipped = truncated ? text.slice(0, MAX_CHAT_DOC_CHARS) : text;
+    const docBoundary = checkOutboundBoundary(clipped);
+    if (docBoundary.blocked) {
+      throw new HttpError(403, docBoundary.reasonCode ?? 'boundary_blocked', docBoundary.reason ?? '受限文档禁止发送给云端模型');
+    }
+    const safeName = scrubPickupCredentialsForModel(doc.name).cleaned;
+    const safeClipped = scrubPickupCredentialsForModel(clipped).cleaned;
+    const safeSourceLabel = scrubPickupCredentialsForModel(sourceLabel).cleaned;
     blocks.push(
-      `<<<文档 ${i + 1}：${doc.name}${sourceLabel}${truncated ? '（内容较长，已截断）' : ''}>>>\n${clipped}\n<<<文档 ${i + 1} 结束>>>`,
+      `<<<文档 ${i + 1}：${safeName}${safeSourceLabel}${truncated ? '（内容较长，已截断）' : ''}>>>\n${safeClipped}\n<<<文档 ${i + 1} 结束>>>`,
     );
   }
   if (blocks.length === 0) return '';
@@ -1477,10 +1492,21 @@ export function registerAiRoutes(app: FastifyInstance): void {
       profileOverrideId = profile.id;
     }
 
+    // 数据边界（§2/§7）：受限内容在落库、历史回填和调用模型之前拦截；
+    // 取件凭证/手机号只留在设备端，服务端入口同样剥离，防旧客户端绕过。
+    const messageBoundary = checkOutboundBoundary(parsed.data.message);
+    if (messageBoundary.blocked) {
+      throw new HttpError(
+        403,
+        messageBoundary.reasonCode ?? 'boundary_blocked',
+        messageBoundary.reason ?? '受限内容禁止发送给云端模型',
+      );
+    }
+    const safeInputMessage = scrubPickupCredentialsForModel(parsed.data.message).cleaned;
     // 规范化消息（提前计算，供模式启发式/历史/落库/模型统一使用）
     const effectiveMessage =
-      parsed.data.message.length > 0
-        ? parsed.data.message
+      safeInputMessage.length > 0
+        ? safeInputMessage
         : parsed.data.images.length > 0
           ? '请看看这张图片'
           : '请阅读以下文档';
@@ -1729,7 +1755,16 @@ export function registerAiRoutes(app: FastifyInstance): void {
     const useWebSearch = parsed.data.web_search ?? memberCaps.web_search;
     const usePersonalData = parsed.data.use_personal_data ?? memberCaps.personal_data;
 
-    const goal = parsed.data.goal;
+    const rawGoal = parsed.data.goal;
+    const planGoalBoundary = checkOutboundBoundary(rawGoal);
+    if (planGoalBoundary.blocked) {
+      throw new HttpError(
+        403,
+        planGoalBoundary.reasonCode ?? 'boundary_blocked',
+        planGoalBoundary.reason ?? '受限内容禁止发送给云端模型',
+      );
+    }
+    const goal = scrubPickupCredentialsForModel(rawGoal).cleaned;
     const scene = resolvePlanScene(goal, parsed.data.scene);
     const sceneHint = PLAN_SCENE_HINT[scene];
     const conversationId = parsed.data.conversation_id ?? randomUUID();

@@ -10,6 +10,8 @@ import 'package:lifeos_app/services/app_state.dart';
 import 'package:lifeos_app/utils/kitchen.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'ai_boundary_test_helpers.dart';
+
 // -----------------------------------------------------------------------------
 // 假 AppState：只记录调用并更新内存列表，不触发任何网络/SharedPreferences 请求。
 // -----------------------------------------------------------------------------
@@ -67,10 +69,7 @@ class _FakeAppState extends AppState {
     savedRecipes.add(Map<String, dynamic>.from(item)); // 页面原样提交的请求体（未生成 id）
     final row = Map<String, dynamic>.from(item);
     row['id'] ??= 'recipe-${recipes.length + 1}';
-    recipes = [
-      row,
-      ...recipes.where((e) => e['id']?.toString() != row['id']),
-    ];
+    recipes = [row, ...recipes.where((e) => e['id']?.toString() != row['id'])];
     notifyListeners();
   }
 
@@ -89,9 +88,7 @@ class _FakeAppState extends AppState {
   @override
   Future<void> deletePantryItem(String id) async {
     deletedPantry.add(id);
-    pantryItems = pantryItems
-        .where((e) => e['id']?.toString() != id)
-        .toList();
+    pantryItems = pantryItems.where((e) => e['id']?.toString() != id).toList();
     notifyListeners();
   }
 
@@ -163,7 +160,13 @@ Future<void> _pumpKitchen(
   addTearDown(tester.view.resetDevicePixelRatio);
   await tester.pumpWidget(
     MaterialApp(
-      home: KitchenPage(state: state, picker: picker, recognizer: recognizer),
+      home: KitchenPage(
+        state: state,
+        picker: picker,
+        recognizer: recognizer,
+        // 识图前会做本机 OCR 预检：注入可上传的食材清单文字，不依赖真实 ML Kit。
+        preprocessService: allowedVisionPreprocess('鸡蛋 2 盒 牛奶 1 瓶 番茄 3 个'),
+      ),
     ),
   );
   await tester.pumpAndSettle();
@@ -205,14 +208,21 @@ void main() {
       expect(dayShortLabel(DateTime(2026, 12, 30, 1), now), '今天');
       expect(dayShortLabel(DateTime(2026, 12, 31, 23), now), '明天');
       expect(dayShortLabel(DateTime(2026, 12, 29), now), '昨天');
-      expect(dayShortLabel(DateTime(2027, 1, 2), now), weekdayLabel(now.add(const Duration(days: 3))));
+      expect(
+        dayShortLabel(DateTime(2027, 1, 2), now),
+        weekdayLabel(now.add(const Duration(days: 3))),
+      );
       expect(weekdayLabel(DateTime(2026, 12, 21)), '周一');
       expect(weekdayLabel(DateTime(2026, 12, 27)), '周日');
       final days = nextDays(now);
       expect(days, hasLength(7));
       expect(days.first, DateTime(2026, 12, 30));
       expect(days.last, DateTime(2027, 1, 5));
-      expect(nextDays(now, 3).map(monthDayLabel).toList(), ['12-30', '12-31', '01-01']);
+      expect(nextDays(now, 3).map(monthDayLabel).toList(), [
+        '12-30',
+        '12-31',
+        '01-01',
+      ]);
       expect(nextDays(now, 0), isEmpty);
       expect(nextDays(now, -2), isEmpty);
     });
@@ -351,18 +361,11 @@ void main() {
       expect(body['steps'], '番茄切块\n\n鸡蛋打散');
       expect(body['notes'], isNull);
       expect(body['is_favorite'], 0);
-      expect(
-        parseIngredientsJson(body['ingredients_json']),
-        [
-          {'name': '番茄', 'qty': '2个'},
-          {'name': '鸡蛋', 'qty': '3个'},
-        ],
-      );
-      final fav = buildRecipeBody(
-        id: 'r1',
-        name: '白粥',
-        isFavorite: true,
-      );
+      expect(parseIngredientsJson(body['ingredients_json']), [
+        {'name': '番茄', 'qty': '2个'},
+        {'name': '鸡蛋', 'qty': '3个'},
+      ]);
+      final fav = buildRecipeBody(id: 'r1', name: '白粥', isFavorite: true);
       expect(fav['id'], 'r1');
       expect(fav['is_favorite'], 1);
       expect(fav['ingredients_json'], '[]');
@@ -403,8 +406,20 @@ void main() {
     test('parseMissingResult：已有/缺料/via/warnings/ai_used 与完整结果', () {
       final info = parseMissingResult({
         'ingredients': [
-          {'name': '番茄', 'qty': '2个', 'in_pantry': true, 'matched': '番茄', 'via': 'exact'},
-          {'name': '鸡蛋', 'qty': '3个', 'in_pantry': true, 'matched': '土鸡蛋', 'via': 'alias'},
+          {
+            'name': '番茄',
+            'qty': '2个',
+            'in_pantry': true,
+            'matched': '番茄',
+            'via': 'exact',
+          },
+          {
+            'name': '鸡蛋',
+            'qty': '3个',
+            'in_pantry': true,
+            'matched': '土鸡蛋',
+            'via': 'alias',
+          },
           {'name': '葱花', 'qty': '少许', 'in_pantry': false},
         ],
         'missing': [
@@ -512,7 +527,10 @@ void main() {
       expect(body['expiry_date'], isNull);
       expect(body.containsKey('id'), isFalse);
       expect(find.text('添加食材'), findsNothing);
-      expect(find.byKey(const ValueKey('pantry-item-pantry-1')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('pantry-item-pantry-1')),
+        findsOneWidget,
+      );
       expect(find.text('番茄'), findsOneWidget);
       expect(find.text('未填到期'), findsOneWidget);
       expect(find.text('共 1 件 · 临期 0 件 · 已过期 0 件'), findsOneWidget);
@@ -530,18 +548,24 @@ void main() {
             'id': 'p1',
             'name': '牛奶',
             'qty': '1盒',
-            'expiry_date': formatDate(DateTime(today.year, today.month, today.day - 1)),
+            'expiry_date': formatDate(
+              DateTime(today.year, today.month, today.day - 1),
+            ),
           },
           {
             'id': 'p2',
             'name': '酸奶',
-            'expiry_date': formatDate(DateTime(today.year, today.month, today.day + 1)),
+            'expiry_date': formatDate(
+              DateTime(today.year, today.month, today.day + 1),
+            ),
             'location': '冷藏',
           },
           {
             'id': 'p3',
             'name': '大米',
-            'expiry_date': formatDate(DateTime(today.year, today.month, today.day + 10)),
+            'expiry_date': formatDate(
+              DateTime(today.year, today.month, today.day + 10),
+            ),
           },
           {'id': 'p4', 'name': '盐'},
         ],
@@ -638,12 +662,30 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('recipe-add')));
       await tester.pumpAndSettle();
       expect(find.text('新建菜谱'), findsWidgets);
-      await tester.enterText(find.byKey(const ValueKey('recipe-name')), ' 青椒肉丝 ');
-      await tester.enterText(find.byKey(const ValueKey('recipe-ing-name-0')), '青椒');
-      await tester.enterText(find.byKey(const ValueKey('recipe-ing-qty-0')), '2个');
-      await _tapVisible(tester, find.byKey(const ValueKey('recipe-add-ingredient')));
-      await tester.enterText(find.byKey(const ValueKey('recipe-ing-name-1')), '猪肉');
-      await tester.enterText(find.byKey(const ValueKey('recipe-ing-qty-1')), '200g');
+      await tester.enterText(
+        find.byKey(const ValueKey('recipe-name')),
+        ' 青椒肉丝 ',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('recipe-ing-name-0')),
+        '青椒',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('recipe-ing-qty-0')),
+        '2个',
+      );
+      await _tapVisible(
+        tester,
+        find.byKey(const ValueKey('recipe-add-ingredient')),
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('recipe-ing-name-1')),
+        '猪肉',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('recipe-ing-qty-1')),
+        '200g',
+      );
       await tester.enterText(
         find.byKey(const ValueKey('recipe-steps')),
         '切丝\n下锅快炒',
@@ -663,7 +705,10 @@ void main() {
         {'name': '猪肉', 'qty': '200g'},
       ]);
       expect(find.text('青椒肉丝'), findsOneWidget);
-      expect(find.byKey(const ValueKey('recipe-card-recipe-2')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('recipe-card-recipe-2')),
+        findsOneWidget,
+      );
       expect(find.text('食材 2 种 · 2 步'), findsNWidgets(2));
       await _unmount(tester);
     });
@@ -687,8 +732,20 @@ void main() {
       );
       state.analyzeResult = {
         'ingredients': [
-          {'name': '番茄', 'qty': '2个', 'in_pantry': true, 'matched': '番茄', 'via': 'exact'},
-          {'name': '鸡蛋', 'qty': '3个', 'in_pantry': true, 'matched': '土鸡蛋', 'via': 'alias'},
+          {
+            'name': '番茄',
+            'qty': '2个',
+            'in_pantry': true,
+            'matched': '番茄',
+            'via': 'exact',
+          },
+          {
+            'name': '鸡蛋',
+            'qty': '3个',
+            'in_pantry': true,
+            'matched': '土鸡蛋',
+            'via': 'alias',
+          },
           {'name': '葱花', 'qty': '少许', 'in_pantry': false},
         ],
         'missing': [
@@ -740,7 +797,10 @@ void main() {
         find.byKey(const ValueKey('recipe-add-shopping')),
       );
       expect(after.onPressed, isNotNull);
-      await _tapVisible(tester, find.byKey(const ValueKey('recipe-add-shopping')));
+      await _tapVisible(
+        tester,
+        find.byKey(const ValueKey('recipe-add-shopping')),
+      );
       expect(state.addShoppingRecipes, ['r1']);
       expect(find.text('已加入 1 件到购物清单（0 件已在清单里）'), findsOneWidget);
       expect(find.text('已加入购物清单'), findsOneWidget);
@@ -767,7 +827,13 @@ void main() {
       );
       state.analyzeResult = {
         'ingredients': [
-          {'name': '大米', 'qty': '1杯', 'in_pantry': true, 'matched': '大米', 'via': 'exact'},
+          {
+            'name': '大米',
+            'qty': '1杯',
+            'in_pantry': true,
+            'matched': '大米',
+            'via': 'exact',
+          },
         ],
         'missing': <dynamic>[],
         'warnings': <dynamic>[],
@@ -822,12 +888,7 @@ void main() {
       final tomorrow = DateTime(today.year, today.month, today.day + 1);
       final state = _FakeAppState(
         recipesInit: [
-          {
-            'id': 'r1',
-            'name': '番茄炒蛋',
-            'ingredients_json': '[]',
-            'steps': '炒',
-          },
+          {'id': 'r1', 'name': '番茄炒蛋', 'ingredients_json': '[]', 'steps': '炒'},
         ],
         meals: [
           {
@@ -854,8 +915,14 @@ void main() {
       // 日期条里的「今天」chip；标题是合并文本「今天 · 周X」
       expect(find.text('今天'), findsOneWidget);
       expect(find.textContaining('今天 · 周'), findsOneWidget);
-      expect(find.byKey(ValueKey('meal-day-${formatDate(today)}')), findsOneWidget);
-      expect(find.byKey(ValueKey('meal-day-${formatDate(tomorrow)}')), findsOneWidget);
+      expect(
+        find.byKey(ValueKey('meal-day-${formatDate(today)}')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(ValueKey('meal-day-${formatDate(tomorrow)}')),
+        findsOneWidget,
+      );
       // 只显示所选日期（今天）的餐
       expect(find.byKey(const ValueKey('meal-card-m1')), findsOneWidget);
       expect(find.byKey(const ValueKey('meal-card-m2')), findsNothing);
@@ -868,7 +935,9 @@ void main() {
       expect(find.byIcon(Icons.menu_book_outlined), findsOneWidget);
 
       // 切到明天的日期条 → 显示 m2 早餐
-      await tester.tap(find.byKey(ValueKey('meal-day-${formatDate(tomorrow)}')));
+      await tester.tap(
+        find.byKey(ValueKey('meal-day-${formatDate(tomorrow)}')),
+      );
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('meal-card-m2')), findsOneWidget);
       expect(find.byKey(const ValueKey('meal-card-m1')), findsNothing);
@@ -971,7 +1040,10 @@ void main() {
 
       await tester.tap(find.byKey(const ValueKey('pantry-recognize')));
       await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('pantry-source-camera')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('pantry-source-camera')),
+        findsOneWidget,
+      );
       await tester.tap(find.byKey(const ValueKey('pantry-source-gallery')));
       await tester.pumpAndSettle();
 
@@ -1014,7 +1086,10 @@ void main() {
       expect(batch.single['location'], isNull);
       expect(find.text('已入库 1 件'), findsOneWidget);
       expect(find.text('识别结果'), findsNothing);
-      expect(find.byKey(const ValueKey('pantry-item-pantry-1')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('pantry-item-pantry-1')),
+        findsOneWidget,
+      );
       expect(find.text('番茄'), findsOneWidget);
       expect(find.text('土豆'), findsNothing);
       // 卡片副标题是「分类 · 位置」合并文本（无分类时只显示分类）
