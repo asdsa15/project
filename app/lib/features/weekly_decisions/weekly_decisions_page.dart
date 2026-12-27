@@ -14,12 +14,13 @@
 //  - 所有写操作立即禁用本页动作按钮（防双击），成功后先本地移除、再以服务端重算结果为准刷新。
 //  - done 语义由服务端 `done_meaning`/`source_type` 决定：
 //      * todo / task_handoff → 真实完成待办、接受交接；
-//      * subscription / recurring_rule / reimbursement → 仅「知道了」，不改账单/退款原记录。
+//      * subscription / recurring_rule / reimbursement / after_sales_item → 仅「知道了」，不改原记录或金额。
 //  - snooze 可快捷选 明天 / 3天后 / 下周（09:00）或自定义日期时间；发送明确的 UTC ISO `until`。
 //  - ignore 只影响当前自然周，SnackBar 明示下周会重新检查。
 // ---------------------------------------------------------------------------
 import 'package:flutter/material.dart';
 
+import '../after_sales/after_sales_detail_page.dart';
 import '../../pages/action_page.dart';
 import '../../pages/handoffs_page.dart';
 import '../../pages/life_planner/subscriptions_page.dart';
@@ -324,6 +325,16 @@ class _WeeklyDecisionsPanelState extends State<_WeeklyDecisionsPanel> {
             initial: record,
             state: widget.state,
             service: service,
+          );
+          break;
+        case WeeklyDecisionTarget.afterSalesDetail:
+          // 售后条目的 sourceParts 固定为 [case_id, item_id]；打开原单详情并把
+          // 条目 id 交给详情页滚动定位/高亮（未知或无权由详情页静默忽略）。
+          // 具体归属/权限仍由售后接口按当前成员校验（失败时不展示他人数据）。
+          page = AfterSalesDetailPage(
+            state: widget.state,
+            caseId: link.sourceParts.first,
+            focusItemId: link.afterSalesItemId,
           );
           break;
       }
@@ -898,7 +909,7 @@ class _DecisionCard extends StatelessWidget {
                       children: [
                         Flexible(
                           child: Text(
-                            _kindLabel(item.kind),
+                            _kindLabel(item),
                             style: theme.textTheme.labelLarge?.copyWith(
                               color: accent,
                               fontWeight: FontWeight.w800,
@@ -1678,11 +1689,19 @@ IconData _kindIcon(String kind) {
   };
 }
 
-String _kindLabel(String kind) {
-  return switch (kind) {
+String _kindLabel(WeeklyDecisionItem item) {
+  // 来源决定文案：只有 reimbursement 才是「报销」；售后条目是「售后退款」；
+  // 未来不认识的来源（即便 kind=refund）不冒充报销，退回到中性标签。
+  if (item.kind == 'refund') {
+    return switch (item.sourceType) {
+      'reimbursement' => '报销',
+      'after_sales_item' => '售后退款',
+      _ => '待决定',
+    };
+  }
+  return switch (item.kind) {
     'handoff' => '交接',
     'todo' => '逾期待办',
-    'refund' => '报销',
     'renewal' => '续费',
     _ => '待决定',
   };
@@ -1700,6 +1719,10 @@ String _whenLine(WeeklyDecisionItem item) {
       final date = due ?? when;
       return date == null ? '已逾期' : '截止 $date';
     case 'refund':
+      if (item.sourceType == 'after_sales_item') {
+        // 售后期限未知时服务端 due=null，这里明确显示未知，不臆造到账日。
+        return due == null ? '退款期限未知' : '退款期限 $due';
+      }
       if (due != null) return '预计到账 $due';
       if (when != null) return '待到账 $when';
       return '待到账';
@@ -1720,7 +1743,9 @@ String _whyLine(WeeklyDecisionItem item) {
     case 'todo':
       return '这件事已超过截止日期，仍未完成。';
     case 'refund':
-      return '这笔报销/退款还没有结清到账。';
+      if (item.sourceType == 'reimbursement') return '这笔报销还没有结清到账。';
+      if (item.sourceType == 'after_sales_item') return '这笔售后退货退款还没有全部到账。';
+      return '本周需要你确认的事项。';
     case 'renewal':
       if (item.sourceType == 'recurring_rule') return '这条周期记账规则将在 7 天内触发。';
       return '这个订阅将在 7 天内到期续费。';
@@ -1749,6 +1774,8 @@ String _ackNote(WeeklyDecisionItem item) {
       return '「知道了」只会把这条提醒标记为已处理，不会修改周期记账规则，也不会生成账单。';
     case 'reimbursement':
       return '「知道了」只会把这条提醒标记为已处理，不会修改退款/报销原记录或金额。';
+    case 'after_sales_item':
+      return '「知道了」只会把这条提醒标记为已处理，不会修改售后单、退款记录或金额。';
     default:
       return '「知道了」只会把这条提醒标记为已处理，不会修改账单或退款原记录。';
   }

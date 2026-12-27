@@ -16,6 +16,7 @@ import '../services/family_chat_queue.dart';
 import '../services/search_service.dart';
 import '../utils/time_format.dart';
 import '../widgets/family_chat/chat_c4_models.dart';
+import '../features/pickup_cards/pickup_card_detail_sheet.dart';
 import 'settings/health_center_page.dart';
 import '../widgets/family_chat/chat_connection_status.dart';
 import '../widgets/family_chat/chat_convert_sheet.dart';
@@ -2098,11 +2099,19 @@ class _FamilyChatPageState extends State<FamilyChatPage>
     );
   }
 
-  void _onLinkedBarTap(Map<String, dynamic> linked) {
+  Future<void> _onLinkedBarTap(Map<String, dynamic> linked) async {
+    final type = linked['linked_entity_type']?.toString();
+    final id = (linked['linked_entity_id'] ?? '').toString().trim();
+    if (type == 'pickup_card' && id.isNotEmpty) {
+      // 家庭代取：点状态条直达同一张代取卡详情（凭引用进入，不解析消息正文）。
+      if (!mounted) return;
+      await showPickupCardDetailSheet(context, state: _state, cardId: id);
+      return;
+    }
     final typeLabel =
-        chatLinkedTypeLabel(linked['linked_entity_type']?.toString()) ?? '关联事项';
+        chatLinkedTypeLabel(type) ?? '关联事项';
     final statusLabel =
-        chatLinkedStatusLabel(linked['linked_status']?.toString());
+        chatLinkedStatusLabel(linked['linked_status']?.toString(), linkedType: type);
     _toast('已关联$typeLabel · $statusLabel');
   }
 

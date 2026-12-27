@@ -4,8 +4,8 @@
  * 基础路径：/api/family-availability
  * 鉴权：沿用全局 onRequest 钩子写入的 req.member（X-API-Key）；这里只做防御性检查。
  *
- * 响应只包含：投票元信息、参与者的 busy/free 区间、候选/选定时段（日期、起止、分钟数）与邀请状态。
- * 不包含任何班次/例外明细（班次名、备注、颜色、模板 id、指纹等）。
+ * 响应只包含：投票元信息、参与状态/聚合忙闲交集、候选/选定时段（日期、起止、分钟数）与邀请状态。
+ * 不包含任何班次/例外、课程/日程名称或他人个人忙闲明细（班次名、备注、颜色、模板 id、指纹等）。
  */
 
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
@@ -27,6 +27,7 @@ import {
   listAvailabilityPolls,
   proposeAvailabilitySlots,
   respondAvailabilityInvitation,
+  setAvailabilityConsent,
 } from '../lib/family-availability.js';
 
 interface RequestMember {
@@ -66,6 +67,14 @@ const respondBodySchema = z
     action: responseActionSchema.optional(),
     response: responseActionSchema.optional(),
     status: responseActionSchema.optional(),
+  })
+  .strict();
+
+const consentBodySchema = z
+  .object({
+    action: z.enum(['grant', 'revoke']),
+    share_courses: z.boolean().optional(),
+    share_events: z.boolean().optional(),
   })
   .strict();
 
@@ -138,6 +147,15 @@ export function registerFamilyAvailabilityRoutes(app: FastifyInstance): void {
     ensureFamilyAvailabilitySchema(db);
     const params = parseInput(idParamsSchema, req.params);
     return reply.send(getAvailabilityPollDetail(db, currentMember(req).id, params.id));
+  });
+
+  // 本人同意/撤回参与及共享范围（只能操作自己；不能替他人确认）
+  app.post('/api/family-availability/polls/:id/consent', async (req: FastifyRequest, reply: FastifyReply) => {
+    const db = getDb();
+    ensureFamilyAvailabilitySchema(db);
+    const params = parseInput(idParamsSchema, req.params);
+    const body = parseInput(consentBodySchema, req.body);
+    return reply.send(setAvailabilityConsent(db, currentMember(req).id, params.id, body));
   });
 
   // 重新推荐候选时段（仅发起人；会作废旧候选）

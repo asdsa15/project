@@ -213,12 +213,14 @@ class FakeTxnRulesApi implements TxnRulesApi {
 
   @override
   Future<TxnRule> learn({
+    String? txnId,
     String? counterparty,
     String? merchant,
     String? note,
     required String category,
   }) async {
     learnCalls.add(<String, dynamic>{
+      'txn_id': txnId,
       'counterparty': counterparty,
       'merchant': merchant,
       'note': note,

@@ -474,10 +474,19 @@ PaymentEventItem? parseEventEnvelope(dynamic decoded) {
 
 /// 错误类型：message 永远是可展示给用户的中文文案，不携带请求头/密钥。
 class PaymentInboxApiException implements Exception {
-  PaymentInboxApiException(this.statusCode, this.message, {this.code});
+  PaymentInboxApiException(
+    this.statusCode,
+    this.message, {
+    this.code,
+    this.body,
+  });
   final int statusCode;
   final String message;
   final String? code;
+
+  /// 服务端原始错误响应（如 resolve 的 409 关联候选/差异/冲突）；解析失败或
+  /// 网络错误时为 null。只保留响应体，不携带请求头/密钥。
+  final Map<String, dynamic>? body;
 
   @override
   String toString() => message;
@@ -578,11 +587,13 @@ Future<Map<String, dynamic>> paymentInboxRequest(
     final msg = (decoded['message'] ?? decoded['error'] ?? '')
         .toString()
         .trim();
-    final code = decoded['code']?.toString();
+    // 服务端 HttpError 统一把错误码放在 `error`，部分旧路由放 `code`；两者都认。
+    final code = (decoded['code'] ?? decoded['error'])?.toString();
     throw PaymentInboxApiException(
       res.statusCode,
       msg.isNotEmpty ? msg : defaultPaymentInboxErrorForStatus(res.statusCode),
       code: code,
+      body: decoded.isEmpty ? null : Map<String, dynamic>.unmodifiable(decoded),
     );
   }
   return decoded;
@@ -609,8 +620,42 @@ abstract class PaymentInboxApi {
   Future<bool> deleteEvent(String id);
 }
 
+/// 关联选择能力（v2.0）：resolve 收到 409 association_needs_confirmation /
+/// association_conflict 后，带上用户明确选择的 `association` 重试。
+///
+/// 单独拆成接口而不是给 [PaymentInboxApi.resolveEvent] 增加参数，是为了不破坏
+/// 既有假实现/调用方的源码兼容；页面可用 [resolvePaymentEventWithAssociation]
+/// 统一判断。
+abstract class PaymentInboxAssociationApi {
+  Future<PaymentEventItem> resolveEventWithAssociation(
+    String id, {
+    int? amountCents,
+    Map<String, dynamic>? association,
+  });
+}
+
+/// 带关联选择的 resolve：未指定 association 时保持旧行为（不向 body 写该字段）。
+Future<PaymentEventItem> resolvePaymentEventWithAssociation(
+  PaymentInboxApi api,
+  String id, {
+  int? amountCents,
+  Map<String, dynamic>? association,
+}) {
+  if (association == null || association.isEmpty) {
+    return api.resolveEvent(id, amountCents: amountCents);
+  }
+  if (api is PaymentInboxAssociationApi) {
+    return (api as PaymentInboxAssociationApi).resolveEventWithAssociation(
+      id,
+      amountCents: amountCents,
+      association: association,
+    );
+  }
+  throw PaymentInboxApiException(501, '当前收件箱不支持关联选择，请更新后重试');
+}
+
 /// 支付事件收件箱 API 客户端。
-class PaymentInboxService implements PaymentInboxApi {
+class PaymentInboxService implements PaymentInboxApi, PaymentInboxAssociationApi {
   PaymentInboxService({
     http.Client? client,
     PaymentInboxConfigLoader? configLoader,
@@ -661,11 +706,17 @@ class PaymentInboxService implements PaymentInboxApi {
   }
 
   @override
-  Future<PaymentEventItem> resolveEvent(String id, {int? amountCents}) async {
+  Future<PaymentEventItem> resolveEvent(
+    String id, {
+    int? amountCents,
+    Map<String, dynamic>? association,
+  }) async {
     final cleanId = id.trim();
     if (cleanId.isEmpty) throw PaymentInboxApiException(400, '缺少支付事件编号');
     final body = <String, dynamic>{
       if (amountCents != null) 'amount_cents': amountCents,
+      if (association != null && association.isNotEmpty)
+        'association': association,
     };
     final res = await _request(
       'POST',
@@ -675,6 +726,19 @@ class PaymentInboxService implements PaymentInboxApi {
     final event = parseEventEnvelope(res);
     if (event == null) throw PaymentInboxApiException(502, '服务器返回的支付事件无法解析');
     return event;
+  }
+
+  @override
+  Future<PaymentEventItem> resolveEventWithAssociation(
+    String id, {
+    int? amountCents,
+    Map<String, dynamic>? association,
+  }) {
+    return resolveEvent(
+      id,
+      amountCents: amountCents,
+      association: association,
+    );
   }
 
   @override

@@ -31,12 +31,14 @@ class _UiFakeState extends AppState {
 
   @override
   Future<bool> learnTxnRule({
+    String? txnId,
     String? counterparty,
     String? merchant,
     String? note,
     required String category,
   }) async {
     learnCalls.add({
+      'txn_id': txnId,
       'counterparty': counterparty,
       'merchant': merchant,
       'note': note,
@@ -160,7 +162,7 @@ void main() {
     expect(find.text('不含 3 笔待核对'), findsOneWidget);
   });
 
-  testWidgets('编辑交易改分类显示「以后同类自动归为该分类」默认勾选，保存写 category_source=user 并调用 learnTxnRule', (tester) async {
+  testWidgets('编辑交易改分类默认只改本笔：「以后同类也这样分」默认不勾选，不调用 learnTxnRule', (tester) async {
     SharedPreferences.setMockInitialValues({});
     final state = _UiFakeState();
     state.apiKey = 'test-key';
@@ -193,15 +195,106 @@ void main() {
     await tester.pumpAndSettle();
     final learnBox = find.byKey(const ValueKey('ledger-learn-rule'));
     expect(learnBox, findsOneWidget);
-    expect(tester.widget<CheckboxListTile>(learnBox).value, isTrue);
+    expect(tester.widget<CheckboxListTile>(learnBox).value, isFalse);
 
     await tester.tap(find.byKey(const ValueKey('ledger-save')));
     await tester.pumpAndSettle();
     expect(state.saveCalls, isNotEmpty);
     expect(state.saveCalls.last['category'], '交通');
     expect(state.saveCalls.last['category_source'], 'user');
-    expect(state.learnCalls, isNotEmpty);
-    expect(state.learnCalls.last['category'], '交通');
+    expect(state.learnCalls, isEmpty);
+    await tester.pump(const Duration(seconds: 5));
+  });
+
+  testWidgets('勾选「以后同类也这样分」先预览，取消不保存规则，确认后 learn 携带 txn_id', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final state = _UiFakeState();
+    state.apiKey = 'test-key';
+    state.currentMember = {'id': 'm1', 'name': '甲'};
+    final now = DateTime.now().toUtc().toIso8601String();
+    state.transactions = [
+      {
+        'id': 'tx1',
+        'owner_id': 'm1',
+        'amount': 30.0,
+        'type': 'expense',
+        'category': '餐饮',
+        'category_source': 'user',
+        'counterparty': '海底捞',
+        'note': '聚餐',
+        'confirm_status': 'confirmed',
+        'occurred_at': now,
+        'created_at': now,
+      },
+      {
+        'id': 'tx2',
+        'owner_id': 'm1',
+        'amount': 60.0,
+        'type': 'expense',
+        'category': '',
+        'category_source': 'parser',
+        'counterparty': '海底捞',
+        'note': '聚餐',
+        'confirm_status': 'confirmed',
+        'occurred_at': now,
+        'created_at': now,
+      },
+      {
+        'id': 'tx3',
+        'owner_id': 'm1',
+        'amount': 80.0,
+        'type': 'expense',
+        'category': '购物',
+        'category_source': 'user',
+        'counterparty': '海底捞',
+        'note': '聚餐',
+        'confirm_status': 'confirmed',
+        'occurred_at': now,
+        'created_at': now,
+      },
+    ];
+    await _pumpAction(tester, state);
+
+    await tester.tap(find.byKey(const ValueKey('ledger-edit-tx1')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(ChoiceChip, '交通'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('ledger-learn-rule')));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<CheckboxListTile>(find.byKey(const ValueKey('ledger-learn-rule'))).value,
+      isTrue,
+    );
+
+    await tester.tap(find.byKey(const ValueKey('ledger-save')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('txn-rule-preview-dialog')), findsOneWidget);
+    final countText =
+        tester.widget<Text>(find.byKey(const ValueKey('txn-rule-preview-count'))).data ?? '';
+    expect(countText, contains('本机预计可补 1 笔空分类流水'));
+    expect(countText, contains('另有 1 笔同类流水已有分类不会被覆盖'));
+    expect(state.learnCalls, isEmpty);
+
+    await tester.tap(find.byKey(const ValueKey('txn-rule-preview-cancel')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('txn-rule-preview-dialog')), findsNothing);
+    expect(state.learnCalls, isEmpty);
+
+    // 取消只放弃规则；本笔已保存并关闭编辑面板。重新打开改到另一分类再选择学习。
+    await tester.tap(find.byKey(const ValueKey('ledger-edit-tx1')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(ChoiceChip, '购物'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('ledger-learn-rule')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('ledger-save')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('txn-rule-preview-dialog')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('txn-rule-preview-save')));
+    await tester.pumpAndSettle();
+    expect(state.learnCalls, hasLength(1));
+    expect(state.learnCalls.last['txn_id'], 'tx1');
+    expect(state.learnCalls.last['category'], '购物');
     expect(state.learnCalls.last['counterparty'], '海底捞');
     await tester.pump(const Duration(seconds: 5));
   });

@@ -691,4 +691,147 @@ void main() {
       expect(cardSize.width, lessThanOrEqualTo(360));
     });
   });
+
+  // 家庭代取卡接入首页焦点：复用 AppState 已同步数据做纯投影，不发网络请求。
+  group('家庭代取卡候选（pickupCards）', () {
+    Map<String, dynamic> pickup({
+      String id = 'pc1',
+      String status = 'accepted',
+      String owner = 'm2',
+      String? assignee = 'me',
+      String? pickupBy = '2026-12-26T18:00:00',
+      String title = '驿站大件包裹',
+      Map<String, dynamic> extra = const <String, dynamic>{},
+    }) => <String, dynamic>{
+      'id': id,
+      'title': title,
+      'status': status,
+      'owner_id': owner,
+      'assignee_id': assignee,
+      'pickup_by': pickupBy,
+      ...extra,
+    };
+
+    test('我接手的 accepted 代取卡：按 pickup_by 进入今天层，可直达记录', () {
+      final candidates = buildHomeFocusCandidates(
+        todos: const <Map<String, dynamic>>[],
+        handoffs: const <Map<String, dynamic>>[],
+        myMemberId: 'me',
+        pickupCards: <Map<String, dynamic>>[pickup()],
+      );
+      expect(candidates.length, 1);
+      final c = candidates.single;
+      expect(c.source, HomeFocusSource.pickup);
+      expect(c.id, 'pickup:pc1');
+      expect(c.recordId, 'pc1');
+      expect(c.title, '驿站大件包裹');
+      expect(c.requiresMyConfirmation, isFalse);
+      expect(c.subtitle, '家庭代取 · 我已接手，待取件');
+      expect(c.dueAt, DateTime(2026, 12, 26, 18));
+
+      final p = buildHomeFocusProjection(candidates, now: now);
+      expect(p.primary?.id, 'pickup:pc1');
+      expect(p.primary?.tier, HomeFocusTier.today);
+      expect(p.primary?.chipLabel, '今天到期');
+    });
+
+    test('等我接手 / 等我确认是确认层；远期才到期的 accepted 不进入焦点', () {
+      final p = buildHomeFocusProjection(
+        buildHomeFocusCandidates(
+          todos: const <Map<String, dynamic>>[],
+          handoffs: const <Map<String, dynamic>>[],
+          myMemberId: 'me',
+          pickupCards: <Map<String, dynamic>>[
+            pickup(id: 'open', status: 'open', assignee: null, pickupBy: null),
+            pickup(
+              id: 'mine',
+              status: 'picked_up',
+              owner: 'me',
+              assignee: 'm2',
+              title: '待确认的包裹',
+            ),
+            pickup(
+              id: 'far',
+              pickupBy: DateTime(2026, 12, 31, 18).toIso8601String(),
+            ),
+          ],
+        ),
+        now: now,
+      );
+      expect(p.items.map((e) => e.id).toList(), <String>[
+        'pickup:mine',
+        'pickup:open',
+      ]);
+      expect(p.primary?.source, HomeFocusSource.pickup);
+      expect(p.primary?.chipLabel, '等我确认');
+      expect(p.primary?.subtitle, '家庭代取 · 家人已取件，待我确认');
+      expect(p.summaries.single.subtitle, '家庭代取 · 待我接手');
+      expect(p.summaries.single.tier, HomeFocusTier.confirmation);
+    });
+
+    test('不是我负责的卡不进入我的焦点：无权限/已关闭/已撤回/已过期/已删除', () {
+      final candidates = buildHomeFocusCandidates(
+        todos: const <Map<String, dynamic>>[],
+        handoffs: const <Map<String, dynamic>>[],
+        myMemberId: 'me',
+        pickupCards: <Map<String, dynamic>>[
+          // 我是货主、别人已接手：这是等别人，不算我的今天事项。
+          pickup(id: 'owner-wait', owner: 'me', assignee: 'm2'),
+          // 我是货主、还没人接手：也是等别人。
+          pickup(id: 'owner-open', status: 'open', owner: 'me', assignee: null),
+          // 与我无关的公开卡，且服务端明确没给我接手权限。
+          pickup(
+            id: 'no-perm',
+            status: 'open',
+            owner: 'm3',
+            assignee: null,
+            extra: <String, dynamic>{'can_accept': false},
+          ),
+          pickup(
+            id: 'can-accept',
+            status: 'open',
+            owner: 'm3',
+            assignee: null,
+            extra: <String, dynamic>{'can_accept': true},
+          ),
+          pickup(id: 'closed', status: 'closed'),
+          pickup(id: 'withdrawn', status: 'withdrawn'),
+          pickup(id: 'expired', status: 'expired'),
+          pickup(
+            id: 'deleted',
+            extra: <String, dynamic>{'deleted_at': '2026-12-25T00:00:00Z'},
+          ),
+          pickup(id: 'mine-picked', status: 'picked_up', owner: 'm2'),
+        ],
+      );
+      expect(candidates.map((e) => e.id).toList(), <String>[
+        'pickup:can-accept',
+      ]);
+      expect(candidates.single.requiresMyConfirmation, isTrue);
+
+      // 没有身份信息时不猜归属。
+      expect(
+        buildHomeFocusCandidates(
+          todos: const <Map<String, dynamic>>[],
+          handoffs: const <Map<String, dynamic>>[],
+          myMemberId: null,
+          pickupCards: <Map<String, dynamic>>[pickup()],
+        ),
+        isEmpty,
+      );
+    });
+
+    test('标题疑似含取件凭证时用通用标题，凭证不进入首页焦点', () {
+      final candidates = buildHomeFocusCandidates(
+        todos: const <Map<String, dynamic>>[],
+        handoffs: const <Map<String, dynamic>>[],
+        myMemberId: 'me',
+        pickupCards: <Map<String, dynamic>>[
+          pickup(id: 'secret', title: '取件码 123456 菜鸟驿站'),
+          pickup(id: 'blank', title: '   '),
+        ],
+      );
+      expect(candidates.map((e) => e.title).toList(), <String>['代取包裹', '代取包裹']);
+    });
+  });
 }

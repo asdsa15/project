@@ -13,6 +13,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lifeos_app/features/family_plan/family_responsibility_section.dart';
+import 'package:lifeos_app/features/pickup_cards/pickup_cards_models.dart';
 import 'package:lifeos_app/pages/family_plan_hub_page.dart';
 import 'package:lifeos_app/services/app_state.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -36,20 +37,24 @@ class _FakeAppState extends AppState {
     List<Map<String, dynamic>>? members,
     List<Map<String, dynamic>>? todos,
     List<Map<String, dynamic>>? handoffs,
+    List<Map<String, dynamic>>? pickupCards,
   }) {
     currentMember = me ?? Map<String, dynamic>.of(_me);
     familyMembers = members ?? List<Map<String, dynamic>>.of(_members);
     this.todos = todos ?? <Map<String, dynamic>>[];
     taskHandoffs = handoffs ?? <Map<String, dynamic>>[];
+    this.pickupCards = pickupCards ?? <Map<String, dynamic>>[];
   }
 
   /// 模拟一次缓存刷新（例如同步完成或接收实时事件）。
   void replace({
     List<Map<String, dynamic>>? todos,
     List<Map<String, dynamic>>? handoffs,
+    List<Map<String, dynamic>>? pickupCards,
   }) {
     if (todos != null) this.todos = todos;
     if (handoffs != null) taskHandoffs = handoffs;
+    if (pickupCards != null) this.pickupCards = pickupCards;
     notifyListeners();
   }
 
@@ -180,16 +185,77 @@ void _useSurface(WidgetTester tester, Size size) {
   addTearDown(tester.view.reset);
 }
 
-Widget _wrapSection(AppState state) {
+Widget _wrapSection(
+  AppState state, {
+  void Function(String cardId, PickupCard? initialCard)? onOpenPickupCard,
+}) {
   return MaterialApp(
     home: Scaffold(
       body: SingleChildScrollView(
         padding: const EdgeInsets.all(16),
-        child: FamilyResponsibilitySection(state: state),
+        child: FamilyResponsibilitySection(
+          state: state,
+          onOpenPickupCard: onOpenPickupCard,
+        ),
       ),
     ),
   );
 }
+
+/// 家庭代取卡（服务端 buildPickupCardView 的字段子集）。
+List<Map<String, dynamic>> _widgetPickups() => <Map<String, dynamic>>[
+  <String, dynamic>{
+    'id': 'pc1',
+    'title': '驿站大件包裹',
+    'status': 'accepted',
+    'owner_id': 'm2',
+    'owner_name': '妈妈',
+    'assignee_id': 'me',
+    'assignee_name': '小安',
+    'pickup_by': '2026-12-28T10:00:00.000Z',
+    'updated_at': '2026-12-27T02:00:00.000Z',
+    'reminders': <Map<String, dynamic>>[],
+  },
+  <String, dynamic>{
+    'id': 'pc4',
+    'title': '待我确认的代取包裹',
+    'status': 'picked_up',
+    'owner_id': 'me',
+    'owner_name': '小安',
+    'assignee_id': 'm2',
+    'assignee_name': '妈妈',
+    'pickup_by': '2026-12-27T10:00:00.000Z',
+    'updated_at': '2026-12-27T03:00:00.000Z',
+  },
+  <String, dynamic>{
+    'id': 'pc2',
+    'title': '已关闭的代取卡-不展示',
+    'status': 'closed',
+    'owner_id': 'me',
+    'assignee_id': 'm2',
+  },
+  <String, dynamic>{
+    'id': 'pc3',
+    'title': '已撤回的代取卡-不展示',
+    'status': 'withdrawn',
+    'owner_id': 'me',
+  },
+  <String, dynamic>{
+    'id': 'pc-other',
+    'title': '与我无关的代取卡-不展示',
+    'status': 'open',
+    'owner_id': 'm3',
+    'assignee_id': 'm3',
+  },
+  <String, dynamic>{
+    'id': 'pc-deleted',
+    'title': '已删除的代取卡-不展示',
+    'status': 'accepted',
+    'owner_id': 'me',
+    'assignee_id': 'm2',
+    'deleted_at': '2026-12-26T00:00:00.000Z',
+  },
+];
 
 void main() {
   setUp(() {
@@ -636,7 +702,7 @@ void main() {
       expect(empty.handoffCount, 0);
       expect(empty.groups, isEmpty);
       expect(empty.items, isEmpty);
-      expect(empty.summaryText, '暂无需要跟进的家庭任务或交接');
+      expect(empty.summaryText, '暂无需要跟进的家庭事项');
 
       final filtered = projectFamilyResponsibility(
         currentMember: _me,
@@ -842,7 +908,7 @@ void main() {
       // 类型标签、只读口径；不显示交接备注、私人待办与已结束的交接。
       expect(find.text('家庭任务'), findsNWidgets(3));
       expect(find.text('交接'), findsNWidgets(4));
-      expect(find.textContaining('统计本机已同步的共享待办与交接'), findsOneWidget);
+      expect(find.textContaining('统计本机已同步的共享待办、交接与家庭代取卡'), findsOneWidget);
       expect(find.textContaining('未指定 = 原记录没有可识别的负责人'), findsOneWidget);
       for (final hidden in const <String>[
         '私人待办-不展示',
@@ -908,7 +974,7 @@ void main() {
         find.byKey(const ValueKey('responsibility_summary')),
         findsOneWidget,
       );
-      expect(find.text('暂无需要跟进的家庭任务或交接'), findsOneWidget);
+      expect(find.text('暂无需要跟进的家庭事项'), findsOneWidget);
       expect(
         find.byKey(const ValueKey('responsibility_details')),
         findsNothing,
@@ -918,7 +984,7 @@ void main() {
         findsNothing,
       );
       expect(
-        find.textContaining('只读 · 仅统计本机已同步的共享待办与交接；不包含私人待办。'),
+        find.textContaining('只读 · 仅统计本机已同步的共享待办、交接与家庭代取卡；不包含私人待办。'),
         findsOneWidget,
       );
       expect(find.text('私人待办-不展示'), findsNothing);
@@ -930,7 +996,7 @@ void main() {
       final state = _FakeAppState();
       await tester.pumpWidget(_wrapSection(state));
       await tester.pump();
-      expect(find.text('暂无需要跟进的家庭任务或交接'), findsOneWidget);
+      expect(find.text('暂无需要跟进的家庭事项'), findsOneWidget);
       expect(
         find.byKey(const ValueKey('responsibility_details')),
         findsNothing,
@@ -984,7 +1050,7 @@ void main() {
         handoffs: <Map<String, dynamic>>[],
       );
       await tester.pump();
-      expect(find.text('暂无需要跟进的家庭任务或交接'), findsOneWidget);
+      expect(find.text('暂无需要跟进的家庭事项'), findsOneWidget);
       expect(
         find.byKey(const ValueKey('responsibility_details')),
         findsNothing,
@@ -1029,6 +1095,140 @@ void main() {
       );
       expect(find.text('接孩子'), findsOneWidget);
       expect(find.text('私人待办-不展示'), findsNothing);
+    });
+  });
+
+  group('家庭责任区 · 已接手的家庭代取卡', () {
+    test('投影：按身份归组，终态/删除/与我无关不纳入', () {
+      final projection = projectFamilyResponsibility(
+        currentMember: _me,
+        members: _members,
+        todos: <Map<String, dynamic>>[],
+        handoffs: <Map<String, dynamic>>[],
+        pickupCards: _widgetPickups(),
+      );
+      expect(projection.pickupCount, 2);
+      expect(projection.pickupWaitingForMeCount, 1);
+      expect(projection.pickupAcceptedByMeCount, 1);
+      expect(projection.pickupWaitingOthersCount, 0);
+      expect(projection.items.map((e) => e.id).toSet(), <String>{
+        'pickup:pc1',
+        'pickup:pc4',
+      });
+
+      final accepted = projection.items.firstWhere((e) => e.sourceId == 'pc1');
+      expect(accepted.kind, ResponsibilityKind.pickup);
+      expect(accepted.groupKey, 'me');
+      expect(accepted.bucket, ResponsibilityBucket.acceptedByMe);
+      expect(accepted.nextStep, '我已接手，待取件');
+      expect(accepted.kindLabel, '家庭代取');
+
+      final pickedUp = projection.items.firstWhere((e) => e.sourceId == 'pc4');
+      expect(pickedUp.groupKey, 'me');
+      expect(pickedUp.bucket, ResponsibilityBucket.waitingForMe);
+      expect(pickedUp.nextStep, '家人已取件，待我确认');
+
+      // 妈妈视角：pc1 是我（妈妈）发起、小安已接手 → 等别人；
+      // pc4 是我（妈妈）接手了家人的卡 → 等别人确认，归到发起人分组。
+      final momView = projectFamilyResponsibility(
+        currentMember: <String, dynamic>{'id': 'm2', 'name': '妈妈'},
+        members: _members,
+        todos: <Map<String, dynamic>>[],
+        handoffs: <Map<String, dynamic>>[],
+        pickupCards: _widgetPickups(),
+      );
+      final momPc1 = momView.items.firstWhere((e) => e.sourceId == 'pc1');
+      expect(momPc1.groupKey, 'member:me');
+      expect(momPc1.bucket, ResponsibilityBucket.waitingOthers);
+      expect(momPc1.nextStep, contains('已接手'));
+      final momPc4 = momView.items.firstWhere((e) => e.sourceId == 'pc4');
+      expect(momPc4.groupKey, 'member:me');
+      expect(momPc4.bucket, ResponsibilityBucket.waitingOthers);
+      expect(momPc4.nextStep, '我已取件，待小安确认');
+
+      // 没有身份信息时不猜归属。
+      final anonymous = projectFamilyResponsibility(
+        currentMember: null,
+        members: _members,
+        todos: <Map<String, dynamic>>[],
+        handoffs: <Map<String, dynamic>>[],
+        pickupCards: _widgetPickups(),
+      );
+      expect(anonymous.pickupCount, 0);
+    });
+
+    testWidgets('组件展示代取卡并可一键打开对应卡片（不逐卡请求）', (tester) async {
+      _useSurface(tester, const Size(400, 1200));
+      final opened = <(String, PickupCard?)>[];
+      final state = _FakeAppState(pickupCards: _widgetPickups());
+      await tester.pumpWidget(
+        _wrapSection(
+          state,
+          onOpenPickupCard: (cardId, card) => opened.add((cardId, card)),
+        ),
+      );
+      await tester.pump();
+
+      expect(tester.takeException(), isNull);
+      expect(find.text('2 项待跟进：2 项有人负责'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('responsibility_pickup_buckets')),
+        findsOneWidget,
+      );
+      expect(find.text('家庭代取：待我处理 1 · 我已接手 1 · 等别人处理 0'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('responsibility_details')));
+      await tester.pumpAndSettle();
+      expect(find.text('驿站大件包裹'), findsOneWidget);
+      expect(find.text('待我确认的代取包裹'), findsOneWidget);
+      for (final hidden in const <String>[
+        '已关闭的代取卡-不展示',
+        '已撤回的代取卡-不展示',
+        '与我无关的代取卡-不展示',
+        '已删除的代取卡-不展示',
+      ]) {
+        expect(find.text(hidden), findsNothing, reason: '不应展示：$hidden');
+      }
+
+      final tile = find.byKey(const ValueKey('responsibility_item_pickup:pc1'));
+      await tester.ensureVisible(tile);
+      await tester.pumpAndSettle();
+      await tester.tap(tile);
+      await tester.pump();
+
+      expect(tester.takeException(), isNull);
+      expect(opened.length, 1);
+      expect(opened.single.$1, 'pc1');
+      expect(opened.single.$2?.id, 'pc1');
+      expect(opened.single.$2?.title, '驿站大件包裹');
+    });
+
+    testWidgets('代取卡关闭后刷新即从责任区消失', (tester) async {
+      _useSurface(tester, const Size(400, 1200));
+      final state = _FakeAppState(pickupCards: _widgetPickups());
+      await tester.pumpWidget(_wrapSection(state));
+      await tester.pump();
+      expect(find.text('2 项待跟进：2 项有人负责'), findsOneWidget);
+
+      state.replace(
+        pickupCards: <Map<String, dynamic>>[
+          <String, dynamic>{
+            'id': 'pc1',
+            'title': '驿站大件包裹',
+            'status': 'closed',
+            'owner_id': 'm2',
+            'assignee_id': 'me',
+            'pickup_by': '2026-12-28T10:00:00.000Z',
+          },
+        ],
+      );
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      expect(find.text('暂无需要跟进的家庭事项'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('responsibility_pickup_buckets')),
+        findsNothing,
+      );
     });
   });
 }

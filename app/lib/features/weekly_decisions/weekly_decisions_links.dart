@@ -12,6 +12,7 @@ enum WeeklyDecisionTarget {
   subscriptions,
   recurringRules,
   reimbursementDetail,
+  afterSalesDetail,
 }
 
 class _TargetSpec {
@@ -19,6 +20,7 @@ class _TargetSpec {
     required this.target,
     required this.segment,
     required this.destination,
+    this.idParts = 1,
   });
 
   final WeeklyDecisionTarget target;
@@ -26,6 +28,11 @@ class _TargetSpec {
 
   /// 给用户看的落点说明（tooltip / 无障碍语义 / 测试断言）。
   final String destination;
+
+  /// route_hint 里在 `<segment>/` 之后应有的 id 段数。
+  /// 普通来源是 1 段（`/<segment>/<source_id>`）；售后条目用 2 段
+  /// （`/after-sales/<case_id>/<item_id>`），与 source_id `<case_id>:<item_id>` 对应。
+  final int idParts;
 }
 
 const Map<String, _TargetSpec> _kSpecs = {
@@ -54,6 +61,13 @@ const Map<String, _TargetSpec> _kSpecs = {
     segment: 'reimbursements',
     destination: '对应报销单详情',
   ),
+  // 售后退货待到账：只在本人周决策出现，点开原售后单详情定位到对应条目。
+  'after_sales_item': _TargetSpec(
+    target: WeeklyDecisionTarget.afterSalesDetail,
+    segment: 'after-sales',
+    destination: '对应售后单条目',
+    idParts: 2,
+  ),
 };
 
 /// 解析成功后的原记录定位结果。
@@ -64,17 +78,38 @@ class WeeklyDecisionRecordLink {
     required this.sourceId,
     required this.routeHint,
     required this.destination,
+    required this.sourceParts,
   });
 
   final WeeklyDecisionTarget target;
   final String sourceType;
   final String sourceId;
 
+  /// source_id 按来源拆开的原始 id 段：一般来源只有 1 段；
+  /// after_sales_item 为 `[case_id, item_id]`，页面据此定位原售后单与条目。
+  final List<String> sourceParts;
+
   /// 服务端提示的原始路径（仅用于展示/调试，绝不直接交给 Navigator）。
   final String routeHint;
 
   /// 落点说明。
   final String destination;
+
+  /// 售后条目才有的条目 id：`sourceParts` 固定为 `[case_id, item_id]`，
+  /// 仅当落点是售后详情且恰好拆出两段时返回第二段（用于详情页定位条目）；
+  /// 其他来源或结构异常的链接返回 null，调用方不应裸下标访问。
+  String? get afterSalesItemId =>
+      target == WeeklyDecisionTarget.afterSalesDetail &&
+          sourceParts.length == 2
+      ? sourceParts[1]
+      : null;
+
+  /// 售后条目才有的原单 id（`sourceParts[0]`）；其他来源返回 null。
+  String? get afterSalesCaseId =>
+      target == WeeklyDecisionTarget.afterSalesDetail &&
+          sourceParts.isNotEmpty
+      ? sourceParts[0]
+      : null;
 
   @override
   String toString() =>
@@ -87,8 +122,8 @@ class WeeklyDecisionRecordLink {
 /// 规则：
 /// 1. source_type 必须是已知类型，不支持的类型不给入口；
 /// 2. route_hint 必须是无 scheme / authority 的绝对路径；
-/// 3. 路径必须严格是 `/<expected segment>/<单个 id 段>`（允许尾斜杠、query/fragment 被忽略）；
-/// 4. 路径中的 id 解码后必须与 source_id（去首尾空白后）完全一致；
+/// 3. 路径必须严格是 `/<expected segment>/<id 段…>`（段数由来源决定，允许尾斜杠、query/fragment 被忽略）；
+/// 4. 路径中的 id 段逐个解码、去首尾空白后以 `:` 连接，必须与 source_id（去首尾空白后）完全一致；
 /// 5. 任一解码失败都返回 null。
 WeeklyDecisionRecordLink? resolveWeeklyDecisionLink(WeeklyDecisionItem item) {
   final spec = _kSpecs[item.sourceType];
@@ -109,18 +144,24 @@ WeeklyDecisionRecordLink? resolveWeeklyDecisionLink(WeeklyDecisionItem item) {
   if (!path.startsWith(prefix)) return null;
 
   final rest = path.substring(prefix.length);
-  // 只允许一个 id 段（可带一个尾斜杠）；多余子路径视为该 hint 不是原记录直链。
-  var segment = rest;
-  if (segment.endsWith('/')) segment = segment.substring(0, segment.length - 1);
-  if (segment.isEmpty || segment.contains('/')) return null;
+  // 只允许恰好 idParts 个 id 段（可带一个尾斜杠）；多余或缺失子路径都视为不是原记录直链。
+  var segmentsPart = rest;
+  if (segmentsPart.endsWith('/')) {
+    segmentsPart = segmentsPart.substring(0, segmentsPart.length - 1);
+  }
+  if (segmentsPart.isEmpty) return null;
+  final rawParts = segmentsPart.split('/');
+  if (rawParts.length != spec.idParts) return null;
+  if (rawParts.any((p) => p.isEmpty)) return null;
 
-  String decodedId;
+  List<String> decodedParts;
   try {
-    decodedId = Uri.decodeComponent(segment).trim();
+    decodedParts = rawParts.map((p) => Uri.decodeComponent(p).trim()).toList();
   } catch (_) {
     return null;
   }
-  if (decodedId != sourceId) return null;
+  if (decodedParts.any((p) => p.isEmpty)) return null;
+  if (decodedParts.join(':') != sourceId) return null;
 
   return WeeklyDecisionRecordLink(
     target: spec.target,
@@ -128,6 +169,7 @@ WeeklyDecisionRecordLink? resolveWeeklyDecisionLink(WeeklyDecisionItem item) {
     sourceId: sourceId,
     routeHint: path,
     destination: spec.destination,
+    sourceParts: List<String>.unmodifiable(decodedParts),
   );
 }
 

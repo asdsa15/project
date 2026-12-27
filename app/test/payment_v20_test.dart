@@ -301,18 +301,29 @@ void main() {
         client: mock,
         configLoader: () async => (baseUrl: 'http://lifeos.test', apiKey: 'k'),
       );
-      final ok = await state.learnTxnRule(counterparty: '海底捞', note: '聚餐', category: ' 餐饮 ');
+      final ok = await state.learnTxnRule(
+        txnId: 'tx-1',
+        counterparty: '海底捞',
+        note: '聚餐',
+        category: ' 餐饮 ',
+      );
       expect(ok, isTrue);
       expect(reqs, hasLength(1));
       expect(reqs.single.method, 'POST');
       expect(reqs.single.url.path, '/api/txn-rules/learn');
       final body = jsonDecode(reqs.single.body) as Map<String, dynamic>;
+      expect(body['txn_id'], 'tx-1');
       expect(body['counterparty'], '海底捞');
       expect(body['note'], '聚餐');
       expect(body['category'], '餐饮');
       // 空分类不请求
       expect(await state.learnTxnRule(counterparty: 'x', category: '  '), isFalse);
       expect(reqs, hasLength(1));
+      // 未传 txnId 时不带 txn_id，保持旧接口兼容
+      expect(await state.learnTxnRule(counterparty: 'x', category: '餐饮'), isTrue);
+      expect(reqs, hasLength(2));
+      final legacyBody = jsonDecode(reqs.last.body) as Map<String, dynamic>;
+      expect(legacyBody.containsKey('txn_id'), isFalse);
     });
 
     test('TxnRulesService.learn 失败映射可读错误', () async {

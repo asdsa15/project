@@ -36,8 +36,9 @@ export async function registerTxnRulesRoutes(app: FastifyInstance): Promise<void
     return reply.code(201).send(created);
   });
 
-  // 核对即学习：POST /api/txn-rules/learn {counterparty?, merchant?, note?, category}
-  // 改分类时自动创建/更新一条规则（同名规则存在则更新）并写学习审计日志，返回 { rule, created, ... }
+  // 显式核对即学习：POST /api/txn-rules/learn {counterparty?, merchant?, note?, category, txn_id?}
+  // B1：单笔改分类不再自动学习；只有调用本接口才保存/更新规则并写学习审计日志（返回 { rule, created, ..., applied }）。
+  // 带 txn_id 时只把该笔定为 user 分类；随后仅用新规则补其他本人未分类/parser 猜测的流水（不覆盖已有可信分类）。
   app.post('/api/txn-rules/learn', async (req) => {
     const body = req.body;
     if (body === null || typeof body !== 'object' || Array.isArray(body)) {

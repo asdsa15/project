@@ -1405,9 +1405,31 @@ class LifeOsApiClient {
   // ===== 1.5.1：账单导入 / 周期账 / 照片上传 =====
 
   /// CSV 账单导入；返回 `{imported, skipped, errors}`。
-  Future<Map<String, dynamic>> importTransactionsCsv(String csv) => _request(
+  ///
+  /// [associations] 为 B1 逐行显式选择：`{row, action: 'link'|'new'|'skip',
+  /// transaction_id?}`；仅 `needs_confirmation` / `conflict` 行需要。
+  Future<Map<String, dynamic>> importTransactionsCsv(
+    String csv, {
+    List<Map<String, dynamic>> associations = const <Map<String, dynamic>>[],
+  }) => _request(
     'POST',
     '/api/transactions/import',
+    body: <String, dynamic>{
+      'csv': csv,
+      if (associations.isNotEmpty) 'associations': associations,
+    },
+    timeout: const Duration(seconds: 60),
+  );
+
+  /// B1：账单补导服务端预览（只读，不写库、不建事件、不增 hit_count）。
+  ///
+  /// `POST /api/transactions/import/preview` body `{csv}` → `{summary, rows}`；
+  /// 逐行返回 import / duplicate / event / ignored / needs_confirmation /
+  /// conflict，以及缺金额、方向不明、转账/退款支付事件、已忽略事件（可取消忽略）、
+  /// 已关联事件（可解除错误关联）、同日同额候选与冲突差异。
+  Future<Map<String, dynamic>> previewTransactionsCsv(String csv) => _request(
+    'POST',
+    '/api/transactions/import/preview',
     body: {'csv': csv},
     timeout: const Duration(seconds: 60),
   );
@@ -1560,19 +1582,41 @@ class LifeOsApiClient {
   /// 支付事件：补金额 / 确认入账（`POST /api/payment-events/:id/resolve`，幂等）。
   ///
   /// [amountCents] 为 null 表示按事件已有金额与方向确认入账；缺金额会得到 400 `amount_required`。
+  /// [association] 仅在 resolve 返回 409 关联候选/冲突后，携带用户明确选择的
+  /// `{action: link|new|skip, transaction_id?}` 重试；为 null 时请求体不含该字段。
   Future<Map<String, dynamic>> resolvePaymentEvent(
     String id, {
     int? amountCents,
+    Map<String, dynamic>? association,
   }) => _request(
     'POST',
     '/api/payment-events/${Uri.encodeComponent(id)}/resolve',
-    body: <String, dynamic>{'amount_cents': ?amountCents},
+    body: <String, dynamic>{
+      'amount_cents': ?amountCents,
+      if (association != null && association.isNotEmpty)
+        'association': association,
+    },
   );
 
   /// 支付事件：忽略（不记账、不生成流水；`POST /api/payment-events/:id/ignore`，幂等）。
   Future<Map<String, dynamic>> ignorePaymentEvent(String id) => _request(
     'POST',
     '/api/payment-events/${Uri.encodeComponent(id)}/ignore',
+    body: const <String, dynamic>{},
+  );
+
+  /// B1：解除支付事件的错误关联（`POST /api/payment-events/:id/unlink`）。
+  /// 若关联交易由该事件自动生成会一并软删并返回 removed_transaction_id；既有交易只解绑。
+  Future<Map<String, dynamic>> unlinkPaymentEvent(String id) => _request(
+    'POST',
+    '/api/payment-events/${Uri.encodeComponent(id)}/unlink',
+    body: const <String, dynamic>{},
+  );
+
+  /// B1：取消已忽略的支付事件（`POST /api/payment-events/:id/restore`）。
+  Future<Map<String, dynamic>> restorePaymentEvent(String id) => _request(
+    'POST',
+    '/api/payment-events/${Uri.encodeComponent(id)}/restore',
     body: const <String, dynamic>{},
   );
 

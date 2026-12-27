@@ -578,6 +578,7 @@ class AfterSalesCase {
   final List<AfterSalesRefund> refunds;
   final List<AfterSalesEvent> events;
   final List<AfterSalesLink> links;
+  final List<AfterSalesImpactReceipt> impactReceipts;
   final AfterSalesTotals totals;
 
   const AfterSalesCase({
@@ -597,6 +598,7 @@ class AfterSalesCase {
     required this.events,
     required this.links,
     required this.totals,
+    this.impactReceipts = const <AfterSalesImpactReceipt>[],
   });
 
   factory AfterSalesCase.fromJson(Map<String, dynamic> json) {
@@ -604,6 +606,9 @@ class AfterSalesCase {
     final refunds = _listOfMaps(json['refunds']).map(AfterSalesRefund.fromJson).toList(growable: false);
     final events = _listOfMaps(json['events']).map(AfterSalesEvent.fromJson).toList(growable: false);
     final links = _listOfMaps(json['links']).map(AfterSalesLink.fromJson).toList(growable: false);
+    final impactReceipts = _listOfMaps(json['impact_receipts'])
+        .map(AfterSalesImpactReceipt.fromJson)
+        .toList(growable: false);
     AfterSalesTotals totals;
     if (json['totals'] is Map) {
       totals = AfterSalesTotals.fromJson(_mapOf(json['totals']));
@@ -642,6 +647,7 @@ class AfterSalesCase {
       refunds: refunds,
       events: events,
       links: links,
+      impactReceipts: impactReceipts,
       totals: totals,
     );
   }
@@ -656,6 +662,52 @@ class AfterSalesCase {
     return null;
   }
 
+  /// 某个条目在「改一处先看影响」里留下的全部回执（按服务端顺序）。
+  List<AfterSalesImpactReceipt> impactReceiptsFor(String itemId) => impactReceipts
+      .where((r) => r.itemId == itemId)
+      .toList(growable: false);
+
+  /// 已落地（成功或已确认无需改动）的库存处理动作。
+  Set<String> handledImpactActions(String itemId) => impactReceipts
+      .where((r) => r.itemId == itemId && (r.status == 'ok' || r.status == 'skipped'))
+      .map((r) => r.action)
+      .toSet();
+
+  /// 寄回已成功、但当时勾选的库存处理尚未落地的动作：只重试这些，不重做寄回/退款。
+  List<String> pendingImpactRetryActions(String itemId) {
+    final handled = handledImpactActions(itemId);
+    final chosen = <String>[];
+    for (final r in impactReceipts) {
+      if (r.itemId != itemId || r.action != 'return_shipped' || r.status != 'ok') continue;
+      final arr = r.result?['options'];
+      if (arr is List) {
+        for (final a in arr) {
+          if (a is String && !chosen.contains(a)) chosen.add(a);
+        }
+      }
+    }
+    return chosen
+        .where((a) =>
+            (a == 'adjust_inventory' || a == 'readd_shopping') &&
+            !handled.contains(a))
+        .toList(growable: false);
+  }
+
+  /// 本次寄回新增、还没被更正过的库存处理回执（更正只抵消这些原始差额）。
+  List<AfterSalesImpactReceipt> correctableImpactReceipts(String itemId) {
+    final rs = impactReceiptsFor(itemId);
+    final corrected = rs
+        .where((r) => r.sourceReceiptId != null)
+        .map((r) => r.sourceReceiptId)
+        .toSet();
+    return rs
+        .where((r) =>
+            (r.action == 'adjust_inventory' || r.action == 'readd_shopping') &&
+            r.status == 'ok' &&
+            !corrected.contains(r.id))
+        .toList(growable: false);
+  }
+
   /// 时间线按「最新在前」展示（服务端原始顺序为从早到晚）。
   List<AfterSalesEvent> get timelineDesc {
     final out = List<AfterSalesEvent>.of(events);
@@ -667,6 +719,48 @@ class AfterSalesCase {
       return b.id.compareTo(a.id);
     });
     return out;
+  }
+}
+
+/// 「改一处先看影响」逐项回执：每个选择、每次重试/更正各一条，客户端据此展示与决定可重试/可更正项。
+class AfterSalesImpactReceipt {
+  final String id;
+  final String caseId;
+  final String itemId;
+  final String action;
+  final String status;
+  final Map<String, dynamic>? result;
+  final String? sourceReceiptId;
+  final String createdAt;
+  final String updatedAt;
+
+  const AfterSalesImpactReceipt({
+    required this.id,
+    required this.caseId,
+    required this.itemId,
+    required this.action,
+    required this.status,
+    required this.result,
+    required this.sourceReceiptId,
+    required this.createdAt,
+    required this.updatedAt,
+  });
+
+  factory AfterSalesImpactReceipt.fromJson(Map<String, dynamic> json) => AfterSalesImpactReceipt(
+        id: _text(json['id']) ?? '',
+        caseId: _text(json['case_id']) ?? '',
+        itemId: _text(json['item_id']) ?? '',
+        action: _text(json['action']) ?? '',
+        status: _text(json['status']) ?? '',
+        result: json['result'] is Map ? _mapOf(json['result']) : null,
+        sourceReceiptId: _text(json['source_receipt_id']),
+        createdAt: _text(json['created_at']) ?? '',
+        updatedAt: _text(json['updated_at']) ?? '',
+      );
+
+  String? get detail {
+    final d = result?['detail'];
+    return d is String ? d : null;
   }
 }
 

@@ -4,7 +4,15 @@ import 'package:flutter/material.dart';
 
 import '../services/app_state.dart';
 import '../services/family_entry_prefs.dart';
+import '../features/purchase_flow/purchase_flow_page.dart';
+import '../features/purchase_flow/purchase_flow_models.dart';
+import '../features/purchase_flow/purchase_reuse.dart';
+import '../features/purchase_flow/purchase_reuse_entry_prefs.dart';
+import '../features/purchase_flow/purchase_reuse_repository.dart';
+import '../features/purchase_flow/purchase_reuse_sheet.dart';
 
+import '../utils/feature_usage_scope.dart';
+import '../utils/list_filter_prefs.dart';
 import '../utils/recognize_fields.dart';
 import '../widgets/common/common.dart';
 import '../widgets/recognize_fill_button.dart';
@@ -33,7 +41,14 @@ List<String> normalizeFamilyHubOrder(List<String>? saved) {
 class FamilyHubPage extends StatefulWidget {
   final AppState state;
   final int initialTab;
-  const FamilyHubPage({super.key, required this.state, this.initialTab = 0});
+  /// F4「照上次买」最近记录读取；默认用当前 AppState 走现有 API 客户端，测试可注入。
+  final PurchaseReuseRepository? reuseRepository;
+  const FamilyHubPage({
+    super.key,
+    required this.state,
+    this.initialTab = 0,
+    this.reuseRepository,
+  });
 
   @override
   State<FamilyHubPage> createState() => _FamilyHubPageState();
@@ -41,6 +56,26 @@ class FamilyHubPage extends StatefulWidget {
 
 class _FamilyHubPageState extends State<FamilyHubPage> {
   late int _tab;
+  final Set<String> _receiptPickIds = <String>{};
+  bool _receiptPickSeeded = false;
+
+  // ===== F3：购物清单筛选（默认不记住；显式开启后仅本机按已确认账号保存） =====
+  String? _shoppingPrefsScope;
+  int _shoppingPrefsRequest = 0;
+  String _shoppingFilter = kShoppingFilterAll;
+  bool _shoppingRememberFilter = false;
+  bool _shoppingPrefsTouched = false;
+
+  // ===== F4「照上次买」入口状态（仅购物页使用，不涉及家人数据持久化） =====
+  String _reuseScope = '';
+  bool _reusePrefsLoaded = false;
+  bool _reuseHidden = false;
+  bool _reuseFetched = false;
+  bool _reuseLoading = false;
+  bool _reuseOpening = false;
+  ShoppingRun? _reuseRecent;
+  Map<String, SubstituteActual> _reuseSubstituteActuals = const {};
+  String? _reuseLoadError;
 
   @override
   void initState() {
@@ -48,6 +83,8 @@ class _FamilyHubPageState extends State<FamilyHubPage> {
     _tab = widget.initialTab.clamp(0, 3);
     widget.state.addListener(_onStateChanged);
     _loadEntryOrder();
+    _syncShoppingFilterScope();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _ensureReuseLoaded());
   }
 
   @override
@@ -56,12 +93,26 @@ class _FamilyHubPageState extends State<FamilyHubPage> {
     super.dispose();
   }
 
+  @override
+  void didUpdateWidget(covariant FamilyHubPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.state != widget.state) {
+      oldWidget.state.removeListener(_onStateChanged);
+      widget.state.addListener(_onStateChanged);
+      _resetReuseForScope('');
+      _ensureReuseLoaded();
+    }
+    _syncShoppingFilterScope();
+  }
+
   String get _memberId =>
       (widget.state.currentMember?['id'] ?? '').toString().trim();
 
   void _onStateChanged() {
     if (!mounted) return;
     if (_memberId != _entriesMemberId) _loadEntryOrder();
+    _ensureReuseLoaded();
+    _syncShoppingFilterScope();
   }
 
   @override
@@ -79,6 +130,13 @@ class _FamilyHubPageState extends State<FamilyHubPage> {
               icon: const Icon(Icons.tune),
               onPressed: _showEditEntriesSheet,
             ),
+            if (_tab == 0 && _reuseHidden && _reuseRecent != null)
+              IconButton(
+                key: const ValueKey('family-hub-reuse-restore'),
+                tooltip: '恢复「照上次买」入口',
+                icon: const Icon(Icons.replay),
+                onPressed: _showReuseEntry,
+              ),
           ],
         ),
         floatingActionButton: GestureDetector(
@@ -115,13 +173,16 @@ class _FamilyHubPageState extends State<FamilyHubPage> {
                   ButtonSegment(value: 3, label: Text('用药')),
                 ],
                 selected: {_tab},
-                onSelectionChanged: (v) => setState(() => _tab = v.first),
+                onSelectionChanged: (v) {
+                  setState(() => _tab = v.first);
+                  _ensureReuseLoaded();
+                },
               ),
             ),
             _sectionHeader(s),
             Expanded(
               child: RefreshIndicator(
-                onRefresh: s.syncAll,
+                onRefresh: _refreshHub,
                 child: _tab == 0
                     ? _buildShopping(s)
                     : (_tab == 1
@@ -410,23 +471,389 @@ class _FamilyHubPageState extends State<FamilyHubPage> {
     );
   }
 
+  // ===== F4「照上次买」：最近记录入口 + 本地草稿 sheet =====
+
+  String _reuseScopeOf(AppState s) {
+    final server = s.serverUrl.trim();
+    final member = (s.currentMember?['id'] ?? '').toString().trim();
+    return '${server.isEmpty ? 'local' : server}#${member.isEmpty ? 'anon' : member}';
+  }
+
+  PurchaseReuseRepository get _reuseRepo =>
+      widget.reuseRepository ?? PurchaseReuseRepository(widget.state);
+
+  void _resetReuseForScope(String scope) {
+    _reuseScope = scope;
+    _reusePrefsLoaded = false;
+    _reuseFetched = false;
+    _reuseLoading = false;
+    _reuseHidden = false;
+    _reuseRecent = null;
+    _reuseSubstituteActuals = const {};
+    _reuseLoadError = null;
+  }
+
+  /// 购物页可见时：加载本机关闭偏好 + 读取最近一次采购（run=null/失败不显示入口）。
+  void _ensureReuseLoaded() {
+    if (!mounted || _tab != 0) return;
+    final scope = _reuseScopeOf(widget.state);
+    if (scope != _reuseScope) {
+      _resetReuseForScope(scope);
+    }
+    if (!_reusePrefsLoaded) {
+      _reusePrefsLoaded = true;
+      final requested = scope;
+      loadPurchaseReuseEntryHidden(scope).then((hidden) {
+        if (!mounted || _reuseScope != requested) return;
+        if (_reuseHidden != hidden) {
+          setState(() => _reuseHidden = hidden);
+        }
+      });
+    }
+    if (!_reuseFetched && !_reuseLoading) {
+      _reuseFetched = true;
+      _reuseLoading = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) => _loadReuseRecent());
+    }
+  }
+
+  Future<void> _loadReuseRecent() async {
+    if (!mounted) return;
+    final s = widget.state;
+    // 未配置服务器且未注入仓库（本地演示/离线首启）时不请求，静默保留手工入口。
+    if (widget.reuseRepository == null && !s.isConfigured) {
+      _reuseLoading = false;
+      _reuseFetched = false;
+      return;
+    }
+    final requested = _reuseScope;
+    try {
+      final repo = _reuseRepo;
+      final run = await repo.fetchRecent();
+      var actuals = const <String, SubstituteActual>{};
+      if (run != null) actuals = await repo.fetchSubstituteActuals(run);
+      if (!mounted || _reuseScope != requested) return;
+      setState(() {
+        _reuseRecent = run;
+        _reuseSubstituteActuals = actuals;
+        _reuseLoadError = null;
+        _reuseLoading = false;
+      });
+    } catch (_) {
+      if (!mounted || _reuseScope != requested) return;
+      setState(() {
+        _reuseRecent = null;
+        _reuseSubstituteActuals = const {};
+        _reuseLoadError = '上次采购记录暂时没取到，可手工添加';
+        _reuseLoading = false;
+      });
+    }
+  }
+
+  Future<void> _refreshHub() async {
+    try {
+      await widget.state.syncAll();
+    } catch (_) {
+      // 同步失败不影响后续尝试刷新「照上次买」记录。
+    }
+    await _reloadReuse();
+  }
+
+  Future<void> _reloadReuse() async {
+    if (_reuseLoading) return;
+    _reuseFetched = true;
+    _reuseLoading = true;
+    await _loadReuseRecent();
+  }
+
+  Widget _buildReuseHint() {
+    if (_reuseLoadError == null || _reuseHidden) return const SizedBox.shrink();
+    final cs = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Text(
+        _reuseLoadError!,
+        key: const ValueKey('family-hub-reuse-hint'),
+        style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+      ),
+    );
+  }
+
+  Widget _buildReuseEntry(AppState s) {
+    final run = _reuseRecent;
+    if (run == null || _reuseHidden) return const SizedBox.shrink();
+    final cs = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Card(
+        key: const ValueKey('family-hub-reuse-entry'),
+        margin: EdgeInsets.zero,
+        color: cs.primaryContainer,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 10, 4, 10),
+          child: Row(
+            children: [
+              Icon(Icons.replay, size: 20, color: cs.onPrimaryContainer),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '照上次买',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w700,
+                        fontSize: 14,
+                        color: cs.onPrimaryContainer,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '按上次「${run.title}」列草稿，确认后才写入共享清单',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: cs.onPrimaryContainer,
+                      ),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ],
+                ),
+              ),
+              FilledButton(
+                key: const ValueKey('family-hub-reuse-open'),
+                onPressed: _reuseLoading ? null : _openReuseSheet,
+                child: const Text('打开'),
+              ),
+              IconButton(
+                key: const ValueKey('family-hub-reuse-hide'),
+                tooltip: '不再显示',
+                icon: Icon(Icons.close, size: 18, color: cs.onPrimaryContainer),
+                onPressed: _hideReuseEntry,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openReuseSheet() async {
+    final run = _reuseRecent;
+    if (run == null || _reuseOpening) return;
+    _reuseOpening = true;
+    ReuseDraft buildDraft() => ReuseDraft.fromRun(
+          run,
+          List<Map<String, dynamic>>.from(widget.state.shopping),
+          substituteActuals: _reuseSubstituteActuals,
+        );
+    try {
+      final result = await showPurchaseReuseSheet(
+        context,
+        state: widget.state,
+        draft: buildDraft(),
+        onRefresh: buildDraft,
+      );
+      if (!mounted) return;
+      if (result != null && result.written > 0) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('已写入家庭共享购物清单 ${result.written} 项')),
+        );
+      }
+    } finally {
+      _reuseOpening = false;
+    }
+  }
+
+  Future<void> _hideReuseEntry() async {
+    if (_reuseHidden) return;
+    setState(() => _reuseHidden = true);
+    await savePurchaseReuseEntryHidden(_reuseScope, true);
+  }
+
+  Future<void> _showReuseEntry() async {
+    if (!_reuseHidden) return;
+    setState(() => _reuseHidden = false);
+    await savePurchaseReuseEntryHidden(_reuseScope, false);
+  }
+
+  // ===== F3：购物清单筛选（本机记忆，按已确认账号隔离） =====
+
+  /// 归属变化时立刻清掉上一个账号的内存筛选，再异步加载新账号的偏好。
+  void _syncShoppingFilterScope() {
+    final scope = featureScopeIdOf(widget.state);
+    if (scope == _shoppingPrefsScope) return;
+    _shoppingPrefsScope = scope;
+    final request = ++_shoppingPrefsRequest;
+    _shoppingPrefsTouched = false;
+    _shoppingFilter = kShoppingFilterAll;
+    _shoppingRememberFilter = false;
+    if (scope == null) return;
+    loadListFilterPrefs(scope).then((prefs) {
+      if (!mounted || request != _shoppingPrefsRequest) return;
+      if (_shoppingPrefsScope != scope || _shoppingPrefsTouched) return;
+      if (prefs == ListFilterPrefs.defaults) return;
+      setState(() {
+        _shoppingRememberFilter = prefs.remember;
+        _shoppingFilter = prefs.filter;
+      });
+    });
+  }
+
+  void _setShoppingFilter(String filter) {
+    if (!allowedListFilters(kShoppingListId).contains(filter)) return;
+    _shoppingPrefsTouched = true;
+    if (_shoppingFilter == filter) return;
+    setState(() => _shoppingFilter = filter);
+    if (!_shoppingRememberFilter) return;
+    final scope = featureScopeIdOf(widget.state);
+    if (scope == null) return;
+    saveListFilterPrefs(
+      scope,
+      prefs: ListFilterPrefs(remember: true, filter: filter),
+    );
+  }
+
+  void _setRememberShoppingFilter(bool remember) {
+    _shoppingPrefsTouched = true;
+    final scope = featureScopeIdOf(widget.state);
+    if (remember && scope == null) return;
+    final nextFilter = remember ? _shoppingFilter : kShoppingFilterAll;
+    setState(() {
+      _shoppingRememberFilter = remember;
+      _shoppingFilter = nextFilter;
+    });
+    if (scope == null) return;
+    saveListFilterPrefs(
+      scope,
+      prefs: ListFilterPrefs(remember: remember, filter: nextFilter),
+    );
+  }
+
+  List<Map<String, dynamic>> _visibleShopping(AppState s) {
+    if (_shoppingFilter == kShoppingFilterPending) {
+      return s.shopping.where((it) => it['is_done'] != 1).toList();
+    }
+    if (_shoppingFilter == kShoppingFilterDone) {
+      return s.shopping.where((it) => it['is_done'] == 1).toList();
+    }
+    return s.shopping;
+  }
+
+  Widget _buildShoppingFilterBar(AppState s) {
+    final cs = Theme.of(context).colorScheme;
+    final canRemember = featureScopeIdOf(s) != null;
+    Widget filterChip(String filter, String label) => ChoiceChip(
+      key: ValueKey('family-hub-shopping-filter-$filter'),
+      label: Text(label),
+      selected: _shoppingFilter == filter,
+      visualDensity: VisualDensity.compact,
+      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      onSelected: (_) => _setShoppingFilter(filter),
+    );
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            children: [
+              filterChip(kShoppingFilterAll, '全部'),
+              filterChip(kShoppingFilterPending, '待购'),
+              filterChip(kShoppingFilterDone, '已购'),
+            ],
+          ),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  canRemember
+                      ? '记住筛选（仅本机）'
+                      : '记住筛选（仅本机，确认本人后可用）',
+                  key: const ValueKey('family-hub-shopping-filter-remember-hint'),
+                  style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                ),
+              ),
+              Tooltip(
+                message: '筛选选择和“记住”开关仅保存在本机，按已确认账号隔离，不上传。',
+                child: Switch(
+                  key: const ValueKey('family-hub-shopping-filter-remember'),
+                  value: canRemember && _shoppingRememberFilter,
+                  onChanged: canRemember ? _setRememberShoppingFilter : null,
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildShopping(AppState s) {
     if (s.shopping.isEmpty) {
       return _emptyScrollable(
-        AppEmptyState(
-          icon: Icons.shopping_cart_outlined,
-          title: '购物清单为空',
-          message: '添加需要采买的物品，家人可认领并勾选完成',
-          actionLabel: '添购物',
-          onAction: _addShoppingDialog,
+        Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: _buildShoppingFilterBar(s),
+            ),
+            if (_reuseRecent != null && !_reuseHidden)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                child: _buildReuseEntry(s),
+              ),
+            if (_reuseLoadError != null && !_reuseHidden)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                child: _buildReuseHint(),
+              ),
+            AppEmptyState(
+              icon: Icons.shopping_cart_outlined,
+              title: '购物清单为空',
+              message: '添加需要采买的物品，家人可认领并勾选完成',
+              actionLabel: '添购物',
+              onAction: _addShoppingDialog,
+            ),
+          ],
         ),
       );
     }
+    final visible = _visibleShopping(s);
     return ListView.builder(
       padding: const EdgeInsets.fromLTRB(12, 6, 12, 88),
-      itemCount: s.shopping.length,
+      itemCount: visible.length + 3,
       itemBuilder: (_, i) {
-        final item = s.shopping[i];
+        if (i == 0) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _buildShoppingFilterBar(s),
+              _buildReuseEntry(s),
+              if (_reuseLoadError != null) _buildReuseHint(),
+            ],
+          );
+        }
+        if (i == 1) return _buildReceiptEntry(s);
+        if (i - 2 == visible.length) {
+          final cs = Theme.of(context).colorScheme;
+          return Padding(
+            padding: const EdgeInsets.symmetric(vertical: 24),
+            child: Center(
+              child: Text(
+                _shoppingFilter == kShoppingFilterPending
+                    ? '没有待购的购物项'
+                    : '没有已购的购物项',
+                key: const ValueKey('family-hub-shopping-filter-empty'),
+                style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant),
+              ),
+            ),
+          );
+        }
+        final item = visible[i - 2];
         final done = item['is_done'] == 1;
         final ref = (item['claimed_by'] ?? '').toString();
         final claimed = s.memberDisplay(ref);
@@ -514,6 +941,40 @@ class _FamilyHubPageState extends State<FamilyHubPage> {
                             child: Text(claimed.isNotEmpty ? '取消认领' : '我来买'),
                           ),
                         ),
+                      if (!done)
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Checkbox(
+                              key: ValueKey(
+                                'family-hub-pick-${item['id']}',
+                              ),
+                              value: _receiptPickIds.contains(
+                                item['id'].toString(),
+                              ),
+                              visualDensity: VisualDensity.compact,
+                              materialTapTargetSize:
+                                  MaterialTapTargetSize.shrinkWrap,
+                              onChanged: _canReceiveReceipt(s, ref)
+                                  ? (v) => setState(() {
+                                      final id = item['id'].toString();
+                                      if (v == true) {
+                                        _receiptPickIds.add(id);
+                                      } else {
+                                        _receiptPickIds.remove(id);
+                                      }
+                                    })
+                                  : null,
+                            ),
+                            Text(
+                              '选入拍小票',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: cs.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ),
                     ],
                   ),
                 ),
@@ -523,6 +984,135 @@ class _FamilyHubPageState extends State<FamilyHubPage> {
         );
       },
     );
+  }
+
+  /// 当前成员能否把该购物项带进采购：只接受待认领或自己认领的未买项。
+  bool _canReceiveReceipt(AppState s, String ref) {
+    final v = ref.trim();
+    return v.isEmpty ||
+        v == "id:${s.currentMember?['id']}" ||
+        v == s.currentMember?['name'];
+  }
+
+  List<String> _receiptEligibleIds(AppState s) {
+    return <String>[
+      for (final it in s.shopping)
+        if (it['is_done'] != 1 &&
+            _canReceiveReceipt(s, (it['claimed_by'] ?? '').toString()))
+          it['id'].toString(),
+    ];
+  }
+
+  Widget _buildReceiptEntry(AppState s) {
+    final cs = Theme.of(context).colorScheme;
+    final eligible = _receiptEligibleIds(s);
+    if (!_receiptPickSeeded && eligible.isNotEmpty) {
+      // 首次进入默认把可买的未买项都选上，一键拍小票；用户可逐项取消。
+      _receiptPickIds.addAll(eligible);
+      _receiptPickSeeded = true;
+    }
+    final selected = <String>[
+      for (final id in eligible)
+        if (_receiptPickIds.contains(id)) id,
+    ];
+    final allSelected =
+        eligible.isNotEmpty && selected.length == eligible.length;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: Card(
+        key: const ValueKey('family-hub-receipt-entry'),
+        margin: EdgeInsets.zero,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(Icons.receipt_long_outlined, size: 18, color: cs.primary),
+                  const SizedBox(width: 6),
+                  const Expanded(
+                    child: Text(
+                      '拍小票带回采购',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w700,
+                        fontSize: 13.5,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 2),
+              Text(
+                '下面勾选这次要买的商品；拍照识别后只把可编辑商品行与实付带回核对页。取消或返回不会生成采购清单，也不会记账。',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: cs.onSurfaceVariant,
+                  height: 1.4,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  FilledButton.icon(
+                    key: const ValueKey('family-hub-scan-receipt'),
+                    onPressed: selected.isEmpty ? null : _startReceiptFlow,
+                    icon: const Icon(Icons.receipt_long_outlined, size: 18),
+                    label: Text(
+                      selected.isEmpty
+                          ? '拍小票'
+                          : '拍小票（已选 ${selected.length}）',
+                    ),
+                  ),
+                  TextButton(
+                    key: const ValueKey('family-hub-pick-all'),
+                    onPressed: eligible.isEmpty
+                        ? null
+                        : () => setState(() {
+                            if (allSelected) {
+                              _receiptPickIds.removeAll(eligible);
+                            } else {
+                              _receiptPickIds.addAll(eligible);
+                            }
+                          }),
+                    child: Text(allSelected ? '取消全选' : '全选待买'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _startReceiptFlow() async {
+    final s = widget.state;
+    final eligible = _receiptEligibleIds(s);
+    final ids = <String>[
+      for (final id in eligible)
+        if (_receiptPickIds.contains(id)) id,
+    ];
+    if (ids.isEmpty) return;
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => PurchaseFlowPage(
+          state: s,
+          title: '本次购物小票',
+          pendingShoppingItemIds: ids,
+          autoOpenReceiptScanner: true,
+        ),
+      ),
+    );
+    if (!mounted) return;
+    try {
+      await s.syncAll();
+    } catch (_) {
+      // 采购页内已经展示同步结果；返回后刷新失败不打断家庭页。
+    }
   }
 
   Widget _buildChores(AppState s) {

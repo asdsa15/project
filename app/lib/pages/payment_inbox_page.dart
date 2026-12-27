@@ -16,8 +16,11 @@ import '../features/after_sales/after_sales_create_page.dart';
 import '../features/after_sales/after_sales_models.dart';
 import '../services/app_state.dart';
 import '../services/payment_inbox_service.dart';
+import '../utils/payment_association.dart';
 import '../utils/payment_review_ui.dart';
 import '../widgets/ledger_payment_style.dart';
+import '../widgets/payment_association_dialog.dart';
+import '../widgets/txn_rule_preview_dialog.dart';
 import 'reconcile_page.dart';
 
 /// 支付事件收件箱：待补金额 / 待确认 / 已记录事件列表与处理操作。
@@ -79,7 +82,7 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
   final Map<String, PaymentAiParseResult> _reviewAiResults = {};
   final Set<String> _reviewAiBusy = <String>{};
   final Set<String> _reviewBusy = <String>{};
-  // v2.0：核对即学习勾选状态（默认勾选）与批处理防重复。
+  // v2.0：核对即学习勾选状态（默认不勾选，只改本笔；勾选才预览并保存规则）。
   final Map<String, bool> _reviewLearn = <String, bool>{};
   bool _confirmAllServerBusy = false;
 
@@ -163,7 +166,7 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
             ? 'transfer'
             : 'payment',
       );
-      _reviewLearn.putIfAbsent(id, () => true);
+      _reviewLearn.putIfAbsent(id, () => false);
     }
     for (final id in _reviewAmountCtrls.keys.toList()) {
       if (liveIds.contains(id)) continue;
@@ -340,26 +343,24 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
     } catch (e) {
       msg = _friendly(e);
     }
-    if (ok && (_reviewLearn[id] ?? true) && category.trim().isNotEmpty) {
-      // v2.0 核对即学习：按本次对方/备注关键词沉淀规则（失败不阻塞入账）
-      final review = _reviewById(id);
-      try {
-        await st.learnTxnRule(
-          counterparty: review?['counterparty']?.toString(),
-          merchant: review?['merchant']?.toString(),
-          note: buildPaymentReviewParseText(
-            review ?? const <String, dynamic>{},
-          ),
-          category: category.trim(),
-        );
-      } catch (_) {
-        // ignore
-      }
-    }
+    final review = _reviewById(id);
+    final shouldLearn =
+        ok && (_reviewLearn[id] ?? false) && category.trim().isNotEmpty;
     if (!mounted) return;
     setState(() => _reviewBusy.remove(id));
     if (ok) _removeLocalReviewItem(id);
     _showPageSnack(msg);
+    if (shouldLearn && mounted) {
+      // 另选「以后同类也这样分」：先预览范围，确认后才保存本人规则（失败不阻塞已入账结果）。
+      await previewAndSaveTxnRule(
+        context,
+        state: st,
+        counterparty: review?['counterparty']?.toString(),
+        merchant: review?['merchant']?.toString(),
+        note: buildPaymentReviewParseText(review ?? const <String, dynamic>{}),
+        category: category.trim(),
+      );
+    }
   }
 
   /// v2.0「这不是账单」：拉黑关键词 + ack 并移除本机待核对条目。
@@ -405,17 +406,32 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
     }
     setState(() => _confirmAllServerBusy = true);
     var ok = 0;
+    var needsChoice = 0;
     for (final item in targets) {
       try {
         await _api.resolveEvent(item.id);
         ok += 1;
+      } on PaymentInboxApiException catch (e) {
+        // 409 关联候选/冲突不能批量替用户选，提示逐条确认；其余失败不阻塞其余条目。
+        if (PaymentAssociationIssue.tryParse(
+              code: e.code,
+              message: e.message,
+              body: e.body,
+            ) !=
+            null) {
+          needsChoice += 1;
+        }
       } catch (_) {
         // 单条失败不阻塞其余
       }
     }
     if (!mounted) return;
     setState(() => _confirmAllServerBusy = false);
-    _showPageSnack('已确认 $ok 条支付事件');
+    _showPageSnack(
+      needsChoice > 0
+          ? '已确认 $ok 条；$needsChoice 条发现重复候选或关联冲突，请逐条确认'
+          : '已确认 $ok 条支付事件',
+    );
     await _load(silent: true);
     final st = _state;
     if (ok > 0 && st != null && st.isConfigured) {
@@ -516,10 +532,11 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
   }
 
   /// 执行一个会改动事件的异步操作：单条互斥、显示结果 SnackBar、随后静默刷新列表。
-  Future<void> _perform(String id, Future<String> Function() action) async {
+  /// action 返回 null 表示用户取消（不提示、不刷新、不写入）。
+  Future<void> _perform(String id, Future<String?> Function() action) async {
     if (_busy.contains(id)) return;
     setState(() => _busy.add(id));
-    String msg;
+    String? msg;
     try {
       msg = await action();
     } catch (e) {
@@ -527,6 +544,7 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
     }
     if (!mounted) return;
     setState(() => _busy.remove(id));
+    if (msg == null) return;
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(SnackBar(content: Text(msg)));
@@ -594,12 +612,10 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
     if (item.awaitingAmount) {
       final cents = await _showAmountDialog(item);
       if (cents == null || !mounted) return;
-      await _perform(item.id, () async {
-        await _api.resolveEvent(item.id, amountCents: cents);
-        return item.kind == 'internal_move'
-            ? '已补金额 ¥${formatYuanFromCents(cents)}（内部划转不计收支）'
-            : '已补金额 ¥${formatYuanFromCents(cents)} 并入账';
-      });
+      await _perform(
+        item.id,
+        () => _resolveWithAssociation(item, amountCents: cents),
+      );
       return;
     }
     final kindLabel = paymentKindLabel(item.kind);
@@ -608,10 +624,61 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
         : '将按 ¥${formatYuanFromCents(item.amountCents)} 记为${item.isIncomeLedger ? '收入' : '支出'}（$kindLabel），是否继续？';
     final ok = await _confirm(title: '确认入账', content: content);
     if (ok != true || !mounted) return;
-    await _perform(item.id, () async {
-      await _api.resolveEvent(item.id);
-      return '已入账';
-    });
+    await _perform(item.id, () => _resolveWithAssociation(item));
+  }
+
+  /// resolve 的 409 关联确认/冲突流程：首调不带 association；收到
+  /// association_needs_confirmation / association_conflict 后弹出候选/差异/冲突，
+  /// 用户明确选择后携带 association 重试；取消返回 null（不写入）。
+  Future<String?> _resolveWithAssociation(
+    PaymentEventItem item, {
+    int? amountCents,
+  }) async {
+    Map<String, dynamic>? association;
+    PaymentAssociationIssue? previousIssue;
+    while (true) {
+      try {
+        await resolvePaymentEventWithAssociation(
+          _api,
+          item.id,
+          amountCents: amountCents,
+          association: association,
+        );
+        final action = association?['action'];
+        final filled = amountCents != null && item.awaitingAmount;
+        final amountText = amountCents == null
+            ? ''
+            : '已补金额 ¥${formatYuanFromCents(amountCents)}';
+        if (action == 'skip') {
+          return '已跳过，本次未生成或改动流水';
+        }
+        if (action == 'new') {
+          return filled ? '$amountText 并新建流水入账' : '已新建流水并入账';
+        }
+        if (action == 'link') {
+          return filled ? '$amountText 并关联到所选流水' : '已关联到所选流水并入账';
+        }
+        if (filled) {
+          return item.kind == 'internal_move'
+              ? '$amountText（内部划转不计收支）'
+              : '$amountText 并入账';
+        }
+        return '已入账';
+      } on PaymentInboxApiException catch (e) {
+        final issue = PaymentAssociationIssue.tryParse(
+          code: e.code,
+          message: e.message,
+          body: e.body,
+        );
+        if (issue == null) rethrow; // 普通错误（金额/状态/权限等）仍按原提示
+        if (!mounted) return null;
+        final merged = issue.withCandidates(previousIssue?.candidates ?? const []);
+        final choice = await showPaymentAssociationDialog(context, issue: merged);
+        if (choice == null || !mounted) return null; // 取消：不写库
+        previousIssue = merged;
+        association = choice.toJson();
+      }
+    }
   }
 
   Future<void> _ignoreFlow(PaymentEventItem item) async {
@@ -800,7 +867,7 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
     final direction = _reviewDirections[id] ?? '';
     final kind = _reviewKinds[id] ?? 'payment';
     final metaLine = _reviewMetaLine(review);
-    final learnChecked = _reviewLearn[id] ?? true;
+    final learnChecked = _reviewLearn[id] ?? false;
 
     return Card(
       key: ValueKey('local-review-item-$id'),
@@ -993,13 +1060,13 @@ class _PaymentInboxPageState extends State<PaymentInboxPage> {
                     materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                     onChanged: busy
                         ? null
-                        : (v) => setState(() => _reviewLearn[id] = v ?? true),
+                        : (v) => setState(() => _reviewLearn[id] = v ?? false),
                   ),
                 ),
                 const SizedBox(width: 6),
                 Expanded(
                   child: Text(
-                    '以后同类自动归为该分类（保存后写入分类规则）',
+                    '以后同类也这样分（默认只改本笔，勾选后先预览再保存本人规则）',
                     style: TextStyle(
                       fontSize: 11.5,
                       color: scheme.onSurfaceVariant,

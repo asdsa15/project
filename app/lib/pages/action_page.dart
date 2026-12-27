@@ -16,9 +16,12 @@ import '../services/payment_inbox_service.dart';
 import '../services/vision_preprocess_service.dart';
 import '../utils/todo_group.dart';
 import '../services/native_bridge.dart';
+import '../services/voice_input_service.dart';
 import '../theme/tokens.dart';
 import '../utils/ledger_aa.dart' show decodeAaSplit;
 import '../utils/ledger_duplicates.dart';
+import '../widgets/txn_rule_preview_dialog.dart';
+import '../widgets/voice_assist_text_field.dart';
 import '../utils/inbox_organize.dart';
 import '../utils/period.dart';
 import '../widgets/common/common.dart';
@@ -82,11 +85,17 @@ class ActionPage extends StatefulWidget {
   /// v1.8.1：桌面小组件「记一笔」深链 —— 每次递增即自动弹出记一笔弹窗（0 表示不触发）。
   final int addTransactionSignal;
 
+  /// F2：分享入箱提示「查看」—— 每次递增即切到收集箱并定位刚保存的条目。
+  final int inboxOpenSignal;
+
   /// v1.9 O7：自动记账健康横幅的检查服务（测试注入用；缺省使用真实原生服务）。
   final CaptureHealthService? healthBannerService;
 
   /// 仅测试注入：本机 OCR 预检替身；为空时使用真实端侧 OCR。
   final VisionPreprocessService? preprocessService;
+
+  /// F2：快速录入语音的共享服务（测试注入用；为空时由语音输入组件自行创建）。
+  final VoiceInputService? voiceService;
   const ActionPage({
     super.key,
     required this.state,
@@ -94,8 +103,10 @@ class ActionPage extends StatefulWidget {
     this.initialTab = 0,
     this.highlightId,
     this.addTransactionSignal = 0,
+    this.inboxOpenSignal = 0,
     this.healthBannerService,
     this.preprocessService,
+    this.voiceService,
   });
 
   @override
@@ -106,6 +117,10 @@ class _ActionPageState extends State<ActionPage> {
   int _tab = 0; // 0=待办, 1=私人记账, 2=目标, 3=收集箱
   final GlobalKey _highlightAnchorKey = GlobalKey();
   bool _highlightScrollScheduled = false;
+  final ScrollController _inboxScrollCtrl = ScrollController();
+  String? _activeHighlightId;
+  int _highlightToken = 0;
+  bool _inboxRevealActive = false;
   final _picker = ImagePicker();
   late final VisionPreprocessService _preprocess =
       widget.preprocessService ?? VisionPreprocessService();
@@ -435,6 +450,11 @@ class _ActionPageState extends State<ActionPage> {
   void initState() {
     super.initState();
     _tab = widget.initialTab.clamp(0, 3);
+    _activeHighlightId = widget.highlightId;
+    if (widget.inboxOpenSignal > 0) {
+      _tab = 3;
+      _inboxFilter = null;
+    }
     if (widget.addTransactionSignal > 0) _scheduleAddTransactionDialog();
     widget.state.addListener(_onStateChanged);
     unawaited(widget.state.syncDuplicateIgnores());
@@ -443,14 +463,18 @@ class _ActionPageState extends State<ActionPage> {
   @override
   void dispose() {
     widget.state.removeListener(_onStateChanged);
+    _highlightToken++;
     _ledgerScrollCtrl.dispose();
     _ledgerSearchCtrl.dispose();
+    _inboxScrollCtrl.dispose();
     super.dispose();
   }
 
   /// v2.1 P1-B §8 D：根部不再监听 AppState，本页自行订阅（待办/记账/目标/收集箱数据刷新）。
   void _onStateChanged() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    setState(() {});
+    _checkInboxHighlightStillExists();
   }
 
   @override
@@ -464,11 +488,26 @@ class _ActionPageState extends State<ActionPage> {
       _tab = widget.initialTab.clamp(0, 3);
     }
     if (oldWidget.highlightId != widget.highlightId) {
+      _activeHighlightId = widget.highlightId;
       _highlightScrollScheduled = false;
+      _highlightToken++;
+      _inboxRevealActive = false;
     }
     if (oldWidget.addTransactionSignal != widget.addTransactionSignal &&
         widget.addTransactionSignal > 0) {
       _scheduleAddTransactionDialog();
+    }
+    if (oldWidget.inboxOpenSignal != widget.inboxOpenSignal &&
+        widget.inboxOpenSignal > 0) {
+      // 每次「查看」都重新开始：回到收集箱、清掉之前选的筛选（解析时会
+      // 自动选中目标条目所在的桶），重置高亮/滚动调度并重新定位。
+      _tab = 3;
+      _inboxFilter = null;
+      _activeHighlightId = widget.highlightId;
+      _highlightScrollScheduled = false;
+      _highlightToken++;
+      _inboxRevealActive = false;
+      _scheduleHighlightReveal();
     }
   }
 
@@ -480,24 +519,153 @@ class _ActionPageState extends State<ActionPage> {
   }
 
   void _scheduleHighlightReveal() {
-    if (widget.highlightId == null || _highlightScrollScheduled) return;
+    final id = _activeHighlightId;
+    if (id == null || _highlightScrollScheduled) return;
     _highlightScrollScheduled = true;
+    final token = ++_highlightToken;
+    if (_tab == 3) _inboxRevealActive = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
+      if (!mounted || token != _highlightToken) return;
+      if (_tab == 3) {
+        unawaited(_revealInboxItem(id, token));
+      } else {
+        _revealAnchorOnce();
+      }
+    });
+  }
+
+  void _revealAnchorOnce() {
+    final ctx = _highlightAnchorKey.currentContext;
+    if (ctx == null) return;
+    Scrollable.ensureVisible(
+      ctx,
+      alignment: 0.25,
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOutCubic,
+    );
+  }
+
+  bool _inboxHasItem(String id) =>
+      widget.state.inbox.any((item) => item['id']?.toString() == id);
+
+  /// 等待真正的下一帧：post-frame 回调里 `endOfFrame` 可能在当前帧末尾就完成，
+  /// 会导致连续 jumpTo 跳过尚未构建的懒加载条目。
+  Future<void> _waitNextFrame() {
+    final completer = Completer<void>();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!completer.isCompleted) completer.complete();
+    });
+    WidgetsBinding.instance.scheduleFrame();
+    return completer.future;
+  }
+
+  /// 定位收集箱条目：清掉挡住目标的显式筛选，再从列表顶部逐屏滚动，直到懒
+  /// 构建的条目真正挂载（拿到 GlobalKey context）后再确保其可见。
+  Future<void> _revealInboxItem(String id, int token) async {
+    if (!mounted || token != _highlightToken) return;
+    if (!_inboxHasItem(id)) {
+      _clearMissingInboxHighlight(id, token);
+      return;
+    }
+    // 高亮目标不在当前显式筛选的桶里时清掉筛选；此时筛选解析会优先选目标
+    // 所在桶，而不是默认的“待整理”。
+    final buckets = partitionInboxItems(widget.state.inbox);
+    final chosen = _inboxFilter;
+    if (chosen != null &&
+        !buckets[chosen]!.any((it) => it['id']?.toString() == id)) {
+      _inboxFilter = null;
+      if (!mounted || token != _highlightToken) return;
+      setState(() {});
+      await _waitNextFrame();
+      if (!mounted || token != _highlightToken) return;
+    }
+    // 每次都从顶部开始扫描，避免上一次停留的位置影响本次定位。
+    if (_inboxScrollCtrl.hasClients && _inboxScrollCtrl.offset != 0) {
+      _inboxScrollCtrl.jumpTo(0);
+    }
+    await _waitNextFrame();
+    while (mounted && token == _highlightToken) {
+      if (!_inboxHasItem(id)) {
+        _clearMissingInboxHighlight(id, token);
+        return;
+      }
       final ctx = _highlightAnchorKey.currentContext;
       if (ctx != null) {
-        Scrollable.ensureVisible(
+        await Scrollable.ensureVisible(
           ctx,
           alignment: 0.25,
           duration: const Duration(milliseconds: 220),
           curve: Curves.easeOutCubic,
         );
+        return;
       }
+      if (!_inboxScrollCtrl.hasClients) return;
+      final pos = _inboxScrollCtrl.position;
+      if (pos.pixels >= pos.maxScrollExtent - 0.5) {
+        // 已滚到底：不再悬挂滚动或高亮，按通用缺失提示收尾。
+        _clearMissingInboxHighlight(id, token);
+        return;
+      }
+      final step = (pos.viewportDimension * 0.8).clamp(160.0, 600.0);
+      final next = (pos.pixels + step).clamp(0.0, pos.maxScrollExtent);
+      if (next <= pos.pixels + 0.5) {
+        _clearMissingInboxHighlight(id, token);
+        return;
+      }
+      _inboxScrollCtrl.jumpTo(next);
+      await _waitNextFrame();
+    }
+  }
+
+  /// 条目不存在/已删除/换号失效：清掉高亮与滚动状态，只给通用提示，不泄露旧原文。
+  void _clearMissingInboxHighlight(String id, int token) {
+    if (!mounted || token != _highlightToken) return;
+    if (_activeHighlightId != id) return;
+    _highlightToken++;
+    _activeHighlightId = null;
+    _inboxRevealActive = false;
+    _highlightScrollScheduled = true;
+    setState(() {});
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger == null) return;
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(const SnackBar(content: Text('该条已不存在')));
+  }
+
+  /// 条目在数据刷新/删除后消失时及时清理，不让高亮/滚动继续指向它。
+  void _checkInboxHighlightStillExists() {
+    final id = _activeHighlightId;
+    if (id == null || _tab != 3 || !_inboxRevealActive) return;
+    if (_inboxHasItem(id)) return;
+    final token = _highlightToken;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || token != _highlightToken) return;
+      if (_activeHighlightId != id || _inboxHasItem(id)) return;
+      _clearMissingInboxHighlight(id, token);
     });
   }
 
+  /// 当前可见筛选：显式筛选优先；否则若高亮目标在收集箱中则自动显示它所在的
+  /// 桶（已处理/处理中的条目也能直达），其余回落到“待整理优先”的默认规则。
+  InboxOrganizeStatus _resolveInboxFilter(
+    AppState s,
+    Map<InboxOrganizeStatus, List<Map<String, dynamic>>> buckets,
+  ) {
+    final chosen = _inboxFilter;
+    if (chosen != null) return chosen;
+    final id = _activeHighlightId;
+    if (id != null) {
+      for (final status in InboxOrganizeStatus.values) {
+        if (buckets[status]!.any((it) => it['id']?.toString() == id)) {
+          return status;
+        }
+      }
+    }
+    return defaultInboxOrganizeFilter(s.inbox);
+  }
+
   Widget _withHighlight(String id, Widget child) {
-    if (widget.highlightId == null || widget.highlightId != id) return child;
+    if (_activeHighlightId == null || _activeHighlightId != id) return child;
     final cs = Theme.of(context).colorScheme;
     return KeyedSubtree(
       key: ValueKey('action-highlight-$id'),
@@ -639,7 +807,8 @@ class _ActionPageState extends State<ActionPage> {
         ? rawCategory
         : '其他';
     final String dialogInitialCategory = category;
-    bool learnRule = true;
+    // 默认只改本笔；勾选「以后同类也这样分」才预览并保存规则。
+    bool learnRule = false;
     String occurredDate = isEdit
         ? appFormatYmd(
             parseLedgerTimestamp(editing['occurred_at'])?.toLocal() ??
@@ -746,13 +915,13 @@ class _ActionPageState extends State<ActionPage> {
                       dense: true,
                       controlAffinity: ListTileControlAffinity.leading,
                       value: learnRule,
-                      onChanged: (v) => setD(() => learnRule = v ?? true),
+                      onChanged: (v) => setD(() => learnRule = v ?? false),
                       title: const Text(
-                        '以后同类自动归为该分类',
+                        '以后同类也这样分',
                         style: TextStyle(fontSize: 12.5),
                       ),
                       subtitle: const Text(
-                        '保存后按本次对方/备注关键词自动创建或更新分类规则',
+                        '默认只改本笔；勾选后先预览再保存本人规则，规则只补空分类',
                         style: TextStyle(fontSize: 11),
                       ),
                     ),
@@ -1098,22 +1267,21 @@ class _ActionPageState extends State<ActionPage> {
           'split_json': ?splitJson,
         });
       }
-      if (learnRuleNow) {
-        // v2.0 核对即学习：失败不阻塞保存（AppState.learnTxnRule 内部已兜底）
-        try {
-          await widget.state.learnTxnRule(
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(isEdit ? '账单已更新' : '已入账')));
+        if (learnRuleNow) {
+          // 另选「以后同类也这样分」：先预览命中范围，确认后才保存本人规则。
+          await previewAndSaveTxnRule(
+            context,
+            state: widget.state,
+            txnId: isEdit ? editing['id']?.toString() : null,
             counterparty: isEdit ? editing['counterparty']?.toString() : null,
             merchant: isEdit ? editing['merchant']?.toString() : null,
             note: note,
             category: finalCategoryRaw.trim(),
           );
-        } catch (_) {
-          // ignore
         }
-      }
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text(isEdit ? '账单已更新' : '已入账')));
       }
     } catch (e) {
       if (mounted) {
@@ -1864,12 +2032,17 @@ class _ActionPageState extends State<ActionPage> {
                       ?.copyWith(fontWeight: FontWeight.bold),
                 ),
                 const SizedBox(height: 12),
-                TextField(
+                VoiceAssistTextField(
                   controller: ctrl,
+                  voiceService: widget.voiceService,
+                  fieldKey: const ValueKey('inbox-quick-input'),
+                  voiceButtonKey: const ValueKey('inbox-quick-voice'),
+                  undoButtonKey: const ValueKey('inbox-quick-voice-undo'),
+                  statusKey: const ValueKey('inbox-quick-voice-status'),
                   autofocus: true,
                   minLines: 2,
                   maxLines: 4,
-                  decoration: const InputDecoration(labelText: '灵感、备忘或待整理内容'),
+                  labelText: '灵感、备忘或待整理内容',
                 ),
                 const SizedBox(height: 12),
                 TextField(
@@ -1880,7 +2053,11 @@ class _ActionPageState extends State<ActionPage> {
                   ),
                 ),
                 const SizedBox(height: 12),
-                Row(
+                // 窄屏/大字体下按钮可换行，避免「添加图片 / 拍照 / 存入」挤出屏幕。
+                OverflowBar(
+                  alignment: MainAxisAlignment.end,
+                  spacing: 8,
+                  overflowSpacing: 8,
                   children: [
                     OutlinedButton.icon(
                       onPressed: uploading
@@ -1921,7 +2098,6 @@ class _ActionPageState extends State<ActionPage> {
                           : const Icon(Icons.image_outlined, size: 18),
                       label: Text(uploadedImageUrl != null ? '已附图片 ✓' : '添加图片'),
                     ),
-                    const SizedBox(width: 8),
                     OutlinedButton.icon(
                       onPressed: uploading
                           ? null
@@ -1955,7 +2131,6 @@ class _ActionPageState extends State<ActionPage> {
                       icon: const Icon(Icons.camera_alt_outlined, size: 18),
                       label: const Text('拍照'),
                     ),
-                    const Spacer(),
                     FilledButton(
                       onPressed: uploading
                           ? null
@@ -4912,7 +5087,7 @@ class _ActionPageState extends State<ActionPage> {
     }
     final cs = Theme.of(context).colorScheme;
     final buckets = partitionInboxItems(s.inbox);
-    final filter = _inboxFilter ?? defaultInboxOrganizeFilter(s.inbox);
+    final filter = _resolveInboxFilter(s, buckets);
     final visible = buckets[filter]!;
     final hasStrip = s.pendingReviewCount + pickupCount(s) > 0;
     return Column(
@@ -4922,6 +5097,7 @@ class _ActionPageState extends State<ActionPage> {
         Expanded(
           child: ListView.builder(
             key: const Key('inbox-list'),
+            controller: _inboxScrollCtrl,
             physics: const AlwaysScrollableScrollPhysics(),
             padding: EdgeInsets.fromLTRB(0, 4, 0, _listBottomPadding()),
             itemCount:
@@ -5191,62 +5367,72 @@ class _ActionPageState extends State<ActionPage> {
                               ),
                             ),
                           ),
-                        Row(
+                        // 窄屏/大字体下时间、状态徽标与操作按钮各自可换行，
+                        // 不再把「转待办/转目标」挤出卡片。
+                        Wrap(
+                          alignment: WrapAlignment.spaceBetween,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          spacing: 8,
+                          runSpacing: 4,
                           children: [
-                            Expanded(
-                              child: Row(
-                                children: [
-                                  Flexible(
-                                    child: Text(
-                                      timeLabel,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        fontSize: 11,
-                                        color: Colors.grey,
+                            Wrap(
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              spacing: 6,
+                              runSpacing: 2,
+                              children: [
+                                Text(
+                                  timeLabel,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 11,
+                                    color: Colors.grey,
+                                  ),
+                                ),
+                                _inboxStatusBadge(status, id),
+                              ],
+                            ),
+                            Wrap(
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              spacing: 0,
+                              children: [
+                                if (!processed) ...[
+                                  TextButton(
+                                    style: compactBtnStyle,
+                                    onPressed: busy
+                                        ? null
+                                        : () => _runInboxAction(
+                                            id,
+                                            () => s.convertInboxToTodo(item),
+                                            '已转为待办',
+                                          ),
+                                    child: const Text('转待办'),
+                                  ),
+                                  TextButton(
+                                    style: compactBtnStyle,
+                                    onPressed: busy
+                                        ? null
+                                        : () => _runInboxAction(
+                                            id,
+                                            () => s.convertInboxToGoal(item),
+                                            '已转为目标',
+                                          ),
+                                    child: const Text('转目标'),
+                                  ),
+                                ],
+                                if (busy)
+                                  const Padding(
+                                    padding: EdgeInsets.only(left: 6),
+                                    child: SizedBox(
+                                      width: 14,
+                                      height: 14,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
                                       ),
                                     ),
                                   ),
-                                  const SizedBox(width: 6),
-                                  _inboxStatusBadge(status, id),
-                                ],
-                              ),
+                              ],
                             ),
-                            if (!processed) ...[
-                              TextButton(
-                                style: compactBtnStyle,
-                                onPressed: busy
-                                    ? null
-                                    : () => _runInboxAction(
-                                        id,
-                                        () => s.convertInboxToTodo(item),
-                                        '已转为待办',
-                                      ),
-                                child: const Text('转待办'),
-                              ),
-                              TextButton(
-                                style: compactBtnStyle,
-                                onPressed: busy
-                                    ? null
-                                    : () => _runInboxAction(
-                                        id,
-                                        () => s.convertInboxToGoal(item),
-                                        '已转为目标',
-                                      ),
-                                child: const Text('转目标'),
-                              ),
-                            ],
-                            if (busy)
-                              const Padding(
-                                padding: EdgeInsets.only(left: 6),
-                                child: SizedBox(
-                                  width: 14,
-                                  height: 14,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                  ),
-                                ),
-                              ),
                           ],
                         ),
                       ],

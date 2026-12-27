@@ -21,6 +21,11 @@ import {
   scrubPickupCredentialsForModel,
 } from './ai-boundary.js';
 import { HttpError } from './sync.js';
+import {
+  associateVoucher,
+  associationFailure,
+  type AssociationChoice,
+} from './receipt-association.js';
 
 type Db = Database.Database;
 
@@ -461,6 +466,20 @@ export function ingestInboxInput(
  *  - 若存在金额不符（money_mismatch）且未通过 edits 修正，阻止提交该金额项并返回 failed；
  *  - 每项独立落库，部分失败不影响已成功项，可仅重试失败项。
  */
+/**
+ * B1：AI 收件箱项的显式关联选择（来自 edits[subId] 合并后的字段）。
+ *  - associate_transaction_id / transaction_id → 关联指定已有流水；
+ *  - associate_new=true / force_new=true / associate_action='new' → 明确选择新建；
+ *  - 缺省 → 无显式选择（仅可信编号/已确认关系可复用；同日同额候选只返回 needs_confirmation）。
+ */
+function parseInboxAssociationChoice(fields: Record<string, unknown>): AssociationChoice | null {
+  const tid = fields.associate_transaction_id ?? fields.transaction_id;
+  if (typeof tid === 'string' && tid.trim() !== '') return { action: 'link', transactionId: tid.trim() };
+  if (fields.associate_new === true || fields.force_new === true || fields.associate_action === 'new') return { action: 'new' };
+  if (fields.associate_action === 'skip') return { action: 'skip' };
+  return null;
+}
+
 export function commitInboxItems(
   db: Db,
   member: Member,
@@ -476,6 +495,11 @@ export function commitInboxItems(
     result_id?: string | null;
     status: InboxItemStatus;
     error?: string;
+    message?: string;
+    candidates?: unknown[];
+    differences?: unknown[];
+    conflicts?: unknown[];
+    matched_by?: string | null;
   }>;
 } {
   ensureInboxTables(db);
@@ -486,6 +510,11 @@ export function commitInboxItems(
     result_id?: string | null;
     status: InboxItemStatus;
     error?: string;
+    message?: string;
+    candidates?: unknown[];
+    differences?: unknown[];
+    conflicts?: unknown[];
+    matched_by?: string | null;
   }> = [];
 
   for (const subId of subItemIds) {
@@ -516,6 +545,8 @@ export function commitInboxItems(
     if (edits && edits[subId]) {
       fields = { ...fields, ...edits[subId] };
     }
+    // 内部标记：本次提交是复用已有流水（而非新建）。放在 fields_json 里供撤销时判断「只解除关联不删原账」。
+    delete fields._reused_transaction;
 
     // 服务端重新校验边界与金额
     const boundaryCheck = checkOutboundBoundary(JSON.stringify(fields));
@@ -523,6 +554,7 @@ export function commitInboxItems(
       results.push({ sub_item_id: subId, ok: false, status: 'failed', error: boundaryCheck.reasonCode ?? 'boundary_blocked' });
       continue;
     }
+    let reusedTransactionId: string | null = null;
     if (row.action_type === 'transaction') {
       const paidCents = typeof fields.amount_cents === 'number'
         ? Math.round(fields.amount_cents)
@@ -546,28 +578,73 @@ export function commitInboxItems(
         }
       }
       fields.amount = paidCents / 100;
+
+      // B1 账单判断：与支付事件 / 账单导入 / 小票共用关联规则。
+      // 可信编号或已确认凭证关系 → 核对本人/方向/币种/金额/有效状态后复用；冲突或原账被占用 → 不覆盖；
+      // 无可靠编号 → 即使只有一笔同日同额候选也只返回候选，需用户显式选择（associate_transaction_id / associate_new）。
+      const direction: 'expense' | 'income' = fields.tx_type === 'income' ? 'income' : 'expense';
+      const occurredAtRaw = String(fields.occurred_at || nowIso().slice(0, 10));
+      const explicitChoice = parseInboxAssociationChoice(fields);
+      const association = associateVoucher(db, {
+        source: 'ai_inbox',
+        voucherId: `${batchId}:${subId}`,
+        ownerId: member.id,
+        amountCents: paidCents,
+        direction,
+        occurredAt: occurredAtRaw,
+        kind: fields.kind ? String(fields.kind) : 'payment',
+        transactionNo: typeof fields.transaction_no === 'string' ? fields.transaction_no : null,
+        explicit: explicitChoice,
+      });
+      if (association.decision === 'skip') {
+        results.push({ sub_item_id: subId, ok: false, status: row.status, error: 'association_skipped' });
+        continue;
+      }
+      if (association.decision === 'conflict' || association.decision === 'needs_confirmation') {
+        const failure = associationFailure(association);
+        db.prepare(
+          `UPDATE ai_inbox_items SET last_error = ?, updated_at = ? WHERE owner_id = ? AND batch_id = ? AND sub_item_id = ?`,
+        ).run(failure.code, nowIso(), member.id, batchId, subId);
+        results.push({
+          sub_item_id: subId,
+          ok: false,
+          status: row.status,
+          error: failure.code,
+          message: failure.message,
+          candidates: association.decision === 'needs_confirmation' ? association.candidates : [],
+          differences: association.differences,
+          conflicts: association.conflicts,
+        });
+        continue;
+      }
+      reusedTransactionId = association.decision === 'reuse' ? association.transactionId : null;
     }
 
     try {
       const committed = db.transaction(() => {
         const ts = nowIso();
-        const resultId = randomUUID();
+        const generatedId = randomUUID();
+        const resultId = reusedTransactionId ?? generatedId;
         if (row.action_type === 'transaction') {
-          db.prepare(
-            `INSERT INTO transactions (id, owner_id, type, amount, category, occurred_at, note, kind, confirm_status, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', ?, ?)`,
-          ).run(
-            resultId,
-            member.id,
-            fields.tx_type === 'income' ? 'income' : 'expense',
-            Number(fields.amount),
-            String(fields.category || '其他'),
-            String(fields.occurred_at || ts.slice(0, 10)),
-            String(fields.note || ''),
-            fields.kind ? String(fields.kind) : 'payment',
-            ts,
-            ts,
-          );
+          if (!reusedTransactionId) {
+            db.prepare(
+              `INSERT INTO transactions (id, owner_id, type, amount, category, occurred_at, note, kind, confirm_status, dedup_hash, channel_txn_no, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', ?, ?, ?, ?)`,
+            ).run(
+              resultId,
+              member.id,
+              fields.tx_type === 'income' ? 'income' : 'expense',
+              Number(fields.amount),
+              String(fields.category || '其他'),
+              String(fields.occurred_at || ts.slice(0, 10)),
+              String(fields.note || ''),
+              fields.kind ? String(fields.kind) : 'payment',
+              `ai-inbox:${batchId}:${subId}`,
+              typeof fields.transaction_no === 'string' && fields.transaction_no.trim() !== '' ? fields.transaction_no.trim() : null,
+              ts,
+              ts,
+            );
+          }
         } else if (row.action_type === 'pantry') {
           db.prepare(
             `INSERT INTO pantry_items (id, owner_id, name, qty, category, expiry_date, location, created_at, updated_at)
@@ -625,6 +702,8 @@ export function commitInboxItems(
           trip: 'trips',
         };
         const tbl = tableMap[row.action_type];
+        if (reusedTransactionId) fields._reused_transaction = true;
+        else delete fields._reused_transaction;
         let committedUpdatedAt = ts;
         if (tbl) {
           const targetRow = db.prepare(`SELECT updated_at FROM ${tbl} WHERE id = ?`).get(resultId) as { updated_at?: string } | undefined;
@@ -669,6 +748,7 @@ export function undoInboxItem(
           status: InboxItemStatus;
           result_id: string | null;
           committed_updated_at: string | null;
+          fields_json?: string | null;
         }
       | undefined;
     if (!row) return { undone: false, reason: 'item_not_found' };
@@ -686,10 +766,27 @@ export function undoInboxItem(
     const tbl = tableMap[row.action_type];
     if (!tbl) return { undone: false, reason: 'unsupported_type' };
 
-    const target = db.prepare(`SELECT deleted_at, updated_at FROM ${tbl} WHERE id = ?`).get(row.result_id) as
-      | { deleted_at: string | null; updated_at: string | null }
+    const cols = row.action_type === 'transaction' ? 'deleted_at, updated_at, created_at, dedup_hash' : 'deleted_at, updated_at';
+    const target = db.prepare(`SELECT ${cols} FROM ${tbl} WHERE id = ?`).get(row.result_id) as
+      | { deleted_at: string | null; updated_at: string | null; created_at?: string | null; dedup_hash?: string | null }
       | undefined;
     if (!target) return { undone: false, reason: 'target_missing' };
+    // B1：AI 收件箱复用了已有流水（可信编号/显式关联）时，撤销本项只解除关联，绝不能把原账一起软删。
+    // 仅当流水确实是本项创建的（dedup_hash 标记或旧数据的 created_at 与提交时间一致）才允许删除。
+    if (row.action_type === 'transaction') {
+      // 仅当流水确实是本项创建的才允许软删；复用的已有流水（提交时打了内部标记）只解除关联。
+      let reused = false;
+      try {
+        reused = Boolean((JSON.parse(row.fields_json ?? '{}') as Record<string, unknown>)._reused_transaction);
+      } catch { /* ignore */ }
+      if (reused) {
+        const ts = nowIso();
+        db.prepare(
+          `UPDATE ai_inbox_items SET status = 'undone', updated_at = ? WHERE owner_id = ? AND batch_id = ? AND sub_item_id = ?`,
+        ).run(ts, ownerId, batchId, subItemId);
+        return { undone: true, repeated: false, reason: 'unlinked_reused_transaction' };
+      }
+    }
     if (row.committed_updated_at && target.updated_at && target.updated_at > row.committed_updated_at) {
       return {
         undone: false,

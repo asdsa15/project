@@ -137,7 +137,10 @@ class _FamilyAvailabilityDetailPageState
     await _run('propose', () async {
       final outcome = await _api.propose(widget.pollId);
       if (outcome.candidateCount <= 0) {
-        return '暂时没有所有人都空闲的时段，可以放宽日期、时长或每日时段后重试';
+        if (outcome.unknownParticipantCount > 0) {
+          return '有 ${outcome.unknownParticipantCount} 位已同意成员的占用资料不完整（例如所选课程缺少节假日安排），暂时不能计算共同空闲';
+        }
+        return '已同意的成员暂时没有共同空闲时段，可以放宽日期、时长或每日时段后重试';
       }
       return '找到 ${outcome.candidateCount} 个共同空闲时段';
     });
@@ -191,6 +194,35 @@ class _FamilyAvailabilityDetailPageState
     await _run('respond', () async {
       await _api.respond(invitationId, action);
       return action == 'accept' ? '已确认参加' : '已拒绝该时段';
+    });
+  }
+
+  /// 同意 / 撤回参与，以及本人选用是否合并课程、家庭日程占用。
+  Future<void> _setConsent({
+    required bool grant,
+    bool? shareCourses,
+    bool? shareEvents,
+  }) async {
+    if (_busy) return;
+    if (!grant) {
+      final ok = await _confirm(
+        title: '撤回参与同意？',
+        message: '撤回后你的忙闲不再计入共同空闲，已有确认会显示为“需重新确认”，等待邀请也无法直接接受。你仍然可以随时重新同意。',
+        confirmLabel: '撤回同意',
+      );
+      if (!ok || !mounted || _busy) return;
+    }
+    final updatingShares =
+        grant && (shareCourses != null || shareEvents != null);
+    await _run('consent', () async {
+      await _api.setConsent(
+        widget.pollId,
+        grant: grant,
+        shareCourses: shareCourses,
+        shareEvents: shareEvents,
+      );
+      if (!grant) return '已撤回参与同意';
+      return updatingShares ? '已更新共享范围' : '已同意参与';
     });
   }
 
@@ -341,6 +373,7 @@ class _FamilyAvailabilityDetailPageState
     final poll = detail.poll;
     final selected = detail.selected;
     final mine = _myInvitation(detail);
+    final myMember = detail.memberById(_myId);
     final children = <Widget>[];
 
     children.add(_buildHeader(context, detail));
@@ -354,6 +387,25 @@ class _FamilyAvailabilityDetailPageState
           text: '这次约定已取消，不再收集确认。',
         ),
       );
+      children.add(const SizedBox(height: 12));
+    }
+
+    if (myMember != null && myMember.participant) {
+      children.add(_buildMyConsent(context, detail, myMember));
+      children.add(const SizedBox(height: 12));
+    } else if (poll.isCreator) {
+      children.add(
+        const FaNotice(
+          icon: Icons.info_outline_rounded,
+          text: '你不是本次约定的参与成员，只查看共同空闲并选定时段；你的日程不会被计入。',
+        ),
+      );
+      children.add(const SizedBox(height: 12));
+    }
+
+    final intersection = detail.intersection;
+    if (intersection != null) {
+      children.add(_buildIntersection(context, detail, intersection));
       children.add(const SizedBox(height: 12));
     }
 
@@ -466,6 +518,280 @@ class _FamilyAvailabilityDetailPageState
     );
   }
 
+  Widget _buildMyConsent(
+    BuildContext context,
+    FaPollDetail detail,
+    FaMemberAvailability me,
+  ) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final status = me.consentStatus;
+    final granted = status == 'granted';
+    final inactive = status == 'inactive';
+    final cancelled = detail.poll.isCancelled;
+    final canEdit = !cancelled && !inactive;
+    final String explanation;
+    switch (status) {
+      case 'granted':
+        explanation = '你已同意参与：你的忙闲会计入共同空闲。默认只共享忙 / 空闲时段，不展示任何班次名称、单位或备注。';
+        break;
+      case 'pending':
+        explanation = '只有你本人同意后，你的忙闲才会计入共同空闲；发起人无法替你同意，也不会提前看到你的任何日程。';
+        break;
+      case 'revoked':
+        explanation = '你已撤回参与同意，当前不会计入共同空闲；已有的确认会失效并等待你重新确认。';
+        break;
+      case 'inactive':
+        explanation = '你的账号已停用，暂时不能参与这次共同空闲。';
+        break;
+      default:
+        explanation = '请先确认是否同意参与这次共同空闲。';
+    }
+    return FaCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Icon(Icons.privacy_tip_outlined, size: 20, color: cs.primary),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '我的参与与共享',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              FaStatusChip(
+                label: faConsentStatusLabel(status),
+                color: faConsentStatusColor(status),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Text(
+            explanation,
+            style: theme.textTheme.bodyMedium?.copyWith(height: 1.45),
+          ),
+          if (cancelled)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(
+                '约定已取消，不能再更改参与设置。',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: cs.onSurfaceVariant,
+                ),
+              ),
+            )
+          else if (canEdit && !granted) ...<Widget>[
+            const SizedBox(height: 12),
+            FilledButton.icon(
+              onPressed: _busy ? null : () => _setConsent(grant: true),
+              icon: const Icon(Icons.how_to_reg_rounded, size: 18),
+              label: Text(status == 'revoked' ? '重新同意参与' : '同意参与'),
+            ),
+          ] else if (canEdit && granted) ...<Widget>[
+            const Divider(height: 24),
+            Text(
+              '可选：只合并你本人选用的占用',
+              style: theme.textTheme.titleSmall?.copyWith(
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+              title: const Text('合并我选用的课程'),
+              subtitle: const Text('按工作日与节假日调休计算；节假日资料不全时显示未知'),
+              value: me.shareCourses,
+              onChanged: _busy
+                  ? null
+                  : (value) => _setConsent(
+                      grant: true,
+                      shareCourses: value,
+                      shareEvents: me.shareEvents,
+                    ),
+            ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+              title: const Text('合并我的家庭日程'),
+              subtitle: const Text('只合并日期为全天忙碌；不展示日程名称、地点或备注'),
+              value: me.shareEvents,
+              onChanged: _busy
+                  ? null
+                  : (value) => _setConsent(
+                      grant: true,
+                      shareCourses: me.shareCourses,
+                      shareEvents: value,
+                    ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              '课程和日程默认不合并，只有你本人开启后才参与计算；任何人都不会看到它们的名称或备注。',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: cs.onSurfaceVariant,
+                height: 1.45,
+              ),
+            ),
+            const SizedBox(height: 10),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: OutlinedButton.icon(
+                onPressed: _busy ? null : () => _setConsent(grant: false),
+                icon: const Icon(Icons.logout_rounded, size: 18),
+                label: const Text('撤回同意'),
+                style: OutlinedButton.styleFrom(foregroundColor: kDanger),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  /// 只展示聚合后的共同空闲；不展示其他成员各自的忙闲区间。
+  Widget _buildIntersection(
+    BuildContext context,
+    FaPollDetail detail,
+    FaIntersection intersection,
+  ) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    if (!intersection.isKnown) {
+      return FaCard(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Text(
+              '共同空闲',
+              style: theme.textTheme.titleMedium?.copyWith(
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 8),
+            const FaNotice(
+              icon: Icons.help_outline_rounded,
+              color: kWarning,
+              text: '已同意的参与成员中，有人的占用资料不完整（例如所选课程缺少节假日安排），或暂时还没人同意公开忙闲，因此共同空闲显示为未知。',
+            ),
+          ],
+        ),
+      );
+    }
+
+    final freeByDate = <String, List<FaTimeRange>>{};
+    for (final r in intersection.free) {
+      if (r.date.trim().isEmpty || r.start == r.end) continue;
+      freeByDate.putIfAbsent(r.date, () => <FaTimeRange>[]).add(r);
+    }
+    final dates = freeByDate.keys.toList()..sort();
+    return FaCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: Text(
+                  '共同空闲',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              FaStatusChip(
+                label: '已计入 ${intersection.knownParticipantCount} 位',
+                color: kSuccess,
+                icon: Icons.group_outlined,
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            '这里只展示所有已计入成员的空闲交集；待本人同意或已撤回的成员暂不计入，也不会返回任何人的班次、单位、课程或日程详情。',
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: cs.onSurfaceVariant,
+              height: 1.45,
+            ),
+          ),
+          const SizedBox(height: 6),
+          if (dates.isEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                '在这段日期范围内没有共同空闲。',
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  color: cs.onSurfaceVariant,
+                ),
+              ),
+            )
+          else
+            ExpansionTile(
+              tilePadding: EdgeInsets.zero,
+              childrenPadding: const EdgeInsets.only(bottom: 6),
+              shape: const Border(),
+              collapsedShape: const Border(),
+              initiallyExpanded: dates.length <= 3,
+              title: Text(
+                '共 ${dates.length} 天有共同空闲',
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              children: <Widget>[
+                for (final date in dates)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        SizedBox(
+                          width: 86,
+                          child: Text(
+                            '${faShortDate(date)} ${faWeekday(date)}',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              fontWeight: FontWeight.w600,
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                        Expanded(
+                          child: Text.rich(
+                            TextSpan(
+                              children: <InlineSpan>[
+                                const TextSpan(
+                                  text: '空闲 ',
+                                  style: TextStyle(
+                                    color: kSuccess,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                TextSpan(
+                                  text:
+                                      (freeByDate[date] ??
+                                              const <FaTimeRange>[])
+                                          .map((r) => r.label)
+                                          .join('、'),
+                                ),
+                              ],
+                            ),
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              height: 1.4,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildMyInvitation(
     BuildContext context,
     FaSelected selected,
@@ -476,19 +802,26 @@ class _FamilyAvailabilityDetailPageState
     final slot = selected.slot;
     final status = invitation.status;
     final needsReconfirm = status == 'accepted' && invitation.needsReconfirm;
+    final canRespond = _detail?.memberById(_myId)?.isGranted ?? false;
 
     final String prompt;
     switch (status) {
       case 'pending':
-        prompt = '发起人已选定下面这个时段，请确认你是否能参加。';
+        prompt = canRespond
+            ? '发起人已选定下面这个时段，请确认你是否能参加。'
+            : '发起人已选定下面这个时段。请先在上方“我的参与与共享”中同意参与，之后才能接受邀请。';
         break;
       case 'accepted':
         prompt = needsReconfirm
-            ? '你之前接受了这个时段，但你最近的班次有变化，原确认已失效。请重新确认是否仍能参加。'
+            ? (canRespond
+                  ? '你之前接受了这个时段，但排班、共享范围或占用安排有变化，原确认已失效。请重新确认是否仍能参加。'
+                  : '你已撤回参与同意，原确认已失效。请先在上方重新同意参与，再确认是否仍能参加。')
             : '你已接受这个时段。如果之后安排有变，可以改为无法参加。';
         break;
       case 'declined':
-        prompt = '你已拒绝这个时段。如果现在可以参加，可以重新接受。';
+        prompt = canRespond
+            ? '你已拒绝这个时段。如果现在可以参加，可以重新接受。'
+            : '你已拒绝这个时段。重新同意参与后，如果方便可以重新接受。';
         break;
       case 'cancelled':
         prompt = '这个邀请已取消。';
@@ -504,7 +837,7 @@ class _FamilyAvailabilityDetailPageState
           children: <Widget>[
             Expanded(
               child: FilledButton(
-                onPressed: _busy
+                onPressed: _busy || !canRespond
                     ? null
                     : () => _respond(invitation.id, 'accept'),
                 child: const Text('接受邀请'),
@@ -525,7 +858,9 @@ class _FamilyAvailabilityDetailPageState
     } else if (needsReconfirm) {
       actions.add(
         FilledButton(
-          onPressed: _busy ? null : () => _respond(invitation.id, 'accept'),
+          onPressed: _busy || !canRespond
+              ? null
+              : () => _respond(invitation.id, 'accept'),
           child: const Text('重新确认参加'),
         ),
       );
@@ -546,7 +881,9 @@ class _FamilyAvailabilityDetailPageState
     } else if (status == 'declined') {
       actions.add(
         FilledButton(
-          onPressed: _busy ? null : () => _respond(invitation.id, 'accept'),
+          onPressed: _busy || !canRespond
+              ? null
+              : () => _respond(invitation.id, 'accept'),
           child: const Text('重新接受'),
         ),
       );
@@ -602,10 +939,22 @@ class _FamilyAvailabilityDetailPageState
           ),
           if (needsReconfirm) ...<Widget>[
             const SizedBox(height: 10),
-            const FaNotice(
+            FaNotice(
               icon: Icons.warning_amber_rounded,
               color: kWarning,
-              text: '班次有变，原确认已失效。请重新确认是否仍能参加这个时段；如果有冲突，可以选择“无法参加”。',
+              text: canRespond
+                  ? '排班、共享范围或占用安排有变化，原确认已失效。请重新确认是否仍能参加这个时段；如果有冲突，可以选择“无法参加”。'
+                  : '你已撤回参与同意，原确认已失效。请先在上方重新同意参与，然后重新确认或拒绝这个时段。',
+            ),
+          ],
+          if (!canRespond &&
+              status != 'cancelled' &&
+              status != 'accepted') ...<Widget>[
+            const SizedBox(height: 10),
+            const FaNotice(
+              icon: Icons.lock_outline_rounded,
+              color: kWarning,
+              text: '需要先同意参与并公开忙闲，才能接受邀请；拒绝不受影响。',
             ),
           ],
           const SizedBox(height: 10),
@@ -629,6 +978,16 @@ class _FamilyAvailabilityDetailPageState
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     final candidates = detail.candidates;
+    final intersection = detail.intersection;
+    final pendingOrRevokedCount = detail.members
+        .where(
+          (m) =>
+              m.participant &&
+              (m.consentStatus == 'pending' ||
+                  m.consentStatus == 'revoked' ||
+                  m.consentStatus == 'inactive'),
+        )
+        .length;
     final widgets = <Widget>[
       Row(
         children: <Widget>[
@@ -651,7 +1010,23 @@ class _FamilyAvailabilityDetailPageState
       const SizedBox(height: 8),
     ];
 
+    if (pendingOrRevokedCount > 0) {
+      widgets.add(
+        Padding(
+          padding: const EdgeInsets.only(bottom: 8),
+          child: Text(
+            '还有 $pendingOrRevokedCount 位参与成员未同意或已撤回，暂未计入共同空闲；只有本人同意后才会公开忙闲并参与计算。',
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: cs.onSurfaceVariant,
+              height: 1.45,
+            ),
+          ),
+        ),
+      );
+    }
+
     if (candidates.isEmpty) {
+      final bool unknown = intersection != null && !intersection.isKnown;
       widgets.add(
         FaCard(
           child: Column(
@@ -665,12 +1040,20 @@ class _FamilyAvailabilityDetailPageState
               ),
               const SizedBox(height: 6),
               Text(
-                '按已参与成员公开的班次忙闲，计算所有人共同空闲的时段（最多 3 个）。未参与成员的日程不会被读取，也不会展示任何班次详情。',
+                '按已同意参与的成员公开的班次忙闲，计算所有人共同空闲的时段（最多 3 个）。未同意、已撤回或未参与成员的日程不会被读取，也不会展示任何班次详情。',
                 style: theme.textTheme.bodySmall?.copyWith(
                   color: cs.onSurfaceVariant,
                   height: 1.45,
                 ),
               ),
+              if (unknown) ...<Widget>[
+                const SizedBox(height: 8),
+                const FaNotice(
+                  icon: Icons.help_outline_rounded,
+                  color: kWarning,
+                  text: '已同意成员的占用资料不完整（例如所选课程缺少节假日安排），或暂时还没有人同意公开忙闲，共同空闲暂为未知，无法给出候选。',
+                ),
+              ],
               const SizedBox(height: 12),
               FilledButton.icon(
                 onPressed: _busy ? null : _propose,
@@ -793,7 +1176,7 @@ class _FamilyAvailabilityDetailPageState
               icon: Icons.warning_amber_rounded,
               color: kWarning,
               text:
-                  '有 ${selected.needsReconfirmCount} 位参与者的班次有变化，原确认已失效，需要重新确认。',
+                  '有 ${selected.needsReconfirmCount} 位参与者的排班、共享范围或占用安排有变化，原确认已失效，需要重新确认。',
             ),
           ],
           const SizedBox(height: 10),
@@ -827,7 +1210,7 @@ class _FamilyAvailabilityDetailPageState
           ),
           const SizedBox(height: 4),
           Text(
-            '班次变化时，已接受的确认会自动标记为“需重新确认”。',
+            '排班、同意状态或占用安排变化时，已接受的确认会自动标记为“需重新确认”。',
             style: theme.textTheme.bodySmall?.copyWith(
               color: cs.onSurfaceVariant,
               height: 1.4,
@@ -883,7 +1266,7 @@ class _FamilyAvailabilityDetailPageState
                   Padding(
                     padding: const EdgeInsets.only(top: 2),
                     child: Text(
-                      '班次有变化，原确认已失效',
+                      '安排有变化，原确认已失效',
                       style: theme.textTheme.bodySmall?.copyWith(
                         color: kWarning,
                       ),
@@ -914,7 +1297,9 @@ class _FamilyAvailabilityDetailPageState
   ) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
-    final knownCount = members.where((m) => m.participant && m.isKnown).length;
+    final grantedCount = members
+        .where((m) => m.participant && m.isGranted)
+        .length;
     final participantCount = members.where((m) => m.participant).length;
     return FaCard(
       child: Column(
@@ -924,14 +1309,14 @@ class _FamilyAvailabilityDetailPageState
             children: <Widget>[
               Expanded(
                 child: Text(
-                  '成员忙闲',
+                  '参与与共享状态',
                   style: theme.textTheme.titleMedium?.copyWith(
                     fontWeight: FontWeight.w700,
                   ),
                 ),
               ),
               Text(
-                '$knownCount/$participantCount 已公开',
+                '$grantedCount/$participantCount 已同意',
                 style: theme.textTheme.bodySmall?.copyWith(
                   color: cs.onSurfaceVariant,
                 ),
@@ -940,7 +1325,7 @@ class _FamilyAvailabilityDetailPageState
           ),
           const SizedBox(height: 4),
           Text(
-            '默认只共享“忙 / 空闲”时间段，不包含班次名称、备注、单位或课程；未参与成员的日程为未知。',
+            '每位成员都要本人在自己的页面同意后才会公开忙闲并计入共同空闲；只有本人能看到自己的忙闲时段，其他人只显示是否已同意。不会返回班次名称、备注、单位、课程或日程详情。',
             style: theme.textTheme.bodySmall?.copyWith(
               color: cs.onSurfaceVariant,
               height: 1.45,
@@ -956,78 +1341,117 @@ class _FamilyAvailabilityDetailPageState
   Widget _memberTile(BuildContext context, FaMemberAvailability member) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
-    final name = member.memberId == _myId
-        ? '${member.displayName}（我）'
-        : member.displayName;
-    if (!member.isKnown) {
-      return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 8),
-        child: Row(
-          children: <Widget>[
-            FaInitialAvatar(name: member.displayName, radius: 16),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  Text(
-                    name,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.bodyLarge?.copyWith(
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    member.participant ? '时间未知 · 未公开' : '未参与 · 不公开时间',
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: cs.onSurfaceVariant,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(width: 8),
-            Icon(Icons.lock_outline_rounded, size: 16, color: cs.outline),
-          ],
-        ),
-      );
-    }
-
+    final isMe = member.memberId == _myId;
+    final name = isMe ? '${member.displayName}（我）' : member.displayName;
     final dateSet = <String>{
       ...member.busy.map((r) => r.date),
       ...member.free.map((r) => r.date),
     };
-    return ExpansionTile(
-      tilePadding: EdgeInsets.zero,
-      childrenPadding: const EdgeInsets.only(bottom: 8),
-      shape: const Border(),
-      collapsedShape: const Border(),
-      leading: FaInitialAvatar(name: member.displayName, radius: 16),
-      title: Text(
-        name,
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: theme.textTheme.bodyLarge?.copyWith(fontWeight: FontWeight.w600),
-      ),
-      subtitle: Text(
-        dateSet.isEmpty ? '已公开忙闲' : '已公开忙闲 · ${dateSet.length} 天',
-        style: theme.textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-      ),
-      children: dateSet.isEmpty
-          ? <Widget>[
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 4),
-                child: Text(
-                  '这段时间内没有可显示的忙闲信息。',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: cs.onSurfaceVariant,
+    // 隐私：只有本人的条目允许展示忙闲区间；其他成员无论返回什么，都只显示同意状态。
+    if (isMe && member.isKnown) {
+      final shared = <String>[
+        if (member.shareCourses) '课程',
+        if (member.shareEvents) '家庭日程',
+      ];
+      return ExpansionTile(
+        tilePadding: EdgeInsets.zero,
+        childrenPadding: const EdgeInsets.only(bottom: 8),
+        shape: const Border(),
+        collapsedShape: const Border(),
+        leading: FaInitialAvatar(name: member.displayName, radius: 16),
+        title: Text(
+          name,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: theme.textTheme.bodyLarge?.copyWith(
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        subtitle: Text(
+          '我的忙闲${dateSet.isEmpty ? '' : ' · ${dateSet.length} 天'}'
+          '${shared.isEmpty ? '' : ' · 已合并${shared.join('、')}'}',
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: cs.onSurfaceVariant,
+          ),
+        ),
+        children: dateSet.isEmpty
+            ? <Widget>[
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 4),
+                  child: Text(
+                    '这段时间内没有可显示的忙闲信息。',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: cs.onSurfaceVariant,
+                    ),
                   ),
                 ),
-              ),
-            ]
-          : _availabilityByDate(context, member),
+              ]
+            : _availabilityByDate(context, member),
+      );
+    }
+
+    final String subtitle;
+    if (!member.participant) {
+      subtitle = '未参与 · 不读取其日程';
+    } else {
+      switch (member.consentStatus) {
+        case 'granted':
+          subtitle = member.isKnown ? '已同意 · 忙闲已计入共同空闲' : '已同意，但占用资料不完整 · 时间未知';
+          break;
+        case 'pending':
+          subtitle = '待本人同意 · 暂不计入共同空闲';
+          break;
+        case 'revoked':
+          subtitle = '已撤回同意 · 暂不计入共同空闲';
+          break;
+        case 'inactive':
+          subtitle = '账号已停用 · 暂不计入共同空闲';
+          break;
+        default:
+          subtitle = member.isKnown ? '已同意 · 忙闲已计入共同空闲' : '时间未知 · 未计入共同空闲';
+      }
+    }
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      child: Row(
+        children: <Widget>[
+          FaInitialAvatar(name: member.displayName, radius: 16),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodyLarge?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  subtitle,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: cs.onSurfaceVariant,
+                    height: 1.35,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (member.participant) ...<Widget>[
+            const SizedBox(width: 8),
+            FaStatusChip(
+              label: faConsentStatusLabel(member.consentStatus),
+              color: faConsentStatusColor(member.consentStatus),
+            ),
+          ] else ...<Widget>[
+            const SizedBox(width: 8),
+            Icon(Icons.lock_outline_rounded, size: 16, color: cs.outline),
+          ],
+        ],
+      ),
     );
   }
 

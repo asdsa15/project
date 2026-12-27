@@ -29,7 +29,9 @@ import {
   ignorePaymentEvent,
   listPaymentEvents,
   normalizePaymentEventRecognition,
+  restorePaymentEvent,
   resolvePaymentEvent,
+  unlinkPaymentEvent,
 } from '../lib/payment-events.js';
 import {
   buildPaymentTextParseMessages,
@@ -223,6 +225,18 @@ export function registerPaymentEventRoutes(app: FastifyInstance): void {
   app.post('/api/payment-events/:id/ignore', async (req) => {
     const { id } = req.params as { id: string };
     return ignorePaymentEvent(getDb(), req.member, id);
+  });
+
+  // B1：解除已入账事件的错误关联（仅 resolved；本事件自动生成的流水软删，复用/手工原账保留）
+  app.post('/api/payment-events/:id/unlink', async (req) => {
+    const { id } = req.params as { id: string };
+    return unlinkPaymentEvent(getDb(), req.member, id);
+  });
+
+  // B1：取消忽略（仅 ignored；回到 pending/recorded 待入账状态）
+  app.post('/api/payment-events/:id/restore', async (req) => {
+    const { id } = req.params as { id: string };
+    return restorePaymentEvent(getDb(), req.member, id);
   });
 
   // 软删（幂等；不删关联交易）

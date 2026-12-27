@@ -83,6 +83,37 @@ class AutoRecordStatus {
   ];
 }
 
+/// 状态卡上的直达操作：三种典型状态分别给不同的下一步。
+enum AutoRecordStatusAction {
+  /// 通知使用权未开启：直接去系统授权。
+  authorize,
+
+  /// 离线写队列有失败条目：直接重试上传。
+  retryUpload,
+
+  /// 近期没有捕获（尚未捕获或长期无新捕获）：不判掉线，给文件补导入口。
+  importBills,
+}
+
+/// 根据四项事实推导状态卡主操作（按优先级返回，最多一个）。
+///
+/// - 权限未开启 → [AutoRecordStatusAction.authorize]
+/// - 有失败待重试的离线写条目 → [AutoRecordStatusAction.retryUpload]
+/// - 尚未捕获 / 近期暂无新捕获 → [AutoRecordStatusAction.importBills]
+/// - 其余（健康、无法读取）→ null；「补导账单」作为常驻次操作仍在界面上可达。
+AutoRecordStatusAction? autoRecordPrimaryAction(AutoRecordStatus status) {
+  if (status.notificationPermission.tone == AutoRecordFactTone.warn) {
+    return AutoRecordStatusAction.authorize;
+  }
+  if (status.pendingUpload.tone == AutoRecordFactTone.warn) {
+    return AutoRecordStatusAction.retryUpload;
+  }
+  if (status.lastCapture.tone != AutoRecordFactTone.ok) {
+    return AutoRecordStatusAction.importBills;
+  }
+  return null;
+}
+
 DateTime? _parseLastSyncTime(String? raw) {
   final text = raw?.trim() ?? '';
   if (text.isEmpty) return null;
@@ -117,6 +148,8 @@ AutoRecordStatus projectAutoRecordStatus({
   final h = (health != null && health.available) ? health : null;
   final pending = pendingOutboxCount < 0 ? 0 : pendingOutboxCount;
   final failed = failedOutboxCount < 0 ? 0 : failedOutboxCount;
+  final captureAge = h?.captureAge(now);
+  final captureFresh = captureAge != null && captureAge <= staleAfter;
 
   // ---- 通知权限 -----------------------------------------------------------
   final AutoRecordStatusFact notificationPermission;
@@ -200,14 +233,16 @@ AutoRecordStatus projectAutoRecordStatus({
         key: 'pending_upload',
         label: '待上传',
         value: '0 笔',
-        detail: '离线写队列为空；本机待核验的自动记账流水不计入上传失败。',
+        detail: '统计范围：仅离线写队列（pending + failed，不含本机待确认 / 待核对的自动记账流水）；当前为空。',
       );
     } else {
       pendingUpload = AutoRecordStatusFact(
         key: 'pending_upload',
         label: '待上传',
         value: '$total 笔',
-        detail: '待上传 $pending 笔，失败待重试 $failed 笔（仅统计离线写队列，不含本机待核验账单）。',
+        detail:
+            '统计范围：仅统计离线写队列（不含本机待核验账单）。'
+            '待上传 $pending 笔，失败待重试 $failed 笔。',
         tone: failed > 0 ? AutoRecordFactTone.warn : AutoRecordFactTone.neutral,
       );
     }
@@ -242,7 +277,9 @@ AutoRecordStatus projectAutoRecordStatus({
       explicitIssue = '通知权限未开启：自动记账不会捕获支付通知。';
     } else if (h.hasUnackedOutage) {
       explicitIssue = '检测到监听服务曾中断，期间支付可能漏记，请核对补录。';
-    } else if (h.listenerConnected == false) {
+    } else if (h.listenerConnected == false && captureFresh) {
+      // 只在最近确有捕获（服务本应在线）时，才把心跳断连视为明确的引擎故障。
+      // 尚未捕获或长期没有新捕获只说明近期没有支付通知，不能据此显示「掉线」。
       explicitIssue = '监听服务未连接：支付通知可能无法被接收，请检查保活设置或重新检测。';
     }
   }

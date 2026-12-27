@@ -239,8 +239,28 @@ ChatQuotedInfo? chatQuotedInfoFor(
   return ChatQuotedInfo(unavailable: false, id: replyId, authorName: name, content: content);
 }
 
-/// 关联状态文案：交接 / 待办 / 购物 / 记一笔 以及服务端兜底值。
-String chatLinkedStatusLabel(String? status) {
+/// 关联状态文案：交接 / 待办 / 购物 / 记一笔 / 家庭代取 以及服务端兜底值。
+/// [linkedType] 用于区分同名状态（如 `open` 在待办是「未完成」，在代取卡是「待接手」；
+/// `accepted` 在代取卡是「已接手」）。
+String chatLinkedStatusLabel(String? status, {String? linkedType}) {
+  if (linkedType == 'pickup_card') {
+    switch (status) {
+      case 'open':
+        return '待接手';
+      case 'accepted':
+        return '已接手';
+      case 'picked_up':
+        return '已取待确认';
+      case 'closed':
+        return '已结束';
+      case 'withdrawn':
+        return '已撤回';
+      case 'expired':
+        return '已过期';
+      case 'unavailable':
+        return '关联已失效';
+    }
+  }
   switch (status) {
     case 'offered':
       return '待接受';
@@ -283,6 +303,8 @@ String? chatLinkedTypeLabel(String? linkedType) {
     case 'ledger':
     case 'transaction':
       return '记一笔';
+    case 'pickup_card':
+      return '家庭代取';
   }
   return null;
 }
@@ -290,7 +312,21 @@ String? chatLinkedTypeLabel(String? linkedType) {
 /// 关联状态条的颜色角色（由主题 colorScheme 派生）。
 enum ChatLinkedTone { neutral, info, success, danger, muted }
 
-ChatLinkedTone chatLinkedTone(String? status) {
+ChatLinkedTone chatLinkedTone(String? status, {String? linkedType}) {
+  if (linkedType == 'pickup_card') {
+    switch (status) {
+      case 'open':
+      case 'accepted':
+      case 'picked_up':
+        return ChatLinkedTone.info;
+      case 'closed':
+      case 'withdrawn':
+      case 'expired':
+      case 'unavailable':
+        return ChatLinkedTone.muted;
+    }
+    return ChatLinkedTone.neutral;
+  }
   switch (status) {
     case 'offered':
     case 'pending':

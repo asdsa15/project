@@ -7,7 +7,7 @@ import {
   FAMILY_MESSAGE_SERVER_MANAGED_FIELDS, normalizeMentionsJson, decorateFamilyMessageRow, decorateFamilyMessageRows,
 } from './resources.js';
 import { publishAfterCommit, familyMessageEvent } from './event-bus.js';
-import { autoCategorizeTransactionRow, learnRuleFromCorrection } from './txn-rules.js';
+import { autoCategorizeTransactionRow } from './txn-rules.js';
 import { shanghaiToday } from './recurring.js';
 import { isTripVisibleToMember, tripChildVisibilityWhere, tripVisibilityWhere } from './trip-visibility.js';
 import { applyTripPermissionChange, bumpPermVersions } from './perm-versions.js';
@@ -984,13 +984,9 @@ export function upsertRow(
       throw new HttpError(400, 'invalid', updateProblems.join('; '));
     }
 
-    // 记账分类来源：用户改分类 → category_source='user' 并「核对即学习」写规则；
-    // 规则/历史来源的改写不学习；分类未变化时不接受客户端改写来源。
-    let learnFromCorrection: {
-      counterparty: string | null;
-      note: string | null;
-      category: string;
-    } | null = null;
+    // 记账分类来源：用户改分类 → category_source='user'；规则/历史来源的改写不学习；
+    // 分类未变化时不接受客户端改写来源。
+    // B1：单笔纠正默认只改本笔，不再自动写/更新规则（「以后同类也这样分」走显式 /api/txn-rules/learn）。
     if (def.table === 'transactions') {
       const incomingCat = typeof input['category'] === 'string' ? input['category'].trim() : '';
       const existingCat = typeof existing['category'] === 'string' ? existing['category'].trim() : '';
@@ -1005,17 +1001,6 @@ export function upsertRow(
           input['category_source'] = 'llm';
         } else {
           input['category_source'] = 'user';
-          learnFromCorrection = {
-            counterparty:
-              typeof input['counterparty'] === 'string'
-                ? input['counterparty']
-                : ((existing['counterparty'] as string | null) ?? null),
-            note:
-              typeof input['note'] === 'string'
-                ? input['note']
-                : ((existing['note'] as string | null) ?? null),
-            category: incomingCat,
-          };
         }
       } else if ('category_source' in input) {
         if (incomingSourceRaw === '' || (existingSource !== '' && incomingSourceRaw !== existingSource)) {
@@ -1034,29 +1019,8 @@ export function upsertRow(
         `UPDATE ${def.table} SET ${setSql}, updated_at = ? WHERE ${pkCols.map((c) => `${c} = ?`).join(' AND ')}`,
       ).run(...values, ts, ...pkVals);
     }
-    // v16 0.8 / v2.0：交易更新后自动分类（规则 → 历史同类）+ 核对即学习 + pending 待办联动
+    // v16 0.8 / v2.0：交易更新后自动分类（规则 → 历史同类）+ pending 待办联动
     if (def.table === 'transactions') {
-      if (learnFromCorrection) {
-        try {
-          const ownerIdForLearn =
-            typeof existing['owner_id'] === 'string' && existing['owner_id'].length > 0
-              ? existing['owner_id']
-              : member.id;
-          learnRuleFromCorrection(
-            ownerIdForLearn,
-            {
-              counterparty: learnFromCorrection.counterparty,
-              note: learnFromCorrection.note,
-              category: learnFromCorrection.category,
-              txnId: logicalId,
-              source: 'correction',
-            },
-            db,
-          );
-        } catch {
-          // 规则上限等失败不得阻塞交易更新
-        }
-      }
       autoCategorizeTransactionRow(logicalId, db);
       const newConfirm =
         typeof input['confirm_status'] === 'string'

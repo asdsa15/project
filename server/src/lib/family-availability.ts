@@ -1,20 +1,26 @@
 /**
  * E1 家庭共同空闲时段（v2.8.x）
  *
- * 设计要点：
- * - 只有被发起人明确选中的成员（family_availability_participants）才参与计算；
- *   未受邀 / 已停用成员的 availability 一律为 'unknown'，不返回任何空闲忙闲区间。
- * - 忙闲只由该成员自己的 shift_templates + shift_exceptions 推算（按人查询，owner 隔离），
- *   默认响应只出现 busy/free 区间，绝不出现班次名、备注、颜色、模板 id 等明细。
- * - 候选时段是「全部已知参与者的公共空闲交集」，30 分钟网格，最多 3 个，按参与人数降序、时间升序。
- * - 选定时段后给每位参与者生成一条邀请，并记录该成员在该时段的班次指纹；
- *   参与者接受后若指纹变化，邀请 needs_reconfirm=true（不解释原因、不暴露班次）。
+ * 设计要点（v2.8.x 补齐）：
+ * - 只有本人明确同意（consent_status='granted'）且仍在册的参与者才进入忙闲交集；
+ *   未受邀 / 待本人同意 / 已撤回 / 已停用的成员一律 availability='unknown'，不参与交集。
+ * - 同意是按投票的：发起人创建时只代表自己同意（若把自己列入参与者），不能替别人同意；
+ *   任何成员只能通过 /polls/:id/consent 修改自己的同意与共享范围。
+ * - 忙闲由本人排班模板 + 例外，再按本人选择合并：课程（share_courses）与家庭日程（share_events）。
+ *   默认不合并课程/日程。节假日按国务院公布的年度放假调休表判断工作日；年度资料缺失或
+ *   课程/农历资料无法解析时返回 unknown，绝不当作有空。
+ * - 响应只输出聚合后的共同空闲（intersection）与最多 3 个候选，以及成员同意状态；
+ *   不返回他人的逐人忙闲区间，更不出现班次名、备注、课程名、单位、模板 id、指纹等。
+ * - 选定时段后为每位参与者生成邀请，并记录该成员在该时段的完整可用性指纹；接受后若
+ *   排班、课程/日程、同意/共享范围或节假日资料变化，邀请 needs_reconfirm=true。
  * - 所有时间按固定 UTC+8（Asia/Shanghai 无夏令时）的墙上时间解释与输出。
  */
 
 import { createHash, randomUUID } from 'node:crypto';
 import type BetterSqlite3 from 'better-sqlite3';
 import { nowIso } from '../db/index.js';
+import { DEFAULT_TERM_START, PERIOD_END_TIMES, PERIOD_START_TIMES } from './ics.js';
+import { lunarToSolar, solarToLunar } from './lunar.js';
 import { HttpError } from './sync.js';
 
 export type AvailabilityDb = BetterSqlite3.Database;
@@ -35,6 +41,9 @@ export type AvailabilityKind = 'known' | 'unknown';
 export type PollStatus = 'open' | 'selected' | 'cancelled';
 export type SlotStatus = 'candidate' | 'selected' | 'cancelled' | 'superseded';
 export type InvitationStatus = 'pending' | 'accepted' | 'declined' | 'cancelled';
+export type ConsentStatus = 'pending' | 'granted' | 'revoked';
+export type ConsentAction = 'grant' | 'revoke';
+export type PublicConsentStatus = ConsentStatus | 'inactive' | 'not_participant';
 
 export interface PublicInterval {
   date: string;
@@ -85,7 +94,26 @@ export interface MemberAvailability {
   member_id: string;
   name: string;
   participant: boolean;
+  consent_status: PublicConsentStatus;
   availability: AvailabilityKind;
+  /** 仅本人条目返回：是否选择合并课程 / 家庭日程占用。 */
+  share_courses?: boolean;
+  share_events?: boolean;
+  /** 仅本人条目在 availability='known' 时返回；其他人的条目不含区间。 */
+  busy?: PublicInterval[];
+  free?: PublicInterval[];
+}
+
+export interface PublicMyConsent {
+  member_id: string;
+  consent_status: PublicConsentStatus;
+  share_courses: boolean;
+  share_events: boolean;
+}
+
+export interface PublicIntersection {
+  availability: AvailabilityKind;
+  known_participant_count: number;
   busy?: PublicInterval[];
   free?: PublicInterval[];
 }
@@ -177,6 +205,10 @@ interface ParticipantRow {
   name: string;
   active: boolean;
   created_at: string;
+  consent_status: ConsentStatus;
+  share_courses: number;
+  share_events: number;
+  consent_updated_at: string | null;
 }
 
 interface CandidateSlot {
@@ -185,6 +217,65 @@ interface CandidateSlot {
   endMin: number;
   participantCount: number;
 }
+
+interface ComputedAvailability {
+  known: boolean;
+  days: DayAvailability[] | null;
+}
+
+interface HolidayContext {
+  coveredYears: Set<number>;
+  adjustments: Map<string, 'holiday' | 'workday'>;
+}
+
+interface CourseRow {
+  id: string;
+  weekday: number;
+  start_period: number;
+  end_period: number;
+  start_week: number;
+  end_week: number;
+  parity: string;
+}
+
+interface FamilyEventRow {
+  id: string;
+  event_date: string;
+  lunar_flag: number;
+  repeat_yearly: number;
+}
+
+/**
+ * 国务院办公厅公布的年度放假调休安排（内置 2026、2027）。
+ * 只列需要覆盖“周一至周五默认上班、周六日默认休息”的日期；其余年份/日期视为资料缺失。
+ * 2026：国办发明电〔2025〕7号；2027：国办发明电〔2026〕10号。
+ */
+const BUILTIN_HOLIDAY_CALENDARS: Record<number, { holidayRanges: Array<[string, string]>; workdays: string[] }> = {
+  2026: {
+    holidayRanges: [
+      ['2026-01-01', '2026-01-03'],
+      ['2026-02-15', '2026-02-23'],
+      ['2026-04-04', '2026-04-06'],
+      ['2026-05-01', '2026-05-05'],
+      ['2026-06-19', '2026-06-21'],
+      ['2026-09-25', '2026-09-27'],
+      ['2026-10-01', '2026-10-07'],
+    ],
+    workdays: ['2026-01-04', '2026-02-14', '2026-02-28', '2026-05-09', '2026-09-20', '2026-10-10'],
+  },
+  2027: {
+    holidayRanges: [
+      ['2027-01-01', '2027-01-03'],
+      ['2027-02-05', '2027-02-13'],
+      ['2027-04-03', '2027-04-05'],
+      ['2027-05-01', '2027-05-05'],
+      ['2027-06-09', '2027-06-09'],
+      ['2027-09-15', '2027-09-15'],
+      ['2027-10-01', '2027-10-07'],
+    ],
+    workdays: ['2027-01-31', '2027-02-14', '2027-05-08', '2027-09-26', '2027-10-09'],
+  },
+};
 
 // ---------------------------------------------------------------------------
 // schema
@@ -213,6 +304,10 @@ export function ensureFamilyAvailabilitySchema(db: AvailabilityDb): void {
     CREATE TABLE IF NOT EXISTS family_availability_participants (
       poll_id TEXT NOT NULL REFERENCES family_availability_polls(id) ON DELETE CASCADE,
       member_id TEXT NOT NULL,
+      consent_status TEXT NOT NULL DEFAULT 'pending' CHECK (consent_status IN ('pending', 'granted', 'revoked')),
+      consent_updated_at TEXT,
+      share_courses INTEGER NOT NULL DEFAULT 0,
+      share_events INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       PRIMARY KEY (poll_id, member_id)
     );
@@ -252,7 +347,56 @@ export function ensureFamilyAvailabilitySchema(db: AvailabilityDb): void {
       ON family_availability_invitations(member_id, poll_id);
     CREATE INDEX IF NOT EXISTS idx_family_availability_invitations_poll
       ON family_availability_invitations(poll_id, status);
+
+    CREATE TABLE IF NOT EXISTS family_availability_holiday_years (
+      year INTEGER PRIMARY KEY,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS family_availability_holiday_days (
+      date TEXT PRIMARY KEY,
+      year INTEGER NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('holiday', 'workday')),
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_family_availability_holiday_days_year
+      ON family_availability_holiday_days(year);
   `);
+
+  // 老库增量迁移：给已存在的参与者表补上同意与共享范围列。
+  const participantCols = new Set(
+    (db.prepare(`PRAGMA table_info(family_availability_participants)`).all() as Array<{ name: string }>).map((c) => c.name),
+  );
+  if (!participantCols.has('consent_status')) {
+    db.exec(`ALTER TABLE family_availability_participants ADD COLUMN consent_status TEXT NOT NULL DEFAULT 'pending'`);
+  }
+  if (!participantCols.has('consent_updated_at')) {
+    db.exec(`ALTER TABLE family_availability_participants ADD COLUMN consent_updated_at TEXT`);
+  }
+  if (!participantCols.has('share_courses')) {
+    db.exec(`ALTER TABLE family_availability_participants ADD COLUMN share_courses INTEGER NOT NULL DEFAULT 0`);
+  }
+  if (!participantCols.has('share_events')) {
+    db.exec(`ALTER TABLE family_availability_participants ADD COLUMN share_events INTEGER NOT NULL DEFAULT 0`);
+  }
+
+  // 内置 2026/2027 官方放假调休表（幂等）。其它年份没有资料，选课成员在这些年份返回 unknown。
+  const seedNow = nowIso();
+  const insertYear = db.prepare(`INSERT OR IGNORE INTO family_availability_holiday_years (year, updated_at) VALUES (?, ?)`);
+  const insertDay = db.prepare(
+    `INSERT OR IGNORE INTO family_availability_holiday_days (date, year, kind, updated_at) VALUES (?, ?, ?, ?)`,
+  );
+  for (const [yearText, calendar] of Object.entries(BUILTIN_HOLIDAY_CALENDARS)) {
+    const year = Number(yearText);
+    insertYear.run(year, seedNow);
+    for (const [from, to] of calendar.holidayRanges) {
+      let cur = from;
+      while (cur <= to) {
+        insertDay.run(cur, year, 'holiday', seedNow);
+        cur = addDays(cur, 1);
+      }
+    }
+    for (const date of calendar.workdays) insertDay.run(date, year, 'workday', seedNow);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -456,14 +600,50 @@ function intersectRanges(a: Array<[number, number]>, b: Array<[number, number]>)
 // per-member availability for a poll window
 // ---------------------------------------------------------------------------
 
-function computeMemberAvailability(db: AvailabilityDb, memberId: string, poll: PollRow): DayAvailability[] {
+function weekdayOf(date: string): number {
+  const { y, mo, d } = parseYmd(date);
+  const wd = new Date(Date.UTC(y, mo - 1, d)).getUTCDay();
+  return wd === 0 ? 7 : wd;
+}
+
+function loadHolidayContext(db: AvailabilityDb, dates: string[]): HolidayContext {
+  const years = Array.from(new Set(dates.map((d) => Number(d.slice(0, 4)))));
+  const coveredYears = new Set<number>();
+  if (years.length > 0) {
+    const ph = years.map(() => '?').join(',');
+    const rows = db
+      .prepare(`SELECT year FROM family_availability_holiday_years WHERE year IN (${ph})`)
+      .all(...years) as Array<{ year: number }>;
+    for (const r of rows) coveredYears.add(Number(r.year));
+  }
+  const adjustments = new Map<string, 'holiday' | 'workday'>();
+  if (dates.length > 0) {
+    const from = dates[0]!;
+    const to = dates[dates.length - 1]!;
+    const rows = db
+      .prepare(`SELECT date, kind FROM family_availability_holiday_days WHERE date >= ? AND date <= ?`)
+      .all(from, to) as Array<{ date: string; kind: 'holiday' | 'workday' }>;
+    for (const r of rows) adjustments.set(r.date, r.kind);
+  }
+  return { coveredYears, adjustments };
+}
+
+/** 按实际调休判断工作日；该年度没有完整资料时返回 null（未知），不得当作空闲。 */
+function isWorkday(ctx: HolidayContext, date: string): boolean | null {
+  const year = Number(date.slice(0, 4));
+  if (!ctx.coveredYears.has(year)) return null;
+  const adjusted = ctx.adjustments.get(date);
+  if (adjusted) return adjusted === 'workday';
+  return weekdayOf(date) <= 5;
+}
+
+function computeShiftBusyByDate(db: AvailabilityDb, memberId: string, poll: PollRow): Map<string, Array<[number, number]>> {
   const dates = eachDate(poll.date_from, poll.date_to);
   const earliest = parseClockOrThrow(poll.earliest_time, false, '最早时间');
   const latest = parseClockOrThrow(poll.latest_time, true, '最晚时间');
   // 多算前一天，容纳前一天跨零点、延续到当天的班次。
   const occurrences = computeOccurrences(db, memberId, eachDate(addDays(poll.date_from, -1), poll.date_to));
-
-  const out: DayAvailability[] = [];
+  const result = new Map<string, Array<[number, number]>>();
   for (const date of dates) {
     const dayBase = localMidnightMs(date);
     const winStart = dayBase + earliest * MINUTE_MS;
@@ -474,6 +654,167 @@ function computeMemberAvailability(db: AvailabilityDb, memberId: string, poll: P
     const busy = mergeRanges(clipped).map(
       ([s, e]) => [Math.round((s - dayBase) / MINUTE_MS), Math.round((e - dayBase) / MINUTE_MS)] as [number, number],
     );
+    result.set(date, busy);
+  }
+  return result;
+}
+
+interface ParsedCourse {
+  weekday: number;
+  startMin: number;
+  endMin: number;
+  startWeek: number;
+  endWeek: number;
+  parity: 'all' | 'odd' | 'even';
+}
+
+/** 只有本人选择合并课程时才计算；资料缺失/无法解析时 known=false。 */
+function computeCourseBusyByDate(
+  db: AvailabilityDb,
+  memberId: string,
+  dates: string[],
+  holiday: HolidayContext,
+): { known: boolean; busy: Map<string, Array<[number, number]>> } {
+  const busy = new Map<string, Array<[number, number]>>();
+  const rows = db
+    .prepare(
+      `SELECT id, weekday, start_period, end_period, start_week, end_week, parity
+         FROM courses WHERE owner_id = ? AND deleted_at IS NULL ORDER BY id ASC`,
+    )
+    .all(memberId) as CourseRow[];
+  if (rows.length === 0) return { known: true, busy };
+
+  const settings = db
+    .prepare(`SELECT term_start_date FROM member_settings WHERE owner_id = ?`)
+    .get(memberId) as { term_start_date: string | null } | undefined;
+  // 与客户端/ics 一致：未设置学期开始日时使用默认值；课程自身的节次无法映射才视为资料不全。
+  const termStart = isValidYmd(settings?.term_start_date) ? settings.term_start_date : DEFAULT_TERM_START;
+  const courses: ParsedCourse[] = [];
+  for (const row of rows) {
+    const weekday = Number(row.weekday);
+    const startPeriod = Number(row.start_period);
+    const endPeriod = Number(row.end_period);
+    const startWeek = Number(row.start_week);
+    const endWeek = Number(row.end_week);
+    const parity = row.parity;
+    const startClock = PERIOD_START_TIMES[startPeriod];
+    const endClock = PERIOD_END_TIMES[endPeriod];
+    const startMin = typeof startClock === 'string' ? parseClockStrict(startClock, false) : null;
+    const endMin = typeof endClock === 'string' ? parseClockStrict(endClock, false) : null;
+    if (
+      !Number.isInteger(weekday) ||
+      weekday < 1 ||
+      weekday > 7 ||
+      startMin === null ||
+      endMin === null ||
+      endMin <= startMin ||
+      !Number.isInteger(startWeek) ||
+      !Number.isInteger(endWeek) ||
+      endWeek < startWeek ||
+      (parity !== 'all' && parity !== 'odd' && parity !== 'even')
+    ) {
+      return { known: false, busy };
+    }
+    courses.push({ weekday, startMin, endMin, startWeek, endWeek, parity });
+  }
+
+  for (const date of dates) {
+    const workday = isWorkday(holiday, date);
+    if (workday === null) return { known: false, busy };
+    // 课程只在工作日发生：法定节假日停课；调休上班的周末按当天课表上课。
+    if (!workday) continue;
+    if (date < termStart) continue;
+    const week = Math.floor(daysBetween(termStart, date) / 7) + 1;
+    const wd = weekdayOf(date);
+    const dayBusy: Array<[number, number]> = [];
+    for (const c of courses) {
+      if (c.weekday !== wd) continue;
+      if (week < c.startWeek || week > c.endWeek) continue;
+      if (c.parity === 'odd' && week % 2 !== 1) continue;
+      if (c.parity === 'even' && week % 2 !== 0) continue;
+      dayBusy.push([c.startMin, c.endMin]);
+    }
+    if (dayBusy.length > 0) busy.set(date, dayBusy);
+  }
+  return { known: true, busy };
+}
+
+/** 只有本人选择合并家庭日程时才计算；农历重复日程无法解析时 known=false。 */
+function computeEventBusyByDate(
+  db: AvailabilityDb,
+  memberId: string,
+  dates: string[],
+): { known: boolean; busy: Map<string, Array<[number, number]>> } {
+  const busy = new Map<string, Array<[number, number]>>();
+  const events = db
+    .prepare(
+      `SELECT id, event_date, lunar_flag, repeat_yearly
+         FROM family_events WHERE owner_id = ? AND deleted_at IS NULL ORDER BY id ASC`,
+    )
+    .all(memberId) as FamilyEventRow[];
+  for (const ev of events) {
+    const eventDate = typeof ev.event_date === 'string' ? ev.event_date : '';
+    if (!isValidYmd(eventDate)) return { known: false, busy };
+    const lunar = Number(ev.lunar_flag) === 1;
+    const repeats = Number(ev.repeat_yearly) === 1;
+    let lunarMd: { month: number; day: number; isLeap: boolean } | null = null;
+    if (lunar && repeats) {
+      const ld = solarToLunar(eventDate);
+      if (!ld) return { known: false, busy };
+      lunarMd = { month: ld.lunarMonth, day: ld.lunarDay, isLeap: ld.isLeap };
+    }
+    for (const date of dates) {
+      let active = eventDate === date;
+      if (!active && repeats) {
+        if (!lunar) {
+          active = eventDate.slice(5) === date.slice(5);
+        } else {
+          const target = lunarToSolar(Number(date.slice(0, 4)), lunarMd!.month, lunarMd!.day, lunarMd!.isLeap);
+          if (target === null) return { known: false, busy };
+          active = target === date;
+        }
+      }
+      if (active) {
+        const list = busy.get(date) ?? [];
+        list.push([0, 1440]);
+        busy.set(date, list);
+      }
+    }
+  }
+  return { known: true, busy };
+}
+
+function computeMemberAvailability(db: AvailabilityDb, participant: ParticipantRow, poll: PollRow): ComputedAvailability {
+  if (!participant.active || participant.consent_status !== 'granted') return { known: false, days: null };
+  const dates = eachDate(poll.date_from, poll.date_to);
+  const earliest = parseClockOrThrow(poll.earliest_time, false, '最早时间');
+  const latest = parseClockOrThrow(poll.latest_time, true, '最晚时间');
+
+  const shiftBusy = computeShiftBusyByDate(db, participant.member_id, poll);
+  let eventBusy = new Map<string, Array<[number, number]>>();
+  if (participant.share_events === 1) {
+    const result = computeEventBusyByDate(db, participant.member_id, dates);
+    if (!result.known) return { known: false, days: null };
+    eventBusy = result.busy;
+  }
+  let courseBusy = new Map<string, Array<[number, number]>>();
+  if (participant.share_courses === 1) {
+    const holiday = loadHolidayContext(db, dates);
+    const result = computeCourseBusyByDate(db, participant.member_id, dates, holiday);
+    if (!result.known) return { known: false, days: null };
+    courseBusy = result.busy;
+  }
+
+  const out: DayAvailability[] = [];
+  for (const date of dates) {
+    const raw = [...(shiftBusy.get(date) ?? []), ...(eventBusy.get(date) ?? []), ...(courseBusy.get(date) ?? [])];
+    const clipped: Array<[number, number]> = [];
+    for (const [s, e] of raw) {
+      const cs = Math.max(s, earliest);
+      const ce = Math.min(e, latest);
+      if (ce > cs) clipped.push([cs, ce]);
+    }
+    const busy = mergeRanges(clipped);
 
     const free: Array<[number, number]> = [];
     let cursor = earliest;
@@ -484,7 +825,38 @@ function computeMemberAvailability(db: AvailabilityDb, memberId: string, poll: P
     if (cursor < latest) free.push([cursor, latest]);
     out.push({ date, busy, free });
   }
-  return out;
+  return { known: true, days: out };
+}
+
+/** 聚合所有已同意参与者的共同空闲；只输出聚合结果，不标记个人。 */
+function aggregateIntersection(computed: ComputedAvailability[], knownCount: number): PublicIntersection {
+  if (knownCount === 0 || computed.length === 0) {
+    return { availability: 'unknown', known_participant_count: knownCount };
+  }
+  if (computed.some((c) => !c.known || !c.days)) {
+    return { availability: 'unknown', known_participant_count: knownCount };
+  }
+  const firstDays = computed[0]!.days!;
+  const busyOut: PublicInterval[] = [];
+  const freeOut: PublicInterval[] = [];
+  for (let i = 0; i < firstDays.length; i += 1) {
+    const date = firstDays[i]!.date;
+    let unionBusy: Array<[number, number]> = [];
+    let commonFree: Array<[number, number]> | null = null;
+    for (const c of computed) {
+      const day = c.days![i]!;
+      unionBusy = unionBusy.concat(day.busy);
+      commonFree = commonFree === null ? [...day.free] : intersectRanges(commonFree, day.free);
+    }
+    for (const [s, e] of mergeRanges(unionBusy)) busyOut.push({ date, start: minutesToClock(s), end: minutesToClock(e) });
+    for (const [s, e] of commonFree ?? []) freeOut.push({ date, start: minutesToClock(s), end: minutesToClock(e) });
+  }
+  return {
+    availability: 'known',
+    known_participant_count: knownCount,
+    busy: busyOut,
+    free: freeOut,
+  };
 }
 
 function dayAvailabilityToIntervals(days: DayAvailability[]): { busy: PublicInterval[]; free: PublicInterval[] } {
@@ -498,7 +870,7 @@ function dayAvailabilityToIntervals(days: DayAvailability[]): { busy: PublicInte
 }
 
 // ---------------------------------------------------------------------------
-// shift fingerprint (never returned to clients)
+// availability fingerprint (never returned to clients)
 // ---------------------------------------------------------------------------
 
 /**
@@ -510,17 +882,17 @@ export function shiftFingerprint(db: AvailabilityDb, memberId: string, date: str
   const prev = addDays(date, -1);
   const templates = db
     .prepare(
-      `SELECT id, start_time, end_time, cross_day, start_date, cycle_days, is_active
+      `SELECT id, start_time, end_time, cross_day, start_date, cycle_days, is_active, updated_at, deleted_at
          FROM shift_templates
-        WHERE owner_id = ? AND deleted_at IS NULL
+        WHERE owner_id = ?
         ORDER BY id ASC`,
     )
     .all(memberId) as Array<Record<string, unknown>>;
   const exceptions = db
     .prepare(
-      `SELECT id, template_id, date, kind, override_start, override_end
+      `SELECT id, template_id, date, kind, override_start, override_end, updated_at, deleted_at
          FROM shift_exceptions
-        WHERE owner_id = ? AND deleted_at IS NULL AND date IN (?, ?)
+        WHERE owner_id = ? AND date IN (?, ?)
         ORDER BY date ASC, id ASC`,
     )
     .all(memberId, prev, date) as Array<Record<string, unknown>>;
@@ -528,9 +900,78 @@ export function shiftFingerprint(db: AvailabilityDb, memberId: string, date: str
   return createHash('sha256').update(payload).digest('hex');
 }
 
+/**
+ * 完整可用性版本：排班模板/例外 + 同意与共享范围 + 本人选用的课程/日程 + 节假日资料。
+ * 任何一项变化都会改变指纹，从而使已有确认进入 needs_reconfirm；指纹绝不返回给客户端。
+ */
+function availabilityFingerprint(db: AvailabilityDb, p: ParticipantRow, date: string): string {
+  const prev = addDays(date, -1);
+  const templates = db
+    .prepare(
+      `SELECT id, start_time, end_time, cross_day, start_date, cycle_days, is_active, updated_at, deleted_at
+         FROM shift_templates
+        WHERE owner_id = ?
+        ORDER BY id ASC`,
+    )
+    .all(p.member_id) as Array<Record<string, unknown>>;
+  const exceptions = db
+    .prepare(
+      `SELECT id, template_id, date, kind, override_start, override_end, updated_at, deleted_at
+         FROM shift_exceptions
+        WHERE owner_id = ? AND date IN (?, ?)
+        ORDER BY date ASC, id ASC`,
+    )
+    .all(p.member_id, prev, date) as Array<Record<string, unknown>>;
+  const payload: Record<string, unknown> = {
+    v: 2,
+    active: p.active,
+    consent_status: p.consent_status,
+    consent_updated_at: p.consent_updated_at,
+    share_courses: p.share_courses,
+    share_events: p.share_events,
+    templates,
+    exceptions,
+  };
+  if (p.consent_status === 'granted' && p.share_courses === 1) {
+    const settings = db
+      .prepare(`SELECT term_start_date FROM member_settings WHERE owner_id = ?`)
+      .get(p.member_id) as { term_start_date: string | null } | undefined;
+    const year = Number(date.slice(0, 4));
+    const covered = db
+      .prepare(`SELECT 1 AS ok FROM family_availability_holiday_years WHERE year = ?`)
+      .get(year) as { ok: number } | undefined;
+    const holidays = db
+      .prepare(`SELECT date, kind FROM family_availability_holiday_days WHERE year = ? ORDER BY date ASC`)
+      .all(year) as Array<Record<string, unknown>>;
+    const courses = db
+      .prepare(
+        `SELECT id, weekday, start_period, end_period, start_week, end_week, parity, updated_at, deleted_at
+           FROM courses WHERE owner_id = ? ORDER BY id ASC`,
+      )
+      .all(p.member_id) as Array<Record<string, unknown>>;
+    payload.courses = {
+      term_start_date: settings?.term_start_date ?? null,
+      holiday_year_covered: covered ? 1 : 0,
+      holidays,
+      rows: courses,
+    };
+  }
+  if (p.consent_status === 'granted' && p.share_events === 1) {
+    payload.events = db
+      .prepare(
+        `SELECT id, event_date, lunar_flag, repeat_yearly, updated_at, deleted_at
+           FROM family_events WHERE owner_id = ? ORDER BY id ASC`,
+      )
+      .all(p.member_id) as Array<Record<string, unknown>>;
+  }
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+}
+
 function invitationNeedsReconfirm(db: AvailabilityDb, invitation: InvitationRow, slotDate: string): boolean {
   if (invitation.status !== 'accepted') return false;
-  return invitation.shift_fingerprint !== shiftFingerprint(db, invitation.member_id, slotDate);
+  const participant = getParticipantRow(db, invitation.poll_id, invitation.member_id);
+  if (!participant) return true;
+  return invitation.shift_fingerprint !== availabilityFingerprint(db, participant, slotDate);
 }
 
 // ---------------------------------------------------------------------------
@@ -574,7 +1015,11 @@ function listParticipants(db: AvailabilityDb, pollId: string): ParticipantRow[] 
               COALESCE(m.name, '') AS name,
               m.is_active AS is_active,
               m.deleted_at AS member_deleted_at,
-              p.created_at AS created_at
+              p.created_at AS created_at,
+              p.consent_status AS consent_status,
+              p.share_courses AS share_courses,
+              p.share_events AS share_events,
+              p.consent_updated_at AS consent_updated_at
          FROM family_availability_participants p
          LEFT JOIN members m ON m.id = p.member_id
         WHERE p.poll_id = ?
@@ -586,13 +1031,25 @@ function listParticipants(db: AvailabilityDb, pollId: string): ParticipantRow[] 
     is_active: number | null;
     member_deleted_at: string | null;
     created_at: string;
+    consent_status: ConsentStatus | null;
+    share_courses: number | null;
+    share_events: number | null;
+    consent_updated_at: string | null;
   }>;
   return rows.map((r) => ({
     member_id: r.member_id,
     name: r.name,
     active: Number(r.is_active) === 1 && !r.member_deleted_at,
     created_at: r.created_at,
+    consent_status: r.consent_status ?? 'pending',
+    share_courses: Number(r.share_courses) === 1 ? 1 : 0,
+    share_events: Number(r.share_events) === 1 ? 1 : 0,
+    consent_updated_at: r.consent_updated_at,
   }));
+}
+
+function getParticipantRow(db: AvailabilityDb, pollId: string, memberId: string): ParticipantRow | undefined {
+  return listParticipants(db, pollId).find((p) => p.member_id === memberId);
 }
 
 function isParticipant(db: AvailabilityDb, pollId: string, memberId: string): boolean {
@@ -741,9 +1198,15 @@ export function createAvailabilityPoll(
       now,
     );
     const insertParticipant = db.prepare(
-      `INSERT INTO family_availability_participants (poll_id, member_id, created_at) VALUES (?, ?, ?)`,
+      `INSERT INTO family_availability_participants
+         (poll_id, member_id, created_at, consent_status, consent_updated_at, share_courses, share_events)
+       VALUES (?, ?, ?, ?, ?, 0, 0)`,
     );
-    for (const memberId of memberIds) insertParticipant.run(id, memberId, now);
+    for (const memberId of memberIds) {
+      // 发起人邀请自己时视为本人同意；其他成员保持 pending，必须本人显式确认。
+      const consent = memberId === creatorId ? 'granted' : 'pending';
+      insertParticipant.run(id, memberId, now, consent, consent === 'granted' ? now : null);
+    }
   })();
 
   const row = getPollRow(db, id)!;
@@ -806,6 +1269,7 @@ export function getAvailabilityPollDetail(
 ): {
   poll: PublicPoll;
   members: MemberAvailability[];
+  intersection: PublicIntersection | null;
   candidates: PublicSlot[];
   selected: {
     slot: PublicSlot;
@@ -818,25 +1282,51 @@ export function getAvailabilityPollDetail(
   const isCreator = poll.creator_id === viewerId;
   const participants = listParticipants(db, pollId);
 
-  const membersOut: MemberAvailability[] = [];
+  const computedByMember = new Map<string, ComputedAvailability>();
+  const grantedComputed: ComputedAvailability[] = [];
+  let knownCount = 0;
   for (const p of participants) {
-    if (p.active) {
-      const intervals = dayAvailabilityToIntervals(computeMemberAvailability(db, p.member_id, poll));
-      membersOut.push({
-        member_id: p.member_id,
-        name: p.name,
-        participant: true,
-        availability: 'known',
-        busy: intervals.busy,
-        free: intervals.free,
-      });
-    } else {
-      // 已停用/已删除的参与者：不计算、不返回任何区间。
-      membersOut.push({ member_id: p.member_id, name: p.name, participant: true, availability: 'unknown' });
+    const computed = computeMemberAvailability(db, p, poll);
+    computedByMember.set(p.member_id, computed);
+    if (p.active && p.consent_status === 'granted') {
+      grantedComputed.push(computed);
+      if (computed.known) knownCount += 1;
     }
   }
 
-  // 发起人可以看到其他在册成员为「未参与/时间未知」，但不出现任何忙闲区间；非发起人只看到参与者。
+  // 隐私：成员条目只给聚合/状态；其他人的忙闲区间一律不返回，只有本人能看到自己的区间。
+  const viewerParticipant = participants.find((p) => p.member_id === viewerId);
+  const viewerGranted =
+    !!viewerParticipant && viewerParticipant.active && viewerParticipant.consent_status === 'granted';
+  const canSeeIntersection = isCreator || viewerGranted;
+  const intersection: PublicIntersection | null = canSeeIntersection
+    ? aggregateIntersection(grantedComputed, knownCount)
+    : null;
+
+  const membersOut: MemberAvailability[] = [];
+  for (const p of participants) {
+    const computed = computedByMember.get(p.member_id)!;
+    const consentStatus: PublicConsentStatus = p.active ? p.consent_status : 'inactive';
+    const entry: MemberAvailability = {
+      member_id: p.member_id,
+      name: p.name,
+      participant: true,
+      consent_status: consentStatus,
+      availability: computed.known ? 'known' : 'unknown',
+    };
+    if (p.member_id === viewerId) {
+      entry.share_courses = p.share_courses === 1;
+      entry.share_events = p.share_events === 1;
+      if (computed.known && computed.days) {
+        const intervals = dayAvailabilityToIntervals(computed.days);
+        entry.busy = intervals.busy;
+        entry.free = intervals.free;
+      }
+    }
+    membersOut.push(entry);
+  }
+
+  // 发起人可以看到其他在册成员为「未参与」，但不出现任何忙闲区间；非发起人只看到参与者。
   if (isCreator) {
     const participantIdSet = new Set(participants.map((p) => p.member_id));
     const others = db
@@ -848,6 +1338,7 @@ export function getAvailabilityPollDetail(
         member_id: other.id,
         name: other.name,
         participant: false,
+        consent_status: 'not_participant',
         availability: 'unknown',
       });
     }
@@ -904,8 +1395,69 @@ export function getAvailabilityPollDetail(
   return {
     poll: publicPoll(db, poll, viewerId),
     members: membersOut,
+    intersection,
     candidates,
     selected,
+  };
+}
+
+export interface ConsentInput {
+  action?: ConsentAction | null;
+  share_courses?: boolean | null;
+  share_events?: boolean | null;
+}
+
+/**
+ * 记录/更新本人对本次投票的参与同意与共享范围。只有参与者本人可以操作；
+ * 不能替别人同意，非参与者即使可见投票（发起人）也无权代确认。
+ */
+export function setAvailabilityConsent(
+  db: AvailabilityDb,
+  actorId: string,
+  pollId: string,
+  input: ConsentInput,
+): ReturnType<typeof getAvailabilityPollDetail> & { consent: PublicMyConsent } {
+  const poll = requireVisiblePoll(db, pollId, actorId);
+  if (poll.status === 'cancelled') throw new HttpError(409, 'poll_cancelled', '投票已取消');
+  const participant = getParticipantRow(db, pollId, actorId);
+  if (!participant) throw new HttpError(403, 'not_participant', '只有本次参与者本人可以确认参与');
+  if (!participant.active) throw new HttpError(409, 'member_inactive', '当前成员已停用');
+  const action = input.action;
+  if (action !== 'grant' && action !== 'revoke') {
+    throw new HttpError(400, 'invalid_input', 'action 只能为 grant 或 revoke');
+  }
+
+  const now = nowIso();
+  let shareCourses = participant.share_courses === 1;
+  let shareEvents = participant.share_events === 1;
+  if (action === 'revoke') {
+    // 撤回即取消所有可选共享，重新同意时必须再次显式选择。
+    shareCourses = false;
+    shareEvents = false;
+  } else {
+    if (typeof input.share_courses === 'boolean') shareCourses = input.share_courses;
+    if (typeof input.share_events === 'boolean') shareEvents = input.share_events;
+  }
+  const status: ConsentStatus = action === 'grant' ? 'granted' : 'revoked';
+
+  db.transaction(() => {
+    db.prepare(
+      `UPDATE family_availability_participants
+          SET consent_status = ?, consent_updated_at = ?, share_courses = ?, share_events = ?
+        WHERE poll_id = ? AND member_id = ?`,
+    ).run(status, now, shareCourses ? 1 : 0, shareEvents ? 1 : 0, pollId, actorId);
+    db.prepare(`UPDATE family_availability_polls SET updated_at = ? WHERE id = ?`).run(now, pollId);
+  })();
+
+  const detail = getAvailabilityPollDetail(db, actorId, pollId);
+  return {
+    ...detail,
+    consent: {
+      member_id: actorId,
+      consent_status: status,
+      share_courses: shareCourses,
+      share_events: shareEvents,
+    },
   };
 }
 
@@ -913,11 +1465,23 @@ export function getAvailabilityPollDetail(
 // candidate computation
 // ---------------------------------------------------------------------------
 
-function computeCommonSlots(db: AvailabilityDb, poll: PollRow, memberIds: string[]): CandidateSlot[] {
-  if (memberIds.length === 0) return [];
+function computeCommonSlots(
+  db: AvailabilityDb,
+  poll: PollRow,
+  participants: ParticipantRow[],
+): { candidates: CandidateSlot[]; knownIds: string[]; unknownCount: number } {
+  // 只有「本人已同意」且账号有效的成员进入交集；未同意、已撤回、已停用一律不计算。
+  const granted = participants.filter((p) => p.active && p.consent_status === 'granted');
+  const computed = granted.map((p) => ({ p, computed: computeMemberAvailability(db, p, poll) }));
+  const knownIds = computed.filter((x) => x.computed.known).map((x) => x.p.member_id);
+  const unknownCount = computed.length - knownIds.length;
+  if (granted.length === 0 || unknownCount > 0) {
+    return { candidates: [], knownIds, unknownCount };
+  }
+
   const dates = eachDate(poll.date_from, poll.date_to);
-  const freeByMember: Array<Map<string, Array<[number, number]>>> = memberIds.map((memberId) => {
-    const days = computeMemberAvailability(db, memberId, poll);
+  const freeByMember: Array<Map<string, Array<[number, number]>>> = computed.map((x) => {
+    const days = x.computed.days!;
     return new Map(days.map((d) => [d.date, d.free]));
   });
 
@@ -941,7 +1505,7 @@ function computeCommonSlots(db: AvailabilityDb, poll: PollRow, memberIds: string
       let start = Math.ceil(s / SLOT_STEP_MINUTES) * SLOT_STEP_MINUTES;
       while (start + duration <= e) {
         if (localMsAt(date, start) > now) {
-          candidates.push({ date, startMin: start, endMin: start + duration, participantCount: memberIds.length });
+          candidates.push({ date, startMin: start, endMin: start + duration, participantCount: granted.length });
         }
         start = Math.ceil((start + duration) / SLOT_STEP_MINUTES) * SLOT_STEP_MINUTES;
       }
@@ -953,24 +1517,60 @@ function computeCommonSlots(db: AvailabilityDb, poll: PollRow, memberIds: string
       b.participantCount - a.participantCount ||
       localMsAt(a.date, a.startMin) - localMsAt(b.date, b.startMin),
   );
-  return candidates.slice(0, MAX_PROPOSED_SLOTS);
+  return { candidates: candidates.slice(0, MAX_PROPOSED_SLOTS), knownIds, unknownCount };
+}
+
+/** 选定/接受前复验：当前所有已同意参与者的可用性是否仍覆盖这个时段。 */
+function slotAvailabilityState(
+  db: AvailabilityDb,
+  poll: PollRow,
+  participants: ParticipantRow[],
+  date: string,
+  startMin: number,
+  endMin: number,
+): { state: 'ok' | 'unknown' | 'conflict'; grantedCount: number; knownCount: number } {
+  const granted = participants.filter((p) => p.active && p.consent_status === 'granted');
+  if (granted.length === 0) return { state: 'unknown', grantedCount: 0, knownCount: 0 };
+  let conflict = false;
+  let unknown = false;
+  let knownCount = 0;
+  for (const p of granted) {
+    const computed = computeMemberAvailability(db, p, poll);
+    if (!computed.known || !computed.days) {
+      unknown = true;
+      continue;
+    }
+    knownCount += 1;
+    const day = computed.days.find((d) => d.date === date);
+    const covered = !!day && day.free.some(([s, e]) => s <= startMin && e >= endMin);
+    if (!covered) conflict = true;
+  }
+  return {
+    state: unknown ? 'unknown' : conflict ? 'conflict' : 'ok',
+    grantedCount: granted.length,
+    knownCount,
+  };
 }
 
 export function proposeAvailabilitySlots(
   db: AvailabilityDb,
   actorId: string,
   pollId: string,
-): { poll: PublicPoll; candidates: PublicSlot[]; known_participant_count: number } {
+): {
+  poll: PublicPoll;
+  candidates: PublicSlot[];
+  known_participant_count: number;
+  unknown_participant_count: number;
+} {
   const poll = requireCreatorPoll(db, pollId, actorId);
   if (poll.status === 'cancelled') throw new HttpError(409, 'poll_cancelled', '投票已取消');
   if (poll.status === 'selected') {
     throw new HttpError(409, 'slot_selected', '已选定共同时段，如需重新推荐请先取消已选时段');
   }
 
-  const knownIds = listParticipants(db, pollId)
-    .filter((p) => p.active)
-    .map((p) => p.member_id);
-  const proposals = computeCommonSlots(db, poll, knownIds);
+  const participants = listParticipants(db, pollId);
+  const result = computeCommonSlots(db, poll, participants);
+  const proposals = result.candidates;
   const now = nowIso();
 
   db.transaction(() => {
@@ -1012,7 +1612,12 @@ export function proposeAvailabilitySlots(
       )
       .all(pollId) as SlotRow[]
   ).map(publicSlot);
-  return { poll: publicPoll(db, fresh, actorId), candidates, known_participant_count: knownIds.length };
+  return {
+    poll: publicPoll(db, fresh, actorId),
+    candidates,
+    known_participant_count: result.knownIds.length,
+    unknown_participant_count: result.unknownCount,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1037,6 +1642,24 @@ export function chooseAvailabilitySlot(
   }
 
   const participants = listParticipants(db, pollId);
+  // 旧候选不能继续使用过期结果：选定前按当前同意范围与占用重新校验。
+  const freshness = slotAvailabilityState(
+    db,
+    poll,
+    participants,
+    slot.date,
+    slot.start_minutes,
+    slot.end_minutes,
+  );
+  if (freshness.state === 'unknown' || freshness.grantedCount === 0) {
+    throw new HttpError(409, 'availability_unknown', '还有参与者未同意或资料未知，请重新推荐候选时段');
+  }
+  if (freshness.state === 'conflict' || freshness.grantedCount !== slot.participant_count) {
+    throw new HttpError(409, 'slot_stale', '空闲情况已变化，请重新推荐候选时段');
+  }
+  if (localMsAt(slot.date, slot.start_minutes) <= Date.now()) {
+    throw new HttpError(409, 'slot_stale', '该候选时段已经过去，请重新推荐候选时段');
+  }
   const now = nowIso();
   db.transaction(() => {
     // 重新选择时，旧选中时段及其待响应/已接受邀请自动作废。
@@ -1069,7 +1692,7 @@ export function chooseAvailabilitySlot(
         slotId,
         p.member_id,
         actorId,
-        shiftFingerprint(db, p.member_id, slot.date),
+        availabilityFingerprint(db, p, slot.date),
         now,
         now,
       );
@@ -1144,22 +1767,25 @@ export function respondAvailabilityInvitation(
     return { poll: publicPoll(db, getPollRow(db, poll.id)!, actorId), invitation: publicInvitation(db, freshInv, slot.date) };
   }
 
-  // 接受前再校验一次当前空闲情况：若已与本人现有班次冲突，不暴露具体班次，只提示时段冲突。
-  const member = db
-    .prepare(`SELECT is_active, deleted_at FROM members WHERE id = ?`)
-    .get(actorId) as { is_active: number; deleted_at: string | null } | undefined;
-  if (!member || Number(member.is_active) !== 1 || member.deleted_at) {
+  // 接受前再校验本人同意与当前空闲情况：不暴露具体班次/课程/日程，只提示冲突或资料未知。
+  const participant = getParticipantRow(db, poll.id, actorId);
+  if (!participant || !participant.active) {
     throw new HttpError(409, 'member_inactive', '当前成员已停用');
   }
-  const slotStart = localMsAt(slot.date, slot.start_minutes);
-  const slotEnd = localMsAt(slot.date, slot.end_minutes);
-  const occurrences = computeOccurrences(db, actorId, [addDays(slot.date, -1), slot.date]);
-  const conflict = occurrences.some((o) => o.startMs < slotEnd && o.endMs > slotStart);
-  if (conflict) {
+  if (participant.consent_status !== 'granted') {
+    throw new HttpError(409, 'consent_required', '请先确认同意参与本次空闲共享');
+  }
+  const computed = computeMemberAvailability(db, participant, poll);
+  if (!computed.known || !computed.days) {
+    throw new HttpError(409, 'availability_unknown', '你的空闲资料待确认，暂无法接受邀请');
+  }
+  const day = computed.days.find((d) => d.date === slot.date);
+  const covered = !!day && day.free.some(([s, e]) => s <= slot.start_minutes && e >= slot.end_minutes);
+  if (!covered) {
     throw new HttpError(409, 'slot_conflict', '该时段与你的现有安排冲突，无法接受');
   }
 
-  const fingerprint = shiftFingerprint(db, actorId, slot.date);
+  const fingerprint = availabilityFingerprint(db, participant, slot.date);
   db.transaction(() => {
     db.prepare(
       `UPDATE family_availability_invitations

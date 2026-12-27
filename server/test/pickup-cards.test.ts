@@ -1109,6 +1109,326 @@ test('过期自动终态；校验错误、未知卡、清洗函数单测与家�
   assert.equal(activeForPkg2.n, 0);
 });
 
+// ===========================================================================
+// 8) 家庭代取闭环：按包裹查活动卡 / 只发引用与脱敏摘要 / 幂等重发 / 签收后不重开
+// ===========================================================================
+test('active 查询：有卡直达，无卡为 null；仅货主可查自己的包裹', async () => {
+  const pkg = insertPackage(owner.id, {
+    status: 'pickup',
+    title: '普通包裹',
+    tracking_no: 'ZT0000000000777',
+    pickup_code: '884812',
+    notes: '原始备注 13812345678',
+    phone_tail: '8899',
+    pickup_station: '菜鸟驿站 东门',
+  });
+  const before = await call(app, 'GET', `/api/pickup-cards/active?package_id=${pkg}`, owner.key);
+  assert.equal(before.status, 200, before.raw);
+  assert.equal(before.body.card, null);
+  assert.equal(before.body.package_status, 'pickup');
+  assertNoLeak(before.raw, 'active 无卡');
+
+  // 缺参数 / 未知包裹 / 他人包裹
+  assert.equal((await call(app, 'GET', '/api/pickup-cards/active', owner.key)).status, 400);
+  assert.equal((await call(app, 'GET', '/api/pickup-cards/active?package_id=nope', owner.key)).status, 404);
+  const notMine = await call(app, 'GET', `/api/pickup-cards/active?package_id=${pkg}`, helperB.key);
+  assert.equal(notMine.status, 404, '家人不能借 active 查货主包裹');
+  assert.equal(notMine.body.card, undefined);
+
+  const created = await createCard(owner.key, {
+    package_id: pkg,
+    pickup_by: future(24),
+    title: '降噪耳机',
+    station: '菜鸟驿站 东门',
+    note: '放门口',
+  });
+  assert.equal(created.status, 201, created.raw);
+  const cardId = String(created.body.card.id);
+  const after = await call(app, 'GET', `/api/pickup-cards/active?package_id=${pkg}`, owner.key);
+  assert.equal(after.status, 200, after.raw);
+  assert.equal(after.body.card.id, cardId);
+  assert.equal(after.body.card.status, 'open');
+  assertNoLeak(after.raw, 'active 有卡');
+
+  // 重复发起同一包裹 → 409 active_card_exists + 原卡（不再新建）
+  const again = await createCard(owner.key, { package_id: pkg, pickup_by: future(48) });
+  assert.equal(again.status, 409, again.raw);
+  assert.equal(again.body.error, 'active_card_exists');
+  assert.equal(again.body.card.id, cardId, '重复发起必须返回原卡');
+  assert.equal((db.prepare('SELECT COUNT(*) AS n FROM pickup_cards WHERE package_id = ?').get(pkg) as { n: number }).n, 1);
+
+  // 签收关单后 active 为 null，且同一个包裹不能再新建代取卡
+  const delivered = pickupLib.syncPickupCardsFromLogistics(db, {
+    ownerId: owner.id,
+    packageId: pkg,
+    status: 'delivered',
+  });
+  assert.deepEqual(delivered.closed_card_ids, [cardId]);
+  db.prepare('UPDATE packages SET status = ? WHERE id = ?').run('delivered', pkg);
+  const afterDelivered = await call(app, 'GET', `/api/pickup-cards/active?package_id=${pkg}`, owner.key);
+  assert.equal(afterDelivered.status, 200, afterDelivered.raw);
+  assert.equal(afterDelivered.body.card, null);
+  const reCreate = await createCard(owner.key, { package_id: pkg, pickup_by: future(24) });
+  assert.equal(reCreate.status, 409, reCreate.raw);
+  assert.equal(reCreate.body.error, 'package_delivered');
+});
+
+test('发到家庭群：只发卡片引用与脱敏摘要；幂等重发同一引用；状态回写原消息', async () => {
+  const bus = await import('../src/lib/event-bus.js');
+  const res = await import('../src/lib/resources.js');
+  const pkg = insertPackage(owner.id, {
+    status: 'pickup',
+    title: '普通包裹',
+    tracking_no: 'ZT9876543210123',
+    pickup_code: '884812',
+    notes: '原始备注：保密备注 13812345678',
+    phone_tail: '8899',
+    pickup_station: '菜鸟驿站 东门',
+  });
+  const created = await createCard(owner.key, {
+    package_id: pkg,
+    pickup_by: future(24),
+    title: '降噪耳机',
+    station: '菜鸟驿站 东门',
+    note: '放门口',
+  });
+  assert.equal(created.status, 201, created.raw);
+  const cardId = String(created.body.card.id);
+  const versionBeforeShare = created.body.card.version;
+
+  // 非货主不能分享
+  const forbidden = await call(app, 'POST', `/api/pickup-cards/${cardId}/share`, helperB.key, {});
+  assert.equal(forbidden.status, 403, forbidden.raw);
+  assert.equal(forbidden.body.error, 'forbidden');
+  // 带任意字段被拒（摘要不能由客户端注入）
+  const injected = await call(app, 'POST', `/api/pickup-cards/${cardId}/share`, owner.key, {
+    content: '取件码 884812',
+  });
+  assert.equal(injected.status, 400, injected.raw);
+  assert.equal(injected.body.error, 'invalid_body');
+  // 未知卡
+  const unknown = await call(app, 'POST', '/api/pickup-cards/nope/share', owner.key, {});
+  assert.equal(unknown.status, 404, unknown.raw);
+
+  const events: Array<Record<string, any>> = [];
+  const off = bus.onEvent((e) => {
+    if (e.type === 'family_message') events.push(e as unknown as Record<string, any>);
+  });
+  try {
+    const first = await call(app, 'POST', `/api/pickup-cards/${cardId}/share`, owner.key, {});
+    assert.equal(first.status, 201, first.raw);
+    assert.equal(first.body.created, true);
+    assert.equal(first.body.card.id, cardId);
+    assert.equal(first.body.card.version, versionBeforeShare, '分享不得推进卡片版本');
+    const msg = first.body.message;
+    assert.equal(msg.linked_entity_type, 'pickup_card');
+    assert.equal(msg.linked_entity_id, cardId);
+    assert.equal(msg.linked_status, 'open');
+    assert.equal(msg.owner_id, owner.id);
+    assert.equal(msg.content.includes('菜鸟驿站'), true);
+    assert.equal(msg.content.includes('留言：放门口'), true);
+    assert.equal(msg.content.includes('取件码'), false);
+    assert.equal(msg.content.includes('原始待办'), false);
+    assert.equal(msg.content.includes(pkg), false, '家庭群消息不得带包裹 ID');
+    // 货主视图允许带本人的 owner_context（包裹关联只给货主），家人视图没有
+    const familyView = await call(app, 'GET', `/api/pickup-cards/${cardId}`, helperB.key);
+    assert.equal(familyView.status, 200, familyView.raw);
+    assert.equal(familyView.body.card.owner_context, undefined);
+    assert.equal(familyView.raw.includes(pkg), false, '家人视图不得出现包裹 ID');
+    assertNoLeak(first.raw, '分享响应');
+
+    // 落库：仅引用 + 摘要；卡片回填 family_message_id，消息不写入卡片其余字段
+    const row = db.prepare('SELECT * FROM family_messages WHERE id = ?').get(msg.id) as Record<string, any>;
+    assert.equal(row.linked_entity_type, 'pickup_card');
+    assert.equal(row.linked_entity_id, cardId);
+    assert.equal(row.content, msg.content);
+    assertNoLeak(JSON.stringify(row), '家庭消息行');
+    assert.equal(
+      (db.prepare('SELECT family_message_id FROM pickup_cards WHERE id = ?').get(cardId) as { family_message_id: string }).family_message_id,
+      msg.id,
+    );
+
+    // 幂等：再次分享返回同一条消息，不新建
+    const second = await call(app, 'POST', `/api/pickup-cards/${cardId}/share`, owner.key, {});
+    assert.equal(second.status, 200, second.raw);
+    assert.equal(second.body.created, false);
+    assert.equal(second.body.message.id, msg.id);
+    assert.equal(second.body.message.change_seq, msg.change_seq, '幂等重发不应触发变更事件');
+    const linkedCount = db
+      .prepare("SELECT COUNT(*) AS n FROM family_messages WHERE linked_entity_type = 'pickup_card' AND linked_entity_id = ?")
+      .get(cardId) as { n: number };
+    assert.equal(linkedCount.n, 1);
+
+    // 家人接手 → 原消息只推 linked_update（不带正文），linked_status 实时变 accepted
+    events.length = 0;
+    const accepted = await action(helperB.key, cardId, 'accept', 1);
+    assert.equal(accepted.status, 200, accepted.raw);
+    const afterAccept = db.prepare('SELECT * FROM family_messages WHERE id = ?').get(msg.id) as Record<string, any>;
+    assert.ok(Number(afterAccept.change_seq) > Number(row.change_seq), '状态变化应推进消息 change_seq');
+    assert.equal(afterAccept.content, msg.content, '状态变化不得改写消息正文');
+    const acceptedEvt = events.find((e) => e.payload?.action === 'linked_update' && e.payload?.linked_entity_id === cardId);
+    assert.ok(acceptedEvt, '接手后应推送 linked_update 给原消息');
+    assert.equal(acceptedEvt.resourceId, msg.id);
+    assert.equal(acceptedEvt.payload.linked_status, 'accepted');
+    assert.equal('content' in acceptedEvt.payload, false, 'linked_update 不得带正文');
+    assert.equal((res.decorateFamilyMessageRow(db, afterAccept, helperB) as Record<string, any>).linked_status, 'accepted');
+    assert.equal(res.resolveLinkedStatus(db, 'pickup_card', cardId), 'accepted');
+    // 接手后再分享：仍是同一条引用（不新发），created=false
+    const afterAcceptedShare = await call(app, 'POST', `/api/pickup-cards/${cardId}/share`, owner.key, {});
+    assert.equal(afterAcceptedShare.status, 200, afterAcceptedShare.raw);
+    assert.equal(afterAcceptedShare.body.created, false);
+    assert.equal(afterAcceptedShare.body.message.id, msg.id);
+
+    // 货主撤回 → 原消息 linked_status withdrawn；已结束的卡不能再发群
+    events.length = 0;
+    const withdrawn = await action(owner.key, cardId, 'withdraw', 2);
+    assert.equal(withdrawn.status, 200, withdrawn.raw);
+    const afterWithdraw = db.prepare('SELECT * FROM family_messages WHERE id = ?').get(msg.id) as Record<string, any>;
+    assert.equal((res.decorateFamilyMessageRow(db, afterWithdraw, helperB) as Record<string, any>).linked_status, 'withdrawn');
+    const withdrawEvt = events.find((e) => e.payload?.action === 'linked_update' && e.payload?.linked_status === 'withdrawn');
+    assert.ok(withdrawEvt, '撤回后应推送 linked_update(withdrawn)');
+    assert.equal('content' in withdrawEvt.payload, false);
+    const shareClosed = await call(app, 'POST', `/api/pickup-cards/${cardId}/share`, owner.key, {});
+    assert.equal(shareClosed.status, 409, shareClosed.raw);
+    assert.equal(shareClosed.body.error, 'invalid_transition');
+    assert.equal(shareClosed.body.card.status, 'withdrawn');
+    assertNoLeak(shareClosed.raw, '已结束卡片分享');
+  } finally {
+    off();
+  }
+});
+
+test('旧流程附带 family_message_id 创建：消息只变成卡片引用（不改正文），并推 linked_update', async () => {
+  const bus = await import('../src/lib/event-bus.js');
+  const events: Array<Record<string, any>> = [];
+  const off = bus.onEvent((e) => {
+    if (e.type === 'family_message') events.push(e as unknown as Record<string, any>);
+  });
+  try {
+    const ts = new Date().toISOString();
+    const msgId = randomUUID();
+    const legacyText = '谁能帮拿一下 取件码 884812';
+    db.prepare(
+      `INSERT INTO family_messages (id, owner_id, author_name, content, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(msgId, owner.id, owner.name, legacyText, ts, ts);
+    const pkg = insertPackage(owner.id, { status: 'pickup', title: '普通包裹', pickup_code: '884812' });
+    const created = await createCard(owner.key, {
+      package_id: pkg,
+      pickup_by: future(24),
+      family_message_id: msgId,
+      title: '降噪耳机',
+    });
+    assert.equal(created.status, 201, created.raw);
+    const cardId = String(created.body.card.id);
+    const row = db.prepare('SELECT * FROM family_messages WHERE id = ?').get(msgId) as Record<string, any>;
+    assert.equal(row.linked_entity_type, 'pickup_card');
+    assert.equal(row.linked_entity_id, cardId);
+    assert.equal(row.content, legacyText, '旧消息正文不得被改写');
+    assert.equal(
+      (db.prepare('SELECT family_message_id FROM pickup_cards WHERE id = ?').get(cardId) as { family_message_id: string }).family_message_id,
+      msgId,
+    );
+    const linkedEvt = events.find((e) => e.payload?.action === 'linked_update' && e.payload?.linked_entity_id === cardId);
+    assert.ok(linkedEvt, '应推送 linked_update 事件');
+    assert.equal(linkedEvt.payload.linked_entity_type, 'pickup_card');
+    assert.equal(linkedEvt.payload.linked_status, 'open');
+    assert.equal('content' in linkedEvt.payload, false);
+
+    // 卡片创建后客户端调用 share：原样返回同一条已有关联消息，不新发第二条
+    const shared = await call(app, 'POST', `/api/pickup-cards/${cardId}/share`, owner.key, {});
+    assert.equal(shared.status, 200, shared.raw);
+    assert.equal(shared.body.created, false);
+    assert.equal(shared.body.message.id, msgId);
+    assert.equal(
+      (db.prepare("SELECT COUNT(*) AS n FROM family_messages WHERE linked_entity_type = 'pickup_card' AND linked_entity_id = ?").get(cardId) as { n: number }).n,
+      1,
+    );
+  } finally {
+    off();
+  }
+});
+
+test('快递签收联动代取卡与待办：签收后停提醒；乱序旧 pickup 不重开待办/卡片', async () => {
+  const todoLib = await import('../src/lib/package-todo.js');
+  const res = await import('../src/lib/resources.js');
+  const trackingNo = 'SF0000000001234';
+  const pkg = insertPackage(owner.id, {
+    status: 'pickup',
+    title: '降噪耳机',
+    tracking_no: trackingNo,
+    pickup_code: '884812',
+    pickup_station: '菜鸟驿站 东门',
+    notes: '原始备注',
+  });
+  const base = {
+    ownerId: owner.id,
+    packageId: pkg,
+    trackingNo,
+    packageTitle: '降噪耳机',
+    carrier: '顺丰速运',
+    pickupStation: '菜鸟驿站 东门',
+    pickupCode: '884812',
+    todayYmd: '2026-12-27',
+  };
+  const t1 = todoLib.syncPackagePickupTodo(db, { ...base, status: 'pickup', nowIso: '2026-12-27T02:00:00.000Z' });
+  assert.equal(t1.action, 'created');
+  const t2 = todoLib.syncPackagePickupTodo(db, { ...base, status: 'pickup', nowIso: '2026-12-27T02:10:00.000Z' });
+  assert.equal(t2.action, 'none', '重复查单不重复建待办');
+
+  const created = await createCard(owner.key, {
+    package_id: pkg,
+    pickup_by: future(24),
+    title: '降噪耳机',
+    station: '菜鸟驿站 东门',
+    note: '放门口',
+  });
+  assert.equal(created.status, 201, created.raw);
+  const cardId = String(created.body.card.id);
+  const shared = await call(app, 'POST', `/api/pickup-cards/${cardId}/share`, owner.key, {});
+  assert.equal(shared.status, 201, shared.raw);
+  const msgId = String(shared.body.message.id);
+
+  // 签收（物流 delivered）：待办自动完成 + 代取卡关闭 + 提醒停止 + 原消息引用实时 closed
+  const t3 = todoLib.syncPackagePickupTodo(db, { ...base, status: 'delivered', nowIso: '2026-12-27T05:00:00.000Z' });
+  assert.equal(t3.action, 'completed');
+  const cardRow = db.prepare('SELECT status, close_reason, closed_at FROM pickup_cards WHERE id = ?').get(cardId) as {
+    status: string;
+    close_reason: string;
+    closed_at: string | null;
+  };
+  assert.equal(cardRow.status, 'closed');
+  assert.equal(cardRow.close_reason, 'logistics_delivered');
+  assert.ok(cardRow.closed_at);
+  assert.equal(pendingReminderCount(cardId), 0, '签收后不应有未看/未取消的提醒');
+  assert.equal(
+    (db.prepare('SELECT COUNT(*) AS n FROM pickup_card_reminders WHERE card_id = ? AND cancelled_at IS NULL').get(cardId) as { n: number }).n,
+    0,
+    '签收后相关提醒必须全部取消',
+  );
+  const msgRow = db.prepare('SELECT * FROM family_messages WHERE id = ?').get(msgId) as Record<string, any>;
+  assert.equal(res.resolveLinkedStatus(db, 'pickup_card', cardId), 'closed');
+  assert.equal((res.decorateFamilyMessageRow(db, msgRow, helperB) as Record<string, any>).linked_status, 'closed');
+  const shareClosed = await call(app, 'POST', `/api/pickup-cards/${cardId}/share`, owner.key, {});
+  assert.equal(shareClosed.status, 409, shareClosed.raw);
+  assert.equal(shareClosed.body.error, 'invalid_transition');
+
+  // 乱序旧状态：签收后又来一次旧 pickup，不重开待办、不重开卡、不新建提醒
+  const t4 = todoLib.syncPackagePickupTodo(db, { ...base, status: 'pickup', nowIso: '2026-12-27T04:00:00.000Z' });
+  assert.equal(t4.action, 'none', '签收后乱序 pickup 不得重开待办');
+  assert.equal((db.prepare('SELECT is_completed FROM todos WHERE id = ?').get(t1.todo_id) as { is_completed: number }).is_completed, 1);
+  const sourceKey = todoLib.packagePickupSourceKey(owner.id, pkg, trackingNo);
+  assert.equal((db.prepare('SELECT COUNT(*) AS n FROM todos WHERE source_key = ?').get(sourceKey) as { n: number }).n, 1);
+  assert.equal((db.prepare('SELECT status FROM pickup_cards WHERE id = ?').get(cardId) as { status: string }).status, 'closed');
+  assert.equal(pendingReminderCount(cardId), 0);
+
+  // 待办被用户删除后，旧 pickup 也不能重建
+  db.prepare('UPDATE todos SET deleted_at = ? WHERE id = ?').run('2026-12-27T06:00:00.000Z', t1.todo_id);
+  const t5 = todoLib.syncPackagePickupTodo(db, { ...base, status: 'pickup', nowIso: '2026-12-27T07:00:00.000Z' });
+  assert.equal(t5.action, 'none');
+  assert.equal((db.prepare('SELECT COUNT(*) AS n FROM todos WHERE source_key = ?').get(sourceKey) as { n: number }).n, 1, '已删除的取件待办不得被重建');
+});
+
 // 收尾：清理临时数据库与连接
 test('cleanup', async () => {
   await app.close();

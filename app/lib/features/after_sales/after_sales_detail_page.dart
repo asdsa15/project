@@ -11,6 +11,7 @@ import 'package:flutter/material.dart';
 import '../../services/app_state.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/common/app_card.dart';
+import 'after_sales_impact_sheet.dart';
 import 'after_sales_models.dart';
 import 'after_sales_repository.dart';
 import 'after_sales_sheets.dart';
@@ -22,11 +23,16 @@ class AfterSalesDetailPage extends StatefulWidget {
     required this.state,
     required this.caseId,
     this.initial,
+    this.focusItemId,
   });
 
   final AppState state;
   final String caseId;
   final AfterSalesCase? initial;
+
+  /// 从周决策等入口按条目 id 定位：加载完成后滚动到该条目并短暂高亮。
+  /// 未知、无权或已被删去的条目静默忽略，不改变整单详情的行为。
+  final String? focusItemId;
 
   @override
   State<AfterSalesDetailPage> createState() => _AfterSalesDetailPageState();
@@ -37,6 +43,8 @@ class _AfterSalesDetailPageState extends State<AfterSalesDetailPage> {
   AfterSalesCase? _case;
   bool _loading = false;
   String? _error;
+  final GlobalKey _focusAnchorKey = GlobalKey();
+  String? _focusStartedId;
 
   @override
   void initState() {
@@ -44,6 +52,7 @@ class _AfterSalesDetailPageState extends State<AfterSalesDetailPage> {
     _repo = AfterSalesRepository(widget.state);
     _case = widget.initial;
     _loading = widget.initial == null;
+    _scheduleFocus(widget.initial);
     _refresh(silent: widget.initial != null);
   }
 
@@ -62,6 +71,7 @@ class _AfterSalesDetailPageState extends State<AfterSalesDetailPage> {
         _error = null;
         _loading = false;
       });
+      _scheduleFocus(c);
     } catch (e) {
       if (!mounted) return;
       final hadData = _case != null;
@@ -80,6 +90,26 @@ class _AfterSalesDetailPageState extends State<AfterSalesDetailPage> {
   void _applyLatest(AfterSalesCase latest) {
     if (!mounted) return;
     setState(() => _case = latest);
+  }
+
+  /// 首帧之后滚动到目标条目（只做一次）。目标条目不在单内 → 静默忽略，不提示不报错。
+  void _scheduleFocus(AfterSalesCase? c) {
+    final id = widget.focusItemId;
+    if (id == null || id.isEmpty || c == null) return;
+    if (_focusStartedId == id) return;
+    if (!c.items.any((it) => it.id == id)) return;
+    _focusStartedId = id;
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
+      final anchor = _focusAnchorKey.currentContext;
+      if (anchor == null) return;
+      await Scrollable.ensureVisible(
+        anchor,
+        alignment: 0.12,
+        duration: const Duration(milliseconds: 260),
+        curve: Curves.easeOutCubic,
+      );
+    });
   }
 
   void _showSnack(String message) {
@@ -134,6 +164,35 @@ class _AfterSalesDetailPageState extends State<AfterSalesDetailPage> {
     if (res != null) {
       setState(() => _case = res);
       _showSnack(item == null ? '已添加整单备注。' : '已更新该条目的进展/备注。');
+    }
+  }
+
+  /// 「改一处先看影响」：确认寄回前看三栏与默认不勾选的库存处理选项；也用于寄回成功后的库存重试
+  /// 与「更正本次新增差额」。取消只关弹层（零写入）；提交后以服务端返回的最新售后单刷新。
+  Future<void> _openImpact(AfterSalesItem item, {String mode = 'return'}) async {
+    final c = _case;
+    if (c == null) return;
+    final res = await showModalBottomSheet<AfterSalesCase>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      backgroundColor: Theme.of(context).colorScheme.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(kRadiusSheet)),
+      ),
+      builder: (_) => AfterSalesImpactSheet(
+        repo: _repo,
+        caseView: c,
+        item: item,
+        mode: mode,
+        onCaseChanged: _applyLatest,
+      ),
+    );
+    if (!mounted) return;
+    if (res != null) {
+      setState(() => _case = res);
+      _showSnack(mode == 'correct' ? '已按当时新增的差额更正，并记了回执。' : '已按你的选择逐项记回执。');
+      await _refresh(silent: true);
     }
   }
 
@@ -243,7 +302,7 @@ class _AfterSalesDetailPageState extends State<AfterSalesDetailPage> {
     if (it.isReturn) {
       switch (it.status) {
         case 'opened':
-          return '登记已寄回';
+          return '确认寄回';
         case 'return_shipped':
           return '登记等待退款';
       }
@@ -271,6 +330,21 @@ class _AfterSalesDetailPageState extends State<AfterSalesDetailPage> {
   Widget build(BuildContext context) {
     final c = _case;
     final cs = Theme.of(context).colorScheme;
+    final bool focusing = (widget.focusItemId ?? '').isNotEmpty;
+    final List<Widget> children = c == null
+        ? const <Widget>[]
+        : <Widget>[
+            if (_loading)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: LinearProgressIndicator(
+                  minHeight: 2,
+                  color: cs.primary,
+                  backgroundColor: cs.primary.withValues(alpha: 0.12),
+                ),
+              ),
+            ..._buildContent(context, c),
+          ];
     return Scaffold(
       appBar: AppBar(
         title: const Text('售后详情'),
@@ -289,22 +363,22 @@ class _AfterSalesDetailPageState extends State<AfterSalesDetailPage> {
           ? _buildPlaceholder(context)
           : RefreshIndicator(
               onRefresh: () => _refresh(silent: true),
-              child: ListView(
-                padding: const EdgeInsets.fromLTRB(16, 6, 16, 36),
-                physics: const AlwaysScrollableScrollPhysics(),
-                children: <Widget>[
-                  if (_loading)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 8),
-                      child: LinearProgressIndicator(
-                        minHeight: 2,
-                        color: cs.primary,
-                        backgroundColor: cs.primary.withValues(alpha: 0.12),
+              child: focusing
+                  // 需要按条目 id 定位时一次构建全部内容；否则目标条目在视口外时 ListView
+                  // 不会构建它，就无法滚动过去（高亮也无法挂载）。
+                  ? SingleChildScrollView(
+                      padding: const EdgeInsets.fromLTRB(16, 6, 16, 36),
+                      physics: const AlwaysScrollableScrollPhysics(),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: children,
                       ),
+                    )
+                  : ListView(
+                      padding: const EdgeInsets.fromLTRB(16, 6, 16, 36),
+                      physics: const AlwaysScrollableScrollPhysics(),
+                      children: children,
                     ),
-                  ..._buildContent(context, c),
-                ],
-              ),
             ),
     );
   }
@@ -361,7 +435,7 @@ class _AfterSalesDetailPageState extends State<AfterSalesDetailPage> {
         title: '商品条目（${c.items.length}）',
         subtitle: '各条目分别推进、分别结清；退款按条目累计，不会互相顶替。',
       ),
-      for (final it in c.items) _buildItemCard(context, it),
+      for (final it in c.items) _buildItemRow(context, it),
       AfterSalesSectionTitle(
         title: '退款到账记录（${c.refunds.length}）',
         subtitle: c.hasReturnItems
@@ -689,6 +763,36 @@ class _AfterSalesDetailPageState extends State<AfterSalesDetailPage> {
     );
   }
 
+  /// 条目行。被 [AfterSalesDetailPage.focusItemId] 命中的那一条带稳定 key
+  /// `after-sales-focus-<itemId>`，进入页面后短暂高亮（约 2.6 秒渐隐），其余条目原样渲染。
+  Widget _buildItemRow(BuildContext context, AfterSalesItem it) {
+    final card = _buildItemCard(context, it);
+    final focusId = widget.focusItemId;
+    if (focusId == null || focusId != it.id) return card;
+    final cs = Theme.of(context).colorScheme;
+    return TweenAnimationBuilder<double>(
+      key: ValueKey('after-sales-focus-${it.id}'),
+      tween: Tween<double>(begin: 1, end: 0),
+      duration: const Duration(milliseconds: 2600),
+      curve: Curves.easeIn,
+      child: KeyedSubtree(key: _focusAnchorKey, child: card),
+      builder: (context, t, child) {
+        if (t <= 0.01) return child!;
+        return Container(
+          decoration: BoxDecoration(
+            color: cs.primary.withValues(alpha: 0.08 * t),
+            borderRadius: BorderRadius.circular(kRadiusCard),
+            border: Border.all(
+              color: cs.primary.withValues(alpha: 0.85 * t),
+              width: 1.5,
+            ),
+          ),
+          child: child,
+        );
+      },
+    );
+  }
+
   Widget _buildItemCard(BuildContext context, AfterSalesItem it) {
     final cs = Theme.of(context).colorScheme;
     final overdue = it.deadlineState == 'overdue';
@@ -987,11 +1091,29 @@ class _AfterSalesDetailPageState extends State<AfterSalesDetailPage> {
                 ),
               OutlinedButton.icon(
                 key: ValueKey('after_sales_event_${it.id}'),
-                onPressed: () => _addEvent(it),
+                onPressed: it.isReturn && it.status == 'opened'
+                    ? () => _openImpact(it, mode: 'return')
+                    : () => _addEvent(it),
                 style: outlinedStyle,
                 icon: const Icon(Icons.edit_note_rounded, size: 17),
                 label: Text(_eventActionLabel(it)),
               ),
+              if (_case?.pendingImpactRetryActions(it.id).isNotEmpty ?? false)
+                OutlinedButton.icon(
+                  key: ValueKey('after_sales_impact_retry_${it.id}'),
+                  onPressed: () => _openImpact(it, mode: 'return'),
+                  style: outlinedStyle,
+                  icon: const Icon(Icons.refresh_rounded, size: 17),
+                  label: const Text('重试库存处理'),
+                ),
+              if (_case?.correctableImpactReceipts(it.id).isNotEmpty ?? false)
+                TextButton.icon(
+                  key: ValueKey('after_sales_impact_correct_${it.id}'),
+                  onPressed: () => _openImpact(it, mode: 'correct'),
+                  style: textStyle,
+                  icon: const Icon(Icons.undo_rounded, size: 16),
+                  label: const Text('更正库存影响'),
+                ),
               TextButton.icon(
                 key: ValueKey('after_sales_link_asset_${it.id}'),
                 onPressed: () => _linkAsset(it),

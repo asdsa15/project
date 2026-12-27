@@ -14,10 +14,14 @@ import {
   createShoppingRun,
   ensurePurchaseFlowSchema,
   getPurchaseReceipt,
+  getRecentMatchedShoppingRun,
   getShoppingRun,
   getShoppingRunFamily,
+  listShoppingRunShares,
   normalizePurchasePayload,
   previewPurchaseReceipt,
+  revokeShoppingRunShare,
+  shareShoppingRun,
   submitShoppingRunMatch,
   undoPurchaseReceipt,
   undoPurchaseRun,
@@ -126,6 +130,41 @@ function seedShopping(
     `INSERT INTO shopping_items (id, owner_id, title, qty, added_by, claimed_by, is_done, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`,
   ).run(id, ownerId, title, qty, addedBy ?? ownerId, claimedBy, ts, ts);
+}
+
+function insertMember(db: Database.Database, id: string, name: string, role = 'member'): void {
+  const ts = isoTs();
+  db.prepare(
+    `INSERT INTO members (id, name, api_key_hash, role, joined_at, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
+  ).run(id, name, `hash-${id}`, role, ts, ts, ts);
+}
+
+function seedPaymentEvent(
+  db: Database.Database,
+  id: string,
+  ownerId: string,
+  amountCents: number | null,
+  occurredAt: string,
+  status = 'pending',
+  extra: { linkedTxnId?: string | null; kind?: string; direction?: string; merchant?: string } = {},
+): void {
+  const ts = isoTs();
+  db.prepare(
+    `INSERT INTO payment_events (id, owner_id, kind, direction, status, amount_cents, channel, source, merchant, occurred_at, linked_txn_id, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'wechat', 'chat', ?, ?, ?, ?, ?)`,
+  ).run(
+    id,
+    ownerId,
+    extra.kind ?? 'payment',
+    extra.direction ?? 'expense',
+    status,
+    amountCents,
+    extra.merchant ?? '盒马',
+    occurredAt,
+    extra.linkedTxnId ?? null,
+    ts,
+    ts,
+  );
 }
 
 type SiRow = { id: string; title: string; qty: string | null; claimed_by: string | null; is_done: number; deleted_at: string | null };
@@ -538,7 +577,7 @@ test('price failure does not roll back confirmed transaction/pantry; undo keeps 
 /* 6. 同额同日多笔候选                                                            */
 /* -------------------------------------------------------------------------- */
 
-test('same-amount candidates: explicit link, auto link only unclaimed, never merge into a claimed txn', () => {
+test('same-amount candidates: explicit link, single remaining candidate still requires explicit choice, never merge into a claimed txn', () => {
   const db = freshDb();
   seedTxn(db, 't-seed1', 'm1', 38.6, '2026-12-26T09:00:00+08:00', 'seed1');
   seedTxn(db, 't-seed2', 'm1', 38.6, '2026-12-26T09:20:00+08:00', 'seed2');
@@ -562,8 +601,17 @@ test('same-amount candidates: explicit link, auto link only unclaimed, never mer
   assert.equal(a.result?.transaction.linked, true);
   assert.equal(a.result?.transaction.created, false);
 
-  // 3) 再来一笔同额小票：seed1 已占用，只剩未占用的 seed2 → 自动只关联 seed2
-  const b = commitPurchaseReceipt(db, M1, receipt3860('r-b'));
+  // 3) 再来一笔同额小票：seed1 已占用，只剩未占用的 seed2 → 仍不得自动关联，返回唯一候选并要求明确选择
+  const oneLeft = expectHttp(() => commitPurchaseReceipt(db, M1, receipt3860('r-b')), 409, 'receipt_transaction_candidates');
+  assert.deepEqual(
+    (oneLeft.extra as { candidates: Array<{ transaction_id: string }> }).candidates.map((c) => c.transaction_id),
+    ['t-seed2'],
+    'single remaining unclaimed candidate must be returned instead of auto-linked',
+  );
+  assert.equal(count(db, 'purchase_receipts', `receipt_id = 'r-b'`), 0, '409 must not persist any receipt row');
+  assert.equal(one<{ note: string }>(db, `SELECT note FROM transactions WHERE id = 't-seed2'`).note, 'seed2');
+  // 用户明确选择「关联原账」后才关联 seed2
+  const b = commitPurchaseReceipt(db, M1, { ...receipt3860('r-b'), transaction_choice: { transaction_id: 't-seed2' } });
   assert.equal(b.txn_id, 't-seed2');
   assert.equal(count(db, 'transactions'), 2);
   assert.match(one<{ note: string }>(db, `SELECT note FROM transactions WHERE id = 't-seed2'`).note, /r-b/);
@@ -722,7 +770,8 @@ test('receipt commits first, AI inbox subitems become committed; AI replay is a 
 test('undo: stale version 409, pre-existing linked txn is compensated not deleted, replay idempotent, undone blocks re-commit', () => {
   const db = freshDb();
   seedTxn(db, 't-pre', 'm1', 38.6, '2026-12-26T09:20:00+08:00', '旧备注');
-  const commit = commitPurchaseReceipt(db, M1, receipt3860('r-u'));
+  // 关联既有交易需要用户明确选择（同日同额候选不会自动关联）
+  const commit = commitPurchaseReceipt(db, M1, { ...receipt3860('r-u'), transaction_choice: { transaction_id: 't-pre' } });
   assert.equal(commit.txn_id, 't-pre');
   assert.equal(commit.status, 'committed');
   assert.equal(commit.version, 2);
@@ -818,7 +867,15 @@ test('cross-member permissions: receipts and runs are owner-scoped; family view 
   expectHttp(() => getShoppingRun(db, M2, run.run_id), 404, 'run_not_found');
   expectHttp(() => submitShoppingRunMatch(db, M2, run.run_id, { expected_version: 1, lines: [] }), 404, 'run_not_found');
   expectHttp(() => undoPurchaseRun(db, M2, run.run_id, { expected_version: 1 }), 404, 'run_not_found');
-  // 别人可以看家庭视图，但只有 title / qty / status
+  // 默认私有：仅登录或知道 run id 不等于共享授权，其他成员不能读取家庭视图
+  expectHttp(() => getShoppingRunFamily(db, M2, run.run_id), 404, 'run_not_found');
+  // 非 owner 不能管理共享授权
+  expectHttp(() => shareShoppingRun(db, M2, run.run_id, { scope: 'family' }), 404, 'run_not_found');
+  expectHttp(() => listShoppingRunShares(db, M2, run.run_id), 404, 'run_not_found');
+  expectHttp(() => revokeShoppingRunShare(db, M2, run.run_id, { all: true }), 404, 'run_not_found');
+  // owner 显式共享给 M2 后，M2 才能看家庭视图，且只有 title / qty / status
+  const granted = shareShoppingRun(db, M1, run.run_id, { scope: 'member', viewer_id: 'm2' });
+  assert.equal(granted.shares.filter((s) => s.active).length, 1);
   const fam = getShoppingRunFamily(db, M2, run.run_id);
   assert.equal(fam.status, 'open');
   assert.deepEqual(fam.items.map((i) => i.title), ['牛奶']);
@@ -827,6 +884,12 @@ test('cross-member permissions: receipts and runs are owner-scoped; family view 
   }
   assert.equal(JSON.stringify(fam.items).match(/3860|price|amount|paid|txn|owner|小美|大壮/g), null);
   assert.deepEqual(Object.keys(fam).sort(), ['items', 'run_id', 'status', 'title']);
+  // 撤权后立即失效
+  const revoked = revokeShoppingRunShare(db, M1, run.run_id, { scope: 'member', viewer_id: 'm2' });
+  assert.equal(revoked.revoked_count, 1);
+  expectHttp(() => getShoppingRunFamily(db, M2, run.run_id), 404, 'run_not_found');
+  // owner 自己始终可读
+  assert.equal(getShoppingRunFamily(db, M1, run.run_id).run_id, run.run_id);
   // 别人全新 receipt_id 的预览只是普通预览，不泄露 m1 的任何小票
   db.close();
 });
@@ -1226,6 +1289,36 @@ test('HTTP routes under /api/purchase-flow: auth, preview, commit idempotency, g
     const fam = await app.inject({ method: 'GET', url: `/api/purchase-flow/shopping-runs/${runId}/family` });
     assert.equal(fam.statusCode, 200);
     assert.deepEqual(fam.json().items, [{ title: '牛奶', qty: '2盒', status: 'planned' }]);
+    // 家庭视图默认私有：另一个已登录成员仅凭 run_id 读不到，也不能自行授予/撤销共享
+    current = M2;
+    assert.equal((await app.inject({ method: 'GET', url: `/api/purchase-flow/shopping-runs/${runId}/family` })).statusCode, 404);
+    assert.equal((await app.inject({ method: 'GET', url: `/api/purchase-flow/shopping-runs/${runId}` })).statusCode, 404);
+    assert.equal((await app.inject({ method: 'POST', url: `/api/purchase-flow/shopping-runs/${runId}/shares`, payload: { scope: 'family' } })).statusCode, 404);
+    assert.equal((await app.inject({ method: 'GET', url: `/api/purchase-flow/shopping-runs/${runId}/shares` })).statusCode, 404);
+    assert.equal((await app.inject({ method: 'DELETE', url: `/api/purchase-flow/shopping-runs/${runId}/shares`, payload: { all: true } })).statusCode, 404);
+    // owner 显式共享给 m2 → 201；m2 才能读到摘要
+    current = M1;
+    const shared = await app.inject({ method: 'POST', url: `/api/purchase-flow/shopping-runs/${runId}/shares`, payload: { scope: 'member', viewer_id: 'm2' } });
+    assert.equal(shared.statusCode, 201);
+    const shareRow = (shared.json().shares as Array<{ share_id: string; active: boolean; viewer_id: string | null }>).find((s) => s.active);
+    assert.ok(shareRow);
+    assert.equal(shareRow?.viewer_id, 'm2');
+    const shareList = await app.inject({ method: 'GET', url: `/api/purchase-flow/shopping-runs/${runId}/shares` });
+    assert.equal(shareList.statusCode, 200);
+    assert.equal(shareList.json().shares.filter((s: { active: boolean }) => s.active).length, 1);
+    current = M2;
+    const famShared = await app.inject({ method: 'GET', url: `/api/purchase-flow/shopping-runs/${runId}/family` });
+    assert.equal(famShared.statusCode, 200);
+    assert.deepEqual(Object.keys(famShared.json()).sort(), ['items', 'run_id', 'status', 'title']);
+    assert.deepEqual(famShared.json().items, [{ title: '牛奶', qty: '2盒', status: 'planned' }]);
+    // 撤权后立即拒绝
+    current = M1;
+    const revoked = await app.inject({ method: 'DELETE', url: `/api/purchase-flow/shopping-runs/${runId}/shares`, payload: { share_id: shareRow?.share_id } });
+    assert.equal(revoked.statusCode, 200);
+    assert.equal(revoked.json().revoked_count, 1);
+    current = M2;
+    assert.equal((await app.inject({ method: 'GET', url: `/api/purchase-flow/shopping-runs/${runId}/family` })).statusCode, 404);
+    current = M1;
     const m = await app.inject({ method: 'POST', url: `/api/purchase-flow/shopping-runs/${runId}/match`, payload: { expected_version: 1, lines: [{ title: '牛奶', qty: 2 }] } });
     assert.equal(m.statusCode, 200);
     assert.equal(m.json().status, 'matched');
@@ -1241,6 +1334,1030 @@ test('HTTP routes under /api/purchase-flow: auth, preview, commit idempotency, g
     const gr2 = await app.inject({ method: 'GET', url: `/api/purchase-flow/shopping-runs/${runId}` });
     assert.equal(gr2.json().items[0].status, 'planned');
     assert.equal(gr2.json().items[0].purchased_qty, 0);
+  } finally {
+    await app.close();
+    db.close();
+  }
+});
+
+/* -------------------------------------------------------------------------- */
+/* 11. 交易关联：无可靠关系时即使只剩一笔也必须显式选择                                  */
+/* -------------------------------------------------------------------------- */
+
+test('transaction association: a single same-day same-amount txn still requires explicit choice (link / new / later)', () => {
+  const db = freshDb();
+  seedTxn(db, 't-only', 'm1', 38.6, '2026-12-26T09:20:00+08:00', '旧账');
+
+  // 预览只给候选，绝不暗示可自动关联
+  const pv = previewPurchaseReceipt(db, M1, receipt3860('r-only'));
+  assert.equal(pv.transaction_candidates.length, 1);
+  assert.equal(pv.transaction_candidates[0]?.id, 't-only');
+  assert.equal(pv.transaction_candidates[0]?.selectable, true);
+  assert.equal(pv.pending_payment_events.length, 0);
+  assert.equal(pv.transaction_choice_required, true);
+
+  // 未选择 / 'auto'：即使只有一笔候选也返回 409 候选，不写任何东西
+  for (const body of [receipt3860('r-only'), { ...receipt3860('r-only'), transaction_choice: 'auto' }]) {
+    const he = expectHttp(() => commitPurchaseReceipt(db, M1, body), 409, 'receipt_transaction_candidates');
+    const extra = he.extra as {
+      candidates: Array<{ transaction_id: string }>;
+      pending_payment_events: unknown[];
+      choices: Record<string, string>;
+    };
+    assert.deepEqual(extra.candidates.map((c) => c.transaction_id), ['t-only']);
+    assert.deepEqual(extra.pending_payment_events, []);
+    assert.ok(extra.choices.link_existing && extra.choices.another && extra.choices.later);
+    assert.equal(count(db, 'purchase_receipts'), 0, '409 must not persist the receipt');
+    assert.equal(count(db, 'transactions'), 1);
+  }
+  const original = one<{ note: string; confirm_status: string; updated_at: string }>(
+    db,
+    `SELECT note, confirm_status, updated_at FROM transactions WHERE id = 't-only'`,
+  );
+  assert.equal(original.note, '旧账');
+  assert.equal(original.confirm_status, 'confirmed');
+
+  // 「稍后核对」：只保存草稿，不写账本/食材/价格，支付事件与候选交易均保持原样
+  const later = commitPurchaseReceipt(db, M1, { ...receipt3860('r-only'), transaction_choice: 'later' });
+  assert.equal(later.status, 'draft');
+  assert.equal(later.deferred, true);
+  assert.equal(later.txn_id, null);
+  assert.equal(later.idempotent, false);
+  assert.equal(later.steps.transaction.status, 'pending');
+  assert.equal(count(db, 'purchase_receipts', `receipt_id = 'r-only' AND status = 'draft'`), 1);
+  assert.equal(count(db, 'transactions'), 1);
+  assert.equal(count(db, 'pantry_items'), 0);
+  assert.equal(count(db, 'price_records'), 0);
+  const afterLater = one<{ note: string; updated_at: string }>(db, `SELECT note, updated_at FROM transactions WHERE id = 't-only'`);
+  assert.equal(afterLater.note, '旧账');
+  assert.equal(afterLater.updated_at, original.updated_at);
+  // 重放 later 仍是草稿，不产生重复行
+  const laterReplay = commitPurchaseReceipt(db, M1, { ...receipt3860('r-only'), transaction_choice: 'later' });
+  assert.equal(laterReplay.status, 'draft');
+  assert.equal(laterReplay.idempotent, true);
+  assert.equal(count(db, 'purchase_receipts'), 1);
+  // 已有入账步骤的小票不能被当作纯草稿再次「稍后核对」（避免把半提交小票误报成 draft）
+  commitPurchaseReceipt(db, M1, { ...receipt3860('r-partly'), transaction_choice: 'later' });
+  const stepTs = isoTs();
+  db.prepare(
+    `INSERT INTO purchase_receipt_steps (receipt_id, step, status, attempts, created_at, updated_at) VALUES ('r-partly', 'transaction', 'ok', 1, ?, ?)`,
+  ).run(stepTs, stepTs);
+  const inProgress = expectHttp(
+    () => commitPurchaseReceipt(db, M1, { ...receipt3860('r-partly'), transaction_choice: 'later' }),
+    409,
+    'receipt_in_progress',
+  );
+  assert.deepEqual((inProgress.extra as { steps: string[] }).steps, ['transaction']);
+  // 清理这张人为构造的半提交小票，后续断言仍只针对 r-only
+  db.prepare(`DELETE FROM purchase_receipts WHERE receipt_id = 'r-partly'`).run();
+  // 草稿状态并不构成授权：不带选择再次提交仍是 409
+  expectHttp(() => commitPurchaseReceipt(db, M1, receipt3860('r-only')), 409, 'receipt_transaction_candidates');
+
+  // 稍后核对后用户明确选「关联原账」→ 能完成提交（草稿没有触发 receipt-commit 的 payload 哈希锁）
+  const linked = commitPurchaseReceipt(db, M1, { ...receipt3860('r-only'), transaction_choice: { transaction_id: 't-only' } });
+  assert.equal(linked.status, 'committed');
+  assert.equal(linked.txn_id, 't-only');
+  assert.equal(linked.idempotent, false);
+  assert.equal(linked.deferred, undefined);
+  assert.equal(linked.result?.transaction.linked, true);
+  assert.equal(linked.result?.transaction.created, false);
+  assert.equal(count(db, 'transactions'), 1);
+  assert.equal(count(db, 'purchase_receipts', `receipt_id = 'r-only' AND status = 'committed'`), 1);
+  const linkedNote = one<{ note: string; updated_at: string }>(db, `SELECT note, updated_at FROM transactions WHERE id = 't-only'`);
+  assert.match(linkedNote.note, /r-only/);
+  assert.match(linkedNote.note, /旧账/);
+  assert.notEqual(linkedNote.updated_at, original.updated_at);
+  assert.equal(count(db, 'pantry_items', `deleted_at IS NULL`), 1);
+
+  // 第二笔：原账已被占用，预览标注 claimed_by_receipt_id 且不可选
+  const pv2 = previewPurchaseReceipt(db, M1, receipt3860('r-another'));
+  assert.equal(pv2.transaction_candidates.length, 1);
+  assert.equal(pv2.transaction_candidates[0]?.selectable, false);
+  assert.equal(pv2.transaction_candidates[0]?.claimed_by_receipt_id, 'r-only');
+  assert.equal(pv2.transaction_choice_required, false);
+
+  // 显式「这是另一笔」→ 新建交易，原账备注/状态完全不动
+  const another = commitPurchaseReceipt(db, M1, { ...receipt3860('r-another'), transaction_choice: 'new' });
+  assert.equal(another.result?.transaction.created, true);
+  assert.notEqual(another.txn_id, 't-only');
+  assert.equal(count(db, 'transactions'), 2);
+  assert.equal(one<{ note: string }>(db, `SELECT note FROM transactions WHERE id = 't-only'`).note, linkedNote.note);
+  assert.equal(one<{ confirm_status: string }>(db, `SELECT confirm_status FROM transactions WHERE id = 't-only'`).confirm_status, 'confirmed');
+
+  // 第三笔：同额同日候选都已占用且没有待核对事件 → 没有歧义，直接新建（绝不重复关联已占用原账）
+  const third = commitPurchaseReceipt(db, M1, receipt3860('r-third'));
+  assert.equal(third.result?.transaction.created, true);
+  assert.notEqual(third.txn_id, 't-only');
+  assert.notEqual(third.txn_id, another.txn_id);
+  assert.equal(count(db, 'transactions'), 3);
+  db.close();
+});
+
+test('transaction association: invalid explicit transaction id returns differences and never overwrites', () => {
+  const db = freshDb();
+  seedTxn(db, 't-old', 'm1', 38.6, '2026-12-26T09:00:00+08:00', '旧账');
+  seedTxn(db, 't-small', 'm1', 10, '2026-12-26T09:30:00+08:00', '十块钱');
+
+  // 指定不存在（或属于别人）的交易：返回差异与真正的候选，不新建、不改账
+  const he = expectHttp(
+    () => commitPurchaseReceipt(db, M1, { ...receipt3860('r-diff'), transaction_choice: { transaction_id: 't-nope' } }),
+    400,
+    'invalid_transaction_choice',
+  );
+  const extra = he.extra as { differences: Array<{ field: string }>; candidates: Array<{ transaction_id: string }> };
+  assert.ok(extra.differences.some((d) => d.field === 'transaction_id'));
+  assert.deepEqual(extra.candidates.map((c) => c.transaction_id), ['t-old']);
+  // 金额不同的交易：明确返回金额差异
+  const he2 = expectHttp(
+    () => commitPurchaseReceipt(db, M1, { ...receipt3860('r-diff'), transaction_choice: { transaction_id: 't-small' } }),
+    400,
+    'invalid_transaction_choice',
+  );
+  const extra2 = he2.extra as { differences: Array<{ field: string; chosen: number; expected: number }> };
+  const amountDiff = extra2.differences.find((d) => d.field === 'amount_cents');
+  assert.ok(amountDiff);
+  assert.equal(amountDiff?.chosen, 1000);
+  assert.equal(amountDiff?.expected, 3860);
+  assert.equal(count(db, 'purchase_receipts'), 0);
+  assert.equal(count(db, 'transactions'), 2);
+  assert.equal(one<{ note: string }>(db, `SELECT note FROM transactions WHERE id = 't-old'`).note, '旧账');
+  assert.equal(one<{ note: string }>(db, `SELECT note FROM transactions WHERE id = 't-small'`).note, '十块钱');
+  // 别人的交易不能被选中，也不出现在候选里
+  seedTxn(db, 't-m2', 'm2', 38.6, '2026-12-26T09:00:00+08:00', '别人的');
+  const he3 = expectHttp(
+    () => commitPurchaseReceipt(db, M1, { ...receipt3860('r-diff'), transaction_choice: { transaction_id: 't-m2' } }),
+    400,
+    'invalid_transaction_choice',
+  );
+  assert.ok((he3.extra as { differences: Array<{ reason?: string }> }).differences.some((d) => d.reason === 'not_found_or_not_owned'));
+  assert.equal(count(db, 'transactions'), 3);
+  db.close();
+});
+
+test('transaction association: a single pending payment event is a candidate; never auto-absorbed; explicit binding resolves it', () => {
+  const db = freshDb();
+  seedPaymentEvent(db, 'ev-1', 'm1', 3860, '2026-12-26T09:30:00+08:00', 'pending');
+
+  const pv = previewPurchaseReceipt(db, M1, receipt3860('r-ev'));
+  assert.equal(pv.transaction_candidates.length, 0);
+  assert.equal(pv.pending_payment_events.length, 1);
+  assert.equal(pv.pending_payment_events[0]?.id, 'ev-1');
+  assert.equal(pv.transaction_choice_required, true);
+
+  // 仅有一笔待核对支付事件、没有任何流水：也不自动匹配
+  const he = expectHttp(() => commitPurchaseReceipt(db, M1, receipt3860('r-ev')), 409, 'receipt_transaction_candidates');
+  const extra = he.extra as { pending_payment_events: Array<{ id: string; amount_cents: number }>; candidates: unknown[] };
+  assert.deepEqual(extra.candidates, []);
+  assert.equal(extra.pending_payment_events.length, 1);
+  assert.equal(extra.pending_payment_events[0]?.id, 'ev-1');
+  assert.equal(extra.pending_payment_events[0]?.amount_cents, 3860);
+  assert.equal(count(db, 'purchase_receipts'), 0);
+  assert.equal(count(db, 'transactions'), 0);
+  assert.equal(one<{ status: string }>(db, `SELECT status FROM payment_events WHERE id = 'ev-1'`).status, 'pending');
+
+  // 稍后核对：只存草稿，事件仍 pending
+  const later = commitPurchaseReceipt(db, M1, { ...receipt3860('r-ev'), transaction_choice: 'later' });
+  assert.equal(later.status, 'draft');
+  assert.equal(later.deferred, true);
+  assert.equal(count(db, 'transactions'), 0);
+  assert.equal(one<{ status: string; linked_txn_id: string | null }>(db, `SELECT status, linked_txn_id FROM payment_events WHERE id = 'ev-1'`).status, 'pending');
+
+  // 「这是另一笔」：新建交易；待核对支付事件不被顺手吸收、不被改写
+  const another = commitPurchaseReceipt(db, M1, { ...receipt3860('r-ev'), transaction_choice: 'new' });
+  assert.equal(another.result?.transaction.created, true);
+  assert.ok(another.txn_id);
+  assert.equal(count(db, 'transactions'), 1);
+  const evAfterNew = one<{ status: string; linked_txn_id: string | null }>(db, `SELECT status, linked_txn_id FROM payment_events WHERE id = 'ev-1'`);
+  assert.equal(evAfterNew.status, 'pending');
+  assert.equal(evAfterNew.linked_txn_id, null);
+  assert.equal(one<{ owner_id: string }>(db, `SELECT owner_id FROM payment_events WHERE id = 'ev-1'`).owner_id, 'm1');
+
+  // 再来一张新小票：事件仍 pending → 仍需选择；显式 matched_payment_event_id 是可靠绑定
+  expectHttp(() => commitPurchaseReceipt(db, M1, receipt3860('r-ev2')), 409, 'receipt_transaction_candidates');
+  const bound = commitPurchaseReceipt(db, M1, { ...receipt3860('r-ev2'), matched_payment_event_id: 'ev-1' });
+  assert.equal(bound.status, 'committed');
+  assert.ok(bound.txn_id);
+  const evAfterBind = one<{ status: string; linked_txn_id: string | null }>(db, `SELECT status, linked_txn_id FROM payment_events WHERE id = 'ev-1'`);
+  assert.equal(evAfterBind.status, 'resolved');
+  assert.equal(evAfterBind.linked_txn_id, bound.txn_id);
+  assert.equal(count(db, 'transactions'), 2, 'resolving the event creates exactly one additional txn');
+  db.close();
+});
+
+test('transaction association: explicit resolved payment event is authoritative; conflicting choice returns differences and never overwrites', () => {
+  const db = freshDb();
+  seedTxn(db, 't-linked', 'm1', 38.6, '2026-12-26T09:10:00+08:00', '原账');
+  seedTxn(db, 't-other2', 'm1', 38.6, '2026-12-26T09:40:00+08:00', '别的候选');
+  seedPaymentEvent(db, 'ev-res', 'm1', 3860, '2026-12-26T09:15:00+08:00', 'resolved', { linkedTxnId: 't-linked' });
+  const before = {
+    linked: one<{ note: string; updated_at: string; confirm_status: string }>(db, `SELECT note, updated_at, confirm_status FROM transactions WHERE id = 't-linked'`),
+    other: one<{ note: string; updated_at: string; confirm_status: string }>(db, `SELECT note, updated_at, confirm_status FROM transactions WHERE id = 't-other2'`),
+  };
+
+  // 选择「这是另一笔」与原账冲突 → 409 差异，不新建、不覆盖
+  const cNew = expectHttp(
+    () => commitPurchaseReceipt(db, M1, { ...receipt3860('r-res'), matched_payment_event_id: 'ev-res', transaction_choice: 'new' }),
+    409,
+    'transaction_association_conflict',
+  );
+  const cNewExtra = cNew.extra as { payment_event_linked_transaction_id: string; transaction_choice: string; differences: Array<{ field: string }> };
+  assert.equal(cNewExtra.payment_event_linked_transaction_id, 't-linked');
+  assert.equal(cNewExtra.transaction_choice, 'new');
+  assert.ok(cNewExtra.differences.some((d) => d.field === 'transaction_choice'));
+  // 选择另一笔候选交易同样冲突
+  const cOther = expectHttp(
+    () => commitPurchaseReceipt(db, M1, { ...receipt3860('r-res'), matched_payment_event_id: 'ev-res', transaction_choice: { transaction_id: 't-other2' } }),
+    409,
+    'transaction_association_conflict',
+  );
+  assert.equal((cOther.extra as { transaction_choice: string }).transaction_choice, 't-other2');
+  assert.equal(count(db, 'purchase_receipts'), 0);
+  assert.equal(count(db, 'transactions'), 2);
+  assert.deepEqual(
+    one<{ note: string; updated_at: string; confirm_status: string }>(db, `SELECT note, updated_at, confirm_status FROM transactions WHERE id = 't-linked'`),
+    before.linked,
+  );
+  assert.deepEqual(
+    one<{ note: string; updated_at: string; confirm_status: string }>(db, `SELECT note, updated_at, confirm_status FROM transactions WHERE id = 't-other2'`),
+    before.other,
+  );
+
+  // 不加 transaction_choice：支付事件已确认指向 t-linked，直接复用该原账（不用再在多个候选中选）
+  const ok = commitPurchaseReceipt(db, M1, { ...receipt3860('r-res'), matched_payment_event_id: 'ev-res' });
+  assert.equal(ok.status, 'committed');
+  assert.equal(ok.txn_id, 't-linked');
+  assert.equal(ok.result?.transaction.linked, true);
+  assert.equal(ok.result?.transaction.created, false);
+  assert.equal(count(db, 'transactions'), 2);
+  assert.match(one<{ note: string }>(db, `SELECT note FROM transactions WHERE id = 't-linked'`).note, /r-res/);
+  assert.equal(one<{ note: string }>(db, `SELECT note FROM transactions WHERE id = 't-other2'`).note, '别的候选');
+  assert.equal(one<{ confirm_status: string }>(db, `SELECT confirm_status FROM transactions WHERE id = 't-other2'`).confirm_status, 'confirmed');
+  const ev = one<{ status: string; linked_txn_id: string | null }>(db, `SELECT status, linked_txn_id FROM payment_events WHERE id = 'ev-res'`);
+  assert.equal(ev.status, 'resolved');
+  assert.equal(ev.linked_txn_id, 't-linked');
+
+  // 原账已被占用：另一张小票再绑定同一支付事件 → 409，不覆盖已占用原账
+  const occupied = expectHttp(
+    () => commitPurchaseReceipt(db, M1, { ...receipt3860('r-res2'), matched_payment_event_id: 'ev-res' }),
+    409,
+    'transaction_already_linked',
+  );
+  assert.equal((occupied.extra as { linked_receipt_id?: string }).linked_receipt_id, 'r-res');
+  assert.equal(occupied.extra && (occupied.extra as { transaction_id?: string }).transaction_id, 't-linked');
+  assert.equal(count(db, 'purchase_receipts'), 1);
+  assert.equal(count(db, 'transactions'), 2);
+  assert.doesNotMatch(one<{ note: string }>(db, `SELECT note FROM transactions WHERE id = 't-linked'`).note, /r-res2/);
+  db.close();
+});
+
+test('transaction association: bound pending event + a single unclaimed same-amount txn still needs explicit choice; link/new resolve the event', () => {
+  const db = freshDb();
+  seedTxn(db, 't-only', 'm1', 38.6, '2026-12-26T09:10:00+08:00', '唯一候选原账');
+  seedPaymentEvent(db, 'ev-bind', 'm1', 3860, '2026-12-26T09:20:00+08:00', 'pending');
+  const before = one<{ note: string; updated_at: string; confirm_status: string; dedup_hash: string | null }>(
+    db,
+    `SELECT note, updated_at, confirm_status, dedup_hash FROM transactions WHERE id = 't-only'`,
+  );
+
+  // 显式绑定的是尚未关联任何流水的支付事件，且只存在一笔未占用同额候选 → 仍不自动合并
+  const pv = previewPurchaseReceipt(db, M1, { ...receipt3860('r-bind'), matched_payment_event_id: 'ev-bind' });
+  assert.equal(pv.transaction_choice_required, true);
+  const he = expectHttp(
+    () => commitPurchaseReceipt(db, M1, { ...receipt3860('r-bind'), matched_payment_event_id: 'ev-bind' }),
+    409,
+    'receipt_transaction_candidates',
+  );
+  const extra = he.extra as { candidates: Array<{ transaction_id: string }>; pending_payment_events: Array<{ id: string }> };
+  assert.deepEqual(extra.candidates.map((c) => c.transaction_id), ['t-only']);
+  assert.ok(extra.pending_payment_events.some((e) => e.id === 'ev-bind'));
+  assert.equal(count(db, 'purchase_receipts'), 0);
+  assert.equal(count(db, 'transactions'), 1);
+  assert.deepEqual(
+    one<{ note: string; updated_at: string; confirm_status: string; dedup_hash: string | null }>(
+      db,
+      `SELECT note, updated_at, confirm_status, dedup_hash FROM transactions WHERE id = 't-only'`,
+    ),
+    before,
+  );
+  assert.deepEqual(one(db, `SELECT status, linked_txn_id FROM payment_events WHERE id = 'ev-bind'`), { status: 'pending', linked_txn_id: null });
+
+  // 明确选择「关联原账」→ 复用唯一候选，待处理支付事件随后指向该原账
+  const linked = commitPurchaseReceipt(db, M1, {
+    ...receipt3860('r-bind'),
+    matched_payment_event_id: 'ev-bind',
+    transaction_choice: { transaction_id: 't-only' },
+  });
+  assert.equal(linked.status, 'committed');
+  assert.equal(linked.txn_id, 't-only');
+  assert.equal(linked.result?.transaction.linked, true);
+  assert.equal(linked.result?.transaction.created, false);
+  assert.equal(count(db, 'transactions'), 1);
+  const evAfterLink = one<{ status: string; linked_txn_id: string | null }>(db, `SELECT status, linked_txn_id FROM payment_events WHERE id = 'ev-bind'`);
+  assert.equal(evAfterLink.status, 'resolved');
+  assert.equal(evAfterLink.linked_txn_id, 't-only');
+  assert.match(one<{ note: string }>(db, `SELECT note FROM transactions WHERE id = 't-only'`).note, /r-bind/);
+
+  // 另一场景：显式「这是另一笔」→ 新建交易，待处理事件绑定到新交易（不改动已有原账）
+  seedTxn(db, 't-other', 'm1', 38.6, '2026-12-26T09:05:00+08:00', '另一笔原账');
+  seedPaymentEvent(db, 'ev-bind2', 'm1', 3860, '2026-12-26T09:25:00+08:00', 'pending');
+  const pv2 = previewPurchaseReceipt(db, M1, { ...receipt3860('r-bind2'), matched_payment_event_id: 'ev-bind2' });
+  assert.equal(pv2.transaction_choice_required, true);
+  const another = commitPurchaseReceipt(db, M1, {
+    ...receipt3860('r-bind2'),
+    matched_payment_event_id: 'ev-bind2',
+    transaction_choice: 'new',
+  });
+  assert.equal(another.status, 'committed');
+  assert.equal(another.result?.transaction.created, true);
+  assert.ok(another.txn_id && another.txn_id !== 't-only' && another.txn_id !== 't-other');
+  assert.equal(count(db, 'transactions'), 3);
+  assert.equal(one<{ note: string }>(db, `SELECT note FROM transactions WHERE id = 't-other'`).note, '另一笔原账');
+  const evAfterNew = one<{ status: string; linked_txn_id: string | null }>(db, `SELECT status, linked_txn_id FROM payment_events WHERE id = 'ev-bind2'`);
+  assert.equal(evAfterNew.status, 'resolved');
+  assert.equal(evAfterNew.linked_txn_id, another.txn_id);
+  db.close();
+});
+
+test('transaction association: a trusted channel serial on a bound pending event reuses only the unique matching txn', () => {
+  const db = freshDb();
+  const txnCols = db.prepare(`PRAGMA table_info(transactions)`).all() as Array<{ name: string }>;
+  if (!txnCols.some((c) => c.name === 'channel_txn_no')) db.exec(`ALTER TABLE transactions ADD COLUMN channel_txn_no TEXT`);
+  seedTxn(db, 't-serial', 'm1', 38.6, '2026-12-26T09:10:00+08:00', '渠道交易号原账');
+  seedTxn(db, 't-other-s', 'm1', 38.6, '2026-12-26T09:40:00+08:00', '别的同额流水');
+  db.prepare(`UPDATE transactions SET channel_txn_no = ? WHERE id = ?`).run('WX-20261226-0001', 't-serial');
+  db.prepare(`UPDATE transactions SET channel_txn_no = ? WHERE id = ?`).run('WX-20261226-0002', 't-other-s');
+  const otherBefore = one<{ note: string; updated_at: string }>(db, `SELECT note, updated_at FROM transactions WHERE id = 't-other-s'`);
+
+  // 支付事件带可信渠道交易号，且只有一笔候选的 channel_txn_no 与之完全相同 → 允许自动复用该原账
+  seedPaymentEvent(db, 'ev-serial', 'm1', 3860, '2026-12-26T09:12:00+08:00', 'pending');
+  db.prepare(`UPDATE payment_events SET transaction_no = ? WHERE id = ?`).run('WX-20261226-0001', 'ev-serial');
+  const pv = previewPurchaseReceipt(db, M1, { ...receipt3860('r-serial'), matched_payment_event_id: 'ev-serial' });
+  assert.equal(pv.transaction_choice_required, false);
+  assert.equal(pv.pending_payment_events.find((e) => e.id === 'ev-serial')?.transaction_no, 'WX-20261226-0001');
+
+  const ok = commitPurchaseReceipt(db, M1, { ...receipt3860('r-serial'), matched_payment_event_id: 'ev-serial' });
+  assert.equal(ok.status, 'committed');
+  assert.equal(ok.txn_id, 't-serial');
+  assert.equal(count(db, 'transactions'), 2);
+  const ev = one<{ status: string; linked_txn_id: string | null }>(db, `SELECT status, linked_txn_id FROM payment_events WHERE id = 'ev-serial'`);
+  assert.equal(ev.status, 'resolved');
+  assert.equal(ev.linked_txn_id, 't-serial');
+  assert.deepEqual(one<{ note: string; updated_at: string }>(db, `SELECT note, updated_at FROM transactions WHERE id = 't-other-s'`), otherBefore);
+  assert.match(one<{ note: string }>(db, `SELECT note FROM transactions WHERE id = 't-serial'`).note, /r-serial/);
+
+  // 渠道交易号对不上：即使只剩一笔候选也不自动合并，原账与事件保持原样
+  seedPaymentEvent(db, 'ev-serial-bad', 'm1', 3860, '2026-12-26T09:13:00+08:00', 'pending');
+  db.prepare(`UPDATE payment_events SET transaction_no = ? WHERE id = ?`).run('WX-IS-NOT-MATCHING', 'ev-serial-bad');
+  const beforeBad = one<{ note: string; updated_at: string }>(db, `SELECT note, updated_at FROM transactions WHERE id = 't-serial'`);
+  const pvBad = previewPurchaseReceipt(db, M1, { ...receipt3860('r-serial-bad'), matched_payment_event_id: 'ev-serial-bad' });
+  assert.equal(pvBad.transaction_choice_required, true);
+  const bad = expectHttp(
+    () => commitPurchaseReceipt(db, M1, { ...receipt3860('r-serial-bad'), matched_payment_event_id: 'ev-serial-bad' }),
+    409,
+    'receipt_transaction_candidates',
+  );
+  assert.deepEqual(
+    (bad.extra as { candidates: Array<{ transaction_id: string }> }).candidates.map((c) => c.transaction_id),
+    ['t-other-s'],
+    'only the still-unclaimed candidate is offered; the already-claimed txn is never offered',
+  );
+  assert.equal(count(db, 'purchase_receipts'), 1);
+  assert.equal(count(db, 'transactions'), 2);
+  assert.deepEqual(one<{ note: string; updated_at: string }>(db, `SELECT note, updated_at FROM transactions WHERE id = 't-serial'`), beforeBad);
+  assert.deepEqual(one(db, `SELECT status, linked_txn_id FROM payment_events WHERE id = 'ev-serial-bad'`), { status: 'pending', linked_txn_id: null });
+  db.close();
+});
+
+test('transaction association: a bound pending event whose trusted channel serial points at a conflicting txn returns 409 differences and never overwrites', () => {
+  const db = freshDb();
+  const txnCols = db.prepare(`PRAGMA table_info(transactions)`).all() as Array<{ name: string }>;
+  if (!txnCols.some((c) => c.name === 'channel_txn_no')) db.exec(`ALTER TABLE transactions ADD COLUMN channel_txn_no TEXT`);
+  // 渠道号指向的原账金额不符（99 ≠ 38.6）
+  seedTxn(db, 't-serial-bad', 'm1', 99, '2026-12-26T09:10:00+08:00', '渠道号指向的金额不符原账');
+  db.prepare(`UPDATE transactions SET channel_txn_no = ? WHERE id = ?`).run('WX-BAD-0001', 't-serial-bad');
+  // 另有一笔同日同额、无可靠编号的普通流水：可信编号不符时绝不能转而挑这一笔
+  seedTxn(db, 't-plain', 'm1', 38.6, '2026-12-26T09:15:00+08:00', '无编号的同额流水');
+  const badBefore = one<{ note: string; amount: number; updated_at: string; confirm_status: string; dedup_hash: string | null; channel_txn_no: string | null }>(
+    db,
+    `SELECT note, amount, updated_at, confirm_status, dedup_hash, channel_txn_no FROM transactions WHERE id = 't-serial-bad'`,
+  );
+  const plainBefore = one<{ note: string; amount: number; updated_at: string; confirm_status: string; dedup_hash: string | null }>(
+    db,
+    `SELECT note, amount, updated_at, confirm_status, dedup_hash FROM transactions WHERE id = 't-plain'`,
+  );
+  seedPaymentEvent(db, 'ev-bad-serial', 'm1', 3860, '2026-12-26T09:20:00+08:00', 'pending');
+  db.prepare(`UPDATE payment_events SET transaction_no = ? WHERE id = ?`).run('WX-BAD-0001', 'ev-bad-serial');
+  const body = { ...receipt3860('r-serial-conflict'), matched_payment_event_id: 'ev-bad-serial' };
+
+  // 预览即可看出是可信编号冲突（而非「需要选择」）：不要求用户选择，且 differences/conflicts 已给出原因
+  const pv = previewPurchaseReceipt(db, M1, body);
+  assert.equal(pv.transaction_choice_required, false);
+  assert.equal(pv.transaction_association.decision, 'conflict');
+  assert.equal(pv.transaction_association.reason, 'trusted_reference_conflict');
+  assert.deepEqual(pv.transaction_association.differences.map((d) => d.field), ['amount']);
+  assert.equal(pv.transaction_association.differences[0]?.expected, 38.6);
+  assert.equal(pv.transaction_association.differences[0]?.actual, 99);
+  assert.ok(
+    pv.transaction_association.conflicts.some((c) => c.code === 'amount_mismatch' && c.transactionId === 't-serial-bad'),
+    'preview names the trusted-serial txn as the source of the conflict',
+  );
+  assert.deepEqual(
+    pv.transaction_association.candidates.map((c) => c.transaction_id),
+    [],
+    'conflict is not a choosable state: the shared rule returns no candidate choices for it',
+  );
+
+  // 无显式选择：可信编号指向的流水金额不符 → 409 差异（而不是候选选择，也不改链到 t-plain）
+  const he = expectHttp(() => commitPurchaseReceipt(db, M1, body), 409, 'association_conflict');
+  const extra = he.extra as {
+    receipt_id?: string;
+    matched_payment_event_id?: string;
+    differences: Array<{ field: string; expected?: unknown; actual?: unknown }>;
+    conflicts: Array<{ code: string; transactionId?: string }>;
+  };
+  assert.equal(extra.receipt_id, 'r-serial-conflict');
+  assert.equal(extra.matched_payment_event_id, 'ev-bad-serial');
+  assert.deepEqual(extra.differences.map((d) => d.field), ['amount']);
+  assert.equal(extra.differences[0]?.expected, 38.6);
+  assert.equal(extra.differences[0]?.actual, 99);
+  assert.ok(
+    extra.conflicts.some((c) => c.code === 'amount_mismatch' && c.transactionId === 't-serial-bad'),
+    'the trusted serial target is reported as the conflicting txn',
+  );
+  assert.equal(count(db, 'purchase_receipts'), 0, '409 must not persist a receipt');
+  assert.equal(count(db, 'transactions'), 2, 'neither the conflicting txn nor the plain candidate is replaced');
+  assert.deepEqual(
+    one(db, `SELECT note, amount, updated_at, confirm_status, dedup_hash, channel_txn_no FROM transactions WHERE id = 't-serial-bad'`),
+    badBefore,
+  );
+  assert.deepEqual(one(db, `SELECT note, amount, updated_at, confirm_status, dedup_hash FROM transactions WHERE id = 't-plain'`), plainBefore);
+  assert.deepEqual(one(db, `SELECT status, linked_txn_id FROM payment_events WHERE id = 'ev-bad-serial'`), { status: 'pending', linked_txn_id: null });
+
+  // 显式「这是另一笔」也不能绕过可信编号差异：仍 409，不新建、不覆盖、不绑定事件
+  const heNew = expectHttp(() => commitPurchaseReceipt(db, M1, { ...body, transaction_choice: 'new' }), 409, 'association_conflict');
+  assert.ok(
+    (heNew.extra as { differences: Array<{ field: string }> }).differences.some((d) => d.field === 'amount'),
+    'choosing new does not discard the trusted serial mismatch',
+  );
+  assert.equal(count(db, 'purchase_receipts'), 0);
+  assert.equal(count(db, 'transactions'), 2);
+  assert.deepEqual(
+    one(db, `SELECT note, amount, updated_at, confirm_status, dedup_hash, channel_txn_no FROM transactions WHERE id = 't-serial-bad'`),
+    badBefore,
+  );
+  assert.deepEqual(one(db, `SELECT note, amount, updated_at, confirm_status, dedup_hash FROM transactions WHERE id = 't-plain'`), plainBefore);
+  assert.deepEqual(one(db, `SELECT status, linked_txn_id FROM payment_events WHERE id = 'ev-bad-serial'`), { status: 'pending', linked_txn_id: null });
+  db.close();
+});
+
+test('transaction association: a bound recorded event whose trusted channel serial points at an occupied txn returns 409 already linked without overwriting', () => {
+  const db = freshDb();
+  const txnCols = db.prepare(`PRAGMA table_info(transactions)`).all() as Array<{ name: string }>;
+  if (!txnCols.some((c) => c.name === 'channel_txn_no')) db.exec(`ALTER TABLE transactions ADD COLUMN channel_txn_no TEXT`);
+  seedTxn(db, 't-occ', 'm1', 38.6, '2026-12-26T09:10:00+08:00', '渠道号原账');
+  db.prepare(`UPDATE transactions SET channel_txn_no = ? WHERE id = ?`).run('WX-OCC-0001', 't-occ');
+  // 另一张仍有效的小票先明确关联并占用这笔原账
+  const owner = commitPurchaseReceipt(db, M1, { ...receipt3860('r-occ-owner'), transaction_choice: { transaction_id: 't-occ' } });
+  assert.equal(owner.status, 'committed');
+  assert.equal(owner.txn_id, 't-occ');
+  assert.match(one<{ note: string }>(db, `SELECT note FROM transactions WHERE id = 't-occ'`).note, /r-occ-owner/);
+  const occBefore = one<{ note: string; amount: number; updated_at: string; confirm_status: string; dedup_hash: string | null; channel_txn_no: string | null }>(
+    db,
+    `SELECT note, amount, updated_at, confirm_status, dedup_hash, channel_txn_no FROM transactions WHERE id = 't-occ'`,
+  );
+  // recorded（已记录待核对）事件同样视为待核对绑定：其可信渠道号指向已被占用的原账 → 409，不覆盖占用方
+  seedPaymentEvent(db, 'ev-occ', 'm1', 3860, '2026-12-26T09:22:00+08:00', 'recorded');
+  db.prepare(`UPDATE payment_events SET transaction_no = ? WHERE id = ?`).run('WX-OCC-0001', 'ev-occ');
+  const occBody = { ...receipt3860('r-occ-second'), matched_payment_event_id: 'ev-occ' };
+  const pv = previewPurchaseReceipt(db, M1, occBody);
+  assert.equal(pv.transaction_choice_required, false);
+  assert.equal(pv.transaction_association.decision, 'conflict');
+  assert.equal(pv.transaction_association.reason, 'transaction_occupied');
+  assert.ok(
+    pv.transaction_association.conflicts.some(
+      (c) => c.code === 'transaction_occupied' && c.transactionId === 't-occ' && c.claimedBy === 'receipt:r-occ-owner',
+    ),
+    'preview reports who occupies the trusted-serial txn',
+  );
+  assert.deepEqual(pv.transaction_association.candidates, [], 'an occupied txn is never offered as a candidate');
+  const he = expectHttp(
+    () => commitPurchaseReceipt(db, M1, occBody),
+    409,
+    'transaction_already_linked',
+  );
+  const extra = he.extra as {
+    receipt_id?: string;
+    matched_payment_event_id?: string;
+    transaction_id?: string;
+    linked_receipt_id?: string;
+    differences: Array<{ field: string; chosen?: unknown; occupied_by?: unknown }>;
+  };
+  assert.equal(extra.receipt_id, 'r-occ-second');
+  assert.equal(extra.matched_payment_event_id, 'ev-occ');
+  assert.equal(extra.transaction_id, 't-occ');
+  assert.equal(extra.linked_receipt_id, 'r-occ-owner');
+  assert.ok(
+    extra.differences.some((d) => d.field === 'txn_id' && d.chosen === 't-occ' && d.occupied_by === 'receipt:r-occ-owner'),
+    'the occupying receipt is reported in differences',
+  );
+  assert.equal(count(db, 'purchase_receipts'), 1, 'the second receipt is not persisted');
+  assert.equal(count(db, 'transactions'), 1, 'no new txn is created on an occupied trusted target');
+  assert.deepEqual(
+    one(db, `SELECT note, amount, updated_at, confirm_status, dedup_hash, channel_txn_no FROM transactions WHERE id = 't-occ'`),
+    occBefore,
+    'the occupied txn keeps its note/claim/updated_at untouched',
+  );
+  assert.deepEqual(
+    one(db, `SELECT status, linked_txn_id FROM payment_events WHERE id = 'ev-occ'`),
+    { status: 'recorded', linked_txn_id: null },
+    'the event stays pending for reconciliation and is not re-pointed',
+  );
+  db.close();
+});
+
+test('transaction association: AI-committed txn adoption is not hijacked by a pending same-amount payment event', () => {
+  const db = freshDb();
+  seedTxn(db, 't-ai', 'm1', 38.6, '2026-12-26T09:15:00+08:00', 'AI记的');
+  seedBatch(db, 'b-ai-ev');
+  seedInboxItem(db, 'b-ai-ev', 'sub-tx', 'transaction', '盒马小票', { amount_cents: 3860, note: 'AI记的' }, 'committed', 't-ai');
+  seedPaymentEvent(db, 'ev-pending', 'm1', 3860, '2026-12-26T09:30:00+08:00', 'pending');
+
+  const view = commitPurchaseReceipt(db, M1, { ...receipt3860('r-ai-ev'), ai_batch_id: 'b-ai-ev', ai_sub_item_ids: ['sub-tx'] });
+  assert.equal(view.status, 'committed');
+  assert.equal(view.txn_id, 't-ai');
+  assert.equal(count(db, 'transactions'), 1, 'must adopt the AI txn and not create a txn from the pending event');
+  const ev = one<{ status: string; linked_txn_id: string | null }>(db, `SELECT status, linked_txn_id FROM payment_events WHERE id = 'ev-pending'`);
+  assert.equal(ev.status, 'pending', 'temporarily suppressed event must be restored');
+  assert.equal(ev.linked_txn_id, null);
+  assert.equal(inboxItem(db, 'b-ai-ev', 'sub-tx').result_id, 't-ai');
+  db.close();
+});
+
+/* -------------------------------------------------------------------------- */
+/* 12. 家庭视图授权：逐次核对查看者 / 有效共享范围 / 撤权                             */
+/* -------------------------------------------------------------------------- */
+
+test('family view authorization: private by default, explicit member/family grant, live membership and revocation checks', () => {
+  const db = freshDb();
+  insertMember(db, 'm3', '小刚');
+  const M3: PurchaseMember = { id: 'm3', name: '小刚', role: 'member' };
+  seedShopping(db, 's1', 'm1', '牛奶', '3盒', null);
+  const run = createShoppingRun(db, M1, { title: '我家采购', items: [{ shopping_item_id: 's1' }] });
+
+  // 默认私有：仅登录 / 知道 run id / 自称更高角色 / 伪造不存在成员都读不到
+  assert.equal(getShoppingRunFamily(db, M1, run.run_id).run_id, run.run_id);
+  expectHttp(() => getShoppingRunFamily(db, M2, run.run_id), 404, 'run_not_found');
+  expectHttp(() => getShoppingRunFamily(db, M3, run.run_id), 404, 'run_not_found');
+  expectHttp(() => getShoppingRunFamily(db, { id: 'm-ghost', role: 'admin' }, run.run_id), 404, 'run_not_found');
+  expectHttp(() => getShoppingRunFamily(db, { id: 'm2', role: 'admin' }, run.run_id), 404, 'run_not_found');
+
+  // 授予 family：当前实例所有活跃成员都可读（含之后新增的 m3）
+  const famGrant = shareShoppingRun(db, M1, run.run_id, { scope: 'family' });
+  assert.equal(famGrant.shares.length, 1);
+  assert.equal(famGrant.shares[0]?.scope, 'family');
+  assert.equal(famGrant.shares[0]?.viewer_id, null);
+  assert.equal(getShoppingRunFamily(db, M2, run.run_id).title, '我家采购');
+  assert.equal(getShoppingRunFamily(db, M3, run.run_id).title, '我家采购');
+  // 摘要只含 title/qty/status
+  const summary = getShoppingRunFamily(db, M3, run.run_id);
+  assert.deepEqual(Object.keys(summary).sort(), ['items', 'run_id', 'status', 'title']);
+  assert.deepEqual(summary.items, [{ title: '牛奶', qty: '3盒', status: 'planned' }]);
+
+  // 查看者被停用 → 立即拒绝；恢复后立即恢复
+  db.prepare(`UPDATE members SET is_active = 0 WHERE id = 'm2'`).run();
+  expectHttp(() => getShoppingRunFamily(db, M2, run.run_id), 404, 'run_not_found');
+  db.prepare(`UPDATE members SET is_active = 1 WHERE id = 'm2'`).run();
+  assert.equal(getShoppingRunFamily(db, M2, run.run_id).run_id, run.run_id);
+  // 查看者已删除/退出 → 拒绝
+  db.prepare(`UPDATE members SET deleted_at = ? WHERE id = 'm3'`).run(isoTs());
+  expectHttp(() => getShoppingRunFamily(db, M3, run.run_id), 404, 'run_not_found');
+  // 已删除成员不能再被授予
+  expectHttp(() => shareShoppingRun(db, M1, run.run_id, { scope: 'member', viewer_id: 'm3' }), 404, 'share_target_not_found');
+  db.prepare(`UPDATE members SET deleted_at = NULL, is_active = 1 WHERE id = 'm3'`).run();
+
+  // 有效共享范围：member 只覆盖被指定的成员；重新授予同一成员复用同一授权行
+  shareShoppingRun(db, M1, run.run_id, { scope: 'member', viewer_id: 'm2' });
+  // family 授权仍存在，先全部撤销再验证 member-only 范围
+  const revokeAll = revokeShoppingRunShare(db, M1, run.run_id, { all: true });
+  assert.equal(revokeAll.revoked_count, 2);
+  assert.equal(revokeAll.shares.every((s) => !s.active && s.status === 'revoked'), true);
+  expectHttp(() => getShoppingRunFamily(db, M2, run.run_id), 404, 'run_not_found');
+
+  const memberGrant = shareShoppingRun(db, M1, run.run_id, { scope: 'member', viewer_id: 'm2' });
+  assert.equal(memberGrant.shares.filter((s) => s.active).length, 1);
+  assert.equal(memberGrant.shares.filter((s) => s.active)[0]?.scope, 'member');
+  assert.equal(getShoppingRunFamily(db, M2, run.run_id).run_id, run.run_id);
+  expectHttp(() => getShoppingRunFamily(db, M3, run.run_id), 404, 'run_not_found');
+  // 重复授予不产生重复行
+  const regrant = shareShoppingRun(db, M1, run.run_id, { scope: 'member', member_id: 'm2' });
+  assert.equal(regrant.shares.length, memberGrant.shares.length);
+
+  // 撤权：指定成员撤销后立即失效，且重复撤销幂等
+  const revoked = revokeShoppingRunShare(db, M1, run.run_id, { scope: 'member', viewer_id: 'm2' });
+  assert.equal(revoked.revoked_count, 1);
+  assert.equal(revoked.shares.filter((s) => s.active).length, 0);
+  expectHttp(() => getShoppingRunFamily(db, M2, run.run_id), 404, 'run_not_found');
+  const revokedAgain = revokeShoppingRunShare(db, M1, run.run_id, { share_id: memberGrant.shares[0]?.share_id });
+  assert.equal(revokedAgain.revoked_count, 0);
+  // 撤销后可重新授予（同一行重新激活）
+  const regranted = shareShoppingRun(db, M1, run.run_id, { scope: 'member', viewer_id: 'm2' });
+  assert.equal(regranted.shares.filter((s) => s.active).length, 1);
+  assert.equal(getShoppingRunFamily(db, M2, run.run_id).run_id, run.run_id);
+
+  // 过期授权：设置 expires_at 后立刻失效
+  const gExp = shareShoppingRun(db, M1, run.run_id, { scope: 'member', viewer_id: 'm2', expires_at: new Date(Date.now() + 3600_000).toISOString() });
+  assert.ok(gExp.shares.find((s) => s.active)?.expires_at);
+  assert.equal(getShoppingRunFamily(db, M2, run.run_id).run_id, run.run_id);
+  db.prepare(`UPDATE purchase_run_shares SET expires_at = ? WHERE run_id = ? AND grant_key = 'member:m2'`).run(new Date(Date.now() - 1000).toISOString(), run.run_id);
+  expectHttp(() => getShoppingRunFamily(db, M2, run.run_id), 404, 'run_not_found');
+  assert.equal(listShoppingRunShares(db, M1, run.run_id).shares.find((s) => s.active), undefined);
+  // 过去的 expires_at 不能授予
+  expectHttp(() => shareShoppingRun(db, M1, run.run_id, { scope: 'member', viewer_id: 'm2', expires_at: '2020-01-01T00:00:00Z' }), 400, 'share_expiry_in_past');
+  // 恢复有效前先清理过期行：撤销后重新授予可不带过期时间
+  revokeShoppingRunShare(db, M1, run.run_id, { share_id: memberGrant.shares[0]?.share_id });
+  shareShoppingRun(db, M1, run.run_id, { scope: 'member', viewer_id: 'm2' });
+  assert.equal(getShoppingRunFamily(db, M2, run.run_id).run_id, run.run_id);
+
+  // 授予参数校验
+  expectHttp(() => shareShoppingRun(db, M1, run.run_id, { scope: 'member' }), 400, 'invalid_share_target');
+  expectHttp(() => shareShoppingRun(db, M1, run.run_id, { scope: 'member', viewer_id: 'm1' }), 400, 'invalid_share_target');
+  expectHttp(() => shareShoppingRun(db, M1, run.run_id, { scope: 'family', viewer_id: 'm2' }), 400, 'invalid_share_scope');
+  expectHttp(() => shareShoppingRun(db, M1, run.run_id, { scope: 'member', viewer_id: 'm-ghost' }), 404, 'share_target_not_found');
+  expectHttp(() => revokeShoppingRunShare(db, M1, run.run_id, { scope: 'member' }), 400, 'invalid_payload');
+  expectHttp(() => revokeShoppingRunShare(db, M1, run.run_id, { share_id: 'nope' }), 404, 'share_not_found');
+  db.close();
+});
+
+test('family view authorization: owner deactivation / deleted account / undone run / non-owner admin attempts', () => {
+  const db = freshDb();
+  seedShopping(db, 's1', 'm1', '牛奶', '3盒', null);
+  const run = createShoppingRun(db, M1, { title: '我家采购', items: [{ shopping_item_id: 's1' }] });
+  shareShoppingRun(db, M1, run.run_id, { scope: 'family' });
+  assert.equal(getShoppingRunFamily(db, M2, run.run_id).run_id, run.run_id);
+
+  // owner 停用：其他成员不能再读取；恢复后可读
+  db.prepare(`UPDATE members SET is_active = 0 WHERE id = 'm1'`).run();
+  expectHttp(() => getShoppingRunFamily(db, M2, run.run_id), 404, 'run_not_found');
+  // 停用的 owner 也不能再管理共享，或读取自己的清单
+  expectHttp(() => getShoppingRunFamily(db, M1, run.run_id), 404, 'run_not_found');
+  expectHttp(() => shareShoppingRun(db, M1, run.run_id, { scope: 'member', viewer_id: 'm2' }), 404, 'run_not_found');
+  expectHttp(() => revokeShoppingRunShare(db, M1, run.run_id, { all: true }), 404, 'run_not_found');
+  db.prepare(`UPDATE members SET is_active = 1 WHERE id = 'm1'`).run();
+  assert.equal(getShoppingRunFamily(db, M2, run.run_id).run_id, run.run_id);
+
+  // owner 已删除/退出：其他成员不能再读取
+  db.prepare(`UPDATE members SET deleted_at = ? WHERE id = 'm1'`).run(isoTs());
+  expectHttp(() => getShoppingRunFamily(db, M2, run.run_id), 404, 'run_not_found');
+  db.prepare(`UPDATE members SET deleted_at = NULL, is_active = 1 WHERE id = 'm1'`).run();
+  assert.equal(getShoppingRunFamily(db, M2, run.run_id).run_id, run.run_id);
+
+  // 清单已撤销：其他成员即使在撤权前有授权也读不到；owner 仍可读用于对账
+  db.prepare(`UPDATE purchase_runs SET status = 'undone', undone_at = ? WHERE id = ?`).run(isoTs(), run.run_id);
+  expectHttp(() => getShoppingRunFamily(db, M2, run.run_id), 404, 'run_not_found');
+  assert.equal(getShoppingRunFamily(db, M1, run.run_id).run_id, run.run_id);
+  expectHttp(() => shareShoppingRun(db, M1, run.run_id, { scope: 'member', viewer_id: 'm2' }), 409, 'run_undone');
+  // owner 撤销旧授权仍允许（清理）
+  assert.equal(revokeShoppingRunShare(db, M1, run.run_id, { all: true }).revoked_count, 1);
+  db.close();
+});
+
+test('family view instance isolation: same member ids in another instance never leak data', () => {
+  const db = freshDb();
+  seedShopping(db, 's1', 'm1', '牛奶', '3盒', null);
+  const run = createShoppingRun(db, M1, { title: '本实例采购', items: [{ shopping_item_id: 's1' }] });
+  shareShoppingRun(db, M1, run.run_id, { scope: 'family' });
+  assert.equal(getShoppingRunFamily(db, M2, run.run_id).run_id, run.run_id);
+
+  // 另一实例的清单：即使 owner_id 同为 m1、成员编号同为 m2，也不能读
+  const ts = isoTs();
+  db.prepare(
+    `INSERT INTO purchase_runs (id, owner_id, title, status, version, instance_id, created_at, updated_at) VALUES ('run-foreign', 'm1', '别实例采购', 'open', 1, 'other-instance', ?, ?)`,
+  ).run(ts, ts);
+  db.prepare(
+    `INSERT INTO purchase_run_items (id, run_id, owner_id, kind, title, qty_text, planned_qty, status, created_at, updated_at)
+     VALUES ('ri-foreign', 'run-foreign', 'm1', 'planned', '别实例的物品', '1份', 1, 'planned', ?, ?)`,
+  ).run(ts, ts);
+  expectHttp(() => getShoppingRunFamily(db, M2, 'run-foreign'), 404, 'run_not_found');
+  expectHttp(() => getShoppingRunFamily(db, M1, 'run-foreign'), 404, 'run_not_found');
+  // 给别实例清单写一条同实例号的授权也不能越权；同名成员编号不能把两个实例的清单串起来
+  db.prepare(
+    `INSERT INTO purchase_run_shares (id, run_id, owner_id, scope, viewer_id, grant_key, instance_id, status, granted_by, granted_at, created_at, updated_at)
+     VALUES ('sh-foreign', 'run-foreign', 'm1', 'family', NULL, 'family', (SELECT value FROM server_meta WHERE key = 'instance_id'), 'active', 'm1', ?, ?, ?)`,
+  ).run(ts, ts, ts);
+  expectHttp(() => getShoppingRunFamily(db, M2, 'run-foreign'), 404, 'run_not_found');
+  // 一个 grant 行的 instance_id 与本实例不符时，即使是本实例清单也不生效
+  const ownInstance = one<{ value: string }>(db, `SELECT value FROM server_meta WHERE key = 'instance_id'`).value;
+  // 先把别实例清单改成本实例所有，再验证 owner 可以读（说明之前拒绝确实来自 instance_id 隔离）
+  db.prepare(`UPDATE purchase_runs SET instance_id = ? WHERE id = 'run-foreign'`).run(ownInstance);
+  const viaMismatchedGrant = getShoppingRunFamily(db, M2, 'run-foreign');
+  assert.equal(viaMismatchedGrant.run_id, 'run-foreign', '本实例清单 + 本实例 family 授权（上面伪造的 sh-foreign 为当前实例号）可读');
+  assert.deepEqual(viaMismatchedGrant.items, [{ title: '别实例的物品', qty: '1份', status: 'planned' }]);
+  // 把授权改回别实例号 → 该授权无效
+  db.prepare(`UPDATE purchase_run_shares SET instance_id = 'other-instance' WHERE id = 'sh-foreign'`).run();
+  expectHttp(() => getShoppingRunFamily(db, M2, 'run-foreign'), 404, 'run_not_found');
+  // owner 自己仍可读本实例清单
+  assert.equal(getShoppingRunFamily(db, M1, 'run-foreign').run_id, 'run-foreign');
+
+  // 服务器实例切换后：旧实例的清单与授权对新实例不可见，新实例里同编号成员创建的新清单可正常共享
+  db.prepare(`UPDATE server_meta SET value = ? WHERE key = 'instance_id'`).run('new-instance-after-reinstall');
+  ensurePurchaseFlowSchema(db);
+  expectHttp(() => getShoppingRunFamily(db, M2, run.run_id), 404, 'run_not_found');
+  expectHttp(() => getShoppingRunFamily(db, M1, run.run_id), 404, 'run_not_found');
+  const newRun = createShoppingRun(db, M1, { title: '新实例采购', items: [{ shopping_item_id: 's1' }] });
+  expectHttp(() => getShoppingRunFamily(db, M2, newRun.run_id), 404, 'run_not_found');
+  shareShoppingRun(db, M1, newRun.run_id, { scope: 'family' });
+  assert.equal(getShoppingRunFamily(db, M2, newRun.run_id).run_id, newRun.run_id);
+  // 同编号成员 m1 在新实例里也不能读旧实例清单
+  expectHttp(() => getShoppingRunFamily(db, M1, run.run_id), 404, 'run_not_found');
+  // 切回旧实例：旧清单和旧授权仍有效（切换没有破坏已有数据）
+  db.prepare(`UPDATE server_meta SET value = ? WHERE key = 'instance_id'`).run(ownInstance);
+  assert.equal(getShoppingRunFamily(db, M2, run.run_id).run_id, run.run_id);
+  db.close();
+});
+
+/* -------------------------------------------------------------------------- */
+/* 13. 「照上次买」：最近一份已核对且未撤销的本人购物清单                          */
+/* -------------------------------------------------------------------------- */
+
+test('recent matched run: null when none, open excluded, matched partial+extra returned with truthful quantities', () => {
+  const db = freshDb();
+  seedShopping(db, 's-milk', 'm1', '牛奶', '3盒', null);
+  seedShopping(db, 's-bread', 'm1', '面包', '2袋', 'm1');
+
+  // 没有任何清单：{ run: null }
+  assert.deepEqual(getRecentMatchedShoppingRun(db, M1), { run: null });
+  assert.deepEqual(getRecentMatchedShoppingRun(db, M2), { run: null });
+
+  // open（未核对）清单不算
+  const openRun = createShoppingRun(db, M1, { title: '还没买', items: [{ shopping_item_id: 's-bread' }] });
+  assert.equal(openRun.status, 'open');
+  assert.deepEqual(getRecentMatchedShoppingRun(db, M1), { run: null });
+
+  // matched：牛奶计划 3 盒买 2 盒（partial），可乐 1 瓶为计划外（extra）
+  const run = createShoppingRun(db, M1, {
+    title: '周末采购',
+    items: [{ shopping_item_id: 's-milk', qty: '3盒', unit: '盒' }],
+  });
+  submitShoppingRunMatch(db, M1, run.run_id, {
+    expected_version: 1,
+    lines: [
+      { title: '牛奶', qty: 2 },
+      { title: '可乐', qty: 1 },
+    ],
+  });
+  db.prepare(`UPDATE purchase_runs SET matched_at = ? WHERE id = ?`).run('2026-12-20T01:00:00.000Z', run.run_id);
+
+  const recent = getRecentMatchedShoppingRun(db, M1);
+  assert.ok(recent.run);
+  const view = recent.run as ShoppingRunView;
+  assert.equal(view.run_id, run.run_id);
+  assert.equal(view.title, '周末采购');
+  assert.equal(view.status, 'matched');
+  assert.equal(view.version, 2);
+  assert.equal(view.matched_at, '2026-12-20T01:00:00.000Z');
+  assert.equal(view.undone_at, null);
+  // 顶层只暴露 run 字段，视图字段与既有 ShoppingRunView 一致，不含金额/凭证
+  assert.deepEqual(Object.keys(recent).sort(), ['run']);
+  assert.deepEqual(Object.keys(view).sort(), [
+    'created_at',
+    'items',
+    'matched_at',
+    'receipt_id',
+    'run_id',
+    'status',
+    'summary',
+    'title',
+    'undone_at',
+    'updated_at',
+    'version',
+  ]);
+  assert.equal(/cents|paid|amount|txn_id|api_key|token/i.test(JSON.stringify(recent)), false);
+
+  const milk = view.items.find((i) => i.shopping_item_id === 's-milk');
+  assert.ok(milk);
+  assert.equal(milk.kind, 'planned');
+  assert.equal(milk.title, '牛奶');
+  assert.equal(milk.status, 'partial');
+  assert.equal(milk.planned_qty, 3);
+  assert.equal(milk.purchased_qty, 2);
+  assert.equal(milk.substitute_qty, 0);
+  assert.equal(milk.remaining_qty, 1);
+  assert.equal(milk.qty_text, '3盒');
+  assert.equal(milk.unit, '盒');
+
+  const extra = view.items.find((i) => i.kind === 'extra');
+  assert.ok(extra);
+  assert.equal(extra.title, '可乐');
+  assert.equal(extra.status, 'extra');
+  assert.equal(extra.shopping_item_id, null);
+  assert.equal(extra.planned_qty, 0);
+  assert.equal(extra.purchased_qty, 1);
+  assert.equal(extra.substitute_qty, 0);
+  assert.equal(extra.remaining_qty, 0);
+  assert.equal(extra.qty_text, '1');
+  assert.equal(extra.unit, null);
+  assert.deepEqual(view.summary, { planned: 0, bought: 0, partial: 1, remaining: 0, substitute: 0, extra: 1 });
+
+  // open 清单仍不参与；停用成员读不到（恢复后又能读到）
+  assert.equal(getRecentMatchedShoppingRun(db, M1).run?.run_id, run.run_id);
+  db.prepare(`UPDATE members SET is_active = 0 WHERE id = 'm1'`).run();
+  assert.deepEqual(getRecentMatchedShoppingRun(db, M1), { run: null });
+  db.prepare(`UPDATE members SET is_active = 1 WHERE id = 'm1'`).run();
+  assert.equal(getRecentMatchedShoppingRun(db, M1).run?.run_id, run.run_id);
+  db.close();
+});
+
+test('recent matched run: newest by matched_at (ties fall back to updated_at/rowid), undo excluded, other member/instance excluded', () => {
+  const db = freshDb();
+  seedShopping(db, 's-egg', 'm1', '鸡蛋', '10个', null);
+  seedShopping(db, 's-milk', 'm1', '牛奶', '3盒', null);
+  seedShopping(db, 's2-tooth', 'm2', '牙刷', '1支', null);
+
+  // 较早的已核对清单：替代品买齐鸡蛋 + 计划外酸奶
+  const subRun = createShoppingRun(db, M1, { title: '替代品采购', items: [{ shopping_item_id: 's-egg' }] });
+  submitShoppingRunMatch(db, M1, subRun.run_id, {
+    expected_version: 1,
+    lines: [
+      { title: '鸭蛋', qty: 10, substitute_for_shopping_item_id: 's-egg' },
+      { title: '酸奶', qty: 2 },
+    ],
+  });
+  db.prepare(`UPDATE purchase_runs SET matched_at = ? WHERE id = ?`).run('2026-12-21T01:00:00.000Z', subRun.run_id);
+
+  // 较晚的已核对清单：牛奶买齐
+  const buyRun = createShoppingRun(db, M1, { title: '全额采购', items: [{ shopping_item_id: 's-milk' }] });
+  submitShoppingRunMatch(db, M1, buyRun.run_id, { expected_version: 1, lines: [{ title: '牛奶', qty: 3 }] });
+  db.prepare(`UPDATE purchase_runs SET matched_at = ? WHERE id = ?`).run('2026-12-25T01:00:00.000Z', buyRun.run_id);
+
+  // 最近一份 = matched_at 最新的买齐清单
+  let recent = getRecentMatchedShoppingRun(db, M1);
+  assert.equal(recent.run?.run_id, buyRun.run_id);
+  assert.equal(recent.run?.items[0]?.status, 'bought');
+  assert.equal(recent.run?.items[0]?.purchased_qty, 3);
+  assert.equal(recent.run?.items[0]?.remaining_qty, 0);
+
+  // 把较早那份的 matched_at 调晚 → 选中它（确实按 matched_at，而非创建顺序/版本号）
+  db.prepare(`UPDATE purchase_runs SET matched_at = ? WHERE id = ?`).run('2026-12-26T01:00:00.000Z', subRun.run_id);
+  recent = getRecentMatchedShoppingRun(db, M1);
+  assert.equal(recent.run?.run_id, subRun.run_id);
+  const egg = recent.run?.items.find((i) => i.shopping_item_id === 's-egg');
+  assert.ok(egg);
+  assert.equal(egg.kind, 'planned');
+  assert.equal(egg.status, 'substitute');
+  assert.equal(egg.planned_qty, 10);
+  assert.equal(egg.purchased_qty, 0);
+  assert.equal(egg.substitute_qty, 10);
+  assert.equal(egg.remaining_qty, 0);
+  assert.equal(egg.qty_text, '10个');
+  const yogurt = recent.run?.items.find((i) => i.kind === 'extra');
+  assert.ok(yogurt);
+  assert.equal(yogurt.title, '酸奶');
+  assert.equal(yogurt.status, 'extra');
+  assert.equal(yogurt.purchased_qty, 2);
+  assert.equal(yogurt.qty_text, '2');
+  assert.deepEqual(recent.run?.summary, { planned: 0, bought: 0, partial: 0, remaining: 0, substitute: 1, extra: 1 });
+
+  // matched_at 相同 → 按 updated_at 倒序
+  db.prepare(`UPDATE purchase_runs SET matched_at = ? WHERE id IN (?, ?)`).run('2026-12-27T01:00:00.000Z', subRun.run_id, buyRun.run_id);
+  db.prepare(`UPDATE purchase_runs SET updated_at = ? WHERE id = ?`).run('2026-12-27T01:00:01.000Z', subRun.run_id);
+  db.prepare(`UPDATE purchase_runs SET updated_at = ? WHERE id = ?`).run('2026-12-27T01:00:02.000Z', buyRun.run_id);
+  assert.equal(getRecentMatchedShoppingRun(db, M1).run?.run_id, buyRun.run_id);
+  // updated_at 也相同 → 按 rowid 倒序（后写入的 buyRun 胜）
+  db.prepare(`UPDATE purchase_runs SET updated_at = ? WHERE id IN (?, ?)`).run('2026-12-27T01:00:03.000Z', subRun.run_id, buyRun.run_id);
+  assert.equal(getRecentMatchedShoppingRun(db, M1).run?.run_id, buyRun.run_id);
+  // 恢复 subRun 为最新，便于后续检查
+  db.prepare(`UPDATE purchase_runs SET matched_at = ?, updated_at = ? WHERE id = ?`).run('2026-12-27T02:00:00.000Z', '2026-12-27T02:00:00.000Z', subRun.run_id);
+  assert.equal(getRecentMatchedShoppingRun(db, M1).run?.run_id, subRun.run_id);
+
+  // 其他成员：各自只看到自己的最近清单；即使别成员清单更新更晚也不影响本人
+  const m2Run = createShoppingRun(db, M2, { title: '大壮的清单', items: [{ shopping_item_id: 's2-tooth' }] });
+  submitShoppingRunMatch(db, M2, m2Run.run_id, { expected_version: 1, lines: [{ title: '牙刷', qty: 1 }] });
+  db.prepare(`UPDATE purchase_runs SET matched_at = ? WHERE id = ?`).run('2026-12-28T01:00:00.000Z', m2Run.run_id);
+  assert.equal(getRecentMatchedShoppingRun(db, M2).run?.run_id, m2Run.run_id);
+  assert.equal(getRecentMatchedShoppingRun(db, M1).run?.run_id, subRun.run_id);
+
+  // 其他实例：即使更新更晚，也不返回
+  db.prepare(`UPDATE purchase_runs SET instance_id = 'other-instance' WHERE id = ?`).run(m2Run.run_id);
+  assert.deepEqual(getRecentMatchedShoppingRun(db, M2), { run: null });
+  // m1 最新清单被标成其他实例 → 回退到本实例次新的 buyRun；全部移走 → null
+  db.prepare(`UPDATE purchase_runs SET instance_id = 'other-instance' WHERE id = ?`).run(subRun.run_id);
+  assert.equal(getRecentMatchedShoppingRun(db, M1).run?.run_id, buyRun.run_id);
+  db.prepare(`UPDATE purchase_runs SET instance_id = 'other-instance' WHERE id = ?`).run(buyRun.run_id);
+  assert.deepEqual(getRecentMatchedShoppingRun(db, M1), { run: null });
+  // 还原实例归属
+  db.prepare(`UPDATE purchase_runs SET instance_id = (SELECT value FROM server_meta WHERE key = 'instance_id') WHERE id IN (?, ?)`).run(subRun.run_id, buyRun.run_id);
+  assert.equal(getRecentMatchedShoppingRun(db, M1).run?.run_id, subRun.run_id);
+
+  // 已撤销（status='undone'）：不算；撤销最新后回退到次新，全部撤销 → null
+  const undone = undoPurchaseRun(db, M1, subRun.run_id, { expected_version: 2 });
+  assert.equal(undone.status, 'undone');
+  assert.equal(getRecentMatchedShoppingRun(db, M1).run?.run_id, buyRun.run_id);
+  undoPurchaseRun(db, M1, buyRun.run_id, { expected_version: 2 });
+  assert.deepEqual(getRecentMatchedShoppingRun(db, M1), { run: null });
+  // 即使已撤销清单的 status 被改回 matched（undone_at 仍在），也不能被选中
+  db.prepare(`UPDATE purchase_runs SET status = 'matched' WHERE id = ?`).run(subRun.run_id);
+  assert.deepEqual(getRecentMatchedShoppingRun(db, M1), { run: null });
+  db.close();
+});
+
+test('HTTP GET /api/purchase-flow/shopping-runs/recent: literal route beats /:run_id, auth required, read-only, owner scoped', async () => {
+  const db = freshDb();
+  seedShopping(db, 'h-milk', 'm1', '牛奶', '3盒', null);
+  const app = Fastify();
+  let current: PurchaseMember | undefined = M1;
+  app.decorateRequest('member', null);
+  app.addHook('onRequest', async (req) => {
+    (req as unknown as { member: PurchaseMember | undefined }).member = current;
+  });
+  app.setErrorHandler((err, _req, reply) => {
+    if (err instanceof HttpError) {
+      return reply.code(err.statusCode).send({ error: err.code, message: err.message, ...(err.extra ?? {}) });
+    }
+    return reply.code(500).send({ error: 'internal', message: err instanceof Error ? err.message : String(err) });
+  });
+  registerPurchaseFlowRoutes(app, { db });
+  await app.ready();
+  try {
+    const recentUrl = '/api/purchase-flow/shopping-runs/recent';
+    // 未认证 → 401（沿用现有 auth 约定）
+    current = undefined;
+    const unauth = await app.inject({ method: 'GET', url: recentUrl });
+    assert.equal(unauth.statusCode, 401);
+    assert.equal(unauth.json().error, 'unauthorized');
+
+    // 无已核对清单 → 200 { run: null }（字面量路由未被 /:run_id 吞成 404）
+    current = M1;
+    const none = await app.inject({ method: 'GET', url: recentUrl });
+    assert.equal(none.statusCode, 200);
+    assert.deepEqual(none.json(), { run: null });
+
+    // 建 open 清单 → null；匹配后 → 返回完整视图
+    const cr = await app.inject({
+      method: 'POST',
+      url: '/api/purchase-flow/shopping-runs',
+      payload: { title: 'HTTP 照上次买', items: [{ shopping_item_id: 'h-milk', qty: '3盒', unit: '盒' }] },
+    });
+    assert.equal(cr.statusCode, 201);
+    const runId = cr.json().run_id as string;
+    assert.deepEqual((await app.inject({ method: 'GET', url: recentUrl })).json(), { run: null });
+    const m = await app.inject({
+      method: 'POST',
+      url: `/api/purchase-flow/shopping-runs/${runId}/match`,
+      payload: { expected_version: 1, lines: [{ title: '牛奶', qty: 2 }, { title: '口香糖', qty: 1 }] },
+    });
+    assert.equal(m.statusCode, 200);
+
+    const runsBefore = one<{ c: number }>(db, `SELECT COUNT(*) AS c FROM purchase_runs`).c;
+    const itemsBefore = one<{ c: number }>(db, `SELECT COUNT(*) AS c FROM purchase_run_items`).c;
+    const res = await app.inject({ method: 'GET', url: recentUrl });
+    assert.equal(res.statusCode, 200);
+    const body = res.json();
+    assert.deepEqual(Object.keys(body).sort(), ['run']);
+    assert.equal(body.run.run_id, runId);
+    assert.equal(body.run.status, 'matched');
+    assert.deepEqual(Object.keys(body.run).sort(), [
+      'created_at',
+      'items',
+      'matched_at',
+      'receipt_id',
+      'run_id',
+      'status',
+      'summary',
+      'title',
+      'undone_at',
+      'updated_at',
+      'version',
+    ]);
+    const milk = body.run.items.find((i: { shopping_item_id: string | null }) => i.shopping_item_id === 'h-milk');
+    assert.equal(milk.status, 'partial');
+    assert.equal(milk.planned_qty, 3);
+    assert.equal(milk.purchased_qty, 2);
+    assert.equal(milk.substitute_qty, 0);
+    assert.equal(milk.remaining_qty, 1);
+    assert.equal(milk.qty_text, '3盒');
+    assert.equal(milk.unit, '盒');
+    const extra = body.run.items.find((i: { kind: string }) => i.kind === 'extra');
+    assert.equal(extra.title, '口香糖');
+    assert.equal(extra.status, 'extra');
+    assert.equal(extra.purchased_qty, 1);
+    assert.equal(/cents|paid_amount|api_key|token/i.test(res.body), false, '响应不泄露金额或凭证');
+    // 只读：调用前后行数不变
+    assert.equal(one<{ c: number }>(db, `SELECT COUNT(*) AS c FROM purchase_runs`).c, runsBefore);
+    assert.equal(one<{ c: number }>(db, `SELECT COUNT(*) AS c FROM purchase_run_items`).c, itemsBefore);
+
+    // 另一成员看不到 m1 的清单：仍 200，但 run=null（不泄露、不报 404）
+    current = M2;
+    const other = await app.inject({ method: 'GET', url: recentUrl });
+    assert.equal(other.statusCode, 200);
+    assert.deepEqual(other.json(), { run: null });
+    // 参数路由仍正常：按 run_id 可读，未知 run_id 仍 404
+    current = M1;
+    const byId = await app.inject({ method: 'GET', url: `/api/purchase-flow/shopping-runs/${runId}` });
+    assert.equal(byId.statusCode, 200);
+    assert.equal(byId.json().run_id, runId);
+    const missing = await app.inject({ method: 'GET', url: '/api/purchase-flow/shopping-runs/no-such-run' });
+    assert.equal(missing.statusCode, 404);
+    assert.equal(missing.json().error, 'run_not_found');
   } finally {
     await app.close();
     db.close();

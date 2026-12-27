@@ -94,6 +94,8 @@ import 'home_focus_handoff_page.dart';
 import 'home_focus_model.dart';
 import 'favorites_editor.dart';
 import '../attention_strip.dart';
+import '../../features/pickup_cards/pickup_card_detail_sheet.dart';
+import '../../features/pickup_cards/pickup_cards_models.dart';
 import 'home_sheets.dart';
 import 'home_template_headers.dart';
 import 'home_leisure_continue.dart';
@@ -883,6 +885,28 @@ class _HomeViewState extends State<HomeView> {
         );
       case HomeFocusSource.handoff:
         _openPage(HomeFocusHandoffPage(state: state, handoffId: item.recordId));
+      case HomeFocusSource.pickup:
+        {
+          PickupCard? initial;
+          for (final row in state.pickupCards) {
+            if ((row['id'] ?? '').toString() == item.recordId) {
+              try {
+                initial = PickupCard.fromJson(row);
+              } catch (_) {
+                initial = null;
+              }
+              break;
+            }
+          }
+          unawaited(
+            showPickupCardDetailSheet(
+              context,
+              state: state,
+              cardId: item.recordId,
+              initialCard: initial,
+            ),
+          );
+        }
     }
   }
 
@@ -897,6 +921,7 @@ class _HomeViewState extends State<HomeView> {
         handoffs: state.taskHandoffs,
         myMemberId: myMemberId,
         members: state.familyMembers,
+        pickupCards: state.pickupCards,
       ),
       now: now,
     );

@@ -1,5 +1,6 @@
 // ignore_for_file: deprecated_member_use
-// 发起家庭代取：选择我的包裹 → 服务端脱敏预览 → 确认共享内容并创建。
+// 发起家庭代取：选择我的包裹（从包裹详情进入时已带入当前包裹）→ 服务端脱敏预览
+// → 确认共享内容并创建 → 把卡片引用发到家庭群（发送失败只重发同一引用，不重新创建）。
 
 import 'dart:async';
 
@@ -18,9 +19,17 @@ DateTime _pickupDefaultDeadline() {
 }
 
 class CreatePickupSheet extends StatefulWidget {
-  const CreatePickupSheet({super.key, required this.state});
+  const CreatePickupSheet({
+    super.key,
+    required this.state,
+    this.initialPackage,
+  });
 
   final AppState state;
+
+  /// 从快递详情“请家人代取”进入时带入的当前包裹：直接进入确认步骤，不再让用户选包裹。
+  /// 为空时保持原流程（从“我的包裹”里选）。
+  final Map<String, dynamic>? initialPackage;
 
   @override
   State<CreatePickupSheet> createState() => _CreatePickupSheetState();
@@ -42,12 +51,32 @@ class _CreatePickupSheetState extends State<CreatePickupSheet> {
   String? _packagesError;
   int _previewGeneration = 0;
 
+  /// 已创建但还没成功发到家庭群的卡片：之后只重发这张卡的引用，绝不重新创建。
+  PickupCard? _createdCard;
+  bool _sharing = false;
+  String? _shareError;
+
+  bool get _locked => _creating || _sharing || _createdCard != null;
+
   @override
   void initState() {
     super.initState();
     _api = PickupCardsApi(widget.state);
     widget.state.addListener(_onStateChanged);
-    unawaited(_refreshPackages());
+    // 等首帧结束再刷新：面板挂载时页面可能正在构建，此刻同步资源会
+    // notifyListeners 并让父级 AnimatedBuilder 在 build 阶段 setState。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_refreshPackages());
+    });
+    final initial = widget.initialPackage;
+    final initialId = initial?['id']?.toString() ?? '';
+    if (initial != null && initialId.isNotEmpty) {
+      _selectedPackage = initial;
+      _lastSelectedPackageId = initialId;
+      _previewGeneration++;
+      _loadingPreview = true;
+      unawaited(_fetchPreview(_previewGeneration));
+    }
   }
 
   @override
@@ -120,6 +149,8 @@ class _CreatePickupSheetState extends State<CreatePickupSheet> {
   bool get _canSubmit {
     final preview = _preview;
     return !_creating &&
+        !_sharing &&
+        _createdCard == null &&
         !_loadingPreview &&
         _previewError == null &&
         preview != null &&
@@ -189,7 +220,7 @@ class _CreatePickupSheetState extends State<CreatePickupSheet> {
   }
 
   void _retryPreview() {
-    if (_selectedPackage == null || _loadingPreview || _creating) return;
+    if (_selectedPackage == null || _loadingPreview || _locked) return;
     final generation = ++_previewGeneration;
     setState(() {
       _loadingPreview = true;
@@ -210,7 +241,7 @@ class _CreatePickupSheetState extends State<CreatePickupSheet> {
   }
 
   void _backToPackages() {
-    if (_creating) return;
+    if (_locked) return;
     FocusScope.of(context).unfocus();
     _previewGeneration++;
     setState(() {
@@ -223,7 +254,7 @@ class _CreatePickupSheetState extends State<CreatePickupSheet> {
   }
 
   Future<void> _pickDate() async {
-    if (_creating) return;
+    if (_locked) return;
     final now = DateTime.now();
     final initial = _deadline.isBefore(now) ? now : _deadline;
     final picked = await showDatePicker(
@@ -256,7 +287,7 @@ class _CreatePickupSheetState extends State<CreatePickupSheet> {
   }
 
   Future<void> _pickTime() async {
-    if (_creating) return;
+    if (_locked) return;
     final picked = await showTimePicker(
       context: context,
       initialTime: TimeOfDay.fromDateTime(_deadline),
@@ -324,6 +355,7 @@ class _CreatePickupSheetState extends State<CreatePickupSheet> {
     setState(() {
       _creating = true;
       _createError = null;
+      _shareError = null;
     });
     try {
       final card = await _api.create(
@@ -332,7 +364,7 @@ class _CreatePickupSheetState extends State<CreatePickupSheet> {
         note: note.isEmpty ? null : note,
       );
       if (!mounted) return;
-      Navigator.of(context).pop(card);
+      await _shareCreatedCard(card);
     } on ApiException catch (error) {
       if (!mounted) return;
       setState(() {
@@ -351,6 +383,50 @@ class _CreatePickupSheetState extends State<CreatePickupSheet> {
     }
   }
 
+  /// 创建成功后把卡片引用发到家庭群；失败时留在本页，只允许重发同一张卡（同一引用）。
+  Future<void> _shareCreatedCard(PickupCard card) async {
+    if (!mounted) return;
+    setState(() {
+      _createdCard = card;
+      _creating = false;
+      _sharing = true;
+      _shareError = null;
+    });
+    try {
+      final result = await _api.shareToFamilyChat(card.id);
+      if (!mounted) return;
+      setState(() {
+        _createdCard = result.card;
+        _sharing = false;
+      });
+      Navigator.of(context).pop(result.card);
+    } on ApiException catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _sharing = false;
+        _shareError = describePickupError(
+          error,
+          fallback: '发到家庭群失败，请检查网络后重试。',
+        );
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _sharing = false;
+        _shareError = describePickupError(
+          error,
+          fallback: '发到家庭群失败，请检查网络后重试。',
+        );
+      });
+    }
+  }
+
+  Future<void> _resendShare() async {
+    final card = _createdCard;
+    if (card == null || _sharing || _creating) return;
+    await _shareCreatedCard(card);
+  }
+
   // -------------------------------------------------------------------------
   // 界面
   // -------------------------------------------------------------------------
@@ -358,12 +434,15 @@ class _CreatePickupSheetState extends State<CreatePickupSheet> {
   @override
   Widget build(BuildContext context) {
     final onPackageStep = _selectedPackage == null;
+    final created = _createdCard != null;
     return PopScope(
-      canPop: !_creating,
+      canPop: !_creating && !_sharing,
       child: PickupSheetFrame(
-        title: onPackageStep ? '发起代取' : '确认共享内容',
-        onBack: onPackageStep || _creating ? null : _backToPackages,
-        onClose: _creating ? null : () => Navigator.of(context).pop(),
+        title: onPackageStep
+            ? '发起代取'
+            : (created ? '代取卡已创建' : '确认共享内容'),
+        onBack: onPackageStep || _locked ? null : _backToPackages,
+        onClose: _locked ? null : () => Navigator.of(context).pop(_createdCard),
         child: onPackageStep ? _buildPackageStep(context) : _buildConfirmStep(context),
       ),
     );
@@ -595,7 +674,7 @@ class _CreatePickupSheetState extends State<CreatePickupSheet> {
             children: [
               Expanded(
                 child: OutlinedButton.icon(
-                  onPressed: _creating ? null : _pickDate,
+                  onPressed: _locked ? null : _pickDate,
                   icon: const Icon(Icons.calendar_today_outlined, size: 18),
                   label: Text(
                     formatPickupDateOnly(_deadline),
@@ -611,7 +690,7 @@ class _CreatePickupSheetState extends State<CreatePickupSheet> {
               ),
               const SizedBox(width: 8),
               OutlinedButton.icon(
-                onPressed: _creating ? null : _pickTime,
+                onPressed: _locked ? null : _pickTime,
                 icon: const Icon(Icons.schedule_outlined, size: 18),
                 label: Text(formatPickupTimeOnly(_deadline)),
                 style: OutlinedButton.styleFrom(
@@ -637,7 +716,7 @@ class _CreatePickupSheetState extends State<CreatePickupSheet> {
           const SizedBox(height: 8),
           TextField(
             controller: _noteController,
-            enabled: !_creating,
+            enabled: !_locked,
             maxLength: 120,
             minLines: 2,
             maxLines: 3,
@@ -666,7 +745,7 @@ class _CreatePickupSheetState extends State<CreatePickupSheet> {
             alignment: Alignment.centerRight,
             child: TextButton.icon(
               onPressed: _loadingPreview ||
-                      _creating ||
+                      _locked ||
                       noteProblem != null ||
                       !deadlineValid
                   ? null
@@ -681,7 +760,20 @@ class _CreatePickupSheetState extends State<CreatePickupSheet> {
               label: const Text('更新脱敏预览'),
             ),
           ),
-          if (_createError != null) ...[
+          if (_createdCard != null) ...[
+            PickupNoticeBanner(
+              key: const ValueKey('pickup_create_created_notice'),
+              message: _shareError == null
+                  ? '代取卡已创建，正在发到家庭群…'
+                  : '代取卡已创建，但发到家庭群没有成功：$_shareError'
+                      ' 卡片已经存在，不需要重新创建；点“重发到家庭群”只会重发同一张卡的引用。',
+              tone: _shareError == null
+                  ? PickupNoticeTone.info
+                  : PickupNoticeTone.warning,
+            ),
+            const SizedBox(height: 10),
+          ],
+          if (_createError != null && _createdCard == null) ...[
             PickupNoticeBanner(
               message: _createError!,
               tone: PickupNoticeTone.error,
@@ -689,25 +781,52 @@ class _CreatePickupSheetState extends State<CreatePickupSheet> {
             const SizedBox(height: 10),
           ],
           const SizedBox(height: 4),
-          SizedBox(
-            width: double.infinity,
-            child: FilledButton.icon(
-              onPressed: _canSubmit ? _submit : null,
-              icon: _creating
-                  ? const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.lock_outline),
-              label: Text(_creating ? '正在创建…' : '创建共享代取卡'),
-              style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(50)),
+          if (_createdCard != null)
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                key: const ValueKey('pickup_create_resend'),
+                onPressed: _sharing ? null : _resendShare,
+                icon: _sharing
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.send_outlined),
+                label: Text(_sharing ? '正在重发…' : '重发到家庭群'),
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size.fromHeight(50),
+                ),
+              ),
+            )
+          else
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                key: const ValueKey('pickup_create_submit'),
+                onPressed: _canSubmit ? _submit : null,
+                icon: _creating || _sharing
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.send_outlined),
+                label: Text(
+                  _creating
+                      ? '正在创建…'
+                      : (_sharing ? '正在发到家庭群…' : '创建并发到家庭群'),
+                ),
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size.fromHeight(50),
+                ),
+              ),
             ),
-          ),
           const SizedBox(height: 8),
           Center(
             child: Text(
-              '创建后只有家人可以查看脱敏后的共享卡；取件码请留在你的私密消息里。',
+              '创建后会把代取卡引用发到家庭群，家人只能看到脱敏后的共享卡；取件码请留在你的私密消息里。',
               textAlign: TextAlign.center,
               style: theme.textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant),
             ),

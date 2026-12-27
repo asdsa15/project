@@ -18,6 +18,8 @@ import 'purchase_flow_widgets.dart';
 import 'purchase_receipt_result_page.dart';
 import 'purchase_run_capture_view.dart';
 import 'purchase_run_result_page.dart';
+import 'purchase_run_share_panel.dart';
+import 'purchase_scan_draft.dart';
 
 class PurchaseFlowPage extends StatefulWidget {
   const PurchaseFlowPage({
@@ -25,6 +27,10 @@ class PurchaseFlowPage extends StatefulWidget {
     required this.state,
     this.initialRunId,
     this.title = '本次买了什么',
+    this.initialScanDraft,
+    this.pendingShoppingItemIds = const <String>[],
+    this.standaloneDraft = false,
+    this.autoOpenReceiptScanner = false,
   });
 
   final AppState state;
@@ -32,6 +38,20 @@ class PurchaseFlowPage extends StatefulWidget {
   /// 可选：直接打开某一份已存在的购物清单（run）。
   final String? initialRunId;
   final String title;
+
+  /// 可选的扫描小票草稿（来自家庭购物「拍小票」）：只预填可编辑商品行与实付。
+  final ScanReceiptDraft? initialScanDraft;
+
+  /// 非空时表示「还没有采购清单」：按这些购物项在本地先建草稿填写区，
+  /// 只有用户在核对弹窗确认提交时才调用 createRun，取消/返回不会创建记录。
+  final List<String> pendingShoppingItemIds;
+
+  /// 从原扫描页「单独记账」进入：无采购清单、不创建 run、不更新清单，
+  /// 只把扫描草稿作为可编辑小票走预览 → 确认 → 结果页提交一次。
+  final bool standaloneDraft;
+
+  /// 家庭购物「拍小票」直接进入本地草稿填写区时，首帧自动打开扫描页。
+  final bool autoOpenReceiptScanner;
 
   @override
   State<PurchaseFlowPage> createState() => _PurchaseFlowPageState();
@@ -44,8 +64,14 @@ class _PurchaseFlowPageState extends State<PurchaseFlowPage> {
 
   List<ShoppingCandidate> _candidates = const <ShoppingCandidate>[];
   List<PendingReceipt> _pending = const <PendingReceipt>[];
+  List<QuarantinedPendingReceipt> _quarantined =
+      const <QuarantinedPendingReceipt>[];
   final Set<String> _selectedIds = <String>{};
   ShoppingRun? _run;
+  List<String> _draftItemIds = const <String>[];
+
+  /// 草稿模式确认提交时创建的清单号；返回结果页后用它拉取真实清单。
+  String? _createdRunId;
 
   bool _loadingCandidates = false;
   bool _loadingPending = false;
@@ -80,7 +106,77 @@ class _PurchaseFlowPageState extends State<PurchaseFlowPage> {
     final initial = (widget.initialRunId ?? '').trim();
     if (initial.isNotEmpty) {
       await _openRun(initial);
+      return;
     }
+    final wanted = <String>[
+      for (final id in widget.pendingShoppingItemIds)
+        if (id.trim().isNotEmpty) id.trim(),
+    ];
+    if (wanted.isNotEmpty) {
+      _startDraftRun(wanted);
+      return;
+    }
+    if (widget.standaloneDraft && widget.initialScanDraft != null) {
+      _startDraftRun(const <String>[]);
+    }
+  }
+
+  /// 家庭购物勾选商品后的「拍小票」草稿：只在本地构建填写区所需的清单视图，
+  /// 不调用 createRun。用户取消/返回不会产生任何服务端记录。
+  void _startDraftRun(List<String> wanted) {
+    final byId = <String, ShoppingCandidate>{
+      for (final c in _candidates) c.id: c,
+    };
+    final chosen = <ShoppingCandidate>[
+      for (final id in wanted)
+        if (byId[id] != null) byId[id]!,
+    ];
+    if (chosen.isEmpty && wanted.isNotEmpty) {
+      setState(() {
+        _error =
+            '勾选的商品已不在可采购清单里（可能已被买掉、被撤回或已被其他家人认领）。'
+            '请返回家庭购物重新选择，或直接手动填写。';
+      });
+      return;
+    }
+    final missing = wanted.where((id) => !byId.containsKey(id)).length;
+    final items = <RunItem>[
+      for (final c in chosen)
+        RunItem(
+          id: 'draft-${c.id}',
+          kind: 'planned',
+          shoppingItemId: c.id,
+          title: c.title,
+          qtyText: c.qtyText,
+          unit: null,
+          plannedQty: parseQuantity(c.qtyText, fallback: 1),
+          purchasedQty: 0,
+          substituteQty: 0,
+          remainingQty: parseQuantity(c.qtyText, fallback: 1),
+          status: 'planned',
+          claimReleased: false,
+          claimedBy: c.claimedBy,
+        ),
+    ];
+    setState(() {
+      _draftItemIds = <String>[for (final c in chosen) c.id];
+      _run = ShoppingRun(
+        runId: '',
+        title: widget.title,
+        status: 'open',
+        version: 0,
+        receiptId: null,
+        items: items,
+        summary: RunSummary.fromItems(items),
+        createdAt: null,
+        updatedAt: null,
+        matchedAt: null,
+        undoneAt: null,
+      );
+      _notice = missing > 0
+          ? '有 $missing 样勾选的商品已不可采购，未纳入本次草稿；其余商品与小票草稿已带入，请核对。'
+          : null;
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -117,14 +213,45 @@ class _PurchaseFlowPageState extends State<PurchaseFlowPage> {
     _loadingPending = true;
     try {
       final list = await _repo.listPending();
+      final quarantined = await _repo.listQuarantinedPending();
       if (!mounted) return;
       setState(() {
         _pending = list;
+        _quarantined = quarantined;
       });
     } catch (_) {
       // 本地暂存读取失败不阻断页面；保留旧列表。
     } finally {
       _loadingPending = false;
+    }
+  }
+
+  /// 用户核对后，把归属不明的旧版草稿认领到当前已确认账号（不会自动重放）。
+  Future<void> _adoptQuarantined(QuarantinedPendingReceipt entry) async {
+    final receipt = entry.receipt;
+    if (receipt == null) return;
+    setState(() {
+      _error = null;
+      _notice = null;
+    });
+    try {
+      final ok = await _repo.adoptQuarantinedPending(
+        legacyKey: entry.legacyKey,
+        receiptId: receipt.receiptId,
+      );
+      if (!mounted) return;
+      setState(() {
+        _notice = ok
+            ? '已把旧版草稿「${receipt.merchantLabels?.trim().isNotEmpty == true ? receipt.merchantLabels!.trim() : receipt.receiptId}」认领到当前账号的待确认列表；还需要你点开确认提交。'
+            : '这条旧版草稿已不在待核对列表中。';
+      });
+      await _loadPending();
+    } catch (raw) {
+      if (!mounted) return;
+      final f = PurchaseFlowFailure.from(raw);
+      setState(() {
+        _error = '认领旧版草稿失败：${f.displayMessage}';
+      });
     }
   }
 
@@ -158,11 +285,14 @@ class _PurchaseFlowPageState extends State<PurchaseFlowPage> {
   Future<void> _refreshSelectedRun() async {
     final run = _run;
     if (run == null) return;
+    final runId = (_createdRunId ?? run.runId).trim();
+    if (runId.isEmpty) return;
     try {
-      final fresh = await _repo.fetchRun(run.runId);
+      final fresh = await _repo.fetchRun(runId);
       if (!mounted) return;
       setState(() {
         _run = fresh;
+        _createdRunId = null;
       });
     } catch (raw) {
       if (!mounted) return;
@@ -251,6 +381,8 @@ class _PurchaseFlowPageState extends State<PurchaseFlowPage> {
     if (_busy) return;
     setState(() {
       _run = null;
+      _draftItemIds = const <String>[];
+      _createdRunId = null;
       _error = null;
       _notice = null;
     });
@@ -369,9 +501,27 @@ class _PurchaseFlowPageState extends State<PurchaseFlowPage> {
           ],
           if (run.isOpen)
             PurchaseRunCaptureView(
-              key: ValueKey<String>('purchase-flow-capture-${run.runId}'),
+              key: ValueKey<String>(
+                'purchase-flow-capture-${run.runId.isEmpty ? 'draft' : run.runId}',
+              ),
               state: widget.state,
               run: run,
+              initialScanDraft: widget.initialScanDraft,
+              standaloneDraft: widget.standaloneDraft,
+              autoOpenReceiptScanner: widget.autoOpenReceiptScanner,
+              onCreateDraftRun:
+                  run.runId.trim().isEmpty && !widget.standaloneDraft
+                  ? () async {
+                      final created = await _repo.createRun(
+                        title: widget.title.trim().isEmpty
+                            ? '本次采购'
+                            : widget.title.trim(),
+                        shoppingItemIds: _draftItemIds,
+                      );
+                      _createdRunId = created.runId;
+                      return created;
+                    }
+                  : null,
               onRunRefreshed: (fresh) {
                 if (!mounted) return;
                 setState(() {
@@ -389,8 +539,22 @@ class _PurchaseFlowPageState extends State<PurchaseFlowPage> {
                 _loadCandidates(soft: true);
               },
               onAfterResult: () {
-                _refreshSelectedRun();
+                final created = _createdRunId;
+                if (created != null && created.isNotEmpty) {
+                  _createdRunId = null;
+                  _draftItemIds = const <String>[];
+                  _openRun(created);
+                } else if (widget.standaloneDraft) {
+                  // 单独记账没有清单可刷新：结果页返回后回到扫描页，避免同页再提交一次。
+                  _loadPending();
+                  _loadCandidates(soft: true);
+                  Navigator.of(context).maybePop(true);
+                  return;
+                } else {
+                  _refreshSelectedRun();
+                }
                 _loadPending();
+                _loadCandidates(soft: true);
               },
             )
           else
@@ -413,6 +577,15 @@ class _PurchaseFlowPageState extends State<PurchaseFlowPage> {
                 _refreshHome();
               },
             ),
+          if (run.runId.trim().isNotEmpty) ...<Widget>[
+            const SizedBox(height: 14),
+            // 仅 owner 能打开本页（GET run 仅 owner 可读），共享/撤销都需显式点击。
+            PurchaseRunSharePanel(
+              key: ValueKey<String>('run-share-panel-${run.runId}'),
+              state: widget.state,
+              runId: run.runId,
+            ),
+          ],
         ],
       ),
     );
@@ -432,7 +605,7 @@ class _PurchaseFlowPageState extends State<PurchaseFlowPage> {
             tone: PurchaseTone.info,
             icon: Icons.route_outlined,
             title: '选清单 → 确认小票 → 看结果 → 重试失败项',
-            message: '从家庭「购物」清单里挑出这次要买的商品，开始记录「本次买了什么」。没有相机识别：小票内容由你手动填写；也可以先只更新购物清单、不记账。',
+            message: '从家庭「购物」清单里挑出这次要买的商品，开始记录「本次买了什么」。可以「拍小票」选图识别后只把可编辑商品行与实付带回，也可以直接手填；没有图片或识别失败时照样能手填。也可以先只更新购物清单、不记账。',
           ),
           const SizedBox(height: 12),
           if ((_notice ?? '').trim().isNotEmpty) ...<Widget>[
@@ -464,6 +637,10 @@ class _PurchaseFlowPageState extends State<PurchaseFlowPage> {
           ],
           if (_pending.isNotEmpty) ...<Widget>[
             _buildPendingSection(context),
+            const SizedBox(height: 12),
+          ],
+          if (_quarantined.isNotEmpty) ...<Widget>[
+            _buildQuarantineSection(context),
             const SizedBox(height: 12),
           ],
           _buildCandidatesSection(context, selectedCount),
@@ -543,6 +720,90 @@ class _PurchaseFlowPageState extends State<PurchaseFlowPage> {
               isThreeLine: true,
               trailing: const Icon(Icons.chevron_right),
               onTap: _busy ? null : () => _openPending(p),
+            ),
+          const SizedBox(height: 6),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildQuarantineSection(BuildContext context) {
+    final theme = Theme.of(context);
+    return Card(
+      key: const ValueKey<String>('quarantined-receipts-card'),
+      margin: EdgeInsets.zero,
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 2),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Icon(
+                  Icons.inventory_2_outlined,
+                  size: 20,
+                  color: theme.colorScheme.tertiary,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '待核对的旧版草稿（${_quarantined.length}）',
+                    style: theme.textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+            child: Text(
+              '这些是旧版本保存的小票草稿，原记录没有写清所属账号、实例和入口，无法判断该归谁。它们已被隔离保留、不会自动重试或出现在其它账号里；请核对外面的行记录，确认属于当前账号后再认领。',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ),
+          for (final q in _quarantined)
+            ListTile(
+              key: ValueKey<String>(
+                'quarantined-item-${q.legacyKey}-${q.receipt?.receiptId ?? 'raw'}',
+              ),
+              leading: const Icon(Icons.help_outline),
+              title: Text(
+                q.receipt == null
+                    ? '无法解析的旧记录（原文已保留）'
+                    : <String>[
+                        (q.receipt!.merchantLabels ?? '').trim().isEmpty
+                            ? '未填写商户'
+                            : q.receipt!.merchantLabels!.trim(),
+                        if (q.receipt!.paidCents != null)
+                          formatCents(q.receipt!.paidCents!),
+                      ].join(' · '),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+              subtitle: Text(
+                q.receipt == null
+                    ? '旧数据位置：${q.legacyKey}'
+                    : '旧数据位置：${q.legacyKey}\n小票号：${q.receipt!.receiptId}',
+                maxLines: 4,
+                overflow: TextOverflow.ellipsis,
+              ),
+              trailing: q.receipt == null
+                  ? null
+                  : TextButton(
+                      key: ValueKey<String>(
+                        'quarantined-adopt-${q.receipt!.receiptId}',
+                      ),
+                      onPressed: _busy
+                          ? null
+                          : () => _adoptQuarantined(q),
+                      child: const Text('认领到当前账号'),
+                    ),
             ),
           const SizedBox(height: 6),
         ],

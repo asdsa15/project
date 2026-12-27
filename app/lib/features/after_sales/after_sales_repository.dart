@@ -7,6 +7,7 @@ import 'dart:async';
 
 import '../../services/api_client.dart';
 import '../../services/app_state.dart';
+import 'after_sales_impact_models.dart';
 import 'after_sales_models.dart';
 
 /// 售后域的 HTTP 调用集合；无本地缓存，每次从服务端取事实。
@@ -107,6 +108,32 @@ class AfterSalesRepository {
     return AfterSalesCase.fromJson(_casePayload(json));
   }
 
+  /// 「改一处先看影响」只读预览：三栏影响清单 + 默认不勾选的库存处理选项 + 案例最新版本。
+  /// mode=return：确认寄回前 / 寄回成功但库存处理未完成时；mode=correct：更正本次新增的库存差额。
+  Future<AfterSalesImpactPreview> impactPreview(
+    String caseId, {
+    required String itemId,
+    String mode = 'return',
+  }) async {
+    final query = Uri(queryParameters: {'item_id': itemId, 'mode': mode}).query;
+    final json = await _state.client.requestJson(
+      'GET',
+      '$_base/${Uri.encodeComponent(caseId)}/impact?$query',
+    );
+    return AfterSalesImpactPreview.fromJson(json);
+  }
+
+  /// 按选择逐项提交影响处理（每个选择独立回执）。冲突（409）由服务端返回最新 caseView、
+  /// 最新 preview 与已落地/冲突的逐项结果；成功时返回完整 caseView（含 impact_receipts）。
+  Future<AfterSalesImpactResult> submitImpact(String caseId, Map<String, dynamic> body) async {
+    final json = await _state.client.requestJson(
+      'POST',
+      '$_base/${Uri.encodeComponent(caseId)}/impact',
+      body: body,
+    );
+    return AfterSalesImpactResult.fromJson(json);
+  }
+
   /// 把条目关联到资产（assets / asset_documents）；资产 id 可选。
   Future<AfterSalesCase> linkAsset(String caseId, Map<String, dynamic> body) async {
     final json = await _state.client.requestJson(
@@ -170,6 +197,29 @@ AfterSalesCase? latestAfterSalesCaseFromError(Object error) {
   }
 }
 
+/// 409 冲突里服务端附带的重新生成的预览（body.preview）；没有则返回 null。
+AfterSalesImpactPreview? impactPreviewFromError(Object error) {
+  if (error is! ApiException) return null;
+  final raw = error.body?['preview'];
+  if (raw is! Map) return null;
+  try {
+    return AfterSalesImpactPreview.fromJson(Map<String, dynamic>.from(raw));
+  } catch (_) {
+    return null;
+  }
+}
+
+/// 409 冲突前已逐项落地的结果（body.results）；没有则返回空列表。
+List<AfterSalesImpactOutcome> impactOutcomesFromError(Object error) {
+  if (error is! ApiException) return const <AfterSalesImpactOutcome>[];
+  final raw = error.body?['results'];
+  if (raw is! List) return const <AfterSalesImpactOutcome>[];
+  return raw
+      .whereType<Map>()
+      .map((e) => AfterSalesImpactOutcome.fromJson(Map<String, dynamic>.from(e)))
+      .toList(growable: false);
+}
+
 String afterSalesErrorCode(Object error) {
   if (error is ApiException) return (error.code ?? '').trim();
   return '';
@@ -225,6 +275,33 @@ String afterSalesErrorText(Object error) {
     return '服务器返回了无法识别的内容，请稍后重试或升级服务端。';
   }
   return '网络异常或操作失败：$error';
+}
+
+/// 影响清单专用：优先展示服务端给出的具体原因（库存变了、已被更正等），再退回通用文案。
+String afterSalesImpactErrorText(Object error) {
+  if (error is ApiException) {
+    final code = (error.code ?? '').trim();
+    final msg = error.message.trim();
+    switch (code) {
+      case 'idempotency_conflict':
+        return '这次选择与之前的提交不一致，已刷新影响清单，请核对后重新确认。';
+      case 'invalid_options':
+        return '当前选择不可提交，请按影响清单重新勾选。';
+      case 'already_corrected':
+        return '这次库存调整已被更正过，已刷新影响清单。';
+      case 'nothing_to_correct':
+        return '当时的库存调整已没有可更正的项目。';
+      case 'version_conflict':
+        return '售后单刚被其他操作更新，已载入最新内容；请核对影响清单后再确认。';
+      case 'inventory_conflict':
+      case 'shopping_conflict':
+      case 'inventory_needs_check':
+      case 'shopping_needs_check':
+        if (msg.isNotEmpty && !msg.startsWith('HTTP ')) return msg;
+        return afterSalesErrorText(error);
+    }
+  }
+  return afterSalesErrorText(error);
 }
 
 const Map<String, String> _codeText = <String, String>{

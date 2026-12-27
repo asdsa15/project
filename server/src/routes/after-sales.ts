@@ -14,6 +14,8 @@
  *   POST   /api/after-sales/:id/events              寄回 / 等待退款 / 换货寄出与收到 / 备注
  *   POST   /api/after-sales/:id/event               同上（单数别名）
  *   POST   /api/after-sales/:id/link-asset          关联资产 / 资产文档（可选同时确认保修截止日）
+ *   GET    /api/after-sales/:id/impact              影响清单（?item_id=&mode=return|correct，只读）
+ *   POST   /api/after-sales/:id/impact              确认寄回 / 调整库存 / 重新待购 / 更正（逐项回执 + 幂等键）
  *
  * 错误统一抛 HttpError，由 app.ts 的 error handler 映射为 { error, message, ...extra }；
  * 409 错误会在 extra.latest 中附带最新售后单视图。
@@ -30,7 +32,9 @@ import {
   linkAfterSalesAsset,
   listAfterSalesCases,
   listAfterSalesReminders,
+  previewAfterSalesImpact,
   recordAfterSalesRefund,
+  submitAfterSalesImpact,
   updateAfterSalesCase,
 } from '../lib/after-sales.js';
 
@@ -110,5 +114,14 @@ export function registerAfterSalesRoutes(app: FastifyInstance): void {
 
   app.post('/api/after-sales/:id/link-asset', async (req) => {
     return linkAfterSalesAsset(getDb(), memberId(req), caseIdOf(req), req.body ?? {});
+  });
+
+  // P1 F1「改一处先看影响」：确认寄回前的影响清单（只读）与逐项回执提交
+  app.get('/api/after-sales/:id/impact', async (req) => {
+    return previewAfterSalesImpact(getDb(), memberId(req), caseIdOf(req), req.query ?? {});
+  });
+
+  app.post('/api/after-sales/:id/impact', async (req) => {
+    return submitAfterSalesImpact(getDb(), memberId(req), caseIdOf(req), req.body ?? {});
   });
 }

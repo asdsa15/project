@@ -19,6 +19,10 @@ import '../utils/recognize_fields.dart';
 import '../widgets/common/app_picker_fields.dart';
 import '../widgets/recognize_fill_button.dart';
 import 'medication_page.dart';
+import '../features/pickup_cards/create_pickup_sheet.dart';
+import '../features/pickup_cards/pickup_card_detail_sheet.dart';
+import '../features/pickup_cards/pickup_cards_api.dart';
+import '../features/pickup_cards/pickup_cards_models.dart';
 
 /// 个人扩展中心（P2）：心愿单（价格跟踪与一键购入转记账） + 成绩/GPA（仅自己可见）
 /// v1.6：末尾追加第 4 个分段「服药打卡」（tab 3），旧 0/1/2 序号不变。
@@ -47,67 +51,133 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
   late final VisionPreprocessService _preprocess =
       widget.preprocessService ?? VisionPreprocessService();
   bool _sendingPickup = false;
-  Future<void> _delegate(Map<String, dynamic> p) async {
+  bool _openingPickupCard = false;
+
+  /// 普通“发到家庭群”：独立入口，只发普通群消息，不附取件码（唯一且默认不附码）。
+  Future<void> _sharePackageToFamily(Map<String, dynamic> p) async {
     if (_sendingPickup) return;
     final state = widget.state;
     final scope = state.accountScopeId;
     final station = (p['pickup_station'] ?? '').toString().trim();
-    final code = (p['pickup_code'] ?? '').toString().trim();
-    bool include = false;
-    String message() =>
-        '谁方便帮我取一下快递？${station.isEmpty ? '' : ' 地点：$station'}${include ? ' 取件码：$code' : ''}';
-    final result = await showDialog<String>(
+    final text =
+        '谁方便帮我取一下快递？${station.isEmpty ? '' : ' 地点：$station'}';
+    final confirmed = await showDialog<bool>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, refresh) => AlertDialog(
-          scrollable: true,
-          title: const Text('发到家庭群'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(message()),
-              if (code.isNotEmpty)
-                CheckboxListTile(
-                  contentPadding: EdgeInsets.zero,
-                  value: include,
-                  title: const Text('附上取件码'),
-                  onChanged: (v) => refresh(() => include = v == true),
-                ),
-              const Text('全体家庭成员可见。发送后仍需确认签收。', style: TextStyle(fontSize: 12)),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(ctx, message()),
-              child: const Text('确认发送'),
+      builder: (ctx) => AlertDialog(
+        scrollable: true,
+        title: const Text('发到家庭群'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(text),
+            const SizedBox(height: 8),
+            const Text(
+              '普通群消息，不带取件码。全体家庭成员可见。',
+              style: TextStyle(fontSize: 12),
             ),
           ],
         ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('确认发送'),
+          ),
+        ],
       ),
     );
-    if (!mounted ||
-        result == null ||
-        scope != state.accountScopeId ||
+    if (!mounted || confirmed != true) return;
+    if (scope != state.accountScopeId ||
         !state.packages.any(
           (e) => e['id'] == p['id'] && e['status'] == 'pickup',
-        ))
+        )) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('包裹状态已变化，未发送到家庭群')),
+      );
       return;
+    }
     _sendingPickup = true;
     try {
-      await state.postFamilyMessage(result);
-      if (mounted)
+      await state.postFamilyMessage(text);
+      if (mounted) {
         ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('代取请求已加入家庭聊天')));
+            .showSnackBar(const SnackBar(content: Text('已发到家庭群')));
+      }
     } catch (_) {
-      if (mounted)
+      if (mounted) {
         ScaffoldMessenger.of(context)
             .showSnackBar(const SnackBar(content: Text('发送失败，请检查家庭聊天')));
+      }
     } finally {
       _sendingPickup = false;
+    }
+  }
+
+  /// “请家人代取”：由当前包裹查活动代取卡，有卡直达详情；无卡带入当前包裹去创建。
+  /// 不再发普通群消息，也不提供“附上取件码”选项。
+  Future<void> _openPickupCardForPackage(Map<String, dynamic> p) async {
+    if (_openingPickupCard) return;
+    final state = widget.state;
+    final scope = state.accountScopeId;
+    final packageId = p['id']?.toString() ?? '';
+    if (packageId.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('这个包裹缺少编号，无法发起代取。')),
+      );
+      return;
+    }
+    _openingPickupCard = true;
+    try {
+      final api = PickupCardsApi(state);
+      final PickupCard? active = await api.findActiveForPackage(packageId);
+      if (!mounted || scope != state.accountScopeId) return;
+      if (active != null) {
+        await showPickupCardDetailSheet(
+          context,
+          state: state,
+          cardId: active.id,
+          initialCard: active,
+        );
+        return;
+      }
+      final created = await showModalBottomSheet<PickupCard>(
+        context: context,
+        isScrollControlled: true,
+        useSafeArea: true,
+        isDismissible: false,
+        enableDrag: false,
+        backgroundColor: Colors.transparent,
+        builder: (_) => CreatePickupSheet(
+          state: state,
+          initialPackage: Map<String, dynamic>.from(p),
+        ),
+      );
+      if (!mounted || created == null) return;
+      final shared = created.sharedToFamilyChat;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            shared
+                ? '已创建代取卡并发到家庭群：${created.displayTitle}'
+                : '代取卡已创建，但还没发到家庭群；到“家庭代取”打开这张卡可重发同一引用。',
+          ),
+        ),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            describePickupError(error, fallback: '加载代取卡失败，请检查网络后重试。'),
+          ),
+        ),
+      );
+    } finally {
+      _openingPickupCard = false;
     }
   }
 
@@ -1299,10 +1369,27 @@ class _PersonalExtrasPageState extends State<PersonalExtrasPage> {
                       ),
                     ),
                   if (st == 'pickup' && s.isConfigured)
-                    TextButton.icon(
-                      icon: const Icon(Icons.family_restroom),
-                      label: const Text('请家人代取'),
-                      onPressed: () => _delegate(p),
+                    Wrap(
+                      spacing: 4,
+                      runSpacing: 2,
+                      children: [
+                        TextButton.icon(
+                          key: ValueKey('package-pickup-card-$id'),
+                          icon: const Icon(Icons.family_restroom),
+                          label: const Text('请家人代取'),
+                          onPressed: _openingPickupCard
+                              ? null
+                              : () => _openPickupCardForPackage(p),
+                        ),
+                        TextButton.icon(
+                          key: ValueKey('package-share-family-$id'),
+                          icon: const Icon(Icons.send_outlined),
+                          label: const Text('发到家庭群'),
+                          onPressed: _sendingPickup
+                              ? null
+                              : () => _sharePackageToFamily(p),
+                        ),
+                      ],
                     ),
                   if (latestInfo.isNotEmpty || notes.isNotEmpty) ...[
                     const SizedBox(height: 10),

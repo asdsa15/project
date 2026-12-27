@@ -21,8 +21,12 @@ class _FakeClient extends LifeOsApiClient {
   Future<Map<String, dynamic>> Function(String id, String action, int version)?
       respond;
   Future<Map<String, dynamic>> Function(Map<String, dynamic> args)? adjust;
-  Future<Map<String, dynamic>> Function(String id, int? amountCents)?
-      resolvePayment;
+  Future<Map<String, dynamic>> Function(
+    String id,
+    int? amountCents,
+    Map<String, dynamic>? association,
+  )?
+  resolvePayment;
   Future<Map<String, dynamic>> Function(String id)? ignorePayment;
   Future<Map<String, dynamic>> Function(String id)? confirmTxn;
   Future<Map<String, dynamic>> Function(String resource, String id)? remove;
@@ -148,13 +152,15 @@ class _FakeClient extends LifeOsApiClient {
   Future<Map<String, dynamic>> resolvePaymentEvent(
     String id, {
     int? amountCents,
+    Map<String, dynamic>? association,
   }) async {
     resolveCalls.add(<String, dynamic>{
       'id': id,
       'amountCents': amountCents,
+      'association': association,
     });
     final h = resolvePayment;
-    if (h != null) return h(id, amountCents);
+    if (h != null) return h(id, amountCents, association);
     return <String, dynamic>{'ok': true};
   }
 
@@ -1244,7 +1250,7 @@ void main() {
     _tallTestWidgets('确认入账：调支付事件 resolve（不传金额），成功后刷新并消失', (tester) async {
       final client = _FakeClient();
       var handled = false;
-      client.resolvePayment = (id, cents) async {
+      client.resolvePayment = (id, cents, association) async {
         handled = true;
         return <String, dynamic>{'ok': true};
       };
@@ -1286,7 +1292,7 @@ void main() {
     _tallTestWidgets('补金额并入账：非法金额留在弹窗不调接口，合法金额传 amount_cents', (tester) async {
       final client = _FakeClient();
       var handled = false;
-      client.resolvePayment = (id, cents) async {
+      client.resolvePayment = (id, cents, association) async {
         handled = true;
         return <String, dynamic>{'ok': true};
       };
@@ -1476,7 +1482,7 @@ void main() {
       final client = _FakeClient();
       var resolved = false;
       var attempts = 0;
-      client.resolvePayment = (id, cents) async {
+      client.resolvePayment = (id, cents, association) async {
         attempts++;
         if (attempts == 1) {
           throw ApiException(409, 'version conflict', code: 'version_conflict');

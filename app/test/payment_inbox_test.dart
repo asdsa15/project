@@ -129,9 +129,136 @@ class _FakeApi implements PaymentInboxApi {
   }
 }
 
+/// 409 关联契约用的收件箱假 API：首调（无 association）按脚本抛 409，
+/// 用户明确选择关联/新建/跳过后的重试才落到正常入账。
+class _AssociationInboxApi extends _FakeApi implements PaymentInboxAssociationApi {
+  _AssociationInboxApi(super.rows);
+
+  final List<({String id, int? cents, Map<String, dynamic>? association})> assocCalls = [];
+
+  /// 无 association 的首调返回的 409 类型：needs_confirmation / conflict / plain_error。
+  String firstFailure = 'needs_confirmation';
+
+  /// 选择 link 后是否再抛一次 association_conflict。
+  bool conflictOnLink = false;
+
+  /// 冲突弹窗里可选的 Another 候选（模拟服务端二次校验后给出不同候选）。
+  bool conflictOnceDone = false;
+
+  List<Map<String, dynamic>> _candidates() => [
+        {
+          'transaction_id': 'txn_a',
+          'amount_cents': 1800,
+          'type': 'expense',
+          'kind': 'payment',
+          'occurred_at': '2026-12-20T09:00:00.000Z',
+          'category': '餐饮',
+          'note': '午餐',
+          'counterparty': '小店',
+          'source': 'manual',
+        },
+        {
+          'transaction_id': 'txn_b',
+          'amount_cents': 1800,
+          'type': 'expense',
+          'kind': 'payment',
+          'occurred_at': '2026-12-20T12:00:00.000Z',
+          'category': '餐饮',
+          'note': '食堂',
+          'counterparty': '食堂',
+          'source': 'bill_import',
+        },
+      ];
+
+  PaymentInboxApiException _needsConfirmation() => PaymentInboxApiException(
+        409,
+        '发现 2 笔同日同额候选流水，需明确选择关联哪一笔或新建，不会自动合并',
+        code: 'association_needs_confirmation',
+        body: {
+          'error': 'association_needs_confirmation',
+          'candidates': _candidates(),
+          'association': {'candidates': _candidates()},
+        },
+      );
+
+  PaymentInboxApiException _conflict() => PaymentInboxApiException(
+        409,
+        '金额不一致：事件 ¥88.00，流水 ¥18.00',
+        code: 'association_conflict',
+        body: {
+          'error': 'association_conflict',
+          'differences': [
+            {
+              'field': 'amount',
+              'expected': '88.00',
+              'actual': '18.00',
+              'message': '关联流水金额与事件不一致',
+            },
+          ],
+          'conflicts': [
+            {'code': 'amount_mismatch', 'message': '金额不一致：事件 ¥88.00，流水 ¥18.00'},
+          ],
+          // 冲突时服务端可能重新给出候选；客户端应沿用/展示最新候选。
+          'candidates': _candidates(),
+        },
+      );
+
+  @override
+  Future<PaymentEventItem> resolveEvent(String id, {int? amountCents}) =>
+      _serve(id, amountCents, null);
+
+  @override
+  Future<PaymentEventItem> resolveEventWithAssociation(
+    String id, {
+    int? amountCents,
+    Map<String, dynamic>? association,
+  }) =>
+      _serve(id, amountCents, association);
+
+  /// 与生产实现一致：首调（无 association）走旧 resolveEvent 并可能 409；
+  /// 用户选择后的重试通过 resolveEventWithAssociation 携带 association。
+  Future<PaymentEventItem> _serve(
+    String id,
+    int? amountCents,
+    Map<String, dynamic>? association,
+  ) async {
+    assocCalls.add((id: id, cents: amountCents, association: association));
+    if (association == null || association.isEmpty) {
+      if (firstFailure == 'plain_error') {
+        throw PaymentInboxApiException(400, '该支付事件缺少金额，请先补金额',
+            code: 'amount_required', body: {'error': 'amount_required'});
+      }
+      if (firstFailure == 'conflict') throw _conflict();
+      throw _needsConfirmation();
+    }
+    final action = association['action'];
+    if (action == 'link' && conflictOnLink && !conflictOnceDone) {
+      conflictOnceDone = true;
+      throw _conflict();
+    }
+    // 跳过：服务端不写库；这里仍把事件标为已处理，便于断言条目离开待处理。
+    final r = rows.firstWhere((e) => e['id'] == id);
+    if (amountCents != null) {
+      r['amount_cents'] = amountCents;
+      r['amount'] = amountCents / 100;
+      r['needs_amount'] = false;
+    }
+    r['status'] = 'resolved';
+    r['linked_txn_id'] = action == 'link' ? association['transaction_id'] : null;
+    return PaymentEventItem.fromJson(r);
+  }
+}
+
 Future<void> _pumpPage(WidgetTester tester, _FakeApi api, {String initialStatus = 'pending'}) async {
   await tester.pumpWidget(MaterialApp(home: PaymentInboxPage(service: api, initialStatus: initialStatus)));
   await tester.pumpAndSettle();
+}
+
+/// 409 关联弹窗打开期间条目仍处于 busy（按钮有进度动画），不能用 pumpAndSettle；
+/// 固定推进足够时长让确认弹窗关闭与关联弹窗入场动画完成。
+Future<void> _pumpDialog(WidgetTester tester) async {
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 400));
 }
 
 void main() {
@@ -911,6 +1038,180 @@ void main() {
       expect(find.textContaining('补全后会按收入生成账目'), findsOneWidget);
       expect(find.widgetWithText(FilledButton, '确认入账'), findsOneWidget);
       expect(find.textContaining('支出生成账目'), findsNothing);
+    });
+  });
+
+  group('PaymentInboxPage resolve 409 关联确认', () {
+    testWidgets('确认入账遇候选：展示候选，选择关联此流水后携带 association 重试并成功', (tester) async {
+      final api = _AssociationInboxApi([
+        _row(id: 'evt_auto', kind: 'auto_debit', amountCents: 1800, counterparty: '小店', note: '午餐'),
+      ]);
+      await _pumpPage(tester, api);
+
+      await tester.tap(find.widgetWithText(FilledButton, '确认入账'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, '确认'));
+      await _pumpDialog(tester);
+
+      expect(find.byKey(const ValueKey('payment_association_dialog')), findsOneWidget);
+      expect(find.text('发现可能重复的流水'), findsOneWidget);
+      expect(find.text('候选流水（2 笔）'), findsOneWidget);
+      expect(find.textContaining('txn_a'), findsOneWidget);
+      expect(find.textContaining('txn_b'), findsOneWidget);
+      expect(api.assocCalls, hasLength(1));
+      expect(api.assocCalls.single.association, isNull);
+      expect(api.resolveCalls, isEmpty, reason: '409 前不应走旧 resolve 或产生写入');
+
+      await tester.tap(find.byKey(const ValueKey('payment_association_link_txn_b')));
+      await tester.pumpAndSettle();
+
+      expect(api.assocCalls, hasLength(2));
+      expect(api.assocCalls.last.cents, isNull);
+      expect(api.assocCalls.last.association, {'action': 'link', 'transaction_id': 'txn_b'});
+      expect(find.byKey(const ValueKey('payment_association_dialog')), findsNothing);
+      expect(find.text('小店'), findsNothing);
+      expect(find.text('已关联到所选流水并入账'), findsOneWidget);
+      expect(api.listCalls, 2, reason: '成功后静默刷新列表');
+      expect(api.rows.single['status'], 'resolved');
+    });
+
+    testWidgets('冲突后展示差异与冲突原因；再选新建一笔成功，不静默关联', (tester) async {
+      final api = _AssociationInboxApi([
+        _row(id: 'evt_auto', kind: 'auto_debit', amountCents: 1800, counterparty: '小店'),
+      ])..conflictOnLink = true;
+      await _pumpPage(tester, api);
+
+      await tester.tap(find.widgetWithText(FilledButton, '确认入账'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, '确认'));
+      await _pumpDialog(tester);
+      await tester.tap(find.byKey(const ValueKey('payment_association_link_txn_a')));
+      await _pumpDialog(tester);
+
+      expect(find.text('关联冲突，请确认'), findsOneWidget);
+      expect(find.textContaining('金额不一致：事件 ¥88.00，流水 ¥18.00'), findsWidgets);
+      expect(find.text('字段差异'), findsOneWidget);
+      expect(find.textContaining('关联流水金额与事件不一致'), findsOneWidget);
+      expect(find.byKey(const ValueKey('payment_association_new')), findsOneWidget);
+      expect(api.assocCalls, hasLength(2));
+      expect(api.listCalls, 1, reason: '冲突弹窗期间不刷新、不列表迁移');
+      expect(api.rows.single['status'], 'pending', reason: '冲突未成功前事件仍待处理');
+
+      await tester.tap(find.byKey(const ValueKey('payment_association_new')));
+      await tester.pumpAndSettle();
+
+      expect(api.assocCalls, hasLength(3));
+      expect(api.assocCalls[2].association, {'action': 'new'});
+      expect(find.text('已新建流水并入账'), findsOneWidget);
+      expect(find.byKey(const ValueKey('payment_association_dialog')), findsNothing);
+      expect(api.listCalls, 2);
+      expect(api.rows.single['status'], 'resolved');
+    });
+
+    testWidgets('冲突后取消：不写库、不提示成功、条目不消失，按钮可再次操作', (tester) async {
+      final api = _AssociationInboxApi([
+        _row(id: 'evt_auto', kind: 'auto_debit', amountCents: 1800, counterparty: '小店'),
+      ])..conflictOnLink = true;
+      await _pumpPage(tester, api);
+
+      await tester.tap(find.widgetWithText(FilledButton, '确认入账'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, '确认'));
+      await _pumpDialog(tester);
+      await tester.tap(find.byKey(const ValueKey('payment_association_link_txn_a')));
+      await _pumpDialog(tester);
+      expect(find.text('关联冲突，请确认'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('payment_association_cancel')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const ValueKey('payment_association_dialog')), findsNothing);
+      expect(api.assocCalls, hasLength(2), reason: '取消不得发第三次请求');
+      expect(api.listCalls, 1, reason: '取消不刷新列表、不写库');
+      expect(api.rows.single['status'], 'pending');
+      expect(find.text('小店'), findsOneWidget);
+      expect(find.widgetWithText(SnackBar, '已入账'), findsNothing);
+      expect(find.byType(SnackBar), findsNothing);
+      final confirmBtn = tester.widget<FilledButton>(find.widgetWithText(FilledButton, '确认入账'));
+      expect(confirmBtn.onPressed, isNotNull, reason: '取消后必须从 busy 中恢复');
+    });
+
+    testWidgets('跳过本次：只提交 skip，不生成/改动，提示明确', (tester) async {
+      final api = _AssociationInboxApi([
+        _row(id: 'evt_auto', kind: 'auto_debit', amountCents: 1800, counterparty: '小店'),
+      ]);
+      await _pumpPage(tester, api);
+
+      await tester.tap(find.widgetWithText(FilledButton, '确认入账'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, '确认'));
+      await _pumpDialog(tester);
+      await tester.tap(find.byKey(const ValueKey('payment_association_skip')));
+      await tester.pumpAndSettle();
+
+      expect(api.assocCalls, hasLength(2));
+      expect(api.assocCalls.last.association, {'action': 'skip'});
+      expect(find.text('已跳过，本次未生成或改动流水'), findsOneWidget);
+      expect(find.text('小店'), findsNothing);
+      expect(api.listCalls, 2);
+    });
+
+    testWidgets('普通 400（非关联码）：沿用原错误提示，不弹关联选择', (tester) async {
+      final api = _AssociationInboxApi([
+        _row(id: 'evt_auto', kind: 'auto_debit', amountCents: 1800, counterparty: '小店'),
+      ])..firstFailure = 'plain_error';
+      await _pumpPage(tester, api);
+
+      await tester.tap(find.widgetWithText(FilledButton, '确认入账'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, '确认'));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const ValueKey('payment_association_dialog')), findsNothing);
+      expect(find.text('该支付事件缺少金额，请先补金额'), findsOneWidget);
+      expect(api.assocCalls, hasLength(1));
+      expect(api.rows.single['status'], 'pending');
+      expect(find.text('小店'), findsOneWidget);
+    });
+
+    testWidgets('补金额遇候选：重试保留 amount_cents；8.88 关联后展示新金额', (tester) async {
+      final api = _AssociationInboxApi([
+        _row(
+          id: 'evt_red',
+          kind: 'red_packet',
+          direction: 'income',
+          needsAmount: true,
+          counterparty: '张三',
+          note: '微信红包',
+        ),
+      ]);
+      await _pumpPage(tester, api);
+
+      await tester.tap(find.widgetWithText(FilledButton, '补金额'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), '8.88');
+      await tester.tap(find.widgetWithText(FilledButton, '计入收入'));
+      await _pumpDialog(tester);
+
+      expect(find.byKey(const ValueKey('payment_association_dialog')), findsOneWidget);
+      expect(api.assocCalls, hasLength(1));
+      expect(api.assocCalls.single.cents, 888);
+      expect(api.assocCalls.single.association, isNull);
+
+      await tester.tap(find.byKey(const ValueKey('payment_association_link_txn_b')));
+      await tester.pumpAndSettle();
+
+      expect(api.assocCalls, hasLength(2));
+      expect(api.assocCalls.last.cents, 888, reason: '关联重试必须保留用户刚补的金额');
+      expect(api.assocCalls.last.association, {'action': 'link', 'transaction_id': 'txn_b'});
+      expect(find.text('已补金额 ¥8.88 并关联到所选流水'), findsOneWidget);
+      expect(find.text('张三'), findsNothing);
+      expect(find.text('金额待补'), findsNothing);
+
+      await tester.tap(find.text('已入账').first);
+      await tester.pumpAndSettle();
+      expect(find.text('¥8.88'), findsOneWidget);
+      expect(find.text('已生成账目 txn_b'), findsOneWidget);
     });
   });
 }

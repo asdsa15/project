@@ -82,7 +82,8 @@ class WeeklyDecisionItem {
   /// handoff / todo / renewal / refund
   final String kind;
 
-  /// task_handoff / todo / subscription / recurring_rule / reimbursement
+  /// task_handoff / todo / subscription / recurring_rule / reimbursement / after_sales_item
+  /// （未知来源可能来自更新后的服务端：不映射原记录入口、不当作报销渲染）
   final String sourceType;
   final String sourceId;
 
@@ -92,7 +93,7 @@ class WeeklyDecisionItem {
   /// due 的别名；部分交接无到期日时是发起日期。
   final String? when;
 
-  /// 服务端给出的短摘要（已脱敏，不含备注/金额）。
+  /// 服务端给出的短摘要（已脱敏，不含备注；部分到账的报销/售后退货可含剩余待收金额）。
   final String summary;
 
   /// 回到原记录的深链 / 路由提示。

@@ -672,6 +672,182 @@ void main() {
     expect(s.initBackgroundDone, isTrue);
   });
 
+  test('待发队列只在 /api/me 确认身份并按已确认分区绑定之后补发：确认前绝不发送', () async {
+    final fake = await _startFake();
+    final base = AccountScope.normalizeServerUrl(fake.baseUrl);
+    final scopeA = '$base|inst-a|u1';
+    final idA = AccountScope.scopeIdOf(scopeA);
+    SharedPreferences.setMockInitialValues(<String, Object>{
+      'server_url': fake.baseUrl,
+      'api_key': 'key-a',
+      AccountScope.scopedKey('outbox_v1', idA): jsonEncode([
+        {
+          'op': 'upsert',
+          'resource': 'todos',
+          'id': 'off-before-confirm',
+          'payload': {
+            'id': 'off-before-confirm',
+            'title': '确认前不得发送',
+            'is_completed': 0,
+          },
+          'status': 'pending',
+        },
+      ]),
+    });
+    final prefs = await SharedPreferences.getInstance();
+    final s = AppState();
+    addTearDown(s.dispose);
+    // 卡住 /api/me：身份尚未确认时观察是否会发生任何待发写入。
+    final gate = fake.hold('GET', '/api/me');
+    final initFuture = s.init();
+    await _waitFor(
+      () => fake.requestsTo('GET', '/api/me').isNotEmpty,
+      reason: '/api/me 已发出',
+    );
+    expect(s.confirmedIdentity, isNull);
+    expect(s.accountScopeKey, '');
+    expect(fake.requestsTo('PUT', '/api/todos'), isEmpty);
+    // 待发项仍原样留在它自己的分区里，没有被读取进当前未确认的账号或删除。
+    expect(
+      prefs.getString(AccountScope.scopedKey('outbox_v1', idA)),
+      contains('确认前不得发送'),
+    );
+
+    // 放行 /api/me：确认身份、绑定 A 的分区后，才补发 A 的待发写入。
+    gate.complete();
+    await initFuture;
+    await _waitFor(
+      () =>
+          fake.requestsTo('PUT', '/api/todos').isNotEmpty &&
+          s.outbox.pendingCount == 0,
+      reason: '确认身份后补发完成',
+    );
+    expect(s.confirmedIdentity?.memberId, 'u1');
+    expect(s.accountScopeKey, scopeA);
+    final puts = fake.requestsTo('PUT', '/api/todos');
+    expect(puts.every((r) => r['apiKey'] == 'key-a'), isTrue);
+    expect(
+      puts.any((r) => (r['body']?['title'] ?? '') == '确认前不得发送'),
+      isTrue,
+    );
+    final meIdx = fake.requests.indexWhere(
+      (r) => r['method'] == 'GET' && r['path'] == '/api/me',
+    );
+    final firstPutIdx = fake.requests.indexWhere(
+      (r) => r['method'] == 'PUT' && r['path'] == '/api/todos',
+    );
+    expect(meIdx, greaterThanOrEqualTo(0));
+    expect(firstPutIdx, greaterThan(meIdx), reason: '待发写入必须发生在 /api/me 确认之后');
+    expect(s.outbox.pendingCount, 0);
+  });
+
+  test('切号后未确认期间后台与启动同步都不补发旧队列；再回旧账号也须等 /api/me', () async {
+    final fake = await _startFake();
+    fake.memberByKey['key-a'] = {'id': 'u1', 'name': '小明', 'role': 'member'};
+    fake.memberByKey['key-b'] = {'id': 'u2', 'name': '小红', 'role': 'member'};
+    fake.forcePutStatus = 503;
+    SharedPreferences.setMockInitialValues(<String, Object>{
+      'server_url': fake.baseUrl,
+      'api_key': 'key-a',
+    });
+    final s = AppState();
+    addTearDown(s.dispose);
+    await s.init();
+    final base = AccountScope.normalizeServerUrl(fake.baseUrl);
+    final scopeA = '$base|inst-a|u1';
+    final idA = AccountScope.scopeIdOf(scopeA);
+    expect(s.accountScopeKey, scopeA);
+    await s.addTodo('A 的离线待办');
+    await _waitFor(() => !s.outbox.isFlushing, reason: 'A flush settle');
+    expect(s.outbox.pendingCount, 1);
+    final putMarkAfterA = fake.requestsTo('PUT', '/api/todos').length;
+
+    // 切到 B（已确认切换但尚未同步确认新身份）：旧队列不可见，也不会被任何触发补发。
+    fake.forcePutStatus = 200;
+    await s.saveConnection(
+      url: fake.baseUrl,
+      key: 'key-b',
+      confirmed: true,
+    );
+    expect(s.accountScopeKey, '');
+    expect(s.confirmedIdentity, isNull);
+    expect(s.outbox.isBoundEmpty, isTrue);
+    // 卡住 B 的 /api/me，模拟未确认期间的同步窗口与后台触发。
+    final gateB = fake.hold('GET', '/api/me');
+    final syncFuture = s.syncAll();
+    await _waitFor(
+      () => fake.requestsTo('GET', '/api/me').isNotEmpty,
+      reason: 'B 的 /api/me 已发出',
+    );
+    expect(s.confirmedIdentity, isNull);
+    expect(
+      fake
+          .requestsTo('PUT', '/api/todos')
+          .sublist(putMarkAfterA)
+          .where((r) => (r['body']?['title'] ?? '') == 'A 的离线待办'),
+      isEmpty,
+      reason: 'B 身份未确认前不得补发 A 的待发写入',
+    );
+    gateB.complete();
+    await syncFuture;
+    expect(s.confirmedIdentity?.memberId, 'u2');
+    expect(s.accountScopeKey, '$base|inst-a|u2');
+    expect(
+      fake
+          .requestsTo('PUT', '/api/todos')
+          .sublist(putMarkAfterA)
+          .where((r) => (r['body']?['title'] ?? '') == 'A 的离线待办'),
+      isEmpty,
+      reason: 'B 在线期间也不得补发 A 的待发写入',
+    );
+    // A 的分区队列仍在。
+    expect(
+      (await SharedPreferences.getInstance()).getString(
+        AccountScope.scopedKey('outbox_v1', idA),
+      ),
+      contains('A 的离线待办'),
+    );
+
+    // 切回 A：先确认保存连接清空内存；在 /api/me 确认 A 之前同样不补发。
+    await s.saveConnection(
+      url: fake.baseUrl,
+      key: 'key-a',
+      confirmed: true,
+    );
+    expect(s.accountScopeKey, '');
+    final gateA = fake.hold('GET', '/api/me');
+    final backFuture = s.syncAll();
+    await _waitFor(
+      () => fake.requestsTo('GET', '/api/me').length >= 3,
+      reason: '回到 A 后 /api/me 已发出',
+    );
+    expect(
+      fake
+          .requestsTo('PUT', '/api/todos')
+          .sublist(putMarkAfterA)
+          .where((r) => (r['body']?['title'] ?? '') == 'A 的离线待办'),
+      isEmpty,
+      reason: '/api/me 确认前不得补发回 A 的队列',
+    );
+    gateA.complete();
+    await backFuture;
+    await _waitFor(
+      () =>
+          s.outbox.pendingCount == 0 &&
+          fake
+              .requestsTo('PUT', '/api/todos')
+              .sublist(putMarkAfterA)
+              .any((r) => (r['body']?['title'] ?? '') == 'A 的离线待办'),
+      reason: '确认 A 后补发完成',
+    );
+    final backPuts = fake
+        .requestsTo('PUT', '/api/todos')
+        .sublist(putMarkAfterA)
+        .where((r) => (r['body']?['title'] ?? '') == 'A 的离线待办')
+        .toList();
+    expect(backPuts.every((r) => r['apiKey'] == 'key-a'), isTrue);
+  });
+
   test('probeServer / testConnection 只读探测：不调用 /api/me、不带 X-API-Key、不改任何状态', () async {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(() => server.close(force: true));

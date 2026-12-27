@@ -96,6 +96,8 @@ class _LifeOsAppState extends State<LifeOsApp> with WidgetsBindingObserver {
 
   /// v1.8.1：桌面小组件「记一笔」深链 → 切到行动页记账 tab 并自动弹出记一笔弹窗。
   int _actionInitialTab = 0;
+  String? _actionHighlightId;
+  int _inboxOpenSignal = 0;
   int _ledgerOpenSignal = 0;
 
   /// v1.7 权限版本号轮询：前台每 5 分钟核对一次（AppState 内部自动跳过同步中/未登录）。
@@ -132,8 +134,12 @@ class _LifeOsAppState extends State<LifeOsApp> with WidgetsBindingObserver {
     unawaited(ErrorLogStore.instance.load());
     unawaited(SessionExitTracker.recordStart());
     _shareWatcher = SharedTextInboxWatcher(
-      consume: () => _state.consumeSharedTextToInbox(),
-      onSaved: (_) => _showSharedSavedHint(),
+      consumeWithId: () => _state.consumeSharedTextToInboxWithId(),
+      onSavedWithId: (id, _) => _showSharedSavedHint(id),
+      // 身份门槛：未确认 / 切号确认窗口内 readyKey 为 null，不读取原生草稿（文本保留）；
+      // 身份确认或切换到已确认分区后由 watcher 监听 AppState 自动补消费一次。
+      readyKey: () => _state.shareReadyScopeKey,
+      readiness: _state,
     )..attach();
     _state.addListener(_syncTemplateMember);
     _syncTemplateMember();
@@ -168,6 +174,7 @@ class _LifeOsAppState extends State<LifeOsApp> with WidgetsBindingObserver {
     if (!mounted) return;
     if (_state.initLocalReady && !_localPhaseHandled) {
       _localPhaseHandled = true;
+      // 未确认身份时 watcher 会跳过（原生草稿保留），确认后由 readiness 自动补消费。
       _shareWatcher.consumeNow();
       _syncEventsService();
       // v2.0（widget-drift）：把 AppState 快照推给桌面小组件；冷启动点击深链只处理一次。
@@ -453,10 +460,21 @@ class _LifeOsAppState extends State<LifeOsApp> with WidgetsBindingObserver {
     }
   }
 
-  void _showSharedSavedHint() {
+  void _showSharedSavedHint(String savedId) {
     if (!mounted) return;
     // 冷启动时首次消费可能早于首页 Scaffold 挂载：推迟到帧结束后再弹提示。
-    showSharedSavedHintAfterFrame(_scaffoldKey);
+    showSharedSavedHintAfterFrame(
+      _scaffoldKey,
+      onOpen: () {
+        if (!mounted) return;
+        setState(() {
+          _index = 1;
+          _actionInitialTab = 3;
+          _actionHighlightId = savedId;
+          _inboxOpenSignal++;
+        });
+      },
+    );
   }
 
   @override
@@ -559,7 +577,9 @@ class _LifeOsAppState extends State<LifeOsApp> with WidgetsBindingObserver {
                   state: _state,
                   onOpenDrawer: _openDrawer,
                   initialTab: _actionInitialTab,
+                  highlightId: _actionHighlightId,
                   addTransactionSignal: _ledgerOpenSignal,
+                  inboxOpenSignal: _inboxOpenSignal,
                 ),
                 FamilyPage(state: _state, onOpenDrawer: _openDrawer),
                 ProfilePage(state: _state, onOpenLlmAdmin: _openLlmAdmin),

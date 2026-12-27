@@ -260,6 +260,10 @@ void main() {
       ..serverUrl = fake.baseUrl
       ..apiKey = 'key-a';
     addTearDown(s.dispose);
+    // 账号身份需先由 /api/me 确认：未确认时自动补发暂停（队列原样保留），
+    // 所以本用例先完成一次同步把发件箱绑定到已确认分区。
+    await s.syncAll();
+    expect(s.confirmedIdentity, isNotNull);
 
     final gate = fake.hold('GET', '/api/todos');
     final pull = s.syncResource('todos');

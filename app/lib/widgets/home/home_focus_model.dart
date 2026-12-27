@@ -1,12 +1,13 @@
 /// 首页「现在做什么」聚焦卡的纯投影模型。
 ///
-/// 不依赖 Flutter、网络或 AppState：只把已加载的待办（`todos`）与家庭交接
-/// （`taskHandoffs`）投影成“一条主事项 + 最多两条摘要”，便于单测，也避免首页
+/// 不依赖 Flutter、网络或 AppState：只把已加载的待办（`todos`）、家庭交接
+/// （`taskHandoffs`）与家庭代取卡（`pickupCards`）投影成“一条主事项 + 最多两条摘要”，便于单测，也避免首页
 /// 出现第二套数据源或发额外网络请求。
 ///
 /// 只纳入有“具体记录直达入口”的数据：
 /// - [HomeFocusSource.todo] → `ActionPage(initialTab: 0, highlightId: recordId)`；
-/// - [HomeFocusSource.handoff] → 首页内新增的交接记录页。
+/// - [HomeFocusSource.handoff] → 首页内新增的交接记录页；
+/// - [HomeFocusSource.pickup] → 代取卡详情弹层（按 recordId 直达对应卡片）。
 ///
 /// 其它模块（作业、考试、自动记账待确认、新家庭任务等）暂不纳入：它们没有
 /// AppState 内的逐条截止数据，或没有逐条记录直达入口；宁可不显示，也不伪造
@@ -16,7 +17,7 @@ library;
 import '../../utils/todo_group.dart';
 
 /// 事项来源。
-enum HomeFocusSource { todo, handoff }
+enum HomeFocusSource { todo, handoff, pickup }
 
 /// 优先级层级；枚举顺序即排序顺序。
 enum HomeFocusTier {
@@ -277,6 +278,7 @@ List<HomeFocusCandidate> buildHomeFocusCandidates({
   required List<Map<String, dynamic>> handoffs,
   String? myMemberId,
   List<Map<String, dynamic>> members = const <Map<String, dynamic>>[],
+  List<Map<String, dynamic>> pickupCards = const <Map<String, dynamic>>[],
 }) {
   final candidates = <HomeFocusCandidate>[];
   final me = (myMemberId ?? '').trim();
@@ -292,6 +294,68 @@ List<HomeFocusCandidate> buildHomeFocusCandidates({
 
   // 已由“我的交接”代表的来源待办 id，避免同一件事出现两次。
   final representedTodoIds = <String>{};
+
+  // 家庭代取卡：与家庭责任区同一套归属口径——只纳入与“我”有关的活动卡：
+  // - open 且我是货主：等家人接手，不计入我的聚焦事项；
+  // - open 且我可接手（can_accept 未下发时按“非货主且尚无接手人”推断）：需要我确认/接手；
+  // - accepted 且我是接手人：按 pickup_by 截止进入今天/临近截止；
+  // - picked_up 且我是货主：需要我确认完成；
+  // - 其余（已关闭/撤回/过期/删除、或与我无关）：不纳入。
+  final seenPickupIds = <String>{};
+  for (final card in pickupCards) {
+    if (me.isEmpty) break;
+    if (_isDeleted(card)) continue;
+    final id = _text(card['id']);
+    if (id.isEmpty || !seenPickupIds.add(id)) continue;
+    final status = _text(card['status']).toLowerCase();
+    if (status != 'open' && status != 'accepted' && status != 'picked_up') {
+      continue;
+    }
+    final ownerId = _text(card['owner_id']);
+    final assigneeId = _text(card['assignee_id']);
+    final isOwner = ownerId == me;
+    final isAssignee = assigneeId == me;
+    final canAccept = card.containsKey('can_accept')
+        ? _flag(card['can_accept'])
+        : (assigneeId.isEmpty && !isOwner);
+    final title = _safePickupTitle(_text(card['title']));
+    final dueAt = parseTodoDue(card['pickup_by'])?.at;
+    String? subtitle;
+    var needsConfirmation = false;
+    if (status == 'open') {
+      if (isOwner) continue;
+      if (isAssignee || (assigneeId.isEmpty && canAccept)) {
+        needsConfirmation = true;
+        subtitle = '家庭代取 · 待我接手';
+      } else {
+        continue;
+      }
+    } else if (status == 'accepted') {
+      if (isAssignee) {
+        subtitle = '家庭代取 · 我已接手，待取件';
+      } else {
+        continue;
+      }
+    } else {
+      if (isOwner) {
+        needsConfirmation = true;
+        subtitle = '家庭代取 · 家人已取件，待我确认';
+      } else {
+        continue;
+      }
+    }
+    candidates.add(
+      HomeFocusCandidate(
+        id: 'pickup:$id',
+        recordId: id,
+        title: title,
+        source: HomeFocusSource.pickup,
+        dueAt: dueAt,
+        requiresMyConfirmation: needsConfirmation,
+        subtitle: subtitle,
+      ),
+    );
+  }
 
   for (final handoff in handoffs) {
     if (_isDeleted(handoff)) continue;
@@ -422,6 +486,21 @@ List<HomeFocusCandidate> buildHomeFocusCandidates({
 }
 
 String _text(Object? raw) => raw == null ? '' : raw.toString().trim();
+
+final RegExp _pickupCredential = RegExp(
+  r'(取件码|取货码|取件口令|签名码|验证码|手机号|电话|密码)|[0-9]{4,}',
+);
+
+/// 代取卡标题兜底：空或疑似含取件凭证时使用通用标题，避免凭证进入首页/
+/// 通知等共享区域（与 pickup_cards_models.safeSharedTitle 同口径的轻量版本）。
+String _safePickupTitle(String raw) {
+  final value = raw.trim();
+  if (value.isEmpty) return '代取包裹';
+  if (_pickupCredential.hasMatch(value.replaceAll(RegExp(r'\s+'), ''))) {
+    return '代取包裹';
+  }
+  return value;
+}
 
 bool _flag(Object? raw) {
   if (raw == true) return true;

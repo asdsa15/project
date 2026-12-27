@@ -1,7 +1,9 @@
 import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:lifeos_app/services/account_scope.dart';
 import 'package:lifeos_app/services/app_state.dart';
+import 'package:lifeos_app/services/outbox.dart';
 import 'package:lifeos_app/services/shared_text_inbox_watcher.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -37,17 +39,39 @@ void main() {
 
   /// 已配置（有 serverUrl/apiKey，会入 outbox 并尝试后台发送）但服务端不可达：
   /// 写路径的本地乐观更新与 outbox 入队仍可断言（与 acc_data_151_test 的本地断言方式一致）。
-  AppState newState() {
+  /// F2：分享只允许在身份确认且分区/outbox 绑定一致后消费，这里补齐已确认身份与 scoped outbox。
+  Future<AppState> newState() async {
+    const baseUrl = 'http://127.0.0.1:1';
+    const instanceId = 'inst-test';
+    const memberId = 'u-test';
     final s = AppState()
-      ..serverUrl = 'http://127.0.0.1:1'
-      ..apiKey = 'fake-test-key';
+      ..serverUrl = baseUrl
+      ..apiKey = 'fake-test-key'
+      ..serverInstance = instanceId;
     addTearDown(s.dispose);
+    final scopeKey = '${AccountScope.normalizeServerUrl(baseUrl)}|$instanceId|$memberId';
+    s
+      ..accountScopeKey = scopeKey
+      ..confirmedIdentity = const ConfirmedIdentity(
+        baseUrl: baseUrl,
+        memberId: memberId,
+        instanceId: instanceId,
+      )
+      ..initLocalReady = true;
+    final prefs = await SharedPreferences.getInstance();
+    s.outbox.attach(
+      prefs,
+      storageKey: AccountScope.scopedKey(
+        kOutboxPrefsKey,
+        AccountScope.scopeIdOf(scopeKey),
+      ),
+    );
     return s;
   }
 
   test('分享链接存入收集箱：去空白、source=share、kind=link，并进入 outbox 发送', () async {
     sharedText = '  https://example.com/a?b=1  ';
-    final s = newState();
+    final s = await newState();
     final text = await s.consumeSharedTextToInbox();
     expect(text, 'https://example.com/a?b=1');
     expect(s.inbox, hasLength(1));
@@ -65,17 +89,39 @@ void main() {
     // 再次消费：原生侧已清空 → null，不重复入库
     expect(await s.consumeSharedTextToInbox(), isNull);
     expect(s.inbox, hasLength(1));
+    await _settleOutbox(s);
+  });
+
+  test('新路径返回已保存条目 id，监听器把 id 交给提示条', () async {
+    sharedText = '下次带伞';
+    final s = await newState();
+    final saved = await s.consumeSharedTextToInboxWithId();
+    expect(saved, isNotNull);
+    expect(saved!.text, '下次带伞');
+    expect(saved.id, s.inbox.single['id']);
+    expect(await s.consumeSharedTextToInboxWithId(), isNull);
+
+    final watcher = SharedTextInboxWatcher(
+      consumeWithId: () async => (id: 'inbox-1', text: '带回执'),
+      onSavedWithId: (id, text) {
+        expect(id, 'inbox-1');
+        expect(text, '带回执');
+      },
+    );
+    await watcher.consumeNow();
+    await _settleOutbox(s);
   });
 
   test('纯文本分享 kind=text；空白分享忽略', () async {
     sharedText = '周末去青城山';
-    final s = newState();
+    final s = await newState();
     expect(await s.consumeSharedTextToInbox(), '周末去青城山');
     expect(s.inbox.single['kind'], 'text');
     expect(s.inbox.single['source'], 'share');
     sharedText = '   ';
     expect(await s.consumeSharedTextToInbox(), isNull);
     expect(s.inbox, hasLength(1));
+    await _settleOutbox(s);
   });
 
   test('未配置服务器时不消费原生分享（文本保留，配置后再处理）', () async {
@@ -158,13 +204,50 @@ void main() {
     await tester.pump();
     expect(find.text('已存入收集箱'), findsOneWidget);
   });
+
+  testWidgets('分享入箱提示提供「查看」动作并只回调一次', (tester) async {
+    final scaffoldKey = GlobalKey<ScaffoldState>();
+    var opened = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: _HintBeforeScaffoldMount(
+          scaffoldKey: scaffoldKey,
+          onOpen: () => opened++,
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 750));
+    expect(find.text('查看'), findsOneWidget);
+    await tester.tap(find.text('查看'));
+    await tester.pump();
+    expect(opened, 1);
+  });
+}
+
+/// 等待成功入箱后的后台补发尝试结束（测试服务器不可达，条目仍留在队列里），
+/// 避免测试结束时后台 Future 仍在访问已 dispose 的 AppState。
+Future<void> _settleOutbox(AppState s) async {
+  await Future<void>.delayed(const Duration(milliseconds: 20));
+  final sw = Stopwatch()..start();
+  while (s.outbox.isFlushing) {
+    if (sw.elapsed > const Duration(seconds: 10)) {
+      fail('outbox flush settle timeout');
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+  }
+  await Future<void>.delayed(const Duration(milliseconds: 20));
 }
 
 /// 模拟冷启动：在 Scaffold 尚未挂载的 initState 里请求「已存入收集箱」提示。
 class _HintBeforeScaffoldMount extends StatefulWidget {
-  const _HintBeforeScaffoldMount({required this.scaffoldKey});
+  const _HintBeforeScaffoldMount({
+    required this.scaffoldKey,
+    this.onOpen,
+  });
 
   final GlobalKey<ScaffoldState> scaffoldKey;
+  final VoidCallback? onOpen;
 
   @override
   State<_HintBeforeScaffoldMount> createState() =>
@@ -176,7 +259,7 @@ class _HintBeforeScaffoldMountState extends State<_HintBeforeScaffoldMount> {
   void initState() {
     super.initState();
     expect(widget.scaffoldKey.currentContext, isNull);
-    showSharedSavedHintAfterFrame(widget.scaffoldKey);
+    showSharedSavedHintAfterFrame(widget.scaffoldKey, onOpen: widget.onOpen);
   }
 
   @override

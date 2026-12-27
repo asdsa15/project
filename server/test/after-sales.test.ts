@@ -954,3 +954,1340 @@ test('从收入交易建单（最小请求体）：income 流水可作来源，�
   assert.equal(r.body.items[0].warranty_expiry, null);
   assert.equal(r.body.items[0].warranty_remaining_days, null);
 });
+
+/* ========================================================================== */
+/* P1 F1「改一处先看影响」：确认寄回前的影响清单 / 调整库存 / 重新待购 / 更正        */
+/* ========================================================================== */
+
+let impactSeq = 0;
+
+function receiptItem(name: string, qty: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    name,
+    qty,
+    unit: null,
+    unit_price: null,
+    line_total: null,
+    is_food: true,
+    est_shelf_days: 3,
+    selected: true,
+    save_pantry: true,
+    record_price: false,
+    price_note: null,
+    discount_allocated: false,
+    category: null,
+    ...extra,
+  };
+}
+
+function seedReceiptCommit(ownerId: string, receiptId: string, items: Array<Record<string, unknown>>): void {
+  const ts = nowIso();
+  const payload = {
+    receipt_id: receiptId,
+    merchant: '测试超市',
+    occurred_at: ts,
+    occurred_date_bj: shanghaiYmd(),
+    subtotal: 100,
+    discount: 0,
+    paid_amount: 100,
+    matched_payment_event_id: null,
+    matched_shopping_ids: [],
+    receipt_url: null,
+    note: null,
+    category: null,
+    steps: ['transaction', 'shopping', 'pantry', 'prices'],
+    items,
+  };
+  db.prepare(
+    `INSERT INTO receipt_commits (receipt_id, owner_id, payload_json, payload_hash, result_json, created_at, updated_at) VALUES (?, ?, ?, 'h', ?, ?, ?)`,
+  ).run(receiptId, ownerId, JSON.stringify(payload), JSON.stringify({ ok: true, steps: {} }), ts, ts);
+}
+
+function seedPantryRow(ownerId: string, row: { id: string; name: string; qty: string; note: string }): void {
+  const ts = nowIso();
+  db.prepare(
+    `INSERT INTO pantry_items (id, owner_id, name, qty, note, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  ).run(row.id, ownerId, row.name, row.qty, row.note, ts, ts);
+}
+
+function seedShoppingRow(row: {
+  id: string;
+  ownerId: string;
+  title: string;
+  qty: string | null;
+  claimedBy?: string | null;
+  addedBy?: string | null;
+}): void {
+  const ts = nowIso();
+  db.prepare(
+    `INSERT INTO shopping_items (id, owner_id, title, qty, added_by, claimed_by, is_done, from_pantry, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`,
+  ).run(row.id, row.ownerId, row.title, row.qty, row.addedBy ?? '测试管理员', row.claimedBy ?? null, ts, ts);
+}
+
+function pantryOf(id: string): any {
+  return db.prepare(`SELECT * FROM pantry_items WHERE id = ?`).get(id);
+}
+
+function shoppingOf(id: string): any {
+  return db.prepare(`SELECT * FROM shopping_items WHERE id = ?`).get(id);
+}
+
+function countOf(sql: string, ...args: unknown[]): number {
+  return (db.prepare(sql).get(...args) as { n: number }).n;
+}
+
+/** 售后测试共用一个数据库：清掉前一个 F1 用例留下的同名待购条目，避免互相干扰。 */
+function clearImpactShopping(): void {
+  db.prepare(`DELETE FROM shopping_items WHERE title IN ('鲜牛奶', '酸奶', '整单鲜牛奶')`).run();
+}
+
+const impactGet = (who: Member | null, caseId: string, itemId: string, mode?: string) =>
+  call(
+    'GET',
+    `/api/after-sales/${caseId}/impact?item_id=${encodeURIComponent(itemId)}${mode ? `&mode=${mode}` : ''}`,
+    who,
+  );
+
+const impactPost = (who: Member | null, caseId: string, payload: Record<string, unknown>) =>
+  call('POST', `/api/after-sales/${caseId}/impact`, who, payload);
+
+async function newImpactCase(who: Member, receiptId: string, items: Array<Record<string, unknown>>) {
+  const r = await createCase(who, { receipt_id: receiptId, title: 'F1 影响清单', items });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  return { caseId: r.body.id as string, view: r.body, ids: (r.body.items as any[]).map((i) => i.id as string) };
+}
+
+test('F1 影响清单只读且三栏齐全、两个选项默认不勾选；只确认寄回时只写寄回回执，库存/清单/退款/账本都不动', async () => {
+  const n = ++impactSeq;
+  clearImpactShopping();
+  const rid = `rcpt-f1-a-${n}`;
+  seedReceiptCommit(admin.id, rid, [receiptItem('鲜牛奶', '3', { unit: '瓶' })]);
+  const pantryId = `pan-f1-a-${n}`;
+  seedPantryRow(admin.id, { id: pantryId, name: '鲜牛奶', qty: '3', note: `小票:${rid}` });
+  const { caseId, view, ids } = await newImpactCase(admin, rid, [
+    { name: '鲜牛奶', quantity: 2, paid_cents: 2000, refundable_cents: 2000, resolution: 'return' },
+    { name: '洗洁精', quantity: 1, paid_cents: 1500, refundable_cents: 1500, resolution: 'return' },
+  ]);
+  const milkId = ids[0]!;
+  const soapId = ids[1]!;
+  const pantryBefore = pantryOf(pantryId);
+  const txnCount = countOf(`SELECT COUNT(*) AS n FROM transactions`);
+  const eventsBase = countOf(`SELECT COUNT(*) AS n FROM after_sales_events WHERE case_id = ?`, caseId);
+
+  const r = await impactGet(admin, caseId, milkId);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const pv = r.body;
+  assert.equal(pv.phase, 'confirm');
+  assert.equal(pv.mode, 'return');
+  assert.equal(pv.item_id, milkId);
+  assert.equal(pv.item_status, 'opened');
+  assert.equal(pv.case_version, view.version);
+  // 三栏：本次将改 / 保留不动 / 需核对
+  assert.ok(pv.sections.will_change.some((x: any) => x.key === 'return_shipped' && /待处理 → 已寄回/.test(x.detail)));
+  assert.ok(pv.sections.keep.some((x: any) => x.key === 'refund'));
+  assert.ok(pv.sections.keep.some((x: any) => x.key === 'other_items'));
+  assert.ok(pv.sections.keep.some((x: any) => x.key === 'claims'));
+  assert.deepEqual(pv.sections.manual_check, []);
+  // 两个选项：默认都不勾选
+  const adjust = pv.options.find((o: any) => o.key === 'adjust_inventory');
+  const readd = pv.options.find((o: any) => o.key === 'readd_shopping');
+  assert.ok(adjust && readd);
+  assert.equal(adjust.default_checked, false);
+  assert.equal(readd.default_checked, false);
+  assert.equal(adjust.available, true);
+  assert.equal(readd.available, true);
+  assert.equal(adjust.snapshot.id, pantryId);
+  assert.equal(adjust.snapshot.qty_text, '3');
+  assert.match(adjust.effect.detail, /3 → 1/);
+  assert.match(readd.effect.detail, /在共享待购清单新增「鲜牛奶」2瓶/);
+  assert.equal(readd.snapshot, null);
+  // 预览零写入
+  assert.deepEqual(pantryOf(pantryId), pantryBefore);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_impact_receipts WHERE case_id = ?`, caseId), 0);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_events WHERE case_id = ?`, caseId), eventsBase);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM shopping_items WHERE title = '鲜牛奶' AND deleted_at IS NULL`), 0);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM transactions`), txnCount);
+
+  // 两个选项都不勾：只确认寄回
+  const key = `f1-a-${n}`;
+  const done = await impactPost(admin, caseId, {
+    mode: 'return',
+    item_id: milkId,
+    expected_version: pv.case_version,
+    idempotency_key: key,
+  });
+  assert.equal(done.status, 200, JSON.stringify(done.body));
+  assert.equal(done.body.version, pv.case_version + 1);
+  assert.equal(itemOf(done.body, milkId).status, 'return_shipped');
+  assert.equal(itemOf(done.body, soapId).status, 'opened');
+  assert.equal(done.body.results.length, 1);
+  assert.equal(done.body.results[0].action, 'return_shipped');
+  assert.equal(done.body.results[0].status, 'ok');
+  assert.ok(done.body.results[0].receipt_id);
+  assert.equal(done.body.impact_receipts.length, 1);
+  assert.equal(done.body.impact_receipts[0].action, 'return_shipped');
+  assert.deepEqual(done.body.impact_receipts[0].result.options, []);
+  assert.equal(done.body.refunds.length, 0);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_refunds WHERE case_id = ?`, caseId), 0);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM transactions`), txnCount);
+  assert.deepEqual(pantryOf(pantryId), pantryBefore);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM shopping_items WHERE title = '鲜牛奶' AND deleted_at IS NULL`), 0);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_events WHERE case_id = ? AND type = 'return_shipped'`, caseId), 1);
+
+  // 同键重放：不重复写事件、不重复递增版本、不重复记回执
+  const replay = await impactPost(admin, caseId, {
+    mode: 'return',
+    item_id: milkId,
+    expected_version: pv.case_version,
+    idempotency_key: key,
+  });
+  assert.equal(replay.status, 200, JSON.stringify(replay.body));
+  assert.equal(replay.body.idempotent, true);
+  assert.equal(replay.body.version, done.body.version);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_events WHERE case_id = ? AND type = 'return_shipped'`, caseId), 1);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_impact_receipts WHERE case_id = ?`, caseId), 1);
+
+  // 已寄回且当时没勾任何选项：影响清单提示没有待重试项
+  const after = await impactGet(admin, caseId, milkId);
+  assert.equal(after.status, 200, JSON.stringify(after.body));
+  assert.equal(after.body.phase, 'retry');
+  assert.deepEqual(after.body.options, []);
+  assert.match(after.body.message, /没有需要重试/);
+
+  // 另一台设备带着旧版本再次「确认寄回」：先被版本检查拦下，并拿到最新状态
+  const stale = await impactPost(admin, caseId, {
+    mode: 'return',
+    item_id: milkId,
+    expected_version: pv.case_version,
+    idempotency_key: `${key}-other-device`,
+    options: { adjust_inventory: true },
+    expected: { inventory: adjust.snapshot },
+  });
+  assert.equal(stale.status, 409, JSON.stringify(stale.body));
+  assert.equal(stale.body.error, 'version_conflict');
+  assert.equal(stale.body.current_version, done.body.version);
+  assert.equal(itemOf(stale.body.latest, milkId).status, 'return_shipped');
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_events WHERE case_id = ? AND type = 'return_shipped'`, caseId), 1);
+  assert.deepEqual(pantryOf(pantryId), pantryBefore);
+});
+
+test('F1 寄回成功但库存冲突：寄回回执保留，只重试库存与待购；不重复寄回、不产生退款、不改账本', async () => {
+  const n = ++impactSeq;
+  clearImpactShopping();
+  const rid = `rcpt-f1-b-${n}`;
+  seedReceiptCommit(admin.id, rid, [receiptItem('鲜牛奶', '3', { unit: '瓶' })]);
+  const pantryId = `pan-f1-b-${n}`;
+  seedPantryRow(admin.id, { id: pantryId, name: '鲜牛奶', qty: '3', note: `小票:${rid}` });
+  const { caseId, ids } = await newImpactCase(admin, rid, [
+    { name: '鲜牛奶', quantity: 2, paid_cents: 2000, refundable_cents: 2000, resolution: 'return' },
+  ]);
+  const itemId = ids[0]!;
+  const pv = (await impactGet(admin, caseId, itemId)).body;
+  const adjust = pv.options.find((o: any) => o.key === 'adjust_inventory');
+  const readd = pv.options.find((o: any) => o.key === 'readd_shopping');
+
+  // 模拟家人同时改了库存行（数量没变但版本时间变了）：预览快照失配
+  db.prepare(`UPDATE pantry_items SET updated_at = ? WHERE id = ?`).run('2099-01-01T00:00:00.000Z', pantryId);
+  const key = `f1-b-${n}`;
+  const payload = {
+    mode: 'return',
+    item_id: itemId,
+    expected_version: pv.case_version,
+    idempotency_key: key,
+    options: { adjust_inventory: true, readd_shopping: true },
+    expected: { inventory: adjust.snapshot, shopping: readd.snapshot },
+  };
+  const first = await impactPost(admin, caseId, payload);
+  assert.equal(first.status, 409, JSON.stringify(first.body));
+  assert.equal(first.body.error, 'inventory_conflict');
+  // 寄回已经成功落库并且是独立回执；库存与待购都还没动
+  assert.equal(itemOf(first.body.latest, itemId).status, 'return_shipped');
+  assert.equal(first.body.latest.version, pv.case_version + 1);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_events WHERE case_id = ? AND type = 'return_shipped'`, caseId), 1);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_impact_receipts WHERE case_id = ?`, caseId), 1);
+  assert.equal(pantryOf(pantryId).qty, '3');
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM shopping_items WHERE title = '鲜牛奶'`), 0);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_refunds WHERE case_id = ?`, caseId), 0);
+  assert.equal(first.body.preview.phase, 'retry');
+  assert.match(first.body.preview.message, /只需重新确认未完成的库存处理/);
+  const retryAdjust = first.body.preview.options.find((o: any) => o.key === 'adjust_inventory');
+  const retryReadd = first.body.preview.options.find((o: any) => o.key === 'readd_shopping');
+  assert.ok(retryAdjust && retryReadd);
+  assert.equal(retryAdjust.available, true);
+  assert.equal(retryAdjust.snapshot.updated_at, '2099-01-01T00:00:00.000Z');
+  assert.equal(retryReadd.available, true);
+  assert.equal(first.body.results.find((x: any) => x.action === 'return_shipped').status, 'ok');
+  const conflictRow = first.body.results.find((x: any) => x.action === 'adjust_inventory');
+  assert.equal(conflictRow.status, 'conflict');
+  assert.equal(conflictRow.receipt_id, null);
+
+  // 同键重试（带最新版本与最新快照）：只补库存与待购，不再走寄回
+  const retryPayload = {
+    ...payload,
+    expected_version: first.body.latest.version,
+    expected: { inventory: retryAdjust.snapshot, shopping: retryReadd.snapshot },
+  };
+  const retry = await impactPost(admin, caseId, retryPayload);
+  assert.equal(retry.status, 200, JSON.stringify(retry.body));
+  assert.equal(pantryOf(pantryId).qty, '1');
+  const shops = db
+    .prepare(`SELECT * FROM shopping_items WHERE title = '鲜牛奶' AND deleted_at IS NULL`)
+    .all() as any[];
+  assert.equal(shops.length, 1);
+  assert.equal(shops[0].qty, '2瓶');
+  assert.equal(shops[0].owner_id, admin.id);
+  assert.equal(shops[0].claimed_by, null);
+  assert.equal(shops[0].is_done, 0);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_events WHERE case_id = ? AND type = 'return_shipped'`, caseId), 1);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_impact_receipts WHERE case_id = ?`, caseId), 3);
+  assert.deepEqual(
+    retry.body.impact_receipts.map((x: any) => x.action).sort(),
+    ['adjust_inventory', 'readd_shopping', 'return_shipped'],
+  );
+  assert.equal(retry.body.version, first.body.latest.version, '选项不改售后单版本');
+  assert.equal(retry.body.refunds.length, 0);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_refunds WHERE case_id = ?`, caseId), 0);
+  const adjustReceipt = retry.body.impact_receipts.find((x: any) => x.action === 'adjust_inventory');
+  assert.equal(adjustReceipt.result.delta, -2);
+  assert.equal(adjustReceipt.result.after_text, '1');
+
+  // 同键同载荷再次重放：完全幂等，不再扣第二次
+  const replay = await impactPost(admin, caseId, retryPayload);
+  assert.equal(replay.status, 200, JSON.stringify(replay.body));
+  assert.equal(replay.body.idempotent, true);
+  assert.equal(pantryOf(pantryId).qty, '1');
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM shopping_items WHERE title = '鲜牛奶' AND deleted_at IS NULL`), 1);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_impact_receipts WHERE case_id = ?`, caseId), 3);
+
+  // 同键但改了选择 → 409 idempotency_conflict，零写入
+  const tampered = await impactPost(admin, caseId, {
+    mode: 'return',
+    item_id: itemId,
+    expected_version: retry.body.version,
+    idempotency_key: key,
+    options: { adjust_inventory: true },
+    expected: { inventory: retryAdjust.snapshot },
+  });
+  assert.equal(tampered.status, 409, JSON.stringify(tampered.body));
+  assert.equal(tampered.body.error, 'idempotency_conflict');
+  assert.equal(pantryOf(pantryId).qty, '1');
+  assert.equal(shoppingOf(shops[0].id).qty, '2瓶');
+});
+
+test('F1 重新待购：清单已有同规格只补差额并保留家人认领；数量已够只记 skipped 回执、清单零改动', async () => {
+  const n = ++impactSeq;
+  clearImpactShopping();
+  const rid = `rcpt-f1-c-${n}`;
+  seedReceiptCommit(admin.id, rid, [receiptItem('鲜牛奶', '3', { unit: '瓶' }), receiptItem('酸奶', '2', { unit: '盒' })]);
+  const pantryMilk = `pan-f1-c-m-${n}`;
+  const pantryYogurt = `pan-f1-c-y-${n}`;
+  seedPantryRow(admin.id, { id: pantryMilk, name: '鲜牛奶', qty: '3', note: `小票:${rid}` });
+  seedPantryRow(admin.id, { id: pantryYogurt, name: '酸奶', qty: '2', note: `小票:${rid}` });
+  const shopMilk = `shop-f1-c-m-${n}`;
+  const shopYogurt = `shop-f1-c-y-${n}`;
+  seedShoppingRow({ id: shopMilk, ownerId: bob.id, title: '鲜牛奶', qty: '1瓶', claimedBy: bob.id, addedBy: bob.name });
+  seedShoppingRow({ id: shopYogurt, ownerId: bob.id, title: '酸奶', qty: '5盒', claimedBy: admin.id, addedBy: bob.name });
+  const { caseId, ids } = await newImpactCase(admin, rid, [
+    { name: '鲜牛奶', quantity: 2, paid_cents: 2000, resolution: 'return', refundable_cents: 2000 },
+    { name: '酸奶', quantity: 2, paid_cents: 1000, resolution: 'return', refundable_cents: 1000 },
+  ]);
+  const milkId = ids[0]!;
+  const yogurtId = ids[1]!;
+
+  // —— 已有同规格：只补差额，并提示认领人
+  const pvMilk = (await impactGet(admin, caseId, milkId)).body;
+  const readdMilk = pvMilk.options.find((o: any) => o.key === 'readd_shopping');
+  assert.equal(readdMilk.available, true);
+  assert.equal(readdMilk.default_checked, false);
+  assert.equal(readdMilk.snapshot.id, shopMilk);
+  assert.equal(readdMilk.snapshot.qty_text, '1瓶');
+  assert.equal(readdMilk.snapshot.claimed_by, bob.id);
+  assert.match(readdMilk.effect.detail, new RegExp(`${bob.name} 已认领`));
+  assert.match(readdMilk.effect.detail, /本次只补差额 1瓶：1瓶 → 2瓶/);
+
+  const r1 = await impactPost(admin, caseId, {
+    mode: 'return',
+    item_id: milkId,
+    expected_version: pvMilk.case_version,
+    idempotency_key: `f1-c-m-${n}`,
+    options: { readd_shopping: true },
+    expected: { shopping: readdMilk.snapshot },
+  });
+  assert.equal(r1.status, 200, JSON.stringify(r1.body));
+  assert.equal(pantryOf(pantryMilk).qty, '3', '未勾选调整库存时库存不动');
+  assert.equal(pantryOf(pantryYogurt).qty, '2');
+  const shopAfter = shoppingOf(shopMilk);
+  assert.equal(shopAfter.qty, '2瓶');
+  assert.equal(shopAfter.claimed_by, bob.id, '家人认领不得被覆盖');
+  assert.equal(shopAfter.owner_id, bob.id, '条目的成员归属不变');
+  assert.equal(shopAfter.title, '鲜牛奶');
+  assert.equal(shopAfter.is_done, 0);
+  assert.equal(shopAfter.deleted_at, null);
+  const readdReceipt = r1.body.impact_receipts.find((x: any) => x.action === 'readd_shopping' && x.item_id === milkId);
+  assert.equal(readdReceipt.status, 'ok');
+  assert.equal(readdReceipt.result.mode, 'increment');
+  assert.equal(readdReceipt.result.delta, 1);
+  assert.equal(readdReceipt.result.after_text, '2瓶');
+  assert.equal(readdReceipt.result.before_text, '1瓶');
+
+  // —— 数量已够：可勾选，但只记「无需处理」回执，清单一字不改
+  const pvYogurt = (await impactGet(admin, caseId, yogurtId)).body;
+  const readdYogurt = pvYogurt.options.find((o: any) => o.key === 'readd_shopping');
+  assert.equal(readdYogurt.available, true);
+  assert.equal(readdYogurt.snapshot.id, shopYogurt);
+  assert.equal(readdYogurt.snapshot.claimed_by, admin.id);
+  assert.match(readdYogurt.effect.detail, /数量已够，不新增也不改动/);
+  const yogurtBefore = shoppingOf(shopYogurt);
+  const r2 = await impactPost(admin, caseId, {
+    mode: 'return',
+    item_id: yogurtId,
+    expected_version: pvYogurt.case_version,
+    idempotency_key: `f1-c-y-${n}`,
+    options: { readd_shopping: true },
+    expected: { shopping: readdYogurt.snapshot },
+  });
+  assert.equal(r2.status, 200, JSON.stringify(r2.body));
+  assert.equal(itemOf(r2.body, yogurtId).status, 'return_shipped');
+  assert.deepEqual(shoppingOf(shopYogurt), yogurtBefore);
+  assert.equal(pantryOf(pantryYogurt).qty, '2', '未勾选调整库存时库存不动');
+  const skipped = r2.body.impact_receipts.find((x: any) => x.action === 'readd_shopping' && x.item_id === yogurtId);
+  assert.equal(skipped.status, 'skipped');
+  assert.equal(skipped.result.mode, 'enough');
+  assert.equal(skipped.result.delta, 0);
+  // 没有写入过清单 → 没有可更正的项目
+  const c = await impactGet(admin, caseId, yogurtId, 'correct');
+  assert.equal(c.status, 409, JSON.stringify(c.body));
+  assert.equal(c.body.error, 'nothing_to_correct');
+});
+
+test('F1 手工核对：整单来源、按重量/容量、同名多行、入库后已消耗、通用商品名、未入库都不可勾选并列入需核对', async () => {
+  const n = ++impactSeq;
+  clearImpactShopping();
+  // 1) 整单来源（只有交易流水，没有来源小票）
+  const txn = seedTxn(admin.id, 66.6, { note: 'F1 整单' });
+  let r = await createCase(admin, {
+    source_txn_id: txn,
+    items: [{ name: '整单鲜牛奶', quantity: 2, resolution: 'return', paid_cents: 3000, refundable_cents: 3000 }],
+  });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  const wholeCaseId = r.body.id as string;
+  const wholeItemId = r.body.items[0].id as string;
+  let pv = (await impactGet(admin, wholeCaseId, wholeItemId)).body;
+  assert.equal(pv.options.length, 2);
+  for (const opt of pv.options) {
+    assert.equal(opt.available, false);
+    assert.equal(opt.default_checked, false);
+    assert.equal(opt.snapshot, null);
+    assert.equal(opt.effect, null);
+    assert.match(opt.reason, /整单来源/);
+  }
+  assert.deepEqual(pv.sections.manual_check.map((x: any) => x.key).sort(), ['adjust_inventory', 'readd_shopping']);
+  assert.deepEqual(pv.sections.will_change.map((x: any) => x.key), ['return_shipped']);
+  // 硬勾不可用项：寄回先成功并留回执，库存项 409 要求手工核对（不写库存/清单）
+  r = await impactPost(admin, wholeCaseId, {
+    mode: 'return',
+    item_id: wholeItemId,
+    expected_version: pv.case_version,
+    idempotency_key: `f1-d1-${n}`,
+    options: { adjust_inventory: true },
+    expected: { inventory: null },
+  });
+  assert.equal(r.status, 409, JSON.stringify(r.body));
+  assert.equal(r.body.error, 'inventory_needs_check');
+  assert.equal(itemOf(r.body.latest, wholeItemId).status, 'return_shipped');
+  assert.equal(r.body.preview.phase, 'retry');
+  assert.deepEqual(r.body.preview.options.map((o: any) => o.key), ['adjust_inventory']);
+  assert.equal(r.body.preview.options[0].available, false);
+  assert.equal(r.body.preview.options[0].default_checked, false);
+  assert.equal(r.body.results.find((x: any) => x.action === 'return_shipped').status, 'ok');
+  assert.equal(r.body.results.find((x: any) => x.action === 'adjust_inventory').status, 'conflict');
+  assert.equal(r.body.results.find((x: any) => x.action === 'adjust_inventory').receipt_id, null);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_events WHERE case_id = ? AND type = 'return_shipped'`, wholeCaseId), 1);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_impact_receipts WHERE case_id = ?`, wholeCaseId), 1);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM shopping_items WHERE title = '整单鲜牛奶'`), 0);
+
+  // 2) 按重量计：无法按件扣减
+  const ridWeight = `rcpt-f1-d-weight-${n}`;
+  seedReceiptCommit(admin.id, ridWeight, [receiptItem('苹果', '500g')]);
+  r = await createCase(admin, {
+    receipt_id: ridWeight,
+    items: [{ name: '苹果', quantity: 1, resolution: 'return', paid_cents: 800, refundable_cents: 800 }],
+  });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  pv = (await impactGet(admin, r.body.id, r.body.items[0].id)).body;
+  for (const opt of pv.options) {
+    assert.equal(opt.available, false);
+    assert.match(opt.reason, /按重量\/容量计（g）/);
+  }
+  assert.equal(pv.sections.manual_check.length, 2);
+
+  // 3) 来源小票里同名多行：规格不明
+  const ridMulti = `rcpt-f1-d-multi-${n}`;
+  seedReceiptCommit(admin.id, ridMulti, [receiptItem('酸奶', '2', { unit: '盒' }), receiptItem('酸奶', '4', { unit: '盒' })]);
+  r = await createCase(admin, {
+    receipt_id: ridMulti,
+    items: [{ name: '酸奶', quantity: 1, resolution: 'return', paid_cents: 600, refundable_cents: 600 }],
+  });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  pv = (await impactGet(admin, r.body.id, r.body.items[0].id)).body;
+  for (const opt of pv.options) {
+    assert.equal(opt.available, false);
+    assert.match(opt.reason, /多个同名商品行/);
+  }
+  assert.equal(pv.sections.manual_check.length, 2);
+
+  // 4) 入库后已消耗/调整：只提示手工核对，不按现在的数量硬扣
+  const ridEgg = `rcpt-f1-d-egg-${n}`;
+  seedReceiptCommit(admin.id, ridEgg, [receiptItem('鸡蛋', '10', { unit: '个' })]);
+  const eggPantry = `pan-f1-d-egg-${n}`;
+  seedPantryRow(admin.id, { id: eggPantry, name: '鸡蛋', qty: '6', note: `小票:${ridEgg}` });
+  r = await createCase(admin, {
+    receipt_id: ridEgg,
+    items: [{ name: '鸡蛋', quantity: 4, resolution: 'return', paid_cents: 1200, refundable_cents: 1200 }],
+  });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  pv = (await impactGet(admin, r.body.id, r.body.items[0].id)).body;
+  const eggAdjust = pv.options.find((o: any) => o.key === 'adjust_inventory');
+  assert.equal(eggAdjust.available, false);
+  assert.match(eggAdjust.reason, /入库后数量已变化（购入 10，现为 6）/);
+  assert.equal(pv.options.find((o: any) => o.key === 'readd_shopping').available, true, '待购清单不受库存消耗影响');
+  assert.deepEqual(pv.sections.manual_check.map((x: any) => x.key), ['adjust_inventory']);
+  // 只勾手工核对的库存项（不勾待购）→ 409，库存原样
+  r = await impactPost(admin, r.body.id, {
+    mode: 'return',
+    item_id: r.body.items[0].id,
+    expected_version: pv.case_version,
+    idempotency_key: `f1-d-egg-${n}`,
+    options: { adjust_inventory: true },
+    expected: { inventory: null },
+  });
+  assert.equal(r.status, 409, JSON.stringify(r.body));
+  assert.equal(r.body.error, 'inventory_needs_check');
+  assert.equal(pantryOf(eggPantry).qty, '6');
+
+  // 5) 通用商品名：不按名字模糊匹配
+  const ridGeneric = `rcpt-f1-d-generic-${n}`;
+  seedReceiptCommit(admin.id, ridGeneric, [receiptItem('日用品', '1')]);
+  r = await createCase(admin, {
+    receipt_id: ridGeneric,
+    items: [{ name: '日用品', quantity: 1, resolution: 'return', paid_cents: 500, refundable_cents: 500 }],
+  });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  pv = (await impactGet(admin, r.body.id, r.body.items[0].id)).body;
+  for (const opt of pv.options) {
+    assert.equal(opt.available, false);
+    assert.match(opt.reason, /不是具体商品名/);
+  }
+
+  // 6) 购买时未勾选加入库存：没有授权的入库行，只提示手工核对
+  const ridNoPantry = `rcpt-f1-d-nopantry-${n}`;
+  seedReceiptCommit(admin.id, ridNoPantry, [receiptItem('洗洁精', '1', { unit: '瓶', save_pantry: false })]);
+  r = await createCase(admin, {
+    receipt_id: ridNoPantry,
+    items: [{ name: '洗洁精', quantity: 1, resolution: 'return', paid_cents: 1500, refundable_cents: 1500 }],
+  });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  pv = (await impactGet(admin, r.body.id, r.body.items[0].id)).body;
+  assert.equal(pv.options.find((o: any) => o.key === 'adjust_inventory').available, false);
+  assert.match(pv.options.find((o: any) => o.key === 'adjust_inventory').reason, /未勾选「加入库存」/);
+  assert.equal(pv.options.find((o: any) => o.key === 'readd_shopping').available, true);
+  assert.deepEqual(pv.sections.manual_check.map((x: any) => x.key), ['adjust_inventory']);
+});
+
+test('F1 更正：只抵消本次新增差额——库存加回差额并保留后来消耗，待购减回差额并保留后来修改与认领，不回滚寄回与退款', async () => {
+  const n = ++impactSeq;
+  clearImpactShopping();
+  const rid = `rcpt-f1-e-${n}`;
+  seedReceiptCommit(admin.id, rid, [receiptItem('鲜牛奶', '3', { unit: '瓶' })]);
+  const pantryId = `pan-f1-e-${n}`;
+  seedPantryRow(admin.id, { id: pantryId, name: '鲜牛奶', qty: '3', note: `小票:${rid}` });
+  const shopId = `shop-f1-e-${n}`;
+  seedShoppingRow({ id: shopId, ownerId: bob.id, title: '鲜牛奶', qty: '1瓶', claimedBy: bob.id, addedBy: bob.name });
+  const { caseId, ids } = await newImpactCase(admin, rid, [
+    { name: '鲜牛奶', quantity: 2, paid_cents: 2000, resolution: 'return', refundable_cents: 2000 },
+  ]);
+  const itemId = ids[0]!;
+  const pv = (await impactGet(admin, caseId, itemId)).body;
+  const adjust = pv.options.find((o: any) => o.key === 'adjust_inventory');
+  const readd = pv.options.find((o: any) => o.key === 'readd_shopping');
+  const eventsBase = countOf(`SELECT COUNT(*) AS n FROM after_sales_events WHERE case_id = ?`, caseId);
+  const key = `f1-e-${n}`;
+  const done = await impactPost(admin, caseId, {
+    mode: 'return',
+    item_id: itemId,
+    expected_version: pv.case_version,
+    idempotency_key: key,
+    options: { adjust_inventory: true, readd_shopping: true },
+    expected: { inventory: adjust.snapshot, shopping: readd.snapshot },
+  });
+  assert.equal(done.status, 200, JSON.stringify(done.body));
+  assert.equal(pantryOf(pantryId).qty, '1');
+  assert.equal(shoppingOf(shopId).qty, '2瓶');
+  const versionAfterDone = done.body.version;
+  const adjustOrig = done.body.impact_receipts.find((x: any) => x.action === 'adjust_inventory');
+  const readdOrig = done.body.impact_receipts.find((x: any) => x.action === 'readd_shopping');
+
+  // 后来：家人又消耗了库存（1 → 0.5），又改了待购数量（2瓶 → 5瓶）
+  db.prepare(`UPDATE pantry_items SET qty = ?, updated_at = ? WHERE id = ?`).run('0.5', '2099-02-01T00:00:00.000Z', pantryId);
+  db.prepare(`UPDATE shopping_items SET qty = ?, updated_at = ? WHERE id = ?`).run('5瓶', '2099-02-01T00:00:00.000Z', shopId);
+
+  const cp = await impactGet(admin, caseId, itemId, 'correct');
+  assert.equal(cp.status, 200, JSON.stringify(cp.body));
+  assert.equal(cp.body.phase, 'correct');
+  assert.equal(cp.body.case_version, versionAfterDone);
+  const invOpt = cp.body.options.find((o: any) => o.key === 'inventory_correct');
+  const shopOpt = cp.body.options.find((o: any) => o.key === 'shopping_correct');
+  assert.ok(invOpt && shopOpt);
+  assert.equal(invOpt.default_checked, false);
+  assert.equal(shopOpt.default_checked, false);
+  assert.equal(invOpt.available, true);
+  assert.match(invOpt.effect.detail, /0\.5 → 2\.5/);
+  assert.equal(invOpt.snapshot.qty_text, '0.5');
+  assert.equal(invOpt.snapshot.id, pantryId);
+  assert.equal(shopOpt.available, true);
+  assert.equal(shopOpt.snapshot.qty_text, '5瓶');
+  assert.equal(shopOpt.snapshot.claimed_by, bob.id);
+  assert.match(shopOpt.effect.detail, /5瓶 → 4瓶/);
+  assert.ok(cp.body.sections.keep.some((x: any) => x.key === 'case_progress'));
+  assert.ok(cp.body.sections.keep.some((x: any) => x.key === 'later_changes'));
+  assert.ok(cp.body.sections.keep.some((x: any) => x.key === 'refund'));
+  // 预览零写入
+  assert.equal(pantryOf(pantryId).qty, '0.5');
+  assert.equal(shoppingOf(shopId).qty, '5瓶');
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_impact_receipts WHERE case_id = ?`, caseId), 3);
+
+  // 先只更正库存：只加回当时扣减的 2 瓶（0.5 → 2.5），不是回到 3；待购不动
+  const ckey = `f1-e-correct-${n}`;
+  const c1 = await impactPost(admin, caseId, {
+    mode: 'correct',
+    item_id: itemId,
+    expected_version: cp.body.case_version,
+    idempotency_key: ckey,
+    options: { inventory_correct: true },
+    expected: { inventory: invOpt.snapshot },
+  });
+  assert.equal(c1.status, 200, JSON.stringify(c1.body));
+  assert.equal(pantryOf(pantryId).qty, '2.5');
+  assert.equal(shoppingOf(shopId).qty, '5瓶');
+  assert.equal(itemOf(c1.body, itemId).status, 'return_shipped');
+  assert.equal(c1.body.version, versionAfterDone, '更正不改售后单版本，也不回滚寄回状态');
+  const invCorr = c1.body.impact_receipts.find((x: any) => x.action === 'inventory_correct');
+  assert.equal(invCorr.status, 'ok');
+  assert.equal(invCorr.source_receipt_id, adjustOrig.id);
+  assert.equal(invCorr.result.original_receipt_id, adjustOrig.id);
+  assert.equal(invCorr.result.original_action, 'adjust_inventory');
+  assert.equal(invCorr.result.mode, 'add_back');
+  assert.equal(invCorr.result.delta, 2);
+  assert.equal(invCorr.result.after_text, '2.5');
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_events WHERE case_id = ?`, caseId), eventsBase + 1);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_refunds WHERE case_id = ?`, caseId), 0);
+
+  // 再用一组新的选择更正待购（每个幂等键绑定一组选择，换选择要换键）：5瓶 → 4瓶，只减去当时新增的 1 瓶，认领人与归属保留
+  const ckey2 = `f1-e-correct2-${n}`;
+  const c2 = await impactPost(admin, caseId, {
+    mode: 'correct',
+    item_id: itemId,
+    expected_version: versionAfterDone,
+    idempotency_key: ckey2,
+    options: { shopping_correct: true },
+    expected: { shopping: shopOpt.snapshot },
+  });
+  assert.equal(c2.status, 200, JSON.stringify(c2.body));
+  const shopAfter = shoppingOf(shopId);
+  assert.equal(shopAfter.qty, '4瓶');
+  assert.equal(shopAfter.claimed_by, bob.id, '更正不得覆盖家人认领');
+  assert.equal(shopAfter.owner_id, bob.id);
+  assert.equal(shopAfter.is_done, 0);
+  assert.equal(shopAfter.deleted_at, null);
+  assert.equal(pantryOf(pantryId).qty, '2.5');
+  assert.equal(itemOf(c2.body, itemId).status, 'return_shipped');
+  const shopCorr = c2.body.impact_receipts.find((x: any) => x.action === 'shopping_correct');
+  assert.equal(shopCorr.status, 'ok');
+  assert.equal(shopCorr.source_receipt_id, readdOrig.id);
+  assert.equal(shopCorr.result.original_receipt_id, readdOrig.id);
+  assert.equal(shopCorr.result.mode, 'subtract');
+  assert.equal(shopCorr.result.before_text, '5瓶');
+  assert.equal(shopCorr.result.after_text, '4瓶');
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_refunds WHERE case_id = ?`, caseId), 0);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_impact_receipts WHERE case_id = ?`, caseId), 5);
+
+  // 同键重放第一次更正的载荷：幂等返回，不再加回第二次
+  const replay = await impactPost(admin, caseId, {
+    mode: 'correct',
+    item_id: itemId,
+    expected_version: cp.body.case_version,
+    idempotency_key: ckey,
+    options: { inventory_correct: true },
+    expected: { inventory: invOpt.snapshot },
+  });
+  assert.equal(replay.status, 200, JSON.stringify(replay.body));
+  assert.equal(replay.body.idempotent, true);
+  assert.equal(pantryOf(pantryId).qty, '2.5');
+  assert.equal(shoppingOf(shopId).qty, '4瓶');
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_impact_receipts WHERE case_id = ?`, caseId), 5);
+
+  // 全部更正后再看：没有可再更正的项目；再提一次 → already_corrected
+  const again = await impactGet(admin, caseId, itemId, 'correct');
+  assert.equal(again.status, 200, JSON.stringify(again.body));
+  assert.deepEqual(again.body.options, []);
+  assert.match(again.body.message, /都已更正/);
+  const dup = await impactPost(admin, caseId, {
+    mode: 'correct',
+    item_id: itemId,
+    expected_version: versionAfterDone,
+    idempotency_key: `f1-e-again-${n}`,
+    options: { inventory_correct: true },
+    expected: { inventory: { id: pantryId, qty_text: '2.5', updated_at: 'x' } },
+  });
+  assert.equal(dup.status, 409, JSON.stringify(dup.body));
+  assert.equal(dup.body.error, 'already_corrected');
+  assert.equal(pantryOf(pantryId).qty, '2.5');
+  assert.equal(shoppingOf(shopId).qty, '4瓶');
+});
+
+/** 建一张「鲜牛奶 3 瓶、退 2 瓶、已确认寄回并勾选重新待购」的售后单。 */
+async function readdedCase(n: number, shop: { qty: string; claimedBy?: string | null } | null) {
+  clearImpactShopping();
+  const rid = `rcpt-f1-${n}`;
+  seedReceiptCommit(admin.id, rid, [receiptItem('鲜牛奶', '3', { unit: '瓶' })]);
+  const pantryId = `pan-f1-${n}`;
+  seedPantryRow(admin.id, { id: pantryId, name: '鲜牛奶', qty: '3', note: `小票:${rid}` });
+  let shopId: string | null = null;
+  if (shop) {
+    shopId = `shop-f1-${n}`;
+    seedShoppingRow({ id: shopId, ownerId: bob.id, title: '鲜牛奶', qty: shop.qty, claimedBy: shop.claimedBy ?? null });
+  }
+  const { caseId, ids } = await newImpactCase(admin, rid, [
+    { name: '鲜牛奶', quantity: 2, paid_cents: 2000, resolution: 'return', refundable_cents: 2000 },
+  ]);
+  const itemId = ids[0]!;
+  const pv = (await impactGet(admin, caseId, itemId)).body;
+  const readd = pv.options.find((o: any) => o.key === 'readd_shopping');
+  const done = await impactPost(admin, caseId, {
+    mode: 'return',
+    item_id: itemId,
+    expected_version: pv.case_version,
+    idempotency_key: `f1-${n}-key`,
+    options: { readd_shopping: true },
+    expected: { shopping: readd.snapshot },
+  });
+  assert.equal(done.status, 200, JSON.stringify(done.body));
+  return { caseId, itemId, pantryId, shopId };
+}
+
+test('F1 更正重新待购：未被动过的「当时新增」直接删除，未被动过的「补差额」退回原数量；家人后来认领/修改/已购买都只手工核对', async () => {
+  // 1) 本次新建、之后没动过 → 软删除，不再出现在清单里，is_done 不变 0
+  {
+    const n = ++impactSeq;
+  clearImpactShopping();
+    const c = await readdedCase(n, null);
+    const cp = await impactGet(admin, c.caseId, c.itemId, 'correct');
+    assert.equal(cp.status, 200, JSON.stringify(cp.body));
+    const opt = cp.body.options.find((o: any) => o.key === 'shopping_correct');
+    assert.equal(opt.available, true);
+    assert.match(opt.effect.detail, /删除当时新增的共享待购条目「鲜牛奶」2瓶/);
+    const rowBefore = db.prepare(`SELECT id FROM shopping_items WHERE title = '鲜牛奶' AND owner_id = ? AND deleted_at IS NULL`).get(admin.id);
+    const r = await impactPost(admin, c.caseId, {
+      mode: 'correct',
+      item_id: c.itemId,
+      expected_version: cp.body.case_version,
+      idempotency_key: `f1-${n}-correct`,
+      options: { shopping_correct: true },
+      expected: { shopping: opt.snapshot },
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    const row = shoppingOf(rowBefore.id);
+    assert.ok(row.deleted_at, '未被认领或修改的本次新增条目应被软删除');
+    assert.equal(row.is_done, 0);
+    assert.equal(row.claimed_by, null);
+    assert.equal(countOf(`SELECT COUNT(*) AS n FROM shopping_items WHERE owner_id = ? AND title = '鲜牛奶' AND deleted_at IS NULL`, admin.id), 0);
+    const rec = r.body.impact_receipts.find((x: any) => x.action === 'shopping_correct');
+    assert.equal(rec.result.mode, 'delete');
+    assert.equal(rec.result.original_action, 'readd_shopping');
+    assert.equal(r.body.version, cp.body.case_version);
+    // 再更正一次 → already_corrected
+    const dup = await impactPost(admin, c.caseId, {
+      mode: 'correct',
+      item_id: c.itemId,
+      expected_version: cp.body.case_version,
+      idempotency_key: `f1-${n}-correct-again`,
+      options: { shopping_correct: true },
+      expected: { shopping: opt.snapshot },
+    });
+    assert.equal(dup.status, 409, JSON.stringify(dup.body));
+    assert.equal(dup.body.error, 'already_corrected');
+  }
+
+  // 2) 本次只补差额（1瓶 → 2瓶），之后没动过 → 退回到原数量 1瓶，认领人仍在
+  {
+    const n = ++impactSeq;
+  clearImpactShopping();
+    const c = await readdedCase(n, { qty: '1瓶', claimedBy: bob.id });
+    assert.equal(shoppingOf(c.shopId!).qty, '2瓶');
+    const cp = await impactGet(admin, c.caseId, c.itemId, 'correct');
+    const opt = cp.body.options.find((o: any) => o.key === 'shopping_correct');
+    assert.equal(opt.available, true);
+    assert.match(opt.effect.detail, /2瓶 改回 1瓶/);
+    assert.match(opt.effect.detail, new RegExp(`${bob.name} 已认领`));
+    const r = await impactPost(admin, c.caseId, {
+      mode: 'correct',
+      item_id: c.itemId,
+      expected_version: cp.body.case_version,
+      idempotency_key: `f1-${n}-correct`,
+      options: { shopping_correct: true },
+      expected: { shopping: opt.snapshot },
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    const row = shoppingOf(c.shopId!);
+    assert.equal(row.qty, '1瓶');
+    assert.equal(row.claimed_by, bob.id);
+    assert.equal(row.owner_id, bob.id);
+    assert.equal(row.deleted_at, null);
+    assert.equal(r.body.impact_receipts.find((x: any) => x.action === 'shopping_correct').result.mode, 'restore');
+  }
+
+  // 3) 之后被家人改了数量（2瓶 → 5瓶）并认领 → 只减回本次新增的 1 瓶（4瓶），保留修改与认领
+  {
+    const n = ++impactSeq;
+  clearImpactShopping();
+    const c = await readdedCase(n, { qty: '1瓶', claimedBy: null });
+    db.prepare(`UPDATE shopping_items SET qty = ?, claimed_by = ?, updated_at = ? WHERE id = ?`).run('5瓶', bob.id, '2099-03-01T00:00:00.000Z', c.shopId);
+    const cp = await impactGet(admin, c.caseId, c.itemId, 'correct');
+    const opt = cp.body.options.find((o: any) => o.key === 'shopping_correct');
+    assert.equal(opt.available, true);
+    assert.equal(opt.snapshot.qty_text, '5瓶');
+    assert.equal(opt.snapshot.claimed_by, bob.id);
+    assert.match(opt.effect.detail, /5瓶 → 4瓶/);
+    assert.match(opt.effect.detail, /保留后来修改与认领/);
+    const r = await impactPost(admin, c.caseId, {
+      mode: 'correct',
+      item_id: c.itemId,
+      expected_version: cp.body.case_version,
+      idempotency_key: `f1-${n}-correct`,
+      options: { shopping_correct: true },
+      expected: { shopping: opt.snapshot },
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    const row = shoppingOf(c.shopId!);
+    assert.equal(row.qty, '4瓶');
+    assert.equal(row.claimed_by, bob.id, '家人后来认领不得被覆盖');
+    assert.equal(row.owner_id, bob.id);
+    assert.equal(r.body.impact_receipts.find((x: any) => x.action === 'shopping_correct').result.mode, 'subtract');
+  }
+
+  // 4) 本次补差额后只被家人认领（数量没变）→ 仍只减差额，认领人保持不变
+  {
+    const n = ++impactSeq;
+  clearImpactShopping();
+    const c = await readdedCase(n, { qty: '1瓶', claimedBy: null });
+    db.prepare(`UPDATE shopping_items SET claimed_by = ? WHERE id = ?`).run(bob.id, c.shopId);
+    const cp = await impactGet(admin, c.caseId, c.itemId, 'correct');
+    const opt = cp.body.options.find((o: any) => o.key === 'shopping_correct');
+    assert.equal(opt.available, true);
+    assert.equal(opt.snapshot.claimed_by, bob.id);
+    assert.match(opt.effect.detail, /2瓶 → 1瓶/);
+    const r = await impactPost(admin, c.caseId, {
+      mode: 'correct',
+      item_id: c.itemId,
+      expected_version: cp.body.case_version,
+      idempotency_key: `f1-${n}-correct`,
+      options: { shopping_correct: true },
+      expected: { shopping: opt.snapshot },
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(shoppingOf(c.shopId!).qty, '1瓶');
+    assert.equal(shoppingOf(c.shopId!).claimed_by, bob.id);
+  }
+
+  // 5) 本次新建后被家人认领 → 减到 0 会删掉别人认领的条目，必须手工核对
+  {
+    const n = ++impactSeq;
+  clearImpactShopping();
+    const c = await readdedCase(n, null);
+    const created = db.prepare(`SELECT id FROM shopping_items WHERE owner_id = ? AND title = '鲜牛奶' AND deleted_at IS NULL`).get(admin.id) as { id: string };
+    db.prepare(`UPDATE shopping_items SET claimed_by = ? WHERE id = ?`).run(admin.id, created.id);
+    const cp = await impactGet(admin, c.caseId, c.itemId, 'correct');
+    const opt = cp.body.options.find((o: any) => o.key === 'shopping_correct');
+    assert.equal(opt.available, false);
+    assert.match(opt.reason, /已被认领或修改，请手工核对清单/);
+    assert.deepEqual(cp.body.sections.manual_check.map((x: any) => x.key), ['shopping_correct']);
+    const r = await impactPost(admin, c.caseId, {
+      mode: 'correct',
+      item_id: c.itemId,
+      expected_version: cp.body.case_version,
+      idempotency_key: `f1-${n}-correct`,
+      options: { shopping_correct: true },
+      expected: { shopping: opt.snapshot },
+    });
+    assert.equal(r.status, 409, JSON.stringify(r.body));
+    assert.equal(r.body.error, 'shopping_needs_check');
+    const row = shoppingOf(created.id);
+    assert.equal(row.deleted_at, null, '家人认领的条目不能被更正删掉');
+    assert.equal(row.claimed_by, admin.id);
+    assert.equal(row.qty, '2瓶');
+  }
+
+  // 6) 后来已被勾选完成（已购买）→ 手工核对，清单不动
+  {
+    const n = ++impactSeq;
+  clearImpactShopping();
+    const c = await readdedCase(n, { qty: '1瓶', claimedBy: bob.id });
+    db.prepare(`UPDATE shopping_items SET is_done = 1 WHERE id = ?`).run(c.shopId);
+    const before = shoppingOf(c.shopId!);
+    const cp = await impactGet(admin, c.caseId, c.itemId, 'correct');
+    const opt = cp.body.options.find((o: any) => o.key === 'shopping_correct');
+    assert.equal(opt.available, false);
+    assert.match(opt.reason, /已被家人勾选完成（已购买）/);
+    const r = await impactPost(admin, c.caseId, {
+      mode: 'correct',
+      item_id: c.itemId,
+      expected_version: cp.body.case_version,
+      idempotency_key: `f1-${n}-correct`,
+      options: { shopping_correct: true },
+      expected: { shopping: opt.snapshot },
+    });
+    assert.equal(r.status, 409, JSON.stringify(r.body));
+    assert.equal(r.body.error, 'shopping_needs_check');
+    assert.deepEqual(shoppingOf(c.shopId!), before);
+  }
+});
+
+test('F1 影响清单的权限与输入边界：他人 403、缺参 400、跨单条目 404、仅退货条目可操作、错误版本 409 零写入', async () => {
+  const n = ++impactSeq;
+  clearImpactShopping();
+  const rid = `rcpt-f1-g-${n}`;
+  seedReceiptCommit(admin.id, rid, [receiptItem('鲜牛奶', '3', { unit: '瓶' })]);
+  seedPantryRow(admin.id, { id: `pan-f1-g-${n}`, name: '鲜牛奶', qty: '3', note: `小票:${rid}` });
+  const { caseId, view, ids } = await newImpactCase(admin, rid, [
+    { name: '鲜牛奶', quantity: 1, paid_cents: 1000, resolution: 'return', refundable_cents: 1000 },
+    { name: '拖把', quantity: 1, paid_cents: 3000, resolution: 'warranty' },
+  ]);
+  const itemId = ids[0]!;
+  const warrantyId = ids[1]!;
+  const eventsBase = countOf(`SELECT COUNT(*) AS n FROM after_sales_events WHERE case_id = ?`, caseId);
+
+  // 他人不可预览或提交
+  let r = await impactGet(bob, caseId, itemId);
+  assert.equal(r.status, 403, JSON.stringify(r.body));
+  r = await impactPost(bob, caseId, { mode: 'return', item_id: itemId, expected_version: view.version, idempotency_key: `f1-g-bob-${n}` });
+  assert.equal(r.status, 403, JSON.stringify(r.body));
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_events WHERE case_id = ?`, caseId), eventsBase);
+
+  // 未登录
+  r = await impactGet(null, caseId, itemId);
+  assert.equal(r.status, 401);
+
+  // 缺参 / 未知模式 / 不存在的条目
+  r = await call('GET', `/api/after-sales/${caseId}/impact`, admin);
+  assert.equal(r.status, 400);
+  r = await impactGet(admin, caseId, itemId, 'bogus');
+  assert.equal(r.status, 400);
+  r = await impactGet(admin, caseId, 'no-such-item');
+  assert.equal(r.status, 404, JSON.stringify(r.body));
+  assert.equal(r.body.error, 'item_not_found');
+  r = await impactPost(admin, caseId, {
+    mode: 'return',
+    item_id: 'no-such-item',
+    expected_version: view.version,
+    idempotency_key: `f1-g-noitem-${n}`,
+  });
+  assert.equal(r.status, 404, JSON.stringify(r.body));
+  assert.equal(r.body.error, 'item_not_found');
+
+  // 非退货条目（保修）不可确认寄回或调整库存
+  r = await impactGet(admin, caseId, warrantyId);
+  assert.equal(r.status, 409, JSON.stringify(r.body));
+  assert.equal(r.body.error, 'invalid_transition');
+
+  // 更正：未选任何选项 → 400；没有可更正记录 → 409 nothing_to_correct
+  r = await impactPost(admin, caseId, { mode: 'correct', item_id: itemId, expected_version: view.version, idempotency_key: `f1-g-c0-${n}`, options: {} });
+  assert.equal(r.status, 400, JSON.stringify(r.body));
+  r = await impactPost(admin, caseId, {
+    mode: 'correct',
+    item_id: itemId,
+    expected_version: view.version,
+    idempotency_key: `f1-g-c1-${n}`,
+    options: { shopping_correct: true },
+    expected: { shopping: null },
+  });
+  assert.equal(r.status, 409, JSON.stringify(r.body));
+  assert.equal(r.body.error, 'nothing_to_correct');
+
+  // 选项键必须与模式匹配
+  r = await impactPost(admin, caseId, {
+    mode: 'return',
+    item_id: itemId,
+    expected_version: view.version,
+    idempotency_key: `f1-g-x-${n}`,
+    options: { inventory_correct: true },
+  });
+  assert.equal(r.status, 400, JSON.stringify(r.body));
+  assert.equal(r.body.error, 'invalid_options');
+  r = await impactPost(admin, caseId, {
+    mode: 'correct',
+    item_id: itemId,
+    expected_version: view.version,
+    idempotency_key: `f1-g-y-${n}`,
+    options: { adjust_inventory: true },
+  });
+  assert.equal(r.status, 400, JSON.stringify(r.body));
+  assert.equal(r.body.error, 'invalid_options');
+
+  // 缺幂等键 → 400
+  r = await impactPost(admin, caseId, { mode: 'return', item_id: itemId, expected_version: view.version });
+  assert.equal(r.status, 400, JSON.stringify(r.body));
+
+  // 过期版本（还没寄回）：409 version_conflict，不写任何东西
+  r = await impactPost(admin, caseId, {
+    mode: 'return',
+    item_id: itemId,
+    expected_version: view.version + 5,
+    idempotency_key: `f1-g-v-${n}`,
+  });
+  assert.equal(r.status, 409, JSON.stringify(r.body));
+  assert.equal(r.body.error, 'version_conflict');
+  assert.equal(r.body.current_version, view.version);
+  assert.equal(itemOf(r.body.latest, itemId).status, 'opened');
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_events WHERE case_id = ?`, caseId), eventsBase);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_impact_receipts WHERE case_id = ?`, caseId), 0);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_refunds WHERE case_id = ?`, caseId), 0);
+
+  // 勾了库存/待购但没给快照：寄回成功、选项 409，不按未核对的内容硬改
+  r = await impactPost(admin, caseId, {
+    mode: 'return',
+    item_id: itemId,
+    expected_version: view.version,
+    idempotency_key: `f1-g-nosnap-${n}`,
+    options: { adjust_inventory: true, readd_shopping: true },
+  });
+  assert.equal(r.status, 409, JSON.stringify(r.body));
+  assert.equal(r.body.error, 'inventory_conflict');
+  assert.equal(itemOf(r.body.latest, itemId).status, 'return_shipped');
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM shopping_items WHERE title = '鲜牛奶'`), 0);
+  assert.equal(pantryOf(`pan-f1-g-${n}`).qty, '3');
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 账本分配互斥（§3.3 实际流水分配 / §6.1 按交易去重）
+// 同一笔实际回款/退款流水在报销到账与售后退款之间互斥，同类内也不可复用；
+// 与 reimburse-ledger-allocation.test.ts 共用 server/src/lib/ledger-allocations.ts。
+// ─────────────────────────────────────────────────────────────────────────────
+
+const createReimb = (who: Member, payload: Record<string, unknown>): Promise<Res> =>
+  call('POST', '/api/reimbursements', who, payload);
+const settleReimb = (who: Member, id: string, payload: Record<string, unknown>): Promise<Res> =>
+  call('POST', `/api/reimbursements/${id}/settle`, who, payload);
+const txnNoteOfId = (txnId: string): string | null =>
+  (db.prepare(`SELECT note FROM transactions WHERE id = ?`).get(txnId) as { note: string | null } | undefined)?.note ?? null;
+const reimbSnapshot = (id: string): { row: Json; settlements: number } => ({
+  row: db.prepare(`SELECT * FROM reimbursements WHERE id = ?`).get(id),
+  settlements: countOf(`SELECT COUNT(*) AS n FROM reimbursement_settlements WHERE reimbursement_id = ?`, id),
+});
+
+test('分配互斥：报销先占收入流水 → 售后登记退款 409 且零写入，换独立退款流水成功', async () => {
+  const src = seedTxn(admin.id, 300.0, { note: '售后互斥-报销先占订单' });
+  let r = await createCase(admin, {
+    source_txn_id: src,
+    items: [{ name: '报销先占-退款耳机', resolution: 'return', refundable_cents: 8000 }],
+  });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  const caseId: string = r.body.id;
+  const itemId: string = r.body.items[0].id;
+  const viewBefore = (await getCase(admin, caseId)).body;
+  const eventsBefore = countOf(`SELECT COUNT(*) AS n FROM after_sales_events WHERE case_id = ?`, caseId);
+
+  // 报销先结算：收入流水 120 元（12000 分）中先分配 6000 分
+  const incomeTxn = seedTxn(admin.id, 120.0, { type: 'income', kind: 'refund', note: '报销到账流水' });
+  r = await createReimb(admin, { title: '售后互斥-先占报销单', expected_amount_cents: 10000 });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  const reimbId: string = r.body.id;
+  r = await settleReimb(admin, reimbId, { amount_cents: 6000, txn_id: incomeTxn });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const settlement = db.prepare(`SELECT id FROM reimbursement_settlements WHERE reimbursement_id = ?`).get(reimbId) as {
+    id: string;
+  };
+  const noteAfterSettle = txnNoteOfId(incomeTxn);
+  assert.ok(noteAfterSettle && noteAfterSettle.includes('报销到账'), '前置：报销结算已回写备注');
+
+  // 售后想把这笔已报销到账的流水再当退款到账 → 409 txn_already_allocated
+  r = await refund(admin, caseId, {
+    item_id: itemId,
+    amount_cents: 5000,
+    expected_version: viewBefore.version,
+    idempotency_key: 'as-cross-reimb-first',
+    txn_id: incomeTxn,
+  });
+  assert.equal(r.status, 409, JSON.stringify(r.body));
+  assert.equal(r.body.error, 'txn_already_allocated');
+  assert.equal(r.body.txn_id, incomeTxn);
+  assert.equal(r.body.txn_owner_id, admin.id);
+  assert.equal(r.body.txn_amount_cents, 12000);
+  assert.equal(r.body.allocated_cents, 6000);
+  assert.equal(r.body.requested_cents, 5000);
+  assert.equal(r.body.allocations.length, 1);
+  assert.equal(r.body.allocations[0].module, 'reimbursement');
+  assert.equal(r.body.allocations[0].reimbursement_id, reimbId);
+  assert.equal(r.body.allocations[0].parent_id, reimbId);
+  assert.equal(r.body.allocations[0].record_id, settlement.id);
+  assert.equal(r.body.allocations[0].amount_cents, 6000);
+  assert.equal(r.body.allocations[0].owner_id, admin.id);
+
+  // 零写入：退款记录/占用链接/事件/售后单与条目版本/报销单与流水备注全部不变
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_refunds WHERE case_id = ?`, caseId), 0);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_ledger_links WHERE txn_id = ?`, incomeTxn), 0);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_events WHERE case_id = ?`, caseId), eventsBefore);
+  assert.deepEqual((await getCase(admin, caseId)).body, viewBefore, '被拒后售后单与条目完全不变');
+  assert.equal(txnNoteOfId(incomeTxn), noteAfterSettle, '被拒的售后不得改写流水备注');
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM reimbursement_settlements WHERE reimbursement_id = ?`, reimbId), 1);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM reimbursement_settlements WHERE txn_id = ?`, incomeTxn), 1);
+
+  // 换一笔独立的退款流水 → 售后合法登记成功，且不动已报销的那笔
+  const refundTxn = seedTxn(admin.id, 50.0, { type: 'income', kind: 'refund', note: '独立退款到账' });
+  r = await refund(admin, caseId, {
+    item_id: itemId,
+    amount_cents: 5000,
+    expected_version: viewBefore.version,
+    idempotency_key: 'as-cross-reimb-second',
+    txn_id: refundTxn,
+  });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.refund.txn_id, refundTxn);
+  assert.equal(r.body.refund.amount_cents, 5000);
+  assert.equal(itemOf(r.body, itemId).status, 'partially_refunded');
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_ledger_links WHERE txn_id = ?`, refundTxn), 1);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM reimbursement_settlements WHERE txn_id = ?`, incomeTxn), 1);
+});
+
+test('分配互斥：售后退款先占退款流水 → 报销结算 409 且无 settlement/字段变化，换独立收入流水成功', async () => {
+  const src = seedTxn(admin.id, 260.0, { note: '售后互斥-售后退款先占订单' });
+  let r = await createCase(admin, {
+    source_txn_id: src,
+    items: [{ name: '售后退款先占-耳机', resolution: 'return', refundable_cents: 8000 }],
+  });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  const caseId: string = r.body.id;
+  const itemId: string = r.body.items[0].id;
+  const refundTxn = seedTxn(admin.id, 50.0, { type: 'income', kind: 'refund', note: '售后退款到账流水' });
+  r = await refund(admin, caseId, {
+    item_id: itemId,
+    amount_cents: 5000,
+    expected_version: r.body.version,
+    idempotency_key: 'as-cross-refund-first',
+    txn_id: refundTxn,
+  });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const refundRecordId: string = r.body.refund.id;
+  assert.equal(
+    countOf(
+      `SELECT COUNT(*) AS n FROM after_sales_ledger_links WHERE refund_id = ? AND relation_type = 'refund' AND txn_id = ?`,
+      refundRecordId,
+      refundTxn,
+    ),
+    1,
+  );
+
+  r = await createReimb(admin, { title: '售后已占流水-报销单', expected_amount_cents: 10000 });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  const reimbId: string = r.body.id;
+  const before = reimbSnapshot(reimbId);
+  const noteBefore = txnNoteOfId(refundTxn);
+
+  r = await settleReimb(admin, reimbId, { amount_cents: 5000, txn_id: refundTxn });
+  assert.equal(r.status, 409, JSON.stringify(r.body));
+  assert.equal(r.body.error, 'txn_already_allocated');
+  assert.equal(r.body.txn_id, refundTxn);
+  assert.equal(r.body.txn_owner_id, admin.id);
+  assert.equal(r.body.txn_amount_cents, 5000);
+  assert.equal(r.body.allocated_cents, 5000);
+  assert.equal(r.body.requested_cents, 5000);
+  assert.equal(r.body.allocations.length, 1);
+  assert.equal(r.body.allocations[0].module, 'after_sales_refund');
+  assert.equal(r.body.allocations[0].case_id, caseId);
+  assert.equal(r.body.allocations[0].parent_id, caseId);
+  assert.equal(r.body.allocations[0].item_id, itemId);
+  assert.equal(r.body.allocations[0].refund_id, refundRecordId);
+  assert.equal(r.body.allocations[0].record_id, refundRecordId);
+  assert.equal(r.body.allocations[0].amount_cents, 5000);
+  assert.equal(r.body.allocations[0].owner_id, admin.id);
+
+  // 被拒后报销单与 settlement 数完全不变、流水备注不变、售后占用仍只有一条
+  assert.deepEqual(reimbSnapshot(reimbId), before, '被拒后报销单与 settlement 数完全不变');
+  assert.equal(before.settlements, 0);
+  assert.equal(txnNoteOfId(refundTxn), noteBefore, '被拒的报销结算不得回写流水备注');
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_ledger_links WHERE txn_id = ? AND relation_type = 'refund'`, refundTxn), 1);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_refunds WHERE case_id = ?`, caseId), 1);
+
+  // 换一笔独立的收入流水（非退款 kind 也可作报销到账）→ 结算成功
+  const incomeTxn = seedTxn(admin.id, 100.0, { type: 'income', kind: 'payment', note: '独立收入到账' });
+  r = await settleReimb(admin, reimbId, { amount_cents: 5000, txn_id: incomeTxn });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.settled_amount_cents, 5000);
+  assert.equal(r.body.status, 'partial');
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM reimbursement_settlements WHERE reimbursement_id = ?`, reimbId), 1);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM reimbursement_settlements WHERE txn_id = ?`, refundTxn), 0);
+});
+
+test('同一退款流水不可用于第二个退款记录（保留旧错误码）；同一退款记录同幂等键重放仍幂等', async () => {
+  const src = seedTxn(admin.id, 280.0, { note: '售后互斥-同流水多用订单' });
+  let r = await createCase(admin, {
+    source_txn_id: src,
+    items: [
+      { name: '多用-退款耳机A', resolution: 'return', refundable_cents: 10000 },
+      { name: '多用-退款耳机B', resolution: 'return', refundable_cents: 10000 },
+    ],
+  });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  const caseId: string = r.body.id;
+  const itemA: string = r.body.items[0].id;
+  const itemB: string = r.body.items[1].id;
+  const version = r.body.version;
+  const txn = seedTxn(admin.id, 100.0, { type: 'income', kind: 'refund', note: '商家退款100元' });
+
+  r = await refund(admin, caseId, {
+    item_id: itemA,
+    amount_cents: 5000,
+    expected_version: version,
+    idempotency_key: 'as-dup-refund-A',
+    txn_id: txn,
+  });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const firstRefundId: string = r.body.refund.id;
+  const viewAfterFirst = (await getCase(admin, caseId)).body;
+
+  // 同一条目、另一个幂等键、同一 txn → 仍判重复占用（同一退款流水不能对应第二条退款记录）
+  r = await refund(admin, caseId, {
+    item_id: itemA,
+    amount_cents: 1000,
+    expected_version: viewAfterFirst.version,
+    idempotency_key: 'as-dup-refund-A2',
+    txn_id: txn,
+  });
+  assert.equal(r.status, 409, JSON.stringify(r.body));
+  assert.equal(r.body.error, 'refund_transaction_already_linked');
+  assert.equal(r.body.linked_case_id, caseId);
+  assert.equal(r.body.linked_item_id, itemA);
+  assert.equal(r.body.allocations.length, 1);
+  assert.equal(r.body.allocations[0].module, 'after_sales_refund');
+  assert.equal(r.body.allocations[0].refund_id, firstRefundId);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_refunds WHERE case_id = ?`, caseId), 1);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_ledger_links WHERE txn_id = ? AND relation_type = 'refund'`, txn), 1);
+
+  // 同案另一条目用同一 txn → 旧错误码 refund_transaction_already_linked，链接/退款数不增
+  r = await refund(admin, caseId, {
+    item_id: itemB,
+    amount_cents: 5000,
+    expected_version: viewAfterFirst.version,
+    idempotency_key: 'as-dup-refund-B',
+    txn_id: txn,
+  });
+  assert.equal(r.status, 409, JSON.stringify(r.body));
+  assert.equal(r.body.error, 'refund_transaction_already_linked');
+  assert.equal(r.body.linked_case_id, caseId);
+  assert.equal(r.body.linked_item_id, itemA);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_refunds WHERE case_id = ?`, caseId), 1);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_ledger_links WHERE txn_id = ? AND relation_type = 'refund'`, txn), 1);
+  const viewAfterRejects = (await getCase(admin, caseId)).body;
+  assert.equal(itemOf(viewAfterRejects, itemA).status, itemOf(viewAfterFirst, itemA).status);
+  assert.equal(itemOf(viewAfterRejects, itemB).status, itemOf(viewAfterFirst, itemB).status);
+  assert.equal(viewAfterRejects.version, viewAfterFirst.version, '被拒请求不得改动售后单版本');
+
+  // 同一退款记录、同一幂等键、原 expected_version 重放 → 取回首次结果，不重复插入
+  r = await refund(admin, caseId, {
+    item_id: itemA,
+    amount_cents: 5000,
+    expected_version: version,
+    idempotency_key: 'as-dup-refund-A',
+    txn_id: txn,
+  });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.idempotent, true);
+  assert.equal(r.body.refund.id, firstRefundId);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_refunds WHERE case_id = ?`, caseId), 1);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_ledger_links WHERE txn_id = ? AND relation_type = 'refund'`, txn), 1);
+  assert.equal(txnNoteOfId(txn), '商家退款100元', '退款关联不改写账本流水备注');
+});
+
+test('金额上限：退款金额超过关联流水金额 409 txn_allocation_exceeds_amount；部分占用后流水对第二条退款仍独占', async () => {
+  const src = seedTxn(admin.id, 150.0, { note: '售后互斥-金额上限订单' });
+  let r = await createCase(admin, {
+    source_txn_id: src,
+    items: [{ name: '金额上限-耳机', resolution: 'return', refundable_cents: 10000 }],
+  });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  const caseId: string = r.body.id;
+  const itemId: string = r.body.items[0].id;
+  const viewBefore = (await getCase(admin, caseId)).body;
+  const txn = seedTxn(admin.id, 30.0, { type: 'income', kind: 'refund', note: '部分退款30元' });
+
+  // 本次 5000 分 > 流水 3000 分 → 拒绝，无半写入
+  r = await refund(admin, caseId, {
+    item_id: itemId,
+    amount_cents: 5000,
+    expected_version: viewBefore.version,
+    idempotency_key: 'as-amount-big',
+    txn_id: txn,
+  });
+  assert.equal(r.status, 409, JSON.stringify(r.body));
+  assert.equal(r.body.error, 'txn_allocation_exceeds_amount');
+  assert.equal(r.body.txn_id, txn);
+  assert.equal(r.body.txn_amount_cents, 3000);
+  assert.equal(r.body.requested_cents, 5000);
+  assert.equal(r.body.allocated_cents, 0);
+  assert.deepEqual(r.body.allocations, []);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_refunds WHERE case_id = ?`, caseId), 0);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_ledger_links WHERE txn_id = ?`, txn), 0);
+  assert.deepEqual((await getCase(admin, caseId)).body, viewBefore, '超额被拒不得改动售后单/条目/版本');
+
+  // 1000 分 ≤ 流水 3000 分 → 成功（部分占用）；条目剩 9000 可退
+  r = await refund(admin, caseId, {
+    item_id: itemId,
+    amount_cents: 1000,
+    expected_version: viewBefore.version,
+    idempotency_key: 'as-amount-ok',
+    txn_id: txn,
+  });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.refund.amount_cents, 1000);
+  assert.equal(r.body.refund.txn_id, txn);
+  assert.equal(itemOf(r.body, itemId).status, 'partially_refunded');
+  const versionAfter = r.body.version;
+  assert.equal(
+    countOf(
+      `SELECT COUNT(*) AS n FROM after_sales_ledger_links WHERE refund_id = ? AND txn_id = ? AND amount_cents = 1000`,
+      r.body.refund.id,
+      txn,
+    ),
+    1,
+  );
+
+  // 同一 txn 仍有 2000 分未用，但单笔流水独占：对同一条目再登记 1000 分 → 被拒（旧码）
+  r = await refund(admin, caseId, {
+    item_id: itemId,
+    amount_cents: 1000,
+    expected_version: versionAfter,
+    idempotency_key: 'as-amount-second',
+    txn_id: txn,
+  });
+  assert.equal(r.status, 409, JSON.stringify(r.body));
+  assert.equal(r.body.error, 'refund_transaction_already_linked');
+  assert.equal(r.body.allocations.length, 1);
+  assert.equal(r.body.allocations[0].amount_cents, 1000);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_refunds WHERE case_id = ?`, caseId), 1);
+  assert.equal(countOf(`SELECT COUNT(*) AS n FROM after_sales_ledger_links WHERE txn_id = ? AND relation_type = 'refund'`, txn), 1);
+
+  // 换独立退款流水（90 元）退剩余 9000 分 → 成功结清
+  const txn2 = seedTxn(admin.id, 90.0, { type: 'income', kind: 'refund', note: '剩余退款90元' });
+  r = await refund(admin, caseId, {
+    item_id: itemId,
+    amount_cents: 9000,
+    expected_version: versionAfter,
+    idempotency_key: 'as-amount-rest',
+    txn_id: txn2,
+  });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(itemOf(r.body, itemId).status, 'settled');
+  assert.equal(
+    countOf(`SELECT COUNT(*) AS n FROM after_sales_ledger_links WHERE relation_type = 'refund' AND txn_id IN (?, ?)`, txn, txn2),
+    2,
+  );
+});

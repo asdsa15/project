@@ -15,6 +15,8 @@ import 'package:flutter/services.dart';
 
 import '../../services/api_client.dart';
 import '../../services/app_state.dart';
+import '../../theme/tokens.dart';
+import 'after_sales_impact_sheet.dart';
 import 'after_sales_models.dart';
 import 'after_sales_repository.dart';
 import 'after_sales_widgets.dart';
@@ -975,6 +977,11 @@ class _AfterSalesEventSheetState extends State<AfterSalesEventSheet> {
     }
     final carrier = _carrier.text.trim();
     final tracking = _tracking.text.trim();
+    if (type == 'return_shipped' && _item != null && _item!.isReturn) {
+      // 确认寄回前先看影响：三栏清单 + 默认不勾选的库存处理选项；用户点确认才写入。
+      await _openImpactForShipment(note, carrier, tracking);
+      return;
+    }
     final body = <String, dynamic>{
       'type': type,
       'expected_version': _case.version,
@@ -1017,6 +1024,49 @@ class _AfterSalesEventSheetState extends State<AfterSalesEventSheet> {
         } else {
           _error = afterSalesErrorText(e);
         }
+      });
+    }
+  }
+
+  /// 退货条目确认寄回：把备注/物流预填进「改一处先看影响」弹层；
+  /// 在影响弹层里取消就退回本弹层（零写入），确认成功则连同最新售后单一起关闭。
+  Future<void> _openImpactForShipment(String note, String carrier, String tracking) async {
+    if (_submitting) return;
+    setState(() {
+      _submitting = true;
+      _error = null;
+    });
+    try {
+      final changed = await showModalBottomSheet<AfterSalesCase>(
+        context: context,
+        isScrollControlled: true,
+        useSafeArea: true,
+        backgroundColor: Theme.of(context).colorScheme.surface,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(kRadiusSheet)),
+        ),
+        builder: (_) => AfterSalesImpactSheet(
+          repo: widget.repo,
+          caseView: _case,
+          item: _item!,
+          mode: 'return',
+          note: note,
+          carrier: carrier,
+          tracking: tracking,
+          onCaseChanged: widget.onCaseChanged,
+        ),
+      );
+      if (!mounted) return;
+      setState(() => _submitting = false);
+      if (changed != null) {
+        widget.onCaseChanged?.call(changed);
+        Navigator.of(context).pop<AfterSalesCase>(changed);
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _submitting = false;
+        _error = afterSalesErrorText(e);
       });
     }
   }

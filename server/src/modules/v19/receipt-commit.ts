@@ -26,6 +26,16 @@ import type Database from 'better-sqlite3';
 import { nowIso } from '../../db/index.js';
 import { HttpError } from '../../lib/sync.js';
 import { findPaymentEvent, resolvePaymentEvent } from '../../lib/payment-events.js';
+import {
+  associateVoucher,
+  associationFailure,
+  claimsFromTxnRecord,
+  type AssociationChoice,
+  type AssociationConflictCode,
+  type AssociationMatchedBy,
+  type AssociationResult,
+  type AssociationVoucher,
+} from '../../lib/receipt-association.js';
 
 /* -------------------------------------------------------------------------- */
 /* 常量与 DDL                                                                  */
@@ -359,6 +369,48 @@ export function parseSteps(raw: unknown): ReceiptStep[] | null {
   return out.length > 0 ? out : null;
 }
 
+export type ReceiptAssociationChoice = AssociationChoice;
+
+function readChoiceTxnId(o: Record<string, unknown>): string | null {
+  for (const k of ['transaction_id', 'transactionId', 'linked_transaction_id', 'associate_transaction_id']) {
+    const v = o[k];
+    if (typeof v === 'string' && v.trim() !== '') return v.trim().slice(0, 200);
+  }
+  return null;
+}
+
+/**
+ * 解析小票提交里的显式关联选择（B1）——不写入归一化 payload，也不参与 payload 哈希：
+ *   association: { action: 'link', transaction_id } | { action: 'new' } | { action: 'skip' }
+ * 兼容顶层写法：transaction_id / linked_transaction_id / associate_transaction_id（link）、
+ *   create_new / force_new / associate_new: true（new）、associate_action: 'new' | 'skip'。
+ * 语义：link = 关联到用户指定的已有流水；new = 明确“这是另一笔”新建；skip = 稍后核对/本次不处理。
+ */
+export function parseReceiptAssociationChoice(rawBody: unknown): ReceiptAssociationChoice | null {
+  if (rawBody === null || typeof rawBody !== 'object' || Array.isArray(rawBody)) return null;
+  const b = rawBody as Record<string, unknown>;
+  const assoc = b.association;
+  if (assoc && typeof assoc === 'object' && !Array.isArray(assoc)) {
+    const a = assoc as Record<string, unknown>;
+    const action = typeof a.action === 'string' ? a.action.trim().toLowerCase() : '';
+    if (action === 'skip') return { action: 'skip' };
+    if (action === 'new') return { action: 'new' };
+    const tid = readChoiceTxnId(a);
+    if (action === 'link' || (action === '' && tid)) {
+      if (!tid) throw new HttpError(400, 'invalid_association', 'association.action=link 时必须提供 transaction_id');
+      return { action: 'link', transactionId: tid };
+    }
+    if (action !== '') throw new HttpError(400, 'invalid_association', `association.action 非法：${action}（可选 link / new / skip）`);
+  }
+  const topTid = readChoiceTxnId(b);
+  if (topTid) return { action: 'link', transactionId: topTid };
+  if (b.create_new === true || b.force_new === true || b.associate_new === true) return { action: 'new' };
+  const act = typeof b.associate_action === 'string' ? b.associate_action.trim().toLowerCase() : '';
+  if (act === 'new') return { action: 'new' };
+  if (act === 'skip') return { action: 'skip' };
+  return null;
+}
+
 const CRITICAL_KEYS = [
   'merchant',
   'occurred_at',
@@ -611,35 +663,81 @@ function txnResultFromExisting(
   };
 }
 
-/** 找同成员、同额（分）、同一北京自然日、已确认的支出交易（排除小票流程外的转账/退款/红包）。 */
-function findExistingMatchingTxn(
-  db: Database.Database,
-  ownerId: string,
-  paidCents: number,
-  dayBj: string,
-  nearIso: string,
-): TxnRowLite | undefined {
-  const rows = db
+/* ---- B1 共用关联规则（lib/receipt-association.ts）：不按金额自动选账，只给可信复用 / 候选 / 差异 ---- */
+
+function getTxnRow(db: Database.Database, ownerId: string, id: string): TxnRowLite | undefined {
+  return db
     .prepare(
       `SELECT id, ROUND(amount, 2) AS amount, type, kind, note, occurred_at, confirm_status
          FROM transactions
-        WHERE owner_id = ? AND deleted_at IS NULL AND type = 'expense'
-          AND kind IN ('payment', 'auto_debit') AND confirm_status = 'confirmed'
-          AND CAST(ROUND(ROUND(amount, 2) * 100) AS INTEGER) = ?
-        ORDER BY occurred_at ASC, id ASC`,
+        WHERE id = ? AND owner_id = ? AND deleted_at IS NULL
+        LIMIT 1`,
     )
-    .all(ownerId, paidCents) as TxnRowLite[];
-  const candidates = rows.filter((r) => beijingDayOfIso(r.occurred_at) === dayBj);
-  if (candidates.length === 0) return undefined;
-  const near = new Date(nearIso).getTime();
-  candidates.sort((a, b) => {
-    const da = Math.abs(new Date(a.occurred_at).getTime() - near);
-    const dbb = Math.abs(new Date(b.occurred_at).getTime() - near);
-    const fa = Number.isFinite(da) ? da : Number.MAX_SAFE_INTEGER;
-    const fb = Number.isFinite(dbb) ? dbb : Number.MAX_SAFE_INTEGER;
-    return fa - fb || a.id.localeCompare(b.id);
-  });
-  return candidates[0];
+    .get(id, ownerId) as TxnRowLite | undefined;
+}
+
+/**
+ * 已确认的小票 ↔ 流水关系：此前由本小票生成（dedup_hash = receipt-txn:<receiptId>）或已挂靠本小票备注标记的流水。
+ * dedup 查询不限定本人：他人占用同一 receipt_id 的流水由共用规则判为 owner 差异（不覆盖）。
+ */
+function findConfirmedReceiptTxn(db: Database.Database, ownerId: string, receiptId: string): TxnRowLite | undefined {
+  const dedupHit = db
+    .prepare(
+      `SELECT id, ROUND(amount, 2) AS amount, type, kind, note, occurred_at, confirm_status
+         FROM transactions
+        WHERE dedup_hash = ?
+        LIMIT 1`,
+    )
+    .get(`receipt-txn:${receiptId}`) as TxnRowLite | undefined;
+  if (dedupHit) return dedupHit;
+  const rows = db
+    .prepare(
+      `SELECT id, ROUND(amount, 2) AS amount, type, kind, note, occurred_at, confirm_status, dedup_hash
+         FROM transactions
+        WHERE owner_id = ? AND note LIKE '%【小票%'`,
+    )
+    .all(ownerId) as Array<TxnRowLite & { dedup_hash: string | null }>;
+  return rows.find((r) => claimsFromTxnRecord(r).some((c) => c.kind === 'receipt' && c.id === receiptId));
+}
+
+function receiptAssociationVoucher(ownerId: string, p: NormalizedReceipt, extra: Partial<AssociationVoucher> = {}): AssociationVoucher {
+  return {
+    source: 'receipt',
+    voucherId: p.receipt_id,
+    ownerId,
+    amountCents: Math.round(p.paid_amount * 100),
+    direction: 'expense',
+    occurredAt: p.occurred_at,
+    currency: 'CNY',
+    kind: 'payment',
+    ...extra,
+  };
+}
+
+/** 把共用规则的判断转成顶层 409（association_needs_confirmation / association_conflict），extra 保留候选/差异/冲突。 */
+function throwAssociationFailure(result: AssociationResult): never {
+  const f = associationFailure(result);
+  throw new HttpError(409, f.code, f.message, f.extra);
+}
+
+function associationConflictResult(
+  txnId: string | null,
+  code: AssociationConflictCode,
+  message: string,
+  reason: string,
+  matchedBy: AssociationMatchedBy | null,
+  claimedBy?: string,
+): AssociationResult {
+  return {
+    decision: 'conflict',
+    reason,
+    transactionId: txnId,
+    matchedBy,
+    candidates: [],
+    differences: [],
+    conflicts: [{ code, message, ...(txnId ? { transactionId: txnId } : {}), ...(claimedBy ? { claimedBy } : {}) }],
+    currency: 'CNY',
+  };
 }
 
 /**
@@ -674,124 +772,13 @@ function prevalidateMatchedEvent(db: Database.Database, ownerId: string, p: Norm
   }
 }
 
-/**
- * 把支付事件关联到已有同额交易，或通过 payment-events 现有 resolvePaymentEvent 生成唯一一笔交易。
- * 返回 action='created'（本次由事件生成新交易）或 'linked'（复用已有交易，不新建）。
- */
-function linkReceiptToPaymentEvent(
+/** 由本小票生成/复用唯一一笔支出流水（dedup_hash = receipt-txn:<receiptId>，备注带小票标记）。 */
+function createReceiptTxn(
   db: Database.Database,
   ownerId: string,
   p: NormalizedReceipt,
-  eventId: string,
-  reasonPrefix: string,
-): TransactionStepResult {
-  const event = findPaymentEvent(db, ownerId, eventId);
-  const paidCents = Math.round(p.paid_amount * 100);
+): { txn: TxnRowLite; created: boolean } {
   const ts = nowIso();
-
-  if (event.status === 'resolved') {
-    const linked = event.linked_txn_id ? getOwnExpenseTxn(db, ownerId, event.linked_txn_id) : undefined;
-    if (!linked) throw new HttpError(409, 'payment_event_unavailable', '该支付事件已处理但没有可关联的支出交易');
-    attachReceiptNote(db, ownerId, linked.id, p);
-    return txnResultFromExisting(linked, 'linked', {
-      reason: `${reasonPrefix}_resolved_event`,
-      eventId,
-      duplicate: true,
-      paymentEventResolved: true,
-    });
-  }
-  if (event.status === 'ignored') {
-    throw new HttpError(409, 'payment_event_ignored', '该支付事件已被忽略，不能关联小票');
-  }
-  if (event.amount_cents !== null && event.amount_cents !== undefined && Number(event.amount_cents) !== paidCents) {
-    throw new HttpError(400, 'payment_event_amount_mismatch', '匹配的支付事件金额与小票实付金额不一致');
-  }
-
-  // 已有同额同已确认支出交易 → 只关联事件与备注，不新建交易
-  const existing = findExistingMatchingTxn(db, ownerId, paidCents, p.occurred_date_bj, p.occurred_at);
-  if (existing) {
-    db.prepare(
-      `UPDATE payment_events
-          SET status = 'resolved', resolved_at = ?, linked_txn_id = ?, amount_cents = ?, needs_amount = 0,
-              updated_at = ?, change_seq = change_seq + 1
-        WHERE id = ? AND owner_id = ? AND deleted_at IS NULL`,
-    ).run(ts, existing.id, paidCents, ts, eventId, ownerId);
-    attachReceiptNote(db, ownerId, existing.id, p);
-    return txnResultFromExisting(existing, 'linked', {
-      reason: `${reasonPrefix}_existing_txn`,
-      eventId,
-      duplicate: true,
-      paymentEventResolved: true,
-    });
-  }
-
-  // 否则走 payment-events 现有 resolve 逻辑：生成唯一 1 笔交易（dedup_hash = pe-txn:<eventId>）并置 resolved
-  const resolved = resolvePaymentEvent(db, { id: ownerId }, eventId, { amount_cents: paidCents });
-  const txn = resolved.transaction;
-  if (!txn || txn.type !== 'expense') {
-    throw new HttpError(409, 'payment_event_unavailable', '该支付事件未能生成支出交易');
-  }
-  // 补上小票信息：商户作为交易对手（若原为空）、备注附小票标记与附件
-  db.prepare(
-    `UPDATE transactions
-        SET counterparty = COALESCE(NULLIF(TRIM(counterparty), ''), ?),
-            occurred_at = CASE WHEN ? THEN occurred_at ELSE occurred_at END
-      WHERE id = ? AND owner_id = ?`,
-  ).run(p.merchant, p.occurred_at, txn.id, ownerId);
-  attachReceiptNote(db, ownerId, txn.id, p);
-  const fresh = getOwnExpenseTxn(db, ownerId, txn.id);
-  if (!fresh) throw new HttpError(409, 'payment_event_unavailable', '该支付事件生成的交易不可用');
-  return txnResultFromExisting(fresh, 'created', {
-    reason: `${reasonPrefix}_resolved_to_txn`,
-    eventId,
-    duplicate: false,
-    paymentEventResolved: true,
-  });
-}
-
-function runTransactionStep(db: Database.Database, ownerId: string, p: NormalizedReceipt): TransactionStepResult {
-  const paidCents = Math.round(p.paid_amount * 100);
-  const ts = nowIso();
-
-  // 1) 显式 matched_payment_event_id：只关联/补备注，绝不重复创建交易
-  if (p.matched_payment_event_id) {
-    return linkReceiptToPaymentEvent(db, ownerId, p, p.matched_payment_event_id, 'matched_event');
-  }
-
-  // 2) 未显式指定：自动匹配同成员、同额、同一北京自然日、待处理的支付事件
-  if (tableExists(db, 'payment_events')) {
-    const events = db
-      .prepare(
-        `SELECT id, amount_cents, direction, occurred_at
-           FROM payment_events
-          WHERE owner_id = ? AND deleted_at IS NULL AND status IN ('pending', 'recorded')
-            AND kind IN ('payment', 'auto_debit')
-          ORDER BY occurred_at ASC, id ASC`,
-      )
-      .all(ownerId) as Array<{ id: string; amount_cents: number | null; direction: string | null; occurred_at: string }>;
-    const eventHit = events.find((e) => {
-      if (e.amount_cents === null || e.amount_cents === undefined) return false;
-      if (Number(e.amount_cents) !== paidCents) return false;
-      if (e.direction === 'income' || e.direction === 'refund') return false;
-      return beijingDayOfIso(e.occurred_at) === p.occurred_date_bj;
-    });
-    if (eventHit) {
-      return linkReceiptToPaymentEvent(db, ownerId, p, eventHit.id, 'auto_event');
-    }
-  }
-
-  // 3) 已有同额同日的已确认支出交易（无待处理事件）→ 只关联备注/附件
-  const existingTxn = findExistingMatchingTxn(db, ownerId, paidCents, p.occurred_date_bj, p.occurred_at);
-  if (existingTxn) {
-    attachReceiptNote(db, ownerId, existingTxn.id, p);
-    return txnResultFromExisting(existingTxn, 'linked', {
-      reason: 'existing_txn',
-      eventId: null,
-      duplicate: true,
-    });
-  }
-
-  // 4) 新建 1 笔支出交易
   const id = randomUUID();
   const noteParts: string[] = [];
   const tag = receiptTag(p);
@@ -820,10 +807,310 @@ function runTransactionStep(db: Database.Database, ownerId: string, p: Normalize
   }
   const fresh = getOwnExpenseTxn(db, ownerId, finalId);
   if (!fresh) throw new Error('小票交易写入后不可读');
-  return txnResultFromExisting(fresh, info.changes > 0 ? 'created' : 'linked', {
-    reason: info.changes > 0 ? 'created_txn' : 'existing_receipt_txn',
+  return { txn: fresh, created: info.changes > 0 };
+}
+
+/** 把待处理事件（pending/recorded）落到某一笔已确认的流水上（状态已变化 → 409 payment_event_unavailable，不覆盖）。 */
+function settleEventToTxn(db: Database.Database, ownerId: string, eventId: string, txnId: string, paidCents: number): void {
+  const ts = nowIso();
+  const info = db
+    .prepare(
+      `UPDATE payment_events
+          SET status = 'resolved', resolved_at = ?, linked_txn_id = ?, amount_cents = ?, needs_amount = 0,
+              updated_at = ?, change_seq = change_seq + 1
+        WHERE id = ? AND owner_id = ? AND deleted_at IS NULL AND status IN ('pending', 'recorded')`,
+    )
+    .run(ts, txnId, paidCents, ts, eventId, ownerId);
+  if (info.changes === 0) throw new HttpError(409, 'payment_event_unavailable', '该支付事件状态已变化，未关联，请重试');
+}
+
+/**
+ * 待处理（pending/recorded）支付事件的绑定：
+ *  - 用户显式 link 某笔原账 → 共用规则核对（本人/方向/金额/确认状态/未占用）后把事件 linked_txn_id 指到该流水并 resolved；
+ *  - 旧导入留痕事件（recorded，resolvePaymentEvent 只标记 resolved、不生成交易）：同样走共用规则——
+ *      可信编号(事件 transaction_no)可复用 → 落到该流水；有候选 → 409 需用户明确选择；显式 new / 无候选 → 由本小票新建并绑定事件；
+ *  - pending：其余交给 resolvePaymentEvent：其内部同样走 B1 共用规则（有同日同额候选 → 409 association_needs_confirmation，显式 new 才新建，无候选才新建）。
+ */
+function resolveReceiptPendingEvent(
+  db: Database.Database,
+  ownerId: string,
+  p: NormalizedReceipt,
+  eventId: string,
+  eventTransactionNo: string | null,
+  choice: AssociationChoice | null,
+  reasonPrefix: string,
+): TransactionStepResult {
+  const paidCents = Math.round(p.paid_amount * 100);
+  const event = findPaymentEvent(db, ownerId, eventId);
+
+  if (event.status === 'recorded') {
+    // 旧导入留痕事件：resolvePaymentEvent 对 recorded 只标记 resolved、不建立 linked_txn_id，因此这里直接用共用规则决定落点
+    const assoc = associateVoucher(
+      db,
+      receiptAssociationVoucher(ownerId, p, {
+        paymentEventId: eventId,
+        transactionNo: eventTransactionNo,
+        ...(choice ? { explicit: choice } : {}),
+      }),
+    );
+    if (assoc.decision === 'conflict' || assoc.decision === 'needs_confirmation') throwAssociationFailure(assoc);
+    if (assoc.decision === 'reuse' && assoc.transactionId) {
+      const txn = getOwnExpenseTxn(db, ownerId, assoc.transactionId);
+      if (!txn) {
+        throwAssociationFailure(
+          associationConflictResult(assoc.transactionId, 'invalid_voucher', '要关联的流水不是可用的已确认支出流水', 'invalid_voucher', assoc.matchedBy),
+        );
+      }
+      settleEventToTxn(db, ownerId, eventId, txn.id, paidCents);
+      attachReceiptNote(db, ownerId, txn.id, p);
+      return txnResultFromExisting(txn, 'linked', {
+        reason: `${reasonPrefix}_${assoc.reason}`,
+        eventId,
+        duplicate: assoc.matchedBy !== 'explicit_choice',
+        paymentEventResolved: true,
+      });
+    }
+    // 显式 new 或无候选：由本小票新建唯一流水（receipt-txn:<receiptId>）并把事件绑定到它
+    const made = createReceiptTxn(db, ownerId, p);
+    settleEventToTxn(db, ownerId, eventId, made.txn.id, paidCents);
+    return txnResultFromExisting(made.txn, made.created ? 'created' : 'linked', {
+      reason: made.created ? `${reasonPrefix}_recorded_new_txn` : 'existing_receipt_txn',
+      eventId,
+      duplicate: !made.created,
+      paymentEventResolved: true,
+    });
+  }
+
+  if (choice && choice.action === 'link') {
+    const assoc = associateVoucher(
+      db,
+      receiptAssociationVoucher(ownerId, p, {
+        paymentEventId: eventId,
+        transactionNo: eventTransactionNo,
+        explicit: choice,
+      }),
+    );
+    if (assoc.decision !== 'reuse' || !assoc.transactionId) throwAssociationFailure(assoc);
+    const txn = getOwnExpenseTxn(db, ownerId, assoc.transactionId);
+    if (!txn) {
+      throwAssociationFailure(
+        associationConflictResult(assoc.transactionId, 'invalid_voucher', '要关联的流水不是可用的已确认支出流水', 'invalid_voucher', 'explicit_choice'),
+      );
+    }
+    settleEventToTxn(db, ownerId, eventId, txn.id, paidCents);
+    attachReceiptNote(db, ownerId, txn.id, p);
+    return txnResultFromExisting(txn, 'linked', {
+      reason: `${reasonPrefix}_explicit_link`,
+      eventId,
+      duplicate: false,
+      paymentEventResolved: true,
+    });
+  }
+
+  // 无显式选择（或显式 new）：由支付事件 resolve 统一走共用规则（有候选 → 409；显式 new / 无候选 → 新建 1 笔 pe-txn:<eventId>）
+  const resolveBody: Record<string, unknown> = { amount_cents: paidCents };
+  if (choice && choice.action === 'new') resolveBody.create_new = true;
+  const resolved = resolvePaymentEvent(db, { id: ownerId }, eventId, resolveBody);
+  const txn = resolved.transaction;
+  if (!txn || txn.type !== 'expense') {
+    throw new HttpError(409, 'payment_event_unavailable', '该支付事件未能生成支出交易');
+  }
+  // 补上小票信息：商户作为交易对手（若为空）、备注附小票标记与附件
+  db.prepare(`UPDATE transactions SET counterparty = COALESCE(NULLIF(TRIM(counterparty), ''), ?) WHERE id = ? AND owner_id = ?`).run(
+    p.merchant,
+    txn.id,
+    ownerId,
+  );
+  attachReceiptNote(db, ownerId, txn.id, p);
+  const fresh = getOwnExpenseTxn(db, ownerId, txn.id);
+  if (!fresh) throw new HttpError(409, 'payment_event_unavailable', '该支付事件生成的交易不可用');
+  // resolvePaymentEvent 既可能为本事件新建 pe-txn:<eventId>，也可能按可信编号/既有绑定复用原账：
+  // 只有 dedup 属于本事件时才报告 created；复用原账必须如实返回 linked，避免误导调用方/补偿日志。
+  const ownEventTxn = db
+    .prepare(`SELECT 1 AS ok FROM transactions WHERE id = ? AND dedup_hash = ?`)
+    .get(txn.id, `pe-txn:${eventId}`);
+  const createdByEvent = Boolean(ownEventTxn);
+  return txnResultFromExisting(fresh, createdByEvent ? 'created' : 'linked', {
+    reason: `${reasonPrefix}_resolved_to_txn`,
+    eventId,
+    duplicate: !createdByEvent,
+    paymentEventResolved: true,
+  });
+}
+
+/**
+ * 显式 matched_payment_event_id 的关联：不按金额自动选账。
+ *  - ignored → 409；金额不一致 → 400（保持原顶层错误语义）；
+ *  - pending/recorded → resolveReceiptPendingEvent；
+ *  - resolved → 事件绑定的流水是可信指向：交给共用规则核对本人/方向/币种/金额/有效状态/占用，复用它或返回差异；
+ *    用户显式 link 指向与绑定不同 / 显式 new → 409 association_conflict（不改指、不新建）。
+ */
+function linkReceiptToPaymentEvent(
+  db: Database.Database,
+  ownerId: string,
+  p: NormalizedReceipt,
+  eventId: string,
+  reasonPrefix: string,
+  choice: AssociationChoice | null,
+): TransactionStepResult {
+  const event = findPaymentEvent(db, ownerId, eventId);
+  const paidCents = Math.round(p.paid_amount * 100);
+  const eventSerial = typeof event.transaction_no === 'string' && event.transaction_no.trim() !== '' ? event.transaction_no.trim() : null;
+
+  if (event.status === 'ignored') {
+    throw new HttpError(409, 'payment_event_ignored', '该支付事件已被忽略，不能关联小票');
+  }
+  if (event.amount_cents !== null && event.amount_cents !== undefined && Number(event.amount_cents) !== paidCents) {
+    throw new HttpError(400, 'payment_event_amount_mismatch', '匹配的支付事件金额与小票实付金额不一致');
+  }
+  if (event.status !== 'resolved') {
+    if (event.status !== 'pending' && event.status !== 'recorded') {
+      throw new HttpError(409, 'payment_event_unavailable', '该支付事件状态不可关联小票');
+    }
+    return resolveReceiptPendingEvent(db, ownerId, p, eventId, eventSerial, choice, reasonPrefix);
+  }
+
+  const boundId = event.linked_txn_id ?? null;
+  if (!boundId) throw new HttpError(409, 'payment_event_unavailable', '该支付事件已处理但没有可关联的支出交易');
+  if (choice && choice.action === 'link' && choice.transactionId !== boundId) {
+    throwAssociationFailure(
+      associationConflictResult(
+        boundId,
+        'transaction_occupied',
+        '该支付事件已绑定原流水，需先解除错误关联再改指其他流水',
+        'event_binding_conflict',
+        'payment_event',
+        `receipt:${p.receipt_id}`,
+      ),
+    );
+  }
+  if (choice && choice.action === 'new') {
+    throwAssociationFailure(
+      associationConflictResult(
+        boundId,
+        'transaction_occupied',
+        '该支付事件已绑定原流水，不能另建新流水',
+        'event_binding_conflict',
+        'payment_event',
+        `receipt:${p.receipt_id}`,
+      ),
+    );
+  }
+
+  // 事件绑定的流水是可信指向：核对本人 / 未删 / 已确认 / 方向 / 币种 / 金额 / 占用
+  const assoc = associateVoucher(db, receiptAssociationVoucher(ownerId, p, { paymentEventId: eventId, transactionNo: eventSerial }));
+  if (assoc.decision !== 'reuse' || !assoc.transactionId) throwAssociationFailure(assoc);
+  const txn = getOwnExpenseTxn(db, ownerId, assoc.transactionId);
+  if (!txn) {
+    throwAssociationFailure(
+      associationConflictResult(assoc.transactionId, 'invalid_voucher', '该支付事件关联的流水不是可用的已确认支出流水', 'invalid_voucher', 'payment_event'),
+    );
+  }
+  attachReceiptNote(db, ownerId, txn.id, p);
+  return txnResultFromExisting(txn, 'linked', {
+    reason: `${reasonPrefix}_resolved_event`,
+    eventId,
+    duplicate: true,
+    paymentEventResolved: true,
+  });
+}
+
+function runTransactionStep(
+  db: Database.Database,
+  ownerId: string,
+  p: NormalizedReceipt,
+  choice: AssociationChoice | null,
+): TransactionStepResult {
+  const paidCents = Math.round(p.paid_amount * 100);
+  const explicit = choice ?? null;
+
+  // 0) 用户显式选择“稍后核对 / 本次不处理”
+  if (explicit && explicit.action === 'skip') {
+    return {
+      ok: true,
+      action: 'skipped',
+      status: 'skipped',
+      count: 0,
+      ids: [],
+      id: null,
+      transaction_id: null,
+      created: false,
+      linked: false,
+      duplicate: false,
+      payment_event_id: p.matched_payment_event_id ?? null,
+      linked_reason: 'explicit_skip',
+      payment_event_resolved: false,
+    };
+  }
+
+  // 1) 显式 matched_payment_event_id：已 resolved → 可信绑定；pending/recorded → 事件 resolve 流程（共用规则）
+  if (p.matched_payment_event_id) {
+    return linkReceiptToPaymentEvent(db, ownerId, p, p.matched_payment_event_id, 'matched_event', explicit);
+  }
+
+  // 2) 已确认的小票 ↔ 流水关系（此前由本小票生成/挂靠）：作为可信指向交给共用规则；不允许直接改指或重复新建
+  const confirmed = findConfirmedReceiptTxn(db, ownerId, p.receipt_id);
+  if (confirmed) {
+    if (explicit && explicit.action === 'link' && explicit.transactionId !== confirmed.id) {
+      throwAssociationFailure(
+        associationConflictResult(
+          confirmed.id,
+          'transaction_occupied',
+          '该小票已关联原流水，需先解除原关联再改指其他流水',
+          'confirmed_relation_conflict',
+          'existing_relation',
+          `receipt:${p.receipt_id}`,
+        ),
+      );
+    }
+    if (explicit && explicit.action === 'new') {
+      throwAssociationFailure(
+        associationConflictResult(
+          confirmed.id,
+          'transaction_occupied',
+          '该小票已关联原流水，不能重复新建',
+          'confirmed_relation_conflict',
+          'existing_relation',
+          `receipt:${p.receipt_id}`,
+        ),
+      );
+    }
+  }
+
+  // 3) 共用规则：
+  //    - 可信编号 / 支付事件绑定 / 已确认凭证关系 → 核对本人、方向、币种、金额、有效状态、占用后复用，否则返回差异；
+  //    - 显式 link → 核对指定流水后复用，否则差异；
+  //    - 无可靠编号 → 有同日同额候选（即使只有一笔）只返回 409 候选需用户明确选择；显式 new 才新建；无候选才新建。
+  const assoc = associateVoucher(
+    db,
+    receiptAssociationVoucher(ownerId, p, {
+      ...(confirmed ? { confirmedTransactionId: confirmed.id } : {}),
+      ...(explicit ? { explicit } : {}),
+    }),
+  );
+  if (assoc.decision === 'needs_confirmation' || assoc.decision === 'conflict') throwAssociationFailure(assoc);
+
+  if (assoc.decision === 'reuse' && assoc.transactionId) {
+    const txn = getOwnExpenseTxn(db, ownerId, assoc.transactionId);
+    if (!txn) {
+      throwAssociationFailure(
+        associationConflictResult(assoc.transactionId, 'invalid_voucher', '要关联的流水不是可用的已确认支出流水', 'invalid_voucher', assoc.matchedBy),
+      );
+    }
+    attachReceiptNote(db, ownerId, txn.id, p);
+    return txnResultFromExisting(txn, 'linked', {
+      reason: assoc.reason,
+      eventId: null,
+      duplicate: assoc.matchedBy !== 'explicit_choice',
+    });
+  }
+
+  // 4) 新建 1 笔支出交易（显式 new 或无候选时）
+  const made = createReceiptTxn(db, ownerId, p);
+  return txnResultFromExisting(made.txn, made.created ? 'created' : 'linked', {
+    reason: made.created ? 'created_txn' : 'existing_receipt_txn',
     eventId: null,
-    duplicate: info.changes === 0,
+    duplicate: !made.created,
   });
 }
 
@@ -1081,6 +1368,9 @@ export function commitReceipt(db: Database.Database, ownerId: string, rawBody: u
   const receiptId = body.receipt_id.trim();
   if (receiptId.length > 200) throw new HttpError(400, 'invalid_receipt_id', 'receipt_id 过长（最多 200 字符）');
   const rawSteps = parseSteps(body.steps);
+  // B1 显式关联选择：不写入归一化 payload / 不参与 payload 哈希，仅作用于本次 transaction 步骤。
+  // link = 关联指定已有流水；new = 明确“这是另一笔”新建；skip = 稍后核对（本次不记账）。
+  const associationChoice = parseReceiptAssociationChoice(body);
 
   ensureReceiptCommitsTable(db);
   try {
@@ -1162,7 +1452,7 @@ export function commitReceipt(db: Database.Database, ownerId: string, rawBody: u
       const stepResult = db.transaction((): StepResult => {
         let r: StepResult;
         if (step === 'transaction') {
-          r = runTransactionStep(db, ownerId, payload);
+          r = runTransactionStep(db, ownerId, payload, associationChoice);
         } else if (step === 'shopping') {
           r = runShoppingStep(db, ownerId, payload);
         } else if (step === 'pantry') {
@@ -1178,6 +1468,11 @@ export function commitReceipt(db: Database.Database, ownerId: string, rawBody: u
       })();
       void stepResult;
     } catch (err) {
+      // 关联判断是顶层业务冲突（需用户在候选里明确选择 / 返回差异），不是可缓存的“步骤失败”：
+      // 不写入分步回执、不保存失败步骤，原样抛给路由以 409 + extra(association/differences/conflicts/candidates) 返回。
+      if (err instanceof HttpError && (err.code === 'association_needs_confirmation' || err.code === 'association_conflict')) {
+        throw err;
+      }
       const code = err instanceof HttpError ? err.code : 'step_failed';
       const message = err instanceof Error ? err.message : String(err);
       const failed: StepResult = {

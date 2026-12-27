@@ -125,4 +125,45 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(state.transactions.length, 1);
   });
+
+  testWidgets('分享入箱直达信号：重复触发仍切回收集箱并高亮新条目', (tester) async {
+    final state = await _freshState(apiKey: 'test-key');
+    addTearDown(state.dispose);
+    state.inbox = [
+      {'id': 'inbox-1', 'content': '第一次分享', 'source': 'share', 'kind': 'text'},
+      {'id': 'inbox-2', 'content': '第二次分享', 'source': 'share', 'kind': 'text'},
+    ];
+    tester.view.physicalSize = const Size(1080, 2400);
+    tester.view.devicePixelRatio = 3.0;
+    addTearDown(tester.view.reset);
+    Widget page(int signal) => MaterialApp(
+      home: ActionPage(
+        state: state,
+        initialTab: 3,
+        highlightId: signal == 0 ? 'inbox-1' : 'inbox-2',
+        inboxOpenSignal: signal,
+      ),
+    );
+
+    await tester.pumpWidget(page(0));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('action-highlight-inbox-1')),
+      findsOneWidget,
+    );
+    await tester.tap(find.text('待办').last);
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('action-highlight-inbox-1')),
+      findsNothing,
+    );
+
+    await tester.pumpWidget(page(1));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('action-highlight-inbox-2')),
+      findsOneWidget,
+    );
+    expect(find.text('第二次分享'), findsOneWidget);
+  });
 }

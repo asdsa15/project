@@ -51,6 +51,29 @@ class PickupCardsApi {
     return PickupCard.fromJson(pickupMap(json['card']));
   }
 
+  /// 按当前包裹查货主的活动代取卡（open/accepted/picked_up）；没有则 null。
+  /// 「请家人代取」入口用：有卡直达详情，无卡再创建（不再让用户在创建页重新选包裹）。
+  Future<PickupCard?> findActiveForPackage(String packageId) async {
+    final json = await state.client.requestJson(
+      'GET',
+      '/api/pickup-cards/active?package_id=${Uri.encodeQueryComponent(packageId)}',
+    );
+    final card = json['card'];
+    return card is Map ? PickupCard.fromJson(pickupMap(card)) : null;
+  }
+
+  /// 把卡片引用发到家庭群（幂等）：只发引用 + 服务端已脱敏的摘要。
+  /// 卡片已创建但聊天发送失败时，只重调本接口重发同一引用，不要重新 create。
+  /// 返回 created=false 表示原引用已存在（未新发第二条消息）。
+  Future<PickupShareResult> shareToFamilyChat(String cardId) async {
+    final json = await state.client.requestJson(
+      'POST',
+      '/api/pickup-cards/${Uri.encodeComponent(cardId)}/share',
+      body: const <String, dynamic>{},
+    );
+    return PickupShareResult.fromJson(json);
+  }
+
   Future<PickupCardDetail> fetchDetail(String cardId) async {
     final json = await state.client.requestJson(
       'GET',

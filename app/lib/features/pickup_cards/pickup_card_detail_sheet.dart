@@ -221,6 +221,8 @@ class _PickupCardDetailSheetState extends State<PickupCardDetailSheet> {
         _notice = _noticeFor(action, result);
         _noticeIsWarning = false;
       });
+      // 接手/确认/撤回/关闭等会改变阶段：刷新共享同步缓存并重排本机提醒。
+      unawaited(widget.state.refreshPickupCards());
     } on ApiException catch (error) {
       if (!mounted) return;
       if (error.statusCode == 409) {
@@ -249,6 +251,59 @@ class _PickupCardDetailSheetState extends State<PickupCardDetailSheet> {
           error,
           fallback: '操作失败，请检查网络后重试；若不确定是否成功，请先刷新。',
         );
+        _noticeIsWarning = true;
+      });
+    }
+  }
+
+  /// 把这张卡的引用发到家庭群（幂等）：只发引用与脱敏摘要，不重新创建卡片。
+  Future<void> _shareToFamilyChat() async {
+    final card = _card;
+    if (card == null || _busy || _refreshing || _loading) return;
+    if (!card.showOwnerShare) {
+      setState(() {
+        _notice = '这张代取卡已结束，不能再发到家庭群。';
+        _noticeIsWarning = true;
+      });
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _error = null;
+      _notice = null;
+    });
+    try {
+      final result = await _api.shareToFamilyChat(card.id);
+      if (!mounted) return;
+      setState(() {
+        _card = result.card;
+        _busy = false;
+        _notice = result.created
+            ? '已把代取卡引用发到家庭群；家人点开就能看到脱敏摘要并接手。'
+            : '这张代取卡的引用已经在家庭群里了，没有重复发送。';
+        _noticeIsWarning = false;
+      });
+    } on ApiException catch (error) {
+      if (!mounted) return;
+      if (error.statusCode == 409) {
+        setState(() {
+          _busy = false;
+          _notice = describePickupError(error, fallback: '这张代取卡已结束，不能再发到家庭群。');
+          _noticeIsWarning = true;
+        });
+        await _loadDetail();
+        return;
+      }
+      setState(() {
+        _busy = false;
+        _notice = '发到家庭群失败：${describePickupError(error, fallback: '请检查网络后重试。')}';
+        _noticeIsWarning = true;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _notice = '发到家庭群失败：${describePickupError(error, fallback: '请检查网络后重试。')}';
         _noticeIsWarning = true;
       });
     }
@@ -451,6 +506,47 @@ class _PickupCardDetailSheetState extends State<PickupCardDetailSheet> {
             if (card.isOwner && card.ownerContext != null) ...[
               const SizedBox(height: 12),
               _OwnerContextSection(card: card),
+            ],
+            if (card.showOwnerShare) ...[
+              const SizedBox(height: 12),
+              _DetailSurface(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      '发到家庭群',
+                      style: theme.textTheme.titleSmall
+                          ?.copyWith(fontWeight: FontWeight.w700),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      card.sharedToFamilyChat
+                          ? '已把这张卡的引用发到家庭群；家人点开消息即可看到脱敏摘要并接手。重复点击只会重发同一引用，不会发第二条。'
+                          : '还没发到家庭群。发送后群里只出现卡片引用和脱敏摘要（驿站简称、取件时限、可选留言），不会带取件码、完整单号、手机号或原始备注。',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: cs.onSurfaceVariant,
+                        height: 1.4,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    if (card.sharedToFamilyChat)
+                      _SecondaryActionButton(
+                        key: const ValueKey('pickup_card_share_chat'),
+                        label: '重发同一引用到家庭群',
+                        icon: Icons.send_outlined,
+                        onPressed: _actionLocked ? null : _shareToFamilyChat,
+                      )
+                    else
+                      _PrimaryActionButton(
+                        key: const ValueKey('pickup_card_share_chat'),
+                        label: '发到家庭群',
+                        icon: Icons.send_outlined,
+                        busy: _busy,
+                        onPressed: _actionLocked ? null : _shareToFamilyChat,
+                      ),
+                  ],
+                ),
+              ),
             ],
             if (card.hasAnyAction) ...[
               const SizedBox(height: 12),
@@ -875,6 +971,7 @@ class _OwnerContextSection extends StatelessWidget {
 
 class _PrimaryActionButton extends StatelessWidget {
   const _PrimaryActionButton({
+    super.key,
     required this.label,
     required this.icon,
     required this.busy,
@@ -905,6 +1002,7 @@ class _PrimaryActionButton extends StatelessWidget {
 
 class _SecondaryActionButton extends StatelessWidget {
   const _SecondaryActionButton({
+    super.key,
     required this.label,
     required this.icon,
     required this.onPressed,

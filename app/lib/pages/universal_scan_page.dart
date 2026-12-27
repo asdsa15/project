@@ -23,6 +23,8 @@ import '../services/ai_boundary_guard.dart';
 import '../services/app_state.dart';
 import '../services/vision_preprocess_service.dart';
 import '../widgets/vision/scan_receipt_models.dart';
+import '../features/purchase_flow/purchase_flow_page.dart';
+import '../features/purchase_flow/purchase_scan_draft.dart';
 import 'family_hub_page.dart';
 import 'kitchen_page.dart';
 import 'personal_extras_page.dart';
@@ -228,6 +230,18 @@ class UniversalScanPage extends StatefulWidget {
   /// 初始模式：`auto`（默认）或 `receipt`。
   final String initialMode;
 
+  /// 非空时表示本页是被采购填写区以「拍小票」打开的：小票核对区不再直接
+  /// 「确认入账」，而是把可编辑的商品行与实付作为 [ScanReceiptDraft] 返回，
+  /// 按钮文案即本参数（例如「带回采购清单」）。
+  final String? returnToPurchaseLabel;
+
+  /// 原扫描页「带入已有采购」时可预置的采购清单号；为空则让用户输入。
+  final String? initialPurchaseRunId;
+
+  /// 测试/后续接入清单选择器的注入点：返回选中的采购清单号，null 表示取消。
+  final Future<String?> Function(BuildContext context, String? initialRunId)?
+  purchaseRunPicker;
+
   const UniversalScanPage({
     super.key,
     required this.state,
@@ -237,6 +251,9 @@ class UniversalScanPage extends StatefulWidget {
     this.receiptCommitter,
     this.maxImages = 3,
     this.initialMode = 'auto',
+    this.returnToPurchaseLabel,
+    this.initialPurchaseRunId,
+    this.purchaseRunPicker,
   });
 
   @override
@@ -274,6 +291,10 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
   String? _commitError;
   Map<String, dynamic>? _commitResult;
   bool _syncing = false;
+  String? _purchaseRunId;
+  bool _purchaseBusy = false;
+  bool _purchaseEntered = false;
+  String? _purchaseError;
 
   final TextEditingController _merchantCtrl = TextEditingController();
   final TextEditingController _occurredCtrl = TextEditingController();
@@ -291,6 +312,8 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
         widget.picker ?? ((source) => _systemPicker(_imagePicker, source));
     _recognizer = widget.recognizer ?? _httpRecognize;
     _committer = widget.receiptCommitter ?? _httpCommit;
+    final presetRun = (widget.initialPurchaseRunId ?? '').trim();
+    if (presetRun.isNotEmpty) _purchaseRunId = presetRun;
     _merchantCtrl.addListener(_onMetaEdited);
     _occurredCtrl.addListener(_onMetaEdited);
     _subtotalCtrl.addListener(_onSubtotalEdited);
@@ -920,6 +943,292 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
       _selectedShoppingIds.remove(id);
     }
     _onUserEdited();
+  }
+
+  // ---------------------------------------------------------------------------
+  // B2：把核对后的可编辑商品行与实付带回采购 / 单独记账（本页不直接入账）
+  // ---------------------------------------------------------------------------
+
+  String get _returnToPurchaseLabel =>
+      (widget.returnToPurchaseLabel ?? '').trim();
+
+  /// 把当前小票核对区的草稿转成采购草稿；只含商品行、实付、商户、时间文本。
+  ScanReceiptDraft? _buildPurchaseDraft(StringBuffer why) {
+    if (_receipt == null) {
+      why.write('还没有可带回的小票明细');
+      return null;
+    }
+    final issues = _receiptIssues;
+    if (issues.isNotEmpty) {
+      why.write('请先修正：${issues.join('；')}');
+      return null;
+    }
+    final paid = _paidValue;
+    if (paid == null || paid <= 0) {
+      why.write('请先填写大于 0 的实付金额');
+      return null;
+    }
+    _syncDraftFromEditors();
+    final lines = <ScanReceiptLineDraft>[
+      for (final ed in _editors)
+        ScanReceiptLineDraft(
+          name: ed.name.text.trim(),
+          qty: ed.qty.text.trim(),
+          lineTotalCents: ed.lineValue == null
+              ? null
+              : (ed.lineValue! * 100).round(),
+        ),
+    ];
+    final draft = ScanReceiptDraft(
+      lines: lines,
+      paidCents: (paid * 100).round(),
+      merchant: _merchantCtrl.text.trim(),
+      occurredAt: _occurredCtrl.text.trim(),
+    );
+    final problems = draft.validateForPurchase();
+    if (problems.isNotEmpty) {
+      why.write(problems.join('；'));
+      return null;
+    }
+    return draft;
+  }
+
+  Future<String?> _askPurchaseRunId(
+    BuildContext context,
+    String? initialRunId,
+  ) async {
+    final ctrl = TextEditingController(text: initialRunId ?? '');
+    final picked = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('带入已有采购'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            const Text(
+              '输入已有的采购清单号。只会把可编辑的商品行与实付带回那份清单的核对页，'
+              '不会在这里直接提交；后台没有清单列表接口，清单号请从采购首页复制。',
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              key: const ValueKey('scan_purchase_run_input'),
+              controller: ctrl,
+              autofocus: true,
+              decoration: const InputDecoration(
+                labelText: '采购清单号',
+                hintText: '如：pr_…',
+                border: OutlineInputBorder(),
+              ),
+            ),
+          ],
+        ),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const ValueKey('scan_purchase_run_confirm'),
+            onPressed: () => Navigator.of(ctx).pop(ctrl.text.trim()),
+            child: const Text('带入'),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    return picked;
+  }
+
+  Future<void> _chooseExistingPurchase() async {
+    if (_purchaseBusy) return;
+    final why = StringBuffer();
+    final draft = _buildPurchaseDraft(why);
+    if (draft == null) {
+      setState(() => _purchaseError = why.toString());
+      return;
+    }
+    final picker = widget.purchaseRunPicker ?? _askPurchaseRunId;
+    String? picked;
+    try {
+      picked = await picker(context, _purchaseRunId);
+    } catch (e) {
+      if (mounted) setState(() => _purchaseError = '选择采购清单失败：$e');
+      return;
+    }
+    if (!mounted || picked == null) return;
+    final id = picked.trim();
+    if (id.isEmpty) {
+      setState(() => _purchaseError = '请输入采购清单号；不想带入已有清单，可以点「单独记账」。');
+      return;
+    }
+    await _openPurchaseRun(id, draft);
+  }
+
+  Future<void> _openPurchaseRun(String runId, ScanReceiptDraft draft) async {
+    setState(() {
+      _purchaseRunId = runId;
+      _purchaseEntered = true;
+      _purchaseBusy = true;
+      _purchaseError = null;
+    });
+    try {
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => PurchaseFlowPage(
+            state: widget.state,
+            initialRunId: runId,
+            initialScanDraft: draft,
+          ),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _purchaseBusy = false);
+    }
+  }
+
+  Future<void> _onBringToPurchase() async {
+    if (_purchaseBusy) return;
+    final why = StringBuffer();
+    final draft = _buildPurchaseDraft(why);
+    if (draft == null) {
+      setState(() => _purchaseError = why.toString());
+      return;
+    }
+    if (_returnToPurchaseLabel.isNotEmpty) {
+      setState(() {
+        _purchaseError = null;
+        _purchaseEntered = true;
+      });
+      Navigator.of(context).pop(draft);
+      return;
+    }
+    final runId = _purchaseRunId;
+    if (runId != null && runId.isNotEmpty) {
+      await _openPurchaseRun(runId, draft);
+    } else {
+      await _chooseExistingPurchase();
+    }
+  }
+
+  Future<void> _onStandaloneBookkeeping() async {
+    if (_purchaseBusy) return;
+    final why = StringBuffer();
+    final draft = _buildPurchaseDraft(why);
+    if (draft == null) {
+      setState(() => _purchaseError = why.toString());
+      return;
+    }
+    setState(() {
+      _purchaseEntered = true;
+      _purchaseBusy = true;
+      _purchaseError = null;
+    });
+    try {
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => PurchaseFlowPage(
+            state: widget.state,
+            initialScanDraft: draft,
+            standaloneDraft: true,
+            title: '单独记账',
+          ),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _purchaseBusy = false);
+    }
+  }
+
+  Widget _purchaseHandoffCard(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final returnLabel = _returnToPurchaseLabel;
+    return Card(
+      key: const ValueKey('scan_purchase_handoff_card'),
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Row(
+              children: <Widget>[
+                Icon(Icons.shopping_cart_checkout, size: 18, color: cs.primary),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    '带回采购',
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w700,
+                      color: cs.onSurface,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              returnLabel.isNotEmpty
+                  ? '只把可编辑的商品行与实付带回刚才的采购清单填写区；不会在这里直接入账，取消也不会产生任何记录。'
+                  : '只把可编辑的商品行与实付带入采购核对页（可选已有采购，或单独记账）；由采购核对页确认后统一提交一次，这里不会直接入账。',
+              style: TextStyle(
+                fontSize: 12.5,
+                color: cs.onSurfaceVariant,
+                height: 1.45,
+              ),
+            ),
+            if ((_purchaseError ?? '').trim().isNotEmpty) ...<Widget>[
+              const SizedBox(height: 6),
+              Text(
+                _purchaseError!.trim(),
+                key: const ValueKey('scan_purchase_error'),
+                style: TextStyle(fontSize: 12.5, color: cs.error),
+              ),
+            ],
+            const SizedBox(height: 8),
+            if (returnLabel.isNotEmpty)
+              FilledButton.icon(
+                key: const ValueKey('scan_bring_to_purchase'),
+                onPressed: _purchaseBusy ? null : _onBringToPurchase,
+                icon: const Icon(Icons.shopping_cart_checkout, size: 18),
+                label: Text(returnLabel),
+              )
+            else ...<Widget>[
+              if (_purchaseRunId != null) ...<Widget>[
+                FilledButton.icon(
+                  key: const ValueKey('scan_bring_to_purchase'),
+                  onPressed: _purchaseBusy ? null : _onBringToPurchase,
+                  icon: const Icon(Icons.shopping_cart_checkout, size: 18),
+                  label: Text('带回已有采购（${_purchaseRunId!}）'),
+                ),
+                TextButton(
+                  key: const ValueKey('scan_change_purchase_run'),
+                  onPressed: _purchaseBusy ? null : _chooseExistingPurchase,
+                  child: const Text('换一份采购清单'),
+                ),
+              ] else
+                OutlinedButton.icon(
+                  key: const ValueKey('scan_choose_purchase_run'),
+                  onPressed: _purchaseBusy ? null : _chooseExistingPurchase,
+                  icon: const Icon(
+                    Icons.playlist_add_check_circle_outlined,
+                    size: 18,
+                  ),
+                  label: const Text('带入已有采购'),
+                ),
+              const SizedBox(height: 4),
+              OutlinedButton.icon(
+                key: const ValueKey('scan_standalone_bookkeeping'),
+                onPressed: _purchaseBusy ? null : _onStandaloneBookkeeping,
+                icon: const Icon(Icons.receipt_long_outlined, size: 18),
+                label: const Text('单独记账'),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
   }
 
   Map<String, dynamic> _buildCommitPayload() {
@@ -2305,32 +2614,47 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
       const SizedBox(height: 10),
       _totalsCard(context, issues, hints, paidOk),
       const SizedBox(height: 10),
-      FilledButton.icon(
-        key: const Key('scan_commit_receipt'),
-        onPressed: lock || _committed || _receiptIssues.isNotEmpty
-            ? null
-            : _commitReceipt,
-        icon: _committing
-            ? const SizedBox(
-                width: 14,
-                height: 14,
-                child: CircularProgressIndicator(strokeWidth: 2),
-              )
-            : Icon(
-                _committed ? Icons.check_circle_outline : Icons.save_alt,
-                size: 18,
-              ),
-        label: Text(_committing ? '入账中…' : (_committed ? '已入账' : '确认入账')),
-      ),
-      const SizedBox(height: 8),
-      Text(
-        '确认入账会把核对后的商品行提交到 /api/receipts/commit：若命中已有支付事件则只关联凭证、不重复记账；食材行可入冰箱，命中购物清单的条目可自动勾选。提交失败或接口未开放时，你的编辑会完整保留。',
-        style: TextStyle(
-          fontSize: 11.5,
-          color: cs.onSurfaceVariant,
-          height: 1.5,
+      _purchaseHandoffCard(context),
+      const SizedBox(height: 10),
+      if (_returnToPurchaseLabel.isEmpty && !_purchaseEntered) ...<Widget>[
+        FilledButton.icon(
+          key: const Key('scan_commit_receipt'),
+          onPressed: lock || _committed || _receiptIssues.isNotEmpty
+              ? null
+              : _commitReceipt,
+          icon: _committing
+              ? const SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : Icon(
+                  _committed ? Icons.check_circle_outline : Icons.save_alt,
+                  size: 18,
+                ),
+          label: Text(
+            _committing ? '入账中…' : (_committed ? '已入账' : '确认入账'),
+          ),
         ),
-      ),
+        const SizedBox(height: 8),
+        Text(
+          '确认入账会把核对后的商品行提交到 /api/receipts/commit：若命中已有支付事件则只关联凭证、不重复记账；食材行可入冰箱，命中购物清单的条目可自动勾选。提交失败或接口未开放时，你的编辑会完整保留。',
+          style: TextStyle(
+            fontSize: 11.5,
+            color: cs.onSurfaceVariant,
+            height: 1.5,
+          ),
+        ),
+      ] else
+        Text(
+          '已切换为采购核对方式：商品行与实付由采购填写区核对，并只在结果页提交一次；本页不会直接入账。',
+          key: const ValueKey('scan_purchase_mode_hint'),
+          style: TextStyle(
+            fontSize: 11.5,
+            color: cs.onSurfaceVariant,
+            height: 1.5,
+          ),
+        ),
     ];
     return children;
   }

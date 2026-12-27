@@ -267,9 +267,11 @@ abstract class TxnRulesApi {
   /// 真正写入：只给未分类的 payment 交易补分类，不覆盖已分类，并累加命中次数。
   Future<TxnRuleApplyResult> apply();
 
-  /// v2.0 核对即学习：POST /api/txn-rules/learn（{counterparty?, merchant?, note?, category}）。
+  /// v2.0 核对即学习：POST /api/txn-rules/learn（{txn_id?, counterparty?, merchant?, note?, category}）。
+  /// 带 [txnId] 时服务端只改这一笔交易，规则只补其他流水的空分类。
   /// 默认实现抛出「不支持」，测试替身可不覆盖；真实 [TxnRulesService] 走 HTTP。
   Future<TxnRule> learn({
+    String? txnId,
     String? counterparty,
     String? merchant,
     String? note,
@@ -416,12 +418,14 @@ class TxnRulesService implements TxnRulesApi {
 
   @override
   Future<TxnRule> learn({
+    String? txnId,
     String? counterparty,
     String? merchant,
     String? note,
     required String category,
   }) async {
     final body = <String, dynamic>{
+      if (txnId != null && txnId.trim().isNotEmpty) 'txn_id': txnId.trim(),
       if (counterparty != null && counterparty.trim().isNotEmpty) 'counterparty': counterparty.trim(),
       if (merchant != null && merchant.trim().isNotEmpty) 'merchant': merchant.trim(),
       if (note != null && note.trim().isNotEmpty) 'note': note.trim(),
@@ -430,4 +434,153 @@ class TxnRulesService implements TxnRulesApi {
     final json = await _request('POST', '/api/txn-rules/learn', body: body);
     return _ruleFrom(json);
   }
+}
+
+// ---------------------------------------------------------------------------
+// 「以后同类也这样分」范围预览（纯函数，与服务端 learn/apply 口径一致）
+// ---------------------------------------------------------------------------
+
+/// 被「核对即学习」选为规则关键词的字段与关键词。
+class TxnRuleLearnKeyword {
+  const TxnRuleLearnKeyword(this.field, this.keyword);
+
+  /// counterparty / merchant / note
+  final String field;
+  final String keyword;
+
+  String get fieldLabel => switch (field) {
+        'counterparty' => '交易对方',
+        'merchant' => '商户',
+        'note' => '备注',
+        _ => '关键词',
+      };
+}
+
+/// 关键词归一：小写 + 折叠空白 + 去首尾空白（与服务端 normalizeMatchText 主要行为一致）。
+String normalizeTxnRuleText(Object? value) => (value ?? '')
+    .toString()
+    .toLowerCase()
+    .replaceAll(RegExp(r'\s+'), ' ')
+    .trim();
+
+/// 选取学习关键词：交易对方 > 商户 > 备注最后一段（与服务端 pickLearnField 一致）。
+TxnRuleLearnKeyword? pickTxnRuleLearnKeyword({
+  String? counterparty,
+  String? merchant,
+  String? note,
+}) {
+  final cp = (counterparty ?? '').trim();
+  if (cp.isNotEmpty) return TxnRuleLearnKeyword('counterparty', cp);
+  final m = (merchant ?? '').trim();
+  if (m.isNotEmpty) return TxnRuleLearnKeyword('merchant', m);
+  final rawNote = (note ?? '').trim();
+  if (rawNote.isEmpty) return null;
+  final segments = rawNote
+      .split(RegExp(r'[·|，,;；]', unicode: true))
+      .map((s) => s.trim())
+      .where((s) => s.isNotEmpty)
+      .toList(growable: false);
+  return TxnRuleLearnKeyword(
+    'note',
+    segments.length > 1 ? segments.last : rawNote,
+  );
+}
+
+/// 保存规则前的范围预览。
+class TxnRuleScopePreview {
+  const TxnRuleScopePreview({
+    required this.keyword,
+    required this.category,
+    required this.matchedUncategorized,
+    required this.protectedClassified,
+  });
+
+  final TxnRuleLearnKeyword keyword;
+  final String category;
+
+  /// 本机现有、本人、未删、可自动分类且仍为空/解析器猜测的同类流水数
+  /// （不含本次正在纠正的这一笔）。这些流水的空分类会被规则补齐。
+  final int matchedUncategorized;
+
+  /// 本机同类但已有可信分类（手工/规则/历史/LLM）的流水数：不会被覆盖。
+  final int protectedClassified;
+}
+
+bool _ruleFieldMatches(
+  Map<String, dynamic> tx,
+  TxnRuleLearnKeyword picked,
+) {
+  final keyword = normalizeTxnRuleText(picked.keyword);
+  if (keyword.isEmpty) return false;
+  final String text;
+  switch (picked.field) {
+    case 'counterparty':
+      text = (tx['counterparty'] ?? '').toString();
+      break;
+    case 'note':
+      text = (tx['note'] ?? '').toString();
+      break;
+    case 'merchant':
+    default:
+      final explicit = normalizeTxnRuleText(tx['merchant']);
+      text = explicit.isNotEmpty
+          ? (tx['merchant'] ?? '').toString()
+          : [tx['counterparty'], tx['note']]
+              .map((e) => (e ?? '').toString().trim())
+              .where((e) => e.isNotEmpty)
+              .join(' ');
+      break;
+  }
+  return normalizeTxnRuleText(text).contains(keyword);
+}
+
+/// 估算保存规则后会影响的本机流水（仅用于保存前说明，最终以服务端为准）。
+///
+/// 口径：本人、未删除、kind ∈ payment/transfer/auto_debit；
+/// 分类为空或 `category_source == 'parser'` 才会被规则补齐；
+/// 已有手工/规则/历史/LLM 分类的流水不计入、不覆盖；本次 [currentTxnId] 不计入。
+TxnRuleScopePreview? previewTxnRuleScope({
+  required List<Map<String, dynamic>> transactions,
+  required String category,
+  String? currentTxnId,
+  String ownerId = '',
+  String? counterparty,
+  String? merchant,
+  String? note,
+}) {
+  final picked = pickTxnRuleLearnKeyword(
+    counterparty: counterparty,
+    merchant: merchant,
+    note: note,
+  );
+  if (picked == null) return null;
+  var matchedEmpty = 0;
+  var protectedCount = 0;
+  for (final tx in transactions) {
+    final id = (tx['id'] ?? '').toString();
+    if (currentTxnId != null && currentTxnId.isNotEmpty && id == currentTxnId) {
+      continue;
+    }
+    final owner = (tx['owner_id'] ?? '').toString();
+    if (ownerId.isNotEmpty && owner.isNotEmpty && owner != ownerId) continue;
+    if ((tx['deleted_at'] ?? '').toString().trim().isNotEmpty) continue;
+    final kind = (tx['kind'] ?? 'payment').toString();
+    if (kind != 'payment' && kind != 'transfer' && kind != 'auto_debit') {
+      continue;
+    }
+    if (!_ruleFieldMatches(tx, picked)) continue;
+    final cat = (tx['category'] ?? '').toString().trim();
+    final source = (tx['category_source'] ?? '').toString().trim();
+    if (cat.isEmpty || source == 'parser') {
+      matchedEmpty += 1;
+    } else {
+      protectedCount += 1;
+    }
+  }
+  return TxnRuleScopePreview(
+    keyword: picked,
+    category: category.trim(),
+    matchedUncategorized: matchedEmpty,
+    protectedClassified: protectedCount,
+  );
 }

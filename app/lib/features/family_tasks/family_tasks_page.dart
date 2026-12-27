@@ -15,6 +15,9 @@ import 'package:flutter/material.dart';
 
 import '../../services/api_client.dart';
 import '../../services/app_state.dart';
+import '../change_impact/change_impact_builders.dart';
+import '../change_impact/change_impact_models.dart';
+import '../change_impact/change_impact_sheet.dart';
 import 'family_tasks_api.dart';
 import 'family_tasks_models.dart';
 
@@ -275,18 +278,68 @@ class _ChoresTabState extends State<_ChoresTab> with AutomaticKeepAliveClientMix
     );
   }
 
+  FtSwap? _swapById(String id) {
+    for (final s in _swaps ?? const <FtSwap>[]) {
+      if (s.id == id) return s;
+    }
+    return null;
+  }
+
   Future<void> _respond(FtSwap swap, String action) async {
-    if (_busyKey != null) return;
-    const success = <String, String>{
-      'accept': '已接受换班，本次轮值已更新',
-      'decline': '已婉拒换班，原轮值人保持不变',
-      'withdraw': '已撤回换班请求',
-    };
-    await _runAction(
-      key: 'swap:$action:${swap.id}',
-      action: () => _api.respondSwap(swapId: swap.id, action: action, expectedVersion: swap.version),
-      successText: success[action] ?? '已完成操作',
-    );
+    if (_busyKey != null || _dialogOpen) return;
+    if (action != 'accept') {
+      // 婉拒 / 撤回只结束请求，不改任何人的轮值；保持原入口直接提交。
+      const success = <String, String>{
+        'decline': '已婉拒换班，原轮值人保持不变',
+        'withdraw': '已撤回换班请求',
+      };
+      await _runAction(
+        key: 'swap:$action:${swap.id}',
+        action: () => _api.respondSwap(swapId: swap.id, action: action, expectedVersion: swap.version),
+        successText: success[action] ?? '已完成操作',
+      );
+      return;
+    }
+    // 接下换班：先只读三栏影响（本次要改 / 保留不动 / 需要核对），确认后才调原来的 respondSwap。
+    var current = swap;
+    var preview = buildChoreSwapAcceptPreview(swap: current, myId: _myId, names: _memberNames());
+    if (preview == null) return;
+    _dialogOpen = true;
+    try {
+      await showChangeImpactSheet<bool>(
+        context,
+        preview: preview,
+        confirmKey: ValueKey('ft-swap-confirm:${swap.id}'),
+        onReload: () async {
+          // 409：重新读取最新轮值与请求，按最新 version 重算影响；请求已结束时返回 null。
+          await _load(showSpinner: false);
+          final fresh = _swapById(swap.id);
+          if (fresh == null || !fresh.isProposed || fresh.targetId != _myId) return null;
+          current = fresh;
+          preview = buildChoreSwapAcceptPreview(swap: fresh, myId: _myId, names: _memberNames());
+          return preview;
+        },
+        onConfirm: () async {
+          if (_busyKey != null) return const ChangeImpactApplyFailed('正在处理，请稍候再试。');
+          setState(() => _busyKey = 'swap:accept:${current.id}');
+          try {
+            await _api.respondSwap(swapId: current.id, action: 'accept', expectedVersion: current.version);
+            if (mounted) _toast('已接受换班，本次轮值已更新');
+            await _load(showSpinner: false);
+            return const ChangeImpactApplied();
+          } on ApiException catch (err) {
+            if (err.statusCode == 409) return ChangeImpactApplyStale(describeTaskError(err));
+            return ChangeImpactApplyFailed(describeTaskError(err));
+          } catch (err) {
+            return ChangeImpactApplyFailed(describeTaskError(err));
+          } finally {
+            if (mounted) setState(() => _busyKey = null);
+          }
+        },
+      );
+    } finally {
+      _dialogOpen = false;
+    }
   }
 
   @override
@@ -1286,41 +1339,57 @@ class _VehicleErrandsTabState extends State<_VehicleErrandsTab> with AutomaticKe
     );
   }
 
+  FtErrand? _errandById(String id) {
+    for (final e in _errands ?? const <FtErrand>[]) {
+      if (e.id == id) return e;
+    }
+    return null;
+  }
+
   Future<void> _cancel(FtErrand errand) async {
     if (_busyKey != null || _dialogOpen) return;
+    var current = errand;
+    var preview = buildVehicleCancelPreview(errand: current, myId: _myId, names: _memberNames());
+    // 非车主或任务已结束：不展示影响清单、不发任何写请求（服务端仍会校验 owner 与版本）。
+    if (preview == null) return;
     _dialogOpen = true;
-    bool confirmed = false;
     try {
-      confirmed = await showDialog<bool>(
-            context: context,
-            builder: (ctx) => AlertDialog(
-              title: const Text('取消这个车辆任务？'),
-              content: Text(
-                '取消后家庭成员会看到「已取消」。\n\n原到期日 ${errand.dueDate} 会保留，车辆资料与保养计划中的私人记录不会被删除或改动。',
-              ),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.of(ctx).pop(false),
-                  child: const Text('先不取消'),
-                ),
-                FilledButton(
-                  key: const ValueKey('ft-cancel-confirm'),
-                  onPressed: () => Navigator.of(ctx).pop(true),
-                  child: const Text('确认取消'),
-                ),
-              ],
-            ),
-          ) ??
-          false;
+      await showChangeImpactSheet<void>(
+        context,
+        preview: preview,
+        confirmKey: const ValueKey('ft-cancel-confirm'),
+        onReload: () async {
+          // 409：重新拉取最新任务列表，仅当仍可取消时按最新 version 重算影响。
+          await _load(showSpinner: false);
+          final fresh = _errandById(errand.id);
+          if (fresh == null) return null;
+          final next = buildVehicleCancelPreview(errand: fresh, myId: _myId, names: _memberNames());
+          if (next == null) return null;
+          current = fresh;
+          preview = next;
+          return next;
+        },
+        onConfirm: () async {
+          if (_busyKey != null) return const ChangeImpactApplyFailed('正在处理，请稍候再试。');
+          setState(() => _busyKey = 'cancel:${current.id}');
+          try {
+            await _api.cancelErrand(current.id, current.version);
+            if (mounted) _toast('已取消任务，原到期日保持不变');
+            await _load(showSpinner: false);
+            return const ChangeImpactApplied();
+          } on ApiException catch (err) {
+            if (err.statusCode == 409) return ChangeImpactApplyStale(describeTaskError(err));
+            return ChangeImpactApplyFailed(describeTaskError(err));
+          } catch (err) {
+            return ChangeImpactApplyFailed(describeTaskError(err));
+          } finally {
+            if (mounted) setState(() => _busyKey = null);
+          }
+        },
+      );
     } finally {
       _dialogOpen = false;
     }
-    if (!mounted || !confirmed) return;
-    await _runAction(
-      key: 'cancel:${errand.id}',
-      action: () => _api.cancelErrand(errand.id, errand.version),
-      successText: (_) => '已取消任务，原到期日保持不变',
-    );
   }
 
   @override

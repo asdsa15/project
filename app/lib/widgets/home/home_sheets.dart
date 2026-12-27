@@ -62,6 +62,7 @@ import '../../services/weather_service.dart';
 import '../../utils/feature_catalog.dart';
 import '../../utils/feature_directory.dart';
 import '../../utils/feature_usage_scope.dart';
+import '../../utils/feature_view_prefs.dart';
 import '../../utils/home_favorite_tools.dart';
 import '../oil_price_card.dart';
 import '../region_picker_sheet.dart';
@@ -818,6 +819,9 @@ class _AllFeaturesSheetState extends State<_AllFeaturesSheet> {
   Map<String, int> _usage = const <String, int>{};
   List<String> _favoriteSaved = const <String>[];
   bool _showAll = false;
+  bool _details = false;
+  /// 本次打开期间用户是否已经主动改过查看偏好；改过就不再被异步读取结果覆盖。
+  bool _viewPrefsTouched = false;
   late final KitchenFeatureFlag _kitchenFlag;
 
   @override
@@ -833,10 +837,21 @@ class _AllFeaturesSheetState extends State<_AllFeaturesSheet> {
     _scopeId = featureScopeIdOf(widget.state);
     widget.state.addListener(_onStateChanged);
     _loadScopedData();
+    _loadViewPrefs(_scopeId);
   }
 
   void _onKitchenFlagChanged() {
     if (mounted) setState(() {});
+  }
+
+  @override
+  void didUpdateWidget(covariant _AllFeaturesSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.state, widget.state)) {
+      oldWidget.state.removeListener(_onStateChanged);
+      widget.state.addListener(_onStateChanged);
+      _onStateChanged();
+    }
   }
 
   /// 打开期间账号 / 成员 / 模式发生变化：归属变了就清空再从新归属读取。
@@ -847,10 +862,60 @@ class _AllFeaturesSheetState extends State<_AllFeaturesSheet> {
       _recent = const <String>[];
       _usage = const <String, int>{};
       _favoriteSaved = const <String>[];
+      _resetViewPrefsForScope();
+      if (mounted) setState(() {});
       _loadScopedData();
+      _loadViewPrefs(next);
       return;
     }
     if (mounted) setState(() {});
+  }
+
+  /// 归属改变时先清掉上一个账号留在内存里的查看偏好，避免等异步读取时串号。
+  void _resetViewPrefsForScope() {
+    _showAll = false;
+    _details = false;
+    _viewPrefsTouched = false;
+    if (_hasSearchSnapshot) _savedShowAll = false;
+  }
+
+  /// 读取当前归属账号的查看偏好并应用。归属为空时不读，保持默认 false / false。
+  Future<void> _loadViewPrefs(String? scope) async {
+    if (scope == null) return;
+    final saved = await loadFeatureViewPrefs(scope);
+    if (!mounted || _scopeId != scope || _viewPrefsTouched) return;
+    setState(() {
+      _showAll = saved.showAll;
+      _details = saved.details;
+      // 如果读取完成时正处于搜索中，清空搜索要恢复的是刚载入的偏好，而不是默认值。
+      if (_hasSearchSnapshot) _savedShowAll = saved.showAll;
+    });
+  }
+
+  /// 把当前查看偏好保存到当前归属账号；归属为空时不写。
+  void _persistViewPrefs() {
+    saveFeatureViewPrefs(
+      _scopeId,
+      FeatureViewPrefs(showAll: _showAll, details: _details),
+    );
+  }
+
+  void _setShowAll(bool value) {
+    if (_showAll != value) {
+      setState(() {
+        _showAll = value;
+        _viewPrefsTouched = true;
+      });
+    }
+    _persistViewPrefs();
+  }
+
+  void _toggleDetails() {
+    setState(() {
+      _details = !_details;
+      _viewPrefsTouched = true;
+    });
+    _persistViewPrefs();
   }
 
   @override
@@ -1634,7 +1699,6 @@ class _AllFeaturesSheetState extends State<_AllFeaturesSheet> {
   }
 
   // 只有搜索和主动选择说明时才展开用途与操作。按行自然增高，长标题不裁切。
-  bool _details = false;
   final _scroll = ScrollController();
   static const _shortcuts = '常用与最近';
   void _selectSection(String? section) {
@@ -2065,23 +2129,38 @@ class _AllFeaturesSheetState extends State<_AllFeaturesSheet> {
               ),
             ),
           if (q.isEmpty && _focusSection != _shortcuts)
-          TextButton.icon(
-            key: const ValueKey('feature_layout_toggle'),
-            onPressed: () => setState(() => _details = !_details),
-            icon: Icon(_details ? Icons.grid_view_rounded : Icons.list_alt_rounded, size: 17),
-            label: Text(_details ? '网格' : '说明'),
+          Tooltip(
+            message: '切换网格 / 说明；仅本机按当前账号记住',
+            child: TextButton.icon(
+              key: const ValueKey('feature_layout_toggle'),
+              onPressed: _toggleDetails,
+              icon: Icon(_details ? Icons.grid_view_rounded : Icons.list_alt_rounded, size: 17),
+              label: Text(_details ? '网格' : '说明'),
+            ),
           ),
           if (q.isEmpty && _focusSection != _shortcuts)
-          FilterChip(
-            key: const ValueKey('all_features_show_all'),
-            label: const Text('显示全部'),
-            selected: _showAll,
-            visualDensity: VisualDensity.compact,
-            materialTapTargetSize: MaterialTapTargetSize.padded,
-            onSelected: (v) => setState(() => _showAll = v),
+          Tooltip(
+            message: '包含其他角色的入口；仅本机按当前账号记住',
+            child: FilterChip(
+              key: const ValueKey('all_features_show_all'),
+              label: const Text('显示全部'),
+              selected: _showAll,
+              visualDensity: VisualDensity.compact,
+              materialTapTargetSize: MaterialTapTargetSize.padded,
+              onSelected: _setShowAll,
+            ),
           ),
         ],
       ),
+      if (q.isEmpty && _focusSection != _shortcuts)
+        Padding(
+          padding: const EdgeInsets.only(top: 2),
+          child: Text(
+            '「显示全部 / 说明」仅本机记住，按当前账号保存',
+            key: const ValueKey('feature_view_prefs_note'),
+            style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+          ),
+        ),
     ];
 
     if (q.isNotEmpty) {

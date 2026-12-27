@@ -310,6 +310,116 @@ test('改期预览/应用只移动 pending 任务；已完成任务到期日、�
 });
 
 // ---------------------------------------------------------------------------
+// 2b) T13 改签确认复查版本：旧版本 409 零写入，按最新版本重试幂等
+// ---------------------------------------------------------------------------
+test('T13 改签版本复查：旧版本 409 带最新影响且零写入；同版本重试不重复写；旧客户端不带版本仍兼容', async () => {
+  type TripRow = { start_date: string; end_date: string; rev: number };
+  const readTrip = () => db.prepare(`SELECT start_date, end_date, rev FROM trips WHERE id = ?`).get(tripId) as TripRow;
+  const before = readTrip();
+  const currentVersion = Number(before.rev);
+  assert.ok(currentVersion >= 1, '改期成功后 rev 至少为 1');
+
+  const nextDep = addDays(before.start_date, 2);
+  const preview = await call('POST', `/api/trip-prep/${tripId}/reschedule/preview`, KEYS.a, { departure_date: nextDep });
+  assert.equal(preview.status, 200, preview.raw);
+  assert.equal(preview.body.version, currentVersion, '预览返回当前行程版本供确认时复查');
+  assert.equal(preview.body.counts.pending_moving, 3);
+  assert.equal(preview.body.counts.completed_untouched, 1);
+  // 预览零写入
+  assert.deepEqual(readTrip(), before);
+
+  // 过期版本：409 version_conflict，带最新 version 与最新只读预览；行程与任务都不变。
+  const stale = await call('POST', `/api/trip-prep/${tripId}/reschedule/apply`, KEYS.a, {
+    departure_date: nextDep,
+    expected_version: currentVersion - 1,
+  });
+  assert.equal(stale.status, 409, stale.raw);
+  assert.equal(stale.body.error, 'version_conflict');
+  assert.equal(stale.body.current_version, currentVersion);
+  assert.equal(stale.body.latest.version, currentVersion);
+  assert.equal(stale.body.latest.to.departure_date, nextDep);
+  assert.equal(stale.body.latest.counts.pending_moving, 3);
+  assert.deepEqual(readTrip(), before);
+  assert.equal(countRows('trip_prep_tasks', `WHERE trip_id = ? AND due_date = ?`, tripId, addDays(before.start_date, -7)), 1, '过期版本不得移动任何 pending 到期日');
+
+  // 非正整数版本 → 400 invalid_body，零写入。
+  for (const badVersion of [0, -1, 1.5, '3']) {
+    const invalid = await call('POST', `/api/trip-prep/${tripId}/reschedule/apply`, KEYS.a, {
+      departure_date: nextDep,
+      expected_version: badVersion,
+    });
+    assert.equal(invalid.status, 400, `expected_version=${String(badVersion)} 应被拒: ${invalid.raw}`);
+    assert.equal(invalid.body.error, 'invalid_body');
+    assert.deepEqual(readTrip(), before);
+  }
+
+  // 同行者即使带正确版本也 403（owner-only 在版本校验之前），零写入。
+  const bForbidden = await call('POST', `/api/trip-prep/${tripId}/reschedule/apply`, KEYS.b, {
+    departure_date: nextDep,
+    expected_version: currentVersion,
+  });
+  assert.ok([403, 404].includes(bForbidden.status), `非车主不应成功: ${bForbidden.raw}`);
+  assert.deepEqual(readTrip(), before);
+
+  // 带当前版本确认：成功，rev + 1，只移动 pending。
+  const applied = await call('POST', `/api/trip-prep/${tripId}/reschedule/apply`, KEYS.a, {
+    departure_date: nextDep,
+    expected_version: currentVersion,
+  });
+  assert.equal(applied.status, 200, applied.raw);
+  assert.equal(applied.body.ok, true);
+  assert.equal(applied.body.applied, true);
+  assert.equal(applied.body.already_applied, false);
+  assert.equal(applied.body.version, currentVersion + 1);
+  assert.equal(applied.body.to.departure_date, nextDep);
+  const after = readTrip();
+  assert.equal(after.start_date, nextDep);
+  assert.equal(after.end_date, applied.body.to.return_date);
+  assert.equal(Number(after.rev), currentVersion + 1);
+  assert.equal(countRows('trip_prep_tasks', `WHERE trip_id = ?`, tripId), 4, '改期不得新增/复制任务');
+
+  // 同一请求（旧版本）重试：409，latest 显示已无需再移动；不重复写。
+  const retryOld = await call('POST', `/api/trip-prep/${tripId}/reschedule/apply`, KEYS.a, {
+    departure_date: nextDep,
+    expected_version: currentVersion,
+  });
+  assert.equal(retryOld.status, 409, retryOld.raw);
+  assert.equal(retryOld.body.error, 'version_conflict');
+  assert.equal(retryOld.body.current_version, currentVersion + 1);
+  assert.equal(retryOld.body.latest.counts.pending_moving, 0);
+  assert.equal(retryOld.body.latest.to.departure_date, nextDep);
+  assert.deepEqual(readTrip(), after);
+
+  // 按最新版本再次确认同一改期：已无需改动 → 200 applied:false already_applied:true，不再递增版本。
+  const again = await call('POST', `/api/trip-prep/${tripId}/reschedule/apply`, KEYS.a, {
+    departure_date: nextDep,
+    expected_version: currentVersion + 1,
+  });
+  assert.equal(again.status, 200, again.raw);
+  assert.equal(again.body.ok, true);
+  assert.equal(again.body.applied, false);
+  assert.equal(again.body.already_applied, true);
+  assert.equal(again.body.version, currentVersion + 1);
+  assert.equal(again.body.counts.pending_moving, 0);
+  assert.equal(again.body.counts.completed_untouched, 1);
+  assert.deepEqual(readTrip(), after);
+  assert.equal(countRows('trip_prep_tasks', `WHERE trip_id = ?`, tripId), 4);
+
+  // 旧客户端（不带 expected_version）重复 apply 仍 200，且不重复写（向后兼容）。
+  const legacy = await call('POST', `/api/trip-prep/${tripId}/reschedule/apply`, KEYS.a, { departure_date: nextDep });
+  assert.equal(legacy.status, 200, legacy.raw);
+  assert.equal(legacy.body.already_applied, true);
+  assert.equal(legacy.body.version, currentVersion + 1);
+  assert.deepEqual(readTrip(), after);
+
+  // 预览也不得写库。
+  const previewAgain = await call('POST', `/api/trip-prep/${tripId}/reschedule/preview`, KEYS.a, { departure_date: addDays(nextDep, 1) });
+  assert.equal(previewAgain.status, 200, previewAgain.raw);
+  assert.equal(previewAgain.body.version, currentVersion + 1);
+  assert.deepEqual(readTrip(), after);
+});
+
+// ---------------------------------------------------------------------------
 // 3) 取消/退票：先预览；显式 keep_task_ids；只丢弃未完成未保留；已完成永不删除
 // ---------------------------------------------------------------------------
 test('退票/取消：预览区分可丢弃/始终保留；apply 显式 keep 列表；已完成任务即使不在 keep 中也保留', async () => {

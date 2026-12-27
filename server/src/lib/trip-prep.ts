@@ -1128,7 +1128,15 @@ export function toggleChecklistTask(db: DB, memberId: string, tripId: string, ta
 /* 改期                                                                */
 /* ------------------------------------------------------------------ */
 
-type RescheduleInput = { departure_date: string; return_date?: string | null | undefined };
+type RescheduleInput = {
+  departure_date: string;
+  return_date?: string | null | undefined;
+  /**
+   * F1/T13 兼容增量：可选期望行程版本（trips.rev）。
+   * 旧调用方不传时行为与之前完全一致；传了就在事务内复查版本，避免覆盖别人刚做的修改。
+   */
+  expected_version?: number | null | undefined;
+};
 
 function computeReschedulePlan(db: DB, access: PrepAccess, input: RescheduleInput) {
   const dep = clean(input.departure_date);
@@ -1158,6 +1166,7 @@ function computeReschedulePlan(db: DB, access: PrepAccess, input: RescheduleInpu
     trip_id: trip.id,
     from: { departure_date: oldDep, return_date: oldRet },
     to: { departure_date: dep, return_date: newRet },
+    version: Number(trip.rev ?? 1),
     pending,
     completed_unchanged: completed,
     dropped_unchanged: dropped,
@@ -1182,6 +1191,27 @@ export function applyReschedule(db: DB, memberId: string, tripId: string, input:
     const access = loadPrepAccess(db, memberId, tripId);
     requireOwner(access);
     const p = computeReschedulePlan(db, access, input);
+    const currentVersion = Number(access.trip.rev ?? 1);
+    const expected = input.expected_version;
+    if (expected !== undefined && expected !== null) {
+      if (!Number.isInteger(expected) || expected < 1) {
+        throw new HttpError(400, 'invalid_body', 'expected_version 必须为正整数');
+      }
+      if (expected !== currentVersion) {
+        throw new HttpError(409, 'version_conflict', '行程已被更新，请重新预览后再确认改期', {
+          current_version: currentVersion,
+          latest: p,
+        });
+      }
+    }
+    const nothingToMove =
+      p.counts.pending_moving === 0 &&
+      p.from.departure_date === p.to.departure_date &&
+      p.from.return_date === p.to.return_date;
+    if (nothingToMove) {
+      // 与上次成功提交完全一致（例如成功后响应丢失、用户点了重试）：不再写库、不再递增版本。
+      return { already_applied: true, currentVersion, p };
+    }
     const ts = nowIso();
     db.prepare(`UPDATE trips SET start_date = ?, end_date = ?, rev = ?, updated_at = ? WHERE id = ?`).run(p.to.departure_date, p.to.return_date, Number(access.trip.rev ?? 1) + 1, ts, tripId);
     for (const item of p.pending) {
@@ -1190,9 +1220,15 @@ export function applyReschedule(db: DB, memberId: string, tripId: string, input:
       db.prepare(`UPDATE trip_prep_tasks SET due_date = ?, updated_at = ? WHERE id = ? AND trip_id = ? AND status = 'pending'`).run(item.to_due_date, ts, item.id, tripId);
     }
     db.prepare(`UPDATE trip_prep_state SET updated_at = ? WHERE trip_id = ?`).run(ts, tripId);
-    return p;
+    return { already_applied: false, currentVersion: currentVersion + 1, p };
   })();
-  return { ok: true, applied: true, ...plan };
+  return {
+    ok: true,
+    applied: !plan.already_applied,
+    already_applied: plan.already_applied,
+    ...plan.p,
+    version: plan.currentVersion,
+  };
 }
 
 /* ------------------------------------------------------------------ */

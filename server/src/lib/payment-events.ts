@@ -23,6 +23,12 @@ import { HttpError } from './sync.js';
 import { normalizeImportDate } from './import-csv.js';
 import { publishAfterCommit } from './event-bus.js';
 import { autoCategorizeTransactionRow } from './txn-rules.js';
+import {
+  associateVoucher,
+  associationFailure,
+  type AssociationChoice,
+  type AssociationVoucher,
+} from './receipt-association.js';
 
 export const PAYMENT_EVENT_KINDS = [
   'payment',
@@ -567,7 +573,7 @@ export type TransactionRow = Record<string, unknown> & {
 };
 
 const TXN_COLS =
-  'id, owner_id, amount, type, category, category_source, trip_id, source, dedup_hash, confirm_status, note, split_json, kind, counterparty, related_txn_no, occurred_at, created_at, updated_at, deleted_at, change_seq';
+  'id, owner_id, amount, type, category, category_source, trip_id, source, dedup_hash, confirm_status, note, split_json, kind, counterparty, related_txn_no, channel_txn_no, occurred_at, created_at, updated_at, deleted_at, change_seq';
 
 function getTxnById(db: Database.Database, id: string): TransactionRow | undefined {
   return db.prepare(`SELECT ${TXN_COLS} FROM transactions WHERE id = ?`).get(id) as TransactionRow | undefined;
@@ -667,6 +673,38 @@ function parseResolveFinalFields(input: Record<string, unknown>): ResolveFinalFi
 }
 
 /**
+ * B1：resolve 的显式关联选择。
+ *  - transaction_id（或 associate_transaction_id）/ association={action:'link',transaction_id} → 关联指定已有流水；
+ *  - create_new / force_new / associate_new / associate_action='new'（或 association={action:'new'}）→ 明确选择新建；
+ *  - 缺省 → 无显式选择（走可信编号复用；无编号时遇到同日同额候选只返回 needs_confirmation）。
+ */
+function parsePaymentEventAssociationChoice(input: Record<string, unknown>): AssociationChoice | null {
+  const raw = input.association ?? input.associate;
+  if (raw && typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>;
+    const action = typeof obj.action === 'string' ? obj.action.trim() : '';
+    const tidRaw = obj.transaction_id ?? obj.transactionId;
+    if (action === 'link' && typeof tidRaw === 'string' && tidRaw.trim() !== '') {
+      return { action: 'link', transactionId: tidRaw.trim() };
+    }
+    if (action === 'new') return { action: 'new' };
+    if (action === 'skip') return { action: 'skip' };
+  }
+  const tid = input.associate_transaction_id ?? input.transaction_id;
+  if (typeof tid === 'string' && tid.trim() !== '') return { action: 'link', transactionId: tid.trim() };
+  if (
+    input.associate_new === true ||
+    input.create_new === true ||
+    input.force_new === true ||
+    input.associate_action === 'new'
+  ) {
+    return { action: 'new' };
+  }
+  if (input.associate_action === 'skip') return { action: 'skip' };
+  return null;
+}
+
+/**
  * 补金额 / 确认入账（幂等）：
  *  - 已 resolved → 原样返回事件与关联交易（idempotent=true），绝不重复生成交易；
  *  - ignored → 409；金额缺失（body 未给且事件也无金额）→ 400 amount_required；
@@ -752,6 +790,14 @@ export function resolvePaymentEvent(
   const occurredAt = final.occurredAt ?? event.occurred_at;
   const finalCategory = final.category ?? null;
   const finalCategorySource = final.category !== undefined ? (final.categorySource ?? 'user') : null;
+  const associationChoice = parsePaymentEventAssociationChoice(input ?? {});
+  if (associationChoice && associationChoice.action === 'skip') {
+    return {
+      event: toPaymentEventView(event),
+      transaction: event.linked_txn_id ? (getTxnById(db, event.linked_txn_id) ?? null) : null,
+      idempotent: false,
+    };
+  }
 
   const txnId = randomUUID();
   const txnDedup = `pe-txn:${event.id}`;
@@ -765,43 +811,68 @@ export function resolvePaymentEvent(
     if (existingByDedup) {
       linkedId = existingByDedup.id;
     } else if (!linkedId) {
-      const info = db
-        .prepare(
-          `INSERT OR IGNORE INTO transactions
-             (id, owner_id, amount, type, category, category_source, source, dedup_hash, confirm_status, note,
-              occurred_at, created_at, updated_at, kind, counterparty, related_txn_no)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          txnId,
-          ownerId,
-          amountCents / 100,
-          type,
-          finalCategory,
-          finalCategorySource,
-          source,
-          txnDedup,
-          note,
-          occurredAt,
-          ts,
-          ts,
-          finalKind,
-          event.counterparty ?? event.merchant ?? null,
-          event.related_txn_no,
-        );
-      if (info.changes > 0) {
-        linkedId = txnId;
-        // v2.0：补全入账的交易按「规则 → 历史同类」自动补分类（不覆盖用户分类）
-        try {
-          autoCategorizeTransactionRow(txnId, db);
-        } catch {
-          /* 自动分类失败不影响补金额入账 */
-        }
+      // B1 账单判断：可信渠道交易号 / 支付事件绑定 / 已确认关系 → 核对本人、方向、币种、金额、有效状态后复用；
+      // 编号冲突或原账被占用 → 409 差异；无可靠编号 → 即使只有一笔同日同额候选也只返回候选，需用户显式选择。
+      const voucher: AssociationVoucher = {
+        source: 'payment_event',
+        voucherId: event.id,
+        ownerId,
+        amountCents,
+        direction: type,
+        occurredAt,
+        kind: finalKind,
+        transactionNo: event.transaction_no,
+        paymentEventId: event.id,
+        explicit: associationChoice,
+      };
+      const assoc = associateVoucher(db, voucher);
+      if (assoc.decision === 'conflict' || assoc.decision === 'needs_confirmation') {
+        const failure = associationFailure(assoc);
+        throw new HttpError(409, failure.code, failure.message, failure.extra);
+      }
+      if (assoc.decision === 'reuse' && assoc.transactionId) {
+        linkedId = assoc.transactionId;
       } else {
-        const again = db.prepare(`SELECT id FROM transactions WHERE dedup_hash = ? AND deleted_at IS NULL LIMIT 1`).get(txnDedup) as
-          | { id: string }
-          | undefined;
-        linkedId = again?.id ?? linkedId;
+        const channelNo = typeof event.transaction_no === 'string' && event.transaction_no.trim() !== '' ? event.transaction_no.trim() : null;
+        const info = db
+          .prepare(
+            `INSERT OR IGNORE INTO transactions
+               (id, owner_id, amount, type, category, category_source, source, dedup_hash, confirm_status, note,
+                occurred_at, created_at, updated_at, kind, counterparty, related_txn_no, channel_txn_no)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            txnId,
+            ownerId,
+            amountCents / 100,
+            type,
+            finalCategory,
+            finalCategorySource,
+            source,
+            txnDedup,
+            note,
+            occurredAt,
+            ts,
+            ts,
+            finalKind,
+            event.counterparty ?? event.merchant ?? null,
+            event.related_txn_no,
+            channelNo,
+          );
+        if (info.changes > 0) {
+          linkedId = txnId;
+          // v2.0：补全入账的交易按「规则 → 历史同类」自动补分类（不覆盖用户分类）
+          try {
+            autoCategorizeTransactionRow(txnId, db);
+          } catch {
+            /* 自动分类失败不影响补金额入账 */
+          }
+        } else {
+          const again = db.prepare(`SELECT id FROM transactions WHERE dedup_hash = ? AND deleted_at IS NULL LIMIT 1`).get(txnDedup) as
+            | { id: string }
+            | undefined;
+          linkedId = again?.id ?? linkedId;
+        }
       }
     }
     db.prepare(
@@ -830,6 +901,8 @@ export type BatchResolvePaymentEventsResult = {
   resolved: number;
   skipped: number;
   remaining_pending: number;
+  /** 因存在同日同额候选流水、需要用户显式选择而未自动入账的事件数（B1） */
+  needs_confirmation?: number;
 };
 
 /**
@@ -863,6 +936,7 @@ export function batchResolvePendingPaymentEvents(
 
   let resolved = 0;
   let skipped = 0;
+  let needsConfirmation = 0;
   const run = db.transaction(() => {
     for (const row of rows) {
       if (row.kind === 'internal_move') {
@@ -882,8 +956,18 @@ export function batchResolvePendingPaymentEvents(
       else if (row.kind === 'red_packet') finalInput.category = '红包';
       if (row.note && row.note.trim() !== '') finalInput.note = row.note.trim();
       else if (row.counterparty && row.counterparty.trim() !== '') finalInput.note = row.counterparty.trim();
-      resolvePaymentEvent(db, member, row.id, finalInput);
-      resolved += 1;
+      try {
+        resolvePaymentEvent(db, member, row.id, finalInput);
+        resolved += 1;
+      } catch (err) {
+        // B1：存在同日同额候选但无可靠编号时绝不自动关联，批量入账跳过该事件、留给用户逐笔选择。
+        if (err instanceof HttpError && err.code === 'association_needs_confirmation') {
+          skipped += 1;
+          needsConfirmation += 1;
+          continue;
+        }
+        throw err;
+      }
     }
   });
   run();
@@ -899,6 +983,7 @@ export function batchResolvePendingPaymentEvents(
     resolved,
     skipped,
     remaining_pending: Number(remainingRow?.cnt ?? 0),
+    ...(needsConfirmation > 0 ? { needs_confirmation: needsConfirmation } : {}),
   };
 }
 
@@ -911,10 +996,88 @@ export function ignorePaymentEvent(db: Database.Database, member: { id: string }
   }
   if (event.status === 'ignored') return { event: toPaymentEventView(event), idempotent: true };
   const ts = nowIso();
+  // B1：记住忽略前状态（pending/recorded），取消忽略时精确还原，避免把旧「已按旧队列入账」的 recorded 事件误当 pending 再入账。
   db.prepare(
-    `UPDATE payment_events SET status = 'ignored', updated_at = ? WHERE id = ? AND owner_id = ? AND status IN ('pending','recorded') AND deleted_at IS NULL`,
+    `UPDATE payment_events SET status = 'ignored', ignored_prev_status = status, updated_at = ? WHERE id = ? AND owner_id = ? AND status IN ('pending','recorded') AND deleted_at IS NULL`,
   ).run(ts, id, ownerId);
   return { event: toPaymentEventView(getEventById(db, ownerId, id)!), idempotent: false };
+}
+
+/** B1：解除已入账支付事件与流水的错误关联（仅 resolved 可解除；幂等：未关联时也可调用）。 */
+export type UnlinkPaymentEventResult = {
+  ok: true;
+  event: PaymentEventView;
+  /** 本事件自动生成、随解除关联一起软删的流水 id；复用既有原账时为 null（原账不删不改）。 */
+  removed_transaction_id: string | null;
+  note: string;
+};
+
+export function unlinkPaymentEvent(db: Database.Database, member: { id: string }, id: string): UnlinkPaymentEventResult {
+  const ownerId = member.id;
+  const event = findPaymentEvent(db, ownerId, id);
+  if (event.status !== 'resolved') {
+    throw new HttpError(409, 'event_not_resolved', '只有已入账（resolved）的支付事件才能解除关联');
+  }
+  if (event.kind !== 'internal_move' && !event.linked_txn_id) {
+    // v1.9 自动导入留痕事件：resolved 但从未由本接口生成/关联交易，不能回到 pending（否则会重复入账）
+    throw new HttpError(409, 'event_not_unlinkable', '该事件没有可解除的关联流水');
+  }
+  const ts = nowIso();
+  let removed: string | null = null;
+  const run = db.transaction(() => {
+    const linkedId = event.linked_txn_id;
+    if (linkedId) {
+      const txn = db
+        .prepare(`SELECT id, owner_id, dedup_hash, deleted_at FROM transactions WHERE id = ?`)
+        .get(linkedId) as { id: string; owner_id: string; dedup_hash: string | null; deleted_at: string | null } | undefined;
+      // 只有「由本事件自动生成」的流水才随解除关联软删（dedup_hash = pe-txn:<event.id>）。
+      // 复用的手工账/其他凭证已确认的原账绝不删除、不改写，只解除事件绑定，避免误伤同额其他账。
+      if (txn && txn.owner_id === ownerId && txn.deleted_at === null && txn.dedup_hash === `pe-txn:${event.id}`) {
+        db.prepare(`UPDATE transactions SET deleted_at = ?, updated_at = ? WHERE id = ? AND owner_id = ? AND deleted_at IS NULL`).run(
+          ts,
+          ts,
+          linkedId,
+          ownerId,
+        );
+        removed = linkedId;
+      }
+    }
+    // 非内部划转事件回到 pending（待入账/待选候选）；只有 internal_move 回到 recorded（不计收支的已记录态）。
+    // 不能回 recorded：非 internal_move 的 recorded 在 resolvePaymentEvent 中是「旧队列已入账的留痕事件」，再次 resolve 只会被标记 resolved 而不生成交易。
+    const nextStatus: PaymentEventStatus = event.kind === 'internal_move' ? 'recorded' : 'pending';
+    db.prepare(
+      `UPDATE payment_events SET status = ?, linked_txn_id = NULL, resolved_at = NULL, updated_at = ?
+        WHERE id = ? AND owner_id = ? AND status = 'resolved' AND deleted_at IS NULL`,
+    ).run(nextStatus, ts, id, ownerId);
+  });
+  run();
+  const finalEvent = toPaymentEventView(getEventById(db, ownerId, id)!);
+  return {
+    ok: true,
+    event: finalEvent,
+    removed_transaction_id: removed,
+    note: removed
+      ? '已解除关联并删除本事件自动生成的流水，事件回到待入账状态'
+      : '已解除关联；原流水保留不变，事件回到待入账状态',
+  };
+}
+
+/** B1：取消忽略（仅 ignored → pending/recorded；幂等：未忽略时拒绝）。 */
+export function restorePaymentEvent(db: Database.Database, member: { id: string }, id: string): { ok: true; event: PaymentEventView } {
+  const ownerId = member.id;
+  const event = findPaymentEvent(db, ownerId, id);
+  if (event.status !== 'ignored') {
+    throw new HttpError(409, 'event_not_ignored', '只有已忽略（ignored）的支付事件才能取消忽略');
+  }
+  const prev = (db.prepare(`SELECT ignored_prev_status FROM payment_events WHERE id = ? AND owner_id = ?`).get(id, ownerId) as
+    | { ignored_prev_status: string | null }
+    | undefined)?.ignored_prev_status;
+  // 新数据按忽略前状态精确还原；旧数据（无记录）保守回 pending（internal_move 回 recorded 不影响账本）
+  const nextStatus: PaymentEventStatus = prev === 'recorded' || prev === 'pending' ? prev : event.kind === 'internal_move' ? 'recorded' : 'pending';
+  db.prepare(
+    `UPDATE payment_events SET status = ?, ignored_prev_status = NULL, updated_at = ? WHERE id = ? AND owner_id = ? AND status = 'ignored' AND deleted_at IS NULL`,
+  ).run(nextStatus, nowIso(), id, ownerId);
+  return { ok: true, event: toPaymentEventView(getEventById(db, ownerId, id)!) };
 }
 
 export type DeletePaymentEventResult = {

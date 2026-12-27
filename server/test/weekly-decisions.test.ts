@@ -177,12 +177,95 @@ function addSubscription(
 
 function addReimbursement(
   db: any,
-  r: { id: string; owner: string; title: string; status: string; due?: string | null; amountCents?: number },
+  r: { id: string; owner: string; title: string; status: string; due?: string | null; amountCents?: number; settledCents?: number },
 ): void {
   db.prepare(
     `INSERT INTO reimbursements (id, owner_id, title, expected_amount_cents, settled_amount_cents, status, due_date, note, created_at, updated_at)
-     VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
-  ).run(r.id, r.owner, r.title, r.amountCents ?? 5000, r.status, r.due ?? null, '报销备注-私有', T_CREATED, T_CREATED);
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    r.id,
+    r.owner,
+    r.title,
+    r.amountCents ?? 5000,
+    r.settledCents ?? 0,
+    r.status,
+    r.due ?? null,
+    '报销备注-私有',
+    T_CREATED,
+    T_CREATED,
+  );
+}
+
+function addAfterSalesCase(
+  db: any,
+  c: { id: string; owner: string; title: string; status?: string; deadline?: string | null },
+): void {
+  db.prepare(
+    `INSERT INTO after_sales_cases (id, owner_id, title, note, status, deadline, version, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+  ).run(
+    c.id,
+    c.owner,
+    c.title,
+    '售后备注-私有',
+    c.status ?? 'open',
+    c.deadline ?? null,
+    T_CREATED,
+    T_CREATED,
+  );
+}
+
+function addAfterSalesItem(
+  db: any,
+  i: {
+    id: string;
+    caseId: string;
+    owner: string;
+    name: string;
+    status: string;
+    resolution?: string;
+    refundableCents: number;
+    deadline?: string | null;
+    lineNo?: number;
+  },
+): void {
+  db.prepare(
+    `INSERT INTO after_sales_items (id, case_id, owner_id, line_no, name, paid_cents, refundable_cents, resolution, status, deadline, note, version, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 1, ?, ?)`,
+  ).run(
+    i.id,
+    i.caseId,
+    i.owner,
+    i.lineNo ?? 1,
+    i.name,
+    i.refundableCents,
+    i.resolution ?? 'return',
+    i.status,
+    i.deadline ?? null,
+    '售后条目备注-私有',
+    T_CREATED,
+    T_CREATED,
+  );
+}
+
+function addAfterSalesRefund(
+  db: any,
+  r: { id: string; caseId: string; itemId: string; owner: string; amountCents: number; occurredAt?: string },
+): void {
+  db.prepare(
+    `INSERT INTO after_sales_refunds (id, case_id, item_id, owner_id, amount_cents, txn_id, occurred_at, note, idempotency_key, created_at)
+     VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
+  ).run(
+    r.id,
+    r.caseId,
+    r.itemId,
+    r.owner,
+    r.amountCents,
+    r.occurredAt ?? '2026-12-21',
+    '售后退款备注-私有',
+    r.id,
+    T_CREATED,
+  );
 }
 
 function addRecurring(
@@ -688,4 +771,307 @@ test('参数校验与鉴权：401、非法 scope/at/week_start、非法 action�
   // 停用成员不能读取队列
   db.prepare('UPDATE members SET is_active = 0 WHERE id = ?').run(a.id);
   assert.throws(() => buildWeeklyDecisionQueue(db, { id: a.id }, { at: AT_MON }), /成员不存在或已停用/);
+});
+
+test('报销文案：待处理改称“报销待到账”，部分到账显示剩余；知道了不结款，知道了/延后/忽略互不影响', async () => {
+  const ctx = await setup();
+  const { db, a, b } = ctx;
+
+  addReimbursement(db, { id: 'r_open', owner: a.id, title: '差旅报销', status: 'open', due: '2026-12-22', amountCents: 8800 });
+  addReimbursement(db, { id: 'r_part', owner: a.id, title: '部分到账的差旅费', status: 'partial', due: '2026-12-23', amountCents: 5000, settledCents: 2000 });
+  addReimbursement(db, { id: 'r_zero', owner: a.id, title: '状态异常的部分到账', status: 'partial', due: '2026-12-24', amountCents: 5000, settledCents: 5000 });
+  // 已结清的不出现；别人的报销（即便 partial）也不出现在甲这里
+  addReimbursement(db, { id: 'r_settled', owner: a.id, title: '已结清报销', status: 'settled', due: '2026-12-22' });
+  addReimbursement(db, { id: 'r_other', owner: b.id, title: '乙的报销', status: 'partial', due: '2026-12-22', amountCents: 5000, settledCents: 2500 });
+
+  const q = await getQueue(ctx, a, 'personal');
+  assert.equal(q.counts.visible, 3);
+  assert.equal(q.counts.shown, 3);
+  assert.deepEqual(q.counts.by_kind, { handoff: 0, todo: 0, renewal: 0, refund: 3 });
+  assert.deepEqual(
+    q.items.map((i: any) => i.id),
+    ['personal:reimbursement:r_open', 'personal:reimbursement:r_part', 'personal:reimbursement:r_zero'],
+  );
+  const [open, part, zero] = q.items;
+  assert.equal(open.source_type, 'reimbursement', '报销来源仍是 reimbursement（不是售后）');
+  assert.equal(open.kind, 'refund');
+  assert.equal(open.summary, '报销待到账：差旅报销');
+  assert.equal(open.due, '2026-12-22');
+  assert.equal(open.when, '2026-12-22');
+  assert.equal(open.route, '/reimbursements/r_open');
+  assert.equal(open.route_hint, '/reimbursements/r_open');
+  assert.equal(open.api_path, '/api/reimbursements/r_open');
+  assert.equal(open.done_meaning, 'acknowledge');
+  assert.deepEqual(open.actions, ['done', 'snooze', 'ignore']);
+
+  assert.equal(part.summary, '报销待到账（部分到账，剩余 30.00 元）：部分到账的差旅费');
+  assert.equal(part.route_hint, '/reimbursements/r_part');
+  assert.equal(zero.summary, '报销待到账（部分到账）：状态异常的部分到账');
+  const qJson = JSON.stringify(q);
+  assert.ok(!qJson.includes('退款待到账'), '报销不再写成“退款待到账”');
+  assert.ok(!qJson.includes('r_other'), '乙的报销不得进入甲的队列');
+  assert.ok(!qJson.includes('r_settled'), '已结清报销不得进入队列');
+  assert.ok(!qJson.includes('报销备注-私有'), '摘要不得带出私有备注');
+  assert.ok(!qJson.includes('乙的报销'));
+
+  // 知道了：只记录状态，不改报销单状态与已到账金额。
+  const done = await act(ctx, a, 'personal:reimbursement:r_part', { action: 'done', at: AT_MON });
+  assert.equal(done.status, 200, JSON.stringify(done.body));
+  assert.equal(done.body.source_mutated, false);
+  assert.equal(done.body.done_meaning, 'acknowledge');
+  const partRow = db.prepare('SELECT status, settled_amount_cents, expected_amount_cents FROM reimbursements WHERE id = ?').get('r_part') as any;
+  assert.equal(partRow.status, 'partial');
+  assert.equal(partRow.settled_amount_cents, 2000);
+  assert.equal(partRow.expected_amount_cents, 5000);
+
+  // 延后、忽略分别独立：从同一时点看各隐藏各的，互不覆盖。
+  const until = '2026-12-30T02:00:00.000Z';
+  const snoozed = await act(ctx, a, 'personal:reimbursement:r_open', { action: 'snooze', until, at: AT_MON });
+  assert.equal(snoozed.status, 200, JSON.stringify(snoozed.body));
+  assert.equal(snoozed.body.source_mutated, false);
+  const ignored = await act(ctx, a, 'personal:reimbursement:r_zero', { action: 'ignore', at: AT_MON });
+  assert.equal(ignored.status, 200, JSON.stringify(ignored.body));
+  assert.equal(ignored.body.source_mutated, false);
+
+  const after = await getQueue(ctx, a, 'personal');
+  assert.deepEqual(after.items, []);
+  assert.equal(after.counts.hidden_done, 1);
+  assert.equal(after.counts.hidden_snoozed, 1);
+  assert.equal(after.counts.hidden_ignored, 1);
+  assert.equal(after.counts.visible, 0);
+  const openRow = db.prepare('SELECT status, settled_amount_cents FROM reimbursements WHERE id = ?').get('r_open') as any;
+  const zeroRow = db.prepare('SELECT status, settled_amount_cents FROM reimbursements WHERE id = ?').get('r_zero') as any;
+  assert.deepEqual([openRow.status, openRow.settled_amount_cents], ['open', 0]);
+  assert.deepEqual([zeroRow.status, zeroRow.settled_amount_cents], ['partial', 5000]);
+
+  // 延后到点后只重现 r_open；done/ignore 的仍各自隐藏。
+  const dueAgain = await getQueue(ctx, a, 'personal', until);
+  assert.deepEqual(dueAgain.items.map((i: any) => i.id), ['personal:reimbursement:r_open']);
+  assert.equal(dueAgain.counts.hidden_done, 1);
+  assert.equal(dueAgain.counts.hidden_ignored, 1);
+
+  // 私人报销不进家庭队列/周报，也不泄露给乙。
+  const fam = await getQueue(ctx, a, 'family');
+  assert.deepEqual(fam.items, []);
+  assert.equal(fam.counts.by_kind.refund, 0);
+  for (const secret of ['r_open', 'r_part', 'r_zero', '差旅报销', '部分到账的差旅费', '报销备注-私有']) {
+    assert.ok(!JSON.stringify(fam).includes(secret), `家庭队列不得出现私有报销: ${secret}`);
+  }
+  const bQueue = await getQueue(ctx, b, 'personal');
+  assert.deepEqual(bQueue.items.map((i: any) => i.id), ['personal:reimbursement:r_other']);
+});
+
+test('售后条目：仅本人退货的待退款/部分到账进入个人队列；寄回/换货/保修不算退款；期限未知留空', async () => {
+  const ctx = await setup();
+  const { db, a, b } = ctx;
+
+  addAfterSalesCase(db, { id: 'c_a', owner: a.id, title: '甲的售后单' });
+  addAfterSalesCase(db, { id: 'c_b', owner: b.id, title: '乙的售后单' });
+
+  // 甲：应进入的三条
+  addAfterSalesItem(db, {
+    id: 'i_await', caseId: 'c_a', owner: a.id, name: '降噪耳机', status: 'awaiting_refund', refundableCents: 3000, deadline: '2027-01-05',
+  });
+  addAfterSalesItem(db, {
+    id: 'i_part', caseId: 'c_a', owner: a.id, name: '机械键盘', status: 'partially_refunded', refundableCents: 3000, deadline: null, lineNo: 2,
+  });
+  addAfterSalesRefund(db, { id: 'rf_part_1', caseId: 'c_a', itemId: 'i_part', owner: a.id, amountCents: 1200 });
+  addAfterSalesItem(db, {
+    id: 'i_bad_day', caseId: 'c_a', owner: a.id, name: '期限非法的充电线', status: 'awaiting_refund', refundableCents: 600, deadline: '2027-02-30', lineNo: 3,
+  });
+
+  // 甲：不符合退货待到账口径的条目（寄回、换货、资产、保修、已结清、已退完、一笔退超了）
+  addAfterSalesItem(db, {
+    id: 'i_shipped', caseId: 'c_a', owner: a.id, name: '只寄回未退款的耳机', status: 'return_shipped', refundableCents: 3000, deadline: '2027-01-05', lineNo: 4,
+  });
+  addAfterSalesItem(db, {
+    id: 'i_exchange', caseId: 'c_a', owner: a.id, name: '换货条目', resolution: 'exchange', status: 'awaiting_refund', refundableCents: 3000, deadline: '2027-01-05', lineNo: 5,
+  });
+  addAfterSalesItem(db, {
+    id: 'i_asset', caseId: 'c_a', owner: a.id, name: '转资产条目', resolution: 'asset', status: 'awaiting_refund', refundableCents: 3000, deadline: '2027-01-05', lineNo: 6,
+  });
+  addAfterSalesItem(db, {
+    id: 'i_warranty', caseId: 'c_a', owner: a.id, name: '保修条目', resolution: 'warranty', status: 'warranty_active', refundableCents: 3000, deadline: '2027-01-05', lineNo: 7,
+  });
+  addAfterSalesItem(db, {
+    id: 'i_warranty2', caseId: 'c_a', owner: a.id, name: '保修中伪造待到账', resolution: 'warranty', status: 'awaiting_refund', refundableCents: 3000, deadline: '2027-01-05', lineNo: 8,
+  });
+  addAfterSalesItem(db, {
+    id: 'i_settled', caseId: 'c_a', owner: a.id, name: '已结清条目', status: 'settled', refundableCents: 3000, deadline: '2027-01-05', lineNo: 9,
+  });
+  addAfterSalesItem(db, {
+    id: 'i_full', caseId: 'c_a', owner: a.id, name: '已退完的条目', status: 'partially_refunded', refundableCents: 1000, deadline: '2027-01-05', lineNo: 10,
+  });
+  addAfterSalesRefund(db, { id: 'rf_full_1', caseId: 'c_a', itemId: 'i_full', owner: a.id, amountCents: 1000 });
+  addAfterSalesItem(db, {
+    id: 'i_over', caseId: 'c_a', owner: a.id, name: '退款超可退额的条目', status: 'partially_refunded', refundableCents: 1000, deadline: '2027-01-05', lineNo: 11,
+  });
+  addAfterSalesRefund(db, { id: 'rf_over_1', caseId: 'c_a', itemId: 'i_over', owner: a.id, amountCents: 1500 });
+
+  // 归属不一致的脏数据：条目写甲但挂在乙的售后单下，不能算甲也不能算乙。
+  addAfterSalesItem(db, {
+    id: 'i_cross', caseId: 'c_b', owner: a.id, name: '跨归属脏条目', status: 'awaiting_refund', refundableCents: 700, deadline: '2027-01-06',
+  });
+  // 乙自己的退货条目（只在乙个人队列出现）。
+  addAfterSalesItem(db, {
+    id: 'i_b', caseId: 'c_b', owner: b.id, name: '乙的退货', status: 'awaiting_refund', refundableCents: 800, deadline: '2027-01-07',
+  });
+
+  const q = await getQueue(ctx, a, 'personal');
+  assert.equal(q.counts.visible, 3, '只有甲本人三名退货条目符合口径');
+  assert.equal(q.counts.shown, 3);
+  assert.deepEqual(q.counts.by_kind, { handoff: 0, todo: 0, renewal: 0, refund: 3 });
+  assert.deepEqual(q.items.map((i: any) => i.source_type), ['after_sales_item', 'after_sales_item', 'after_sales_item']);
+  // 排序：有期限的 i_await 在前；期限未知的按 id 稳定排序。
+  const awaitItem = q.items[0];
+  const badDayItem = q.items[1];
+  const partItem = q.items[2];
+  assert.deepEqual([awaitItem.source_id, badDayItem.source_id, partItem.source_id], ['c_a:i_await', 'c_a:i_bad_day', 'c_a:i_part']);
+
+  assert.equal(awaitItem.kind, 'refund');
+  assert.equal(awaitItem.id, 'personal:after_sales_item:c_a:i_await');
+  assert.equal(awaitItem.summary, '售后退货待到账：降噪耳机');
+  assert.equal(awaitItem.due, '2027-01-05');
+  assert.equal(awaitItem.when, '2027-01-05');
+  assert.equal(awaitItem.route, '/after-sales/c_a/i_await');
+  assert.equal(awaitItem.route_hint, '/after-sales/c_a/i_await');
+  assert.equal(awaitItem.api_path, '/api/after-sales/c_a');
+  assert.equal(awaitItem.actionable, true);
+  assert.deepEqual(awaitItem.actions, ['done', 'snooze', 'ignore']);
+  assert.equal(awaitItem.done_meaning, 'acknowledge');
+
+  assert.equal(partItem.id, 'personal:after_sales_item:c_a:i_part');
+  assert.equal(partItem.summary, '售后退货部分到账（剩余 18.00 元）：机械键盘');
+  assert.equal(partItem.due, null, '期限未知必须留空，不能用今天兜底');
+  assert.equal(partItem.when, null);
+  assert.equal(partItem.route_hint, '/after-sales/c_a/i_part');
+  assert.ok(partItem.summary.includes('18.00'), '部分到账显示剩余 3000-1200 分 = 18.00 元');
+
+  assert.equal(badDayItem.id, 'personal:after_sales_item:c_a:i_bad_day');
+  assert.equal(badDayItem.summary, '售后退货待到账：期限非法的充电线');
+  assert.equal(badDayItem.due, null, '非法期限按未知留空');
+
+  const qJson = JSON.stringify(q);
+  for (const excluded of [
+    'i_shipped', 'i_exchange', 'i_asset', 'i_warranty', 'i_warranty2', 'i_settled', 'i_full', 'i_over', 'i_cross', 'c_b:i_b',
+    '只寄回未退款的耳机', '换货条目', '转资产条目', '保修条目', '保修中伪造待到账', '已结清条目', '已退完的条目', '跨归属脏条目', '乙的退货',
+    '售后备注-私有', '售后条目备注-私有', '售后退款备注-私有',
+  ]) {
+    assert.ok(!qJson.includes(excluded), `不符合口径/不属本人/私有内容不应出现: ${excluded}`);
+  }
+  // 不能把售后条目叫成“报销”或沿用“退款待到账”旧文案。
+  assert.ok(!qJson.includes('报销'));
+  assert.ok(!qJson.includes('退款待到账'));
+
+  // 乙只看到自己的退货条目，看不到甲的单据/条目；也不把脏数据 i_cross 算给乙。
+  const bq = await getQueue(ctx, b, 'personal');
+  assert.deepEqual(bq.items.map((i: any) => i.source_type), ['after_sales_item']);
+  assert.equal(bq.items[0].id, 'personal:after_sales_item:c_b:i_b');
+  assert.equal(bq.items[0].summary, '售后退货待到账：乙的退货');
+  const bJson = JSON.stringify(bq);
+  for (const secret of ['c_a', 'i_await', 'i_part', 'i_cross', '降噪耳机', '机械键盘', '跨归属脏条目']) {
+    assert.ok(!bJson.includes(secret), `乙的个人队列不得出现甲的售后内容: ${secret}`);
+  }
+
+  // 私人售后绝不进入家庭队列/周报。
+  const fam = await getQueue(ctx, a, 'family');
+  assert.deepEqual(fam.items, []);
+  assert.equal(fam.counts.by_kind.refund, 0);
+  const famJson = JSON.stringify(fam);
+  for (const secret of ['c_a', 'c_b', 'i_await', 'i_part', 'i_bad_day', '降噪耳机', '机械键盘', '售后退货待到账', '售后单']) {
+    assert.ok(!famJson.includes(secret), `家庭队列不得出现私人售后: ${secret}`);
+  }
+
+  // 售后表缺失时静默跳过（不硬依赖模块表），不影响其它来源。
+  db.exec('DROP TABLE after_sales_refunds; DROP TABLE after_sales_items;');
+  const afterDrop = await getQueue(ctx, a, 'personal');
+  assert.deepEqual(afterDrop.items, []);
+  assert.equal(afterDrop.counts.visible, 0);
+  assert.equal(afterDrop.should_notify, false);
+});
+
+test('售后条目：每队列最多 3 项；知道了只写周决策状态不改售后/退款记录，延后/忽略独立；退完即消失', async () => {
+  const ctx = await setup();
+  const { db, a } = ctx;
+  addAfterSalesCase(db, { id: 'c1', owner: a.id, title: '甲的一单多件退货' });
+  addAfterSalesItem(db, { id: 'as_1', caseId: 'c1', owner: a.id, name: '退货一', status: 'awaiting_refund', refundableCents: 1000, deadline: '2027-01-02', lineNo: 1 });
+  addAfterSalesItem(db, { id: 'as_2', caseId: 'c1', owner: a.id, name: '退货二', status: 'awaiting_refund', refundableCents: 2000, deadline: '2027-01-03', lineNo: 2 });
+  addAfterSalesItem(db, { id: 'as_3', caseId: 'c1', owner: a.id, name: '退货三', status: 'partially_refunded', refundableCents: 3000, deadline: '2027-01-04', lineNo: 3 });
+  addAfterSalesRefund(db, { id: 'r3_1', caseId: 'c1', itemId: 'as_3', owner: a.id, amountCents: 1200 });
+  addAfterSalesItem(db, { id: 'as_4', caseId: 'c1', owner: a.id, name: '退货四', status: 'awaiting_refund', refundableCents: 4000, deadline: '2027-01-05', lineNo: 4 });
+
+  const q = await getQueue(ctx, a, 'personal');
+  assert.equal(q.counts.visible, 4);
+  assert.equal(q.counts.shown, 3, '每个队列最多返回 3 项');
+  assert.equal(q.items.length, 3);
+  assert.deepEqual(q.items.map((i: any) => i.id), [
+    'personal:after_sales_item:c1:as_1',
+    'personal:after_sales_item:c1:as_2',
+    'personal:after_sales_item:c1:as_3',
+  ]);
+  assert.equal(q.items[2].summary, '售后退货部分到账（剩余 18.00 元）：退货三');
+  assert.ok(!JSON.stringify(q).includes('as_4'), '第 4 项不返回');
+
+  const snapshot = () => db.prepare('SELECT id, status, settled_at, version FROM after_sales_items WHERE case_id = ? ORDER BY id').all('c1');
+  const before = snapshot();
+  const beforeRefunds = db.prepare('SELECT COUNT(*) AS n FROM after_sales_refunds WHERE case_id = ?').get('c1') as any;
+  const beforeCase = db.prepare('SELECT status, version FROM after_sales_cases WHERE id = ?').get('c1') as any;
+
+  // 知道了（as_3）：只写周决策状态，不改售后条目状态版本、不写退款流水。
+  const done = await act(ctx, a, 'personal:after_sales_item:c1:as_3', { action: 'done', at: AT_MON });
+  assert.equal(done.status, 200, JSON.stringify(done.body));
+  assert.equal(done.body.source_mutated, false);
+  assert.equal(done.body.done_meaning, 'acknowledge');
+  assert.equal(done.body.kind, 'refund');
+  assert.equal(done.body.source_type, 'after_sales_item');
+  assert.equal(done.body.source_id, 'c1:as_3');
+  assert.deepEqual(snapshot(), before, '知道了不得改写售后条目');
+  assert.deepEqual(db.prepare('SELECT status, version FROM after_sales_cases WHERE id = ?').get('c1'), beforeCase, '知道了不得改写售后单');
+  assert.equal((db.prepare('SELECT COUNT(*) AS n FROM after_sales_refunds WHERE case_id = ?').get('c1') as any).n, beforeRefunds.n);
+
+  // 延后 as_2、忽略 as_1：三个动作各管各的状态。
+  const until = '2026-12-30T02:00:00.000Z';
+  const snoozed = await act(ctx, a, 'personal:after_sales_item:c1:as_2', { action: 'snooze', until, at: AT_MON });
+  assert.equal(snoozed.status, 200, JSON.stringify(snoozed.body));
+  assert.equal(snoozed.body.source_mutated, false);
+  const ignored = await act(ctx, a, 'personal:after_sales_item:c1:as_1', { action: 'ignore', at: AT_MON });
+  assert.equal(ignored.status, 200, JSON.stringify(ignored.body));
+  assert.equal(ignored.body.source_mutated, false);
+  assert.deepEqual(snapshot(), before, '延后/忽略不得改写售后条目');
+
+  const afterActions = await getQueue(ctx, a, 'personal');
+  assert.deepEqual(afterActions.items.map((i: any) => i.id), ['personal:after_sales_item:c1:as_4']);
+  assert.equal(afterActions.counts.visible, 1);
+  assert.equal(afterActions.counts.hidden_done, 1);
+  assert.equal(afterActions.counts.hidden_snoozed, 1);
+  assert.equal(afterActions.counts.hidden_ignored, 1);
+
+  // 延后到点只重现 as_2；知道了/忽略的仍隐藏（done 是永久记录，不代表结款）。
+  const dueAgain = await getQueue(ctx, a, 'personal', until);
+  assert.deepEqual(dueAgain.items.map((i: any) => i.id), [
+    'personal:after_sales_item:c1:as_2',
+    'personal:after_sales_item:c1:as_4',
+  ]);
+  assert.equal(dueAgain.counts.hidden_done, 1);
+  assert.equal(dueAgain.counts.hidden_ignored, 1);
+
+  // 实际到账：只把退款登记为已发生，剩余的 as_4 退完后自动从队列消失。
+  addAfterSalesRefund(db, { id: 'r4_1', caseId: 'c1', itemId: 'as_4', owner: a.id, amountCents: 4000 });
+  const afterRefund = await getQueue(ctx, a, 'personal', until);
+  assert.ok(!afterRefund.items.some((i: any) => i.source_id === 'c1:as_4'), '剩余为 0 的售后条目不再提醒');
+  assert.equal(afterRefund.counts.visible, 1, '只剩延后的 as_2');
+  // 退款只来自售后登记；未登记的 as_2 仍然待到账，没有被“当作已退”。
+  assert.equal(afterRefund.items[0].source_id, 'c1:as_2');
+
+  // 结清 as_2 后（登记全额），延后中点也不再出现。
+  addAfterSalesRefund(db, { id: 'r2_1', caseId: 'c1', itemId: 'as_2', owner: a.id, amountCents: 2000 });
+  const allDone = await getQueue(ctx, a, 'personal', until);
+  assert.deepEqual(allDone.items, []);
+  assert.equal(allDone.should_notify, false);
+  // 知道了的 as_3 仍然只隐藏，期间没有自动结款：真实到了 1200 分，剩余 1800 分仍待收。
+  const as3Row = db.prepare('SELECT status, refundable_cents FROM after_sales_items WHERE id = ?').get('as_3') as any;
+  assert.equal(as3Row.status, 'partially_refunded');
+  assert.equal(as3Row.refundable_cents, 3000);
+  const refunded3 = db.prepare('SELECT COALESCE(SUM(amount_cents), 0) AS n FROM after_sales_refunds WHERE item_id = ?').get('as_3') as any;
+  assert.equal(refunded3.n, 1200, '知道了/延后/忽略都没有新增退款到账');
 });

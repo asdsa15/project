@@ -13,9 +13,11 @@
 import 'package:flutter/material.dart';
 
 import '../../services/app_state.dart';
+import '../pickup_cards/pickup_card_detail_sheet.dart';
+import '../pickup_cards/pickup_cards_models.dart';
 
 /// 责任记录的种类。界面标签固定为「家庭任务」「交接」。
-enum ResponsibilityKind { familyTask, handoff }
+enum ResponsibilityKind { familyTask, handoff, pickup }
 
 /// 一条责任记录的下一步状态。
 enum ResponsibilityBucket {
@@ -44,6 +46,7 @@ class ResponsibilityItem {
     required this.bucket,
     required this.nextStep,
     this.due,
+    this.pickupRaw,
   });
 
   /// 稳定且唯一的键：`task:<todo id>` / `handoff:<handoff id>`。
@@ -71,9 +74,21 @@ class ResponsibilityItem {
   /// 规范化后的截止日期字符串（通常为 YYYY-MM-DD）；无截止时间为 null。
   final String? due;
 
+  /// 家庭代取卡的原始同步视图（仅限代取卡条目）；点击时用于直达对应卡片。
+  final Map<String, dynamic>? pickupRaw;
+
   bool get isUnassigned => groupKey == 'unassigned';
 
-  String get kindLabel => kind == ResponsibilityKind.familyTask ? '家庭任务' : '交接';
+  String get kindLabel {
+    switch (kind) {
+      case ResponsibilityKind.familyTask:
+        return '家庭任务';
+      case ResponsibilityKind.handoff:
+        return '交接';
+      case ResponsibilityKind.pickup:
+        return '家庭代取';
+    }
+  }
 }
 
 /// 按负责人聚合的一组未处理事项。
@@ -115,6 +130,36 @@ class FamilyResponsibilityProjection {
   int get handoffCount =>
       items.where((i) => i.kind == ResponsibilityKind.handoff).length;
 
+  int get pickupCount =>
+      items.where((i) => i.kind == ResponsibilityKind.pickup).length;
+
+  int _handoffIn(ResponsibilityBucket b) => items
+      .where((i) => i.kind == ResponsibilityKind.handoff && i.bucket == b)
+      .length;
+
+  int _pickupIn(ResponsibilityBucket b) => items
+      .where((i) => i.kind == ResponsibilityKind.pickup && i.bucket == b)
+      .length;
+
+  int get handoffWaitingForMeCount =>
+      _handoffIn(ResponsibilityBucket.waitingForMe);
+
+  int get handoffAcceptedByMeCount =>
+      _handoffIn(ResponsibilityBucket.acceptedByMe);
+
+  int get handoffWaitingOthersCount =>
+      _handoffIn(ResponsibilityBucket.waitingOthers);
+
+  /// 家庭代取：等我接手 / 等我确认（如家人已取件）、我已接手、等别人处理。
+  int get pickupWaitingForMeCount =>
+      _pickupIn(ResponsibilityBucket.waitingForMe);
+
+  int get pickupAcceptedByMeCount =>
+      _pickupIn(ResponsibilityBucket.acceptedByMe);
+
+  int get pickupWaitingOthersCount =>
+      _pickupIn(ResponsibilityBucket.waitingOthers);
+
   int get waitingForMeCount =>
       items.where((i) => i.bucket == ResponsibilityBucket.waitingForMe).length;
 
@@ -128,7 +173,7 @@ class FamilyResponsibilityProjection {
 
   /// 顶部摘要：不臆造负责人，未指定数量单独说明。
   String get summaryText {
-    if (isEmpty) return '暂无需要跟进的家庭任务或交接';
+    if (isEmpty) return '暂无需要跟进的家庭事项';
     final base = '$total 项待跟进：$assignedCount 项有人负责';
     return unassignedCount > 0 ? '$base，$unassignedCount 项未指定负责人' : base;
   }
@@ -244,6 +289,7 @@ FamilyResponsibilityProjection projectFamilyResponsibility({
   required List<Map<String, dynamic>> handoffs,
   required List<Map<String, dynamic>> members,
   Map<String, dynamic>? currentMember,
+  List<Map<String, dynamic>> pickupCards = const <Map<String, dynamic>>[],
 }) {
   final people = _People(members: members, currentMember: currentMember);
   final items = <ResponsibilityItem>[];
@@ -359,6 +405,90 @@ FamilyResponsibilityProjection projectFamilyResponsibility({
     );
   }
 
+  // 家庭代取卡：只纳入活动状态（open / accepted / picked_up）且与当前成员
+  // 有真实关系的卡片（货主 / 已接手人 / 可接手的待接手卡）。不跨成员猜测归属。
+  final seenPickupIds = <String>{};
+  for (final row in pickupCards) {
+    final id = _s(row['id']);
+    if (id.isEmpty || !seenPickupIds.add(id)) continue;
+    if (_s(row['deleted_at']).isNotEmpty) continue;
+    final status = _s(row['status']).toLowerCase();
+    if (status != 'open' && status != 'accepted' && status != 'picked_up') {
+      continue;
+    }
+    final ownerId = _s(row['owner_id']);
+    final assigneeId = _s(row['assignee_id']);
+    final meId = people.meId;
+    final isOwner = meId.isNotEmpty && ownerId == meId;
+    final isAssignee = meId.isNotEmpty && assigneeId == meId;
+    final canAccept = row.containsKey('can_accept')
+        ? _truthy(row['can_accept'])
+        : (meId.isNotEmpty && !isOwner && assigneeId.isEmpty);
+    final rawTitle = _s(row['title']);
+    final title = safeSharedTitle(rawTitle);
+    final due = _normalizeDue(row['pickup_by']);
+
+    _Person person;
+    ResponsibilityBucket bucket;
+    String nextStep;
+    if (status == 'open') {
+      if (isOwner) {
+        person = _Person.me;
+        bucket = ResponsibilityBucket.waitingOthers;
+        nextStep = '等家人接手，或改为自取';
+      } else if (isAssignee || (assigneeId.isEmpty && canAccept)) {
+        person = _Person.me;
+        bucket = ResponsibilityBucket.waitingForMe;
+        nextStep = '待我接手';
+      } else {
+        // 无接手权限 / 与本人无关：不展示，避免把别人的待接手卡算给当前成员。
+        continue;
+      }
+    } else if (status == 'accepted') {
+      if (isAssignee) {
+        person = _Person.me;
+        bucket = ResponsibilityBucket.acceptedByMe;
+        nextStep = '我已接手，待取件';
+      } else if (isOwner) {
+        person = people.resolve(
+          assigneeId,
+          fallbackName: _s(row['assignee_name']),
+        );
+        bucket = ResponsibilityBucket.waitingOthers;
+        nextStep = person.isUnassigned ? '等待接手人取件' : '${person.label}已接手，待取件';
+      } else {
+        continue;
+      }
+    } else {
+      // picked_up：等货主确认。
+      if (isOwner) {
+        person = _Person.me;
+        bucket = ResponsibilityBucket.waitingForMe;
+        nextStep = '家人已取件，待我确认';
+      } else if (isAssignee) {
+        person = people.resolve(ownerId, fallbackName: _s(row['owner_name']));
+        bucket = ResponsibilityBucket.waitingOthers;
+        nextStep = person.isUnassigned ? '我已取件，待确认' : '我已取件，待${person.label}确认';
+      } else {
+        continue;
+      }
+    }
+    items.add(
+      ResponsibilityItem(
+        id: 'pickup:$id',
+        sourceId: id,
+        kind: ResponsibilityKind.pickup,
+        title: title,
+        groupKey: person.key,
+        groupLabel: person.label,
+        bucket: bucket,
+        nextStep: nextStep,
+        due: due,
+        pickupRaw: row,
+      ),
+    );
+  }
+
   final buckets = <String, List<ResponsibilityItem>>{};
   final labels = <String, String>{};
   for (final item in items) {
@@ -402,6 +532,7 @@ FamilyResponsibilityProjection familyResponsibilityFromState(AppState state) {
     handoffs: state.taskHandoffs,
     members: state.familyMembers,
     currentMember: state.currentMember,
+    pickupCards: state.pickupCards,
   );
 }
 
@@ -409,9 +540,16 @@ FamilyResponsibilityProjection familyResponsibilityFromState(AppState state) {
 ///
 /// 监听 [state] 的缓存刷新；展开后按负责人查看未完成的事项。
 class FamilyResponsibilitySection extends StatelessWidget {
-  const FamilyResponsibilitySection({super.key, required this.state});
+  const FamilyResponsibilitySection({
+    super.key,
+    required this.state,
+    this.onOpenPickupCard,
+  });
 
   final AppState state;
+
+  /// 测试/宿主可注入的代取卡打开回调；默认打开对应代取卡详情底部弹层。
+  final void Function(String cardId, PickupCard? initialCard)? onOpenPickupCard;
 
   @override
   Widget build(BuildContext context) {
@@ -420,6 +558,8 @@ class FamilyResponsibilitySection extends StatelessWidget {
       builder: (context, _) {
         return _ResponsibilityCard(
           projection: familyResponsibilityFromState(state),
+          state: state,
+          onOpenPickupCard: onOpenPickupCard,
         );
       },
     );
@@ -427,9 +567,15 @@ class FamilyResponsibilitySection extends StatelessWidget {
 }
 
 class _ResponsibilityCard extends StatelessWidget {
-  const _ResponsibilityCard({required this.projection});
+  const _ResponsibilityCard({
+    required this.projection,
+    required this.state,
+    this.onOpenPickupCard,
+  });
 
   final FamilyResponsibilityProjection projection;
+  final AppState state;
+  final void Function(String cardId, PickupCard? initialCard)? onOpenPickupCard;
 
   @override
   Widget build(BuildContext context) {
@@ -495,8 +641,20 @@ class _ResponsibilityCard extends StatelessWidget {
               if (p.handoffCount > 0) ...<Widget>[
                 const SizedBox(height: 8),
                 Text(
-                  '交接：等我接手 ${p.waitingForMeCount} · 我已接手 ${p.acceptedByMeCount} · 等别人处理 ${p.waitingOthersCount}',
+                  '交接：等我接手 ${p.handoffWaitingForMeCount} · 我已接手 ${p.handoffAcceptedByMeCount} · 等别人处理 ${p.handoffWaitingOthersCount}',
                   key: const ValueKey('responsibility_handoff_buckets'),
+                  style: TextStyle(
+                    fontSize: 12,
+                    height: 1.4,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+              ],
+              if (p.pickupCount > 0) ...<Widget>[
+                const SizedBox(height: 4),
+                Text(
+                  '家庭代取：待我处理 ${p.pickupWaitingForMeCount} · 我已接手 ${p.pickupAcceptedByMeCount} · 等别人处理 ${p.pickupWaitingOthersCount}',
+                  key: const ValueKey('responsibility_pickup_buckets'),
                   style: TextStyle(
                     fontSize: 12,
                     height: 1.4,
@@ -529,7 +687,7 @@ class _ResponsibilityCard extends StatelessWidget {
             ],
             const SizedBox(height: 4),
             Text(
-              p.isEmpty ? '只读 · 仅统计本机已同步的共享待办与交接；不包含私人待办。' : '只读 · 统计本机已同步的共享待办与交接；家务轮值、车辆任务未缓存到 AppState，暂未计入。未指定 = 原记录没有可识别的负责人。',
+              p.isEmpty ? '只读 · 仅统计本机已同步的共享待办、交接与家庭代取卡；不包含私人待办。' : '只读 · 统计本机已同步的共享待办、交接与家庭代取卡（代取卡点开可直达详情）；家务轮值、车辆任务未缓存到 AppState，暂未计入。未指定 = 原记录没有可识别的负责人。',
               key: const ValueKey('responsibility_scope_note'),
               style: TextStyle(
                 fontSize: 11,
@@ -609,64 +767,115 @@ class _ResponsibilityCard extends StatelessWidget {
 
   Widget _itemRow(BuildContext context, ResponsibilityItem item) {
     final cs = Theme.of(context).colorScheme;
-    final icon = item.kind == ResponsibilityKind.handoff
-        ? Icons.swap_horiz_rounded
-        : Icons.checklist_rtl_rounded;
-    return Padding(
-      key: ValueKey('responsibility_item_${item.id}'),
-      padding: const EdgeInsets.only(bottom: 6),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          Padding(
-            padding: const EdgeInsets.only(top: 2),
-            child: Icon(icon, size: 15, color: cs.onSurfaceVariant),
-          ),
-          const SizedBox(width: 6),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Text(
-                  item.title,
-                  style: TextStyle(
-                    fontSize: 13,
-                    height: 1.35,
-                    fontWeight: FontWeight.w500,
-                    color: cs.onSurface,
-                  ),
+    final IconData icon;
+    switch (item.kind) {
+      case ResponsibilityKind.handoff:
+        icon = Icons.swap_horiz_rounded;
+      case ResponsibilityKind.familyTask:
+        icon = Icons.checklist_rtl_rounded;
+      case ResponsibilityKind.pickup:
+        icon = Icons.inventory_2_outlined;
+    }
+    final isPickup = item.kind == ResponsibilityKind.pickup;
+    final row = Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        Padding(
+          padding: const EdgeInsets.only(top: 2),
+          child: Icon(icon, size: 15, color: cs.onSurfaceVariant),
+        ),
+        const SizedBox(width: 6),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Text(
+                item.title,
+                style: TextStyle(
+                  fontSize: 13,
+                  height: 1.35,
+                  fontWeight: FontWeight.w500,
+                  color: cs.onSurface,
                 ),
-                const SizedBox(height: 3),
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 3,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: <Widget>[
-                    _kindBadge(cs, item.kindLabel),
+              ),
+              const SizedBox(height: 3),
+              Wrap(
+                spacing: 6,
+                runSpacing: 3,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: <Widget>[
+                  _kindBadge(cs, item.kindLabel),
+                  Text(
+                    item.nextStep,
+                    style: TextStyle(
+                      fontSize: 12,
+                      height: 1.3,
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+                  if (item.due != null)
                     Text(
-                      item.nextStep,
+                      '截止 ${item.due}',
                       style: TextStyle(
                         fontSize: 12,
                         height: 1.3,
                         color: cs.onSurfaceVariant,
                       ),
                     ),
-                    if (item.due != null)
-                      Text(
-                        '截止 ${item.due}',
-                        style: TextStyle(
-                          fontSize: 12,
-                          height: 1.3,
-                          color: cs.onSurfaceVariant,
-                        ),
-                      ),
-                  ],
-                ),
-              ],
+                ],
+              ),
+            ],
+          ),
+        ),
+        if (isPickup)
+          Padding(
+            padding: const EdgeInsets.only(left: 4, top: 1),
+            child: Icon(
+              Icons.chevron_right_rounded,
+              size: 18,
+              color: cs.onSurfaceVariant,
             ),
           ),
-        ],
-      ),
+      ],
+    );
+    return Padding(
+      key: ValueKey('responsibility_item_${item.id}'),
+      padding: const EdgeInsets.only(bottom: 6),
+      child: isPickup
+          ? InkWell(
+              borderRadius: BorderRadius.circular(8),
+              onTap: () => _openPickupCard(context, item),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 2),
+                child: row,
+              ),
+            )
+          : row,
+    );
+  }
+
+  /// 一键直达这张代取卡自己的记录（底部弹层盖在当前页上，关闭后保留原页面位置）。
+  void _openPickupCard(BuildContext context, ResponsibilityItem item) {
+    final raw = item.pickupRaw;
+    PickupCard? initial;
+    if (raw != null) {
+      try {
+        final parsed = PickupCard.fromJson(raw);
+        initial = parsed.id == item.sourceId ? parsed : null;
+      } catch (_) {
+        initial = null;
+      }
+    }
+    final external = onOpenPickupCard;
+    if (external != null) {
+      external(item.sourceId, initial);
+      return;
+    }
+    showPickupCardDetailSheet(
+      context,
+      state: state,
+      cardId: item.sourceId,
+      initialCard: initial,
     );
   }
 

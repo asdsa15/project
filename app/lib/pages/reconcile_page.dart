@@ -9,10 +9,24 @@ import '../services/app_state.dart';
 import '../services/payment_inbox_service.dart';
 import '../theme/tokens.dart';
 import '../utils/duplicate_fingerprint.dart';
+import '../utils/payment_association.dart';
 import '../utils/payment_review_ui.dart';
 import '../utils/reconcile_cards.dart';
 import '../utils/reconcile_ignored_duplicates.dart';
 import '../utils/reconcile_merge.dart';
+import '../widgets/payment_association_dialog.dart';
+import '../widgets/txn_rule_preview_dialog.dart';
+
+/// 支付事件 resolve 的结果：取消由 null 表达；跳过与入账分别提示。
+class _ResolvePaymentOutcome {
+  const _ResolvePaymentOutcome.done(this.message) : skipped = false;
+  const _ResolvePaymentOutcome.skipped()
+    : message = '已跳过，本次未生成或改动流水',
+      skipped = true;
+
+  final String message;
+  final bool skipped;
+}
 
 /// 今日待核对（v1.7）：服务端 needs_me / system_retrying + 本机发件箱合并展示。
 ///
@@ -1319,6 +1333,19 @@ class _ReconcilePageState extends State<ReconcilePage> {
               categorySource: 'user',
             );
           },
+          onLearnRule: (data) async {
+            // 另选「以后同类也这样分」：入账成功后先预览再保存本人规则。
+            await previewAndSaveTxnRule(
+              context,
+              state: st,
+              counterparty: card.review?['counterparty']?.toString(),
+              merchant: card.review?['merchant']?.toString(),
+              note: buildPaymentReviewParseText(
+                card.review ?? const <String, dynamic>{},
+              ),
+              category: data.category,
+            );
+          },
           onDone: () {
             if (!mounted) return;
             _snack('已入账');
@@ -1461,9 +1488,7 @@ class _ReconcilePageState extends State<ReconcilePage> {
       confirmLabel: '确认入账',
     );
     if (!ok || !mounted) return;
-    await _runAction(item, () async {
-      await _client.resolvePaymentEvent(sid);
-    }, success: '已确认入账');
+    await _runResolvePayment(item, success: '已确认入账');
   }
 
   Future<void> _onAmount(BuildContext context, ReconcileItem item) async {
@@ -1475,9 +1500,111 @@ class _ReconcilePageState extends State<ReconcilePage> {
     }
     final cents = await _amountDialog(context, item);
     if (cents == null || !mounted) return;
-    await _runAction(item, () async {
-      await _client.resolvePaymentEvent(sid, amountCents: cents);
-    }, success: '已补金额并入账：¥${formatYuan(cents / 100)}');
+    await _runResolvePayment(
+      item,
+      amountCents: cents,
+      success: '已补金额并入账：¥${formatYuan(cents / 100)}',
+    );
+  }
+
+  /// 支付事件 resolve（确认入账/补金额）统一入口：409 关联候选/冲突时弹窗让用户
+  /// 明确选择并带 association 重试；取消则不标记已处理、不刷新、不写库。
+  Future<void> _runResolvePayment(
+    ReconcileItem item, {
+    int? amountCents,
+    required String success,
+  }) async {
+    if (_busy.contains(item.id)) return;
+    setState(() => _busy.add(item.id));
+    try {
+      final outcome = await _resolvePaymentWithAssociation(
+        item,
+        amountCents: amountCents,
+        fallbackSuccess: success,
+      );
+      if (!mounted) return;
+      setState(() => _busy.remove(item.id));
+      if (outcome == null) return; // 用户取消：不写入
+      if (outcome.skipped) {
+        _snack(outcome.message);
+        return;
+      }
+      setState(() => _handled.add(item.id));
+      _snack(outcome.message);
+      await _fetch(silent: true, tolerant: true);
+      final st = _state;
+      if (st != null &&
+          st.isConfigured &&
+          (widget.client == null || widget.state != null)) {
+        unawaited(st.syncAll());
+        unawaited(st.refreshReconcileLight());
+      }
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() => _busy.remove(item.id));
+      _snack(_actionErrorText(e));
+      if (e.statusCode == 409 || e.statusCode == 404 || e.statusCode == 400) {
+        await _fetch(silent: true, tolerant: true);
+      }
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _busy.remove(item.id));
+      _snack('处理失败，请检查网络后重试');
+    }
+  }
+
+  Future<_ResolvePaymentOutcome?> _resolvePaymentWithAssociation(
+    ReconcileItem item, {
+    int? amountCents,
+    required String fallbackSuccess,
+  }) async {
+    final sid = _sidOf(item, 'payment_event:');
+    Map<String, dynamic>? association;
+    PaymentAssociationIssue? previousIssue;
+    while (true) {
+      try {
+        await _client.resolvePaymentEvent(
+          sid,
+          amountCents: amountCents,
+          association: association,
+        );
+        final action = association?['action'];
+        final amountText = amountCents == null
+            ? ''
+            : '已补金额并入账：¥${formatYuan(amountCents / 100)}';
+        if (action == 'skip') {
+          return const _ResolvePaymentOutcome.skipped();
+        }
+        if (action == 'link') {
+          return _ResolvePaymentOutcome.done(
+            amountCents == null
+                ? '已关联到所选流水并入账'
+                : '$amountText（已关联所选流水）',
+          );
+        }
+        if (action == 'new') {
+          return _ResolvePaymentOutcome.done(
+            amountCents == null ? '已新建流水并入账' : '$amountText（已新建流水）',
+          );
+        }
+        return _ResolvePaymentOutcome.done(fallbackSuccess);
+      } on ApiException catch (e) {
+        final issue = PaymentAssociationIssue.tryParse(
+          code: e.code,
+          message: e.message,
+          body: e.body,
+        );
+        if (issue == null || e.statusCode != 409) rethrow;
+        if (!mounted) return null;
+        final merged = issue.withCandidates(
+          previousIssue?.candidates ?? const [],
+        );
+        final choice = await showPaymentAssociationDialog(context, issue: merged);
+        if (choice == null || !mounted) return null;
+        previousIssue = merged;
+        association = choice.toJson();
+      }
+    }
   }
 
   Future<void> _onIgnorePayment(
@@ -1948,6 +2075,7 @@ class PaymentReviewSubmit {
     required this.kind,
     required this.category,
     this.occurredAt,
+    this.learnRule = false,
   });
 
   final int amountCents;
@@ -1955,6 +2083,9 @@ class PaymentReviewSubmit {
   final String kind;
   final String category;
   final DateTime? occurredAt;
+
+  /// 是否另选了「以后同类也这样分」（默认 false：只改本笔）。
+  final bool learnRule;
 }
 
 /// v2.3 B2：核对入账面板——确认前明确显示「计入支出 / 计入收入 / 内部互转不计收支」；
@@ -1965,10 +2096,14 @@ class _PaymentReviewSheet extends StatefulWidget {
     required this.card,
     required this.onSubmit,
     required this.onDone,
+    this.onLearnRule,
   });
 
   final ReconcileCard card;
   final Future<void> Function(PaymentReviewSubmit data) onSubmit;
+
+  /// 提交成功且用户勾选「以后同类也这样分」时，先预览范围再保存本人规则。
+  final Future<void> Function(PaymentReviewSubmit data)? onLearnRule;
   final VoidCallback onDone;
 
   @override
@@ -1982,6 +2117,8 @@ class _PaymentReviewSheetState extends State<_PaymentReviewSheet> {
   bool _transfer = false;
   bool _busy = false;
   String? _error;
+  String _initialCategory = '';
+  bool _learnRule = false;
 
   @override
   void initState() {
@@ -2002,7 +2139,15 @@ class _PaymentReviewSheetState extends State<_PaymentReviewSheet> {
     } else if (_transfer) {
       _categoryCtrl.text = '转账';
     }
+    _initialCategory = _effectiveCategory();
   }
+
+  String _effectiveCategory() {
+    final raw = _categoryCtrl.text.trim();
+    return raw.isEmpty ? (_transfer ? '转账' : '其他') : raw;
+  }
+
+  bool get _categoryChanged => _effectiveCategory() != _initialCategory;
 
   @override
   void dispose() {
@@ -2027,8 +2172,8 @@ class _PaymentReviewSheetState extends State<_PaymentReviewSheet> {
       return;
     }
     final dir = _direction.isEmpty ? 'expense' : _direction;
-    final rawCat = _categoryCtrl.text.trim();
-    final category = rawCat.isEmpty ? (_transfer ? '转账' : '其他') : rawCat;
+    final category = _effectiveCategory();
+    final learnRule = _learnRule && _categoryChanged;
     final occurred = widget.card.occurredAt.isEmpty
         ? null
         : DateTime.tryParse(widget.card.occurredAt);
@@ -2044,8 +2189,25 @@ class _PaymentReviewSheetState extends State<_PaymentReviewSheet> {
           kind: kind,
           category: category,
           occurredAt: occurred,
+          learnRule: learnRule,
         ),
       );
+      if (learnRule && widget.onLearnRule != null) {
+        try {
+          await widget.onLearnRule!(
+            PaymentReviewSubmit(
+              amountCents: cents,
+              direction: dir,
+              kind: kind,
+              category: category,
+              occurredAt: occurred,
+              learnRule: true,
+            ),
+          );
+        } catch (_) {
+          // 规则保存失败不影响已成功的入账结果。
+        }
+      }
       if (!mounted) return;
       Navigator.of(context).pop(true);
       widget.onDone();
@@ -2242,6 +2404,25 @@ class _PaymentReviewSheetState extends State<_PaymentReviewSheet> {
               border: const OutlineInputBorder(),
             ),
           ),
+          if (_categoryChanged)
+            CheckboxListTile(
+              key: const Key('reconcile_review_learn_rule'),
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+              controlAffinity: ListTileControlAffinity.leading,
+              value: _learnRule,
+              onChanged: _busy
+                  ? null
+                  : (v) => setState(() => _learnRule = v ?? false),
+              title: const Text(
+                '以后同类也这样分',
+                style: TextStyle(fontSize: 12.5),
+              ),
+              subtitle: const Text(
+                '默认只改本笔；勾选后先预览，再保存本人规则（规则只补空分类）',
+                style: TextStyle(fontSize: 11),
+              ),
+            ),
           if (c.occurredAt.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(top: 8),

@@ -137,6 +137,10 @@ class FakePurchaseFlowServer {
       <String, Map<String, dynamic>>{};
   final Map<String, Map<String, dynamic>> receipts =
       <String, Map<String, dynamic>>{};
+
+  /// 共享授权：run_id → 授权列表（按 share_id 识别；撤销只改状态不删除）。
+  final Map<String, List<Map<String, dynamic>>> runShares =
+      <String, List<Map<String, dynamic>>>{};
   final Map<String, String> _receiptHashes = <String, String>{};
   final Map<String, Map<String, dynamic>> _storedPayloads =
       <String, Map<String, dynamic>>{};
@@ -163,6 +167,11 @@ class FakePurchaseFlowServer {
   onGetFamily;
   FakeReply Function(RecordedRequest req, FakePurchaseFlowServer srv)?
   onCreateRun;
+  FakeReply Function(RecordedRequest req, FakePurchaseFlowServer srv)?
+  onListShares;
+  FakeReply Function(RecordedRequest req, FakePurchaseFlowServer srv)? onShare;
+  FakeReply Function(RecordedRequest req, FakePurchaseFlowServer srv)?
+  onRevokeShares;
 
   String get baseUrl => 'http://127.0.0.1:${_server.port}';
 
@@ -271,6 +280,22 @@ class FakePurchaseFlowServer {
       if (seg.length == 4 && seg[3] == 'undo' && m == 'POST') {
         return (onUndoRun ?? defaultUndoRun)(req, this);
       }
+      if (seg.length >= 4 && seg[3] == 'shares') {
+        if (seg.length == 4 && m == 'GET') {
+          return (onListShares ?? defaultListShares)(req, this);
+        }
+        if (seg.length == 4 && m == 'POST') {
+          return (onShare ?? defaultShareRun)(req, this);
+        }
+        if (seg.length == 5 &&
+            seg[4] == 'revoke' &&
+            (m == 'POST' || m == 'DELETE')) {
+          return (onRevokeShares ?? defaultRevokeRunShares)(req, this);
+        }
+        if (seg.length == 4 && m == 'DELETE') {
+          return (onRevokeShares ?? defaultRevokeRunShares)(req, this);
+        }
+      }
     }
     return FakeReply(404, <String, dynamic>{
       'error': 'not_found',
@@ -280,6 +305,167 @@ class FakePurchaseFlowServer {
 
   static String _segment(RecordedRequest req, int index) =>
       Uri.decodeComponent(req.path.split('/')[index]);
+
+  // ---------------------------------------------------------------------------
+  // 默认实现：共享授权（仅 owner 语义由服务端负责；假服务只按 run 是否存在判断）
+  // ---------------------------------------------------------------------------
+
+  FakeReply defaultListShares(
+    RecordedRequest req,
+    FakePurchaseFlowServer srv,
+  ) {
+    final runId = _segment(req, 2);
+    if (!runs.containsKey(runId)) {
+      return FakeReply(404, <String, dynamic>{
+        'error': 'run_not_found',
+        'message': '购物计划不存在或无权访问',
+      });
+    }
+    return FakeReply(200, <String, dynamic>{
+      'run_id': runId,
+      'shares': <Map<String, dynamic>>[
+        for (final s in runShares[runId] ?? const <Map<String, dynamic>>[])
+          Map<String, dynamic>.from(s),
+      ],
+    });
+  }
+
+  Map<String, dynamic> _newShare(
+    String runId, {
+    required String scope,
+    String? viewerId,
+    Object? expiresAt,
+  }) {
+    return <String, dynamic>{
+      'share_id': 'share-${++_seq}',
+      'run_id': runId,
+      'scope': scope,
+      'viewer_id': viewerId,
+      'status': 'active',
+      'active': true,
+      'granted_by': 'u1',
+      'granted_at': '2026-12-27T04:00:00.000Z',
+      'expires_at': expiresAt is String && expiresAt.trim().isNotEmpty
+          ? expiresAt
+          : null,
+      'revoked_at': null,
+    };
+  }
+
+  FakeReply defaultShareRun(
+    RecordedRequest req,
+    FakePurchaseFlowServer srv,
+  ) {
+    final runId = _segment(req, 2);
+    if (!runs.containsKey(runId)) {
+      return FakeReply(404, <String, dynamic>{
+        'error': 'run_not_found',
+        'message': '购物计划不存在或无权访问',
+      });
+    }
+    final body = req.body;
+    final scope = (body['scope'] ?? 'family').toString();
+    final list = runShares.putIfAbsent(runId, () => <Map<String, dynamic>>[]);
+    if (scope == 'family') {
+      if (body['viewer_id'] != null ||
+          body['member_id'] != null ||
+          body['member_ids'] != null) {
+        return FakeReply(400, <String, dynamic>{
+          'error': 'invalid_share_scope',
+          'message': 'scope=family 时不能同时指定 viewer_id/member_id/member_ids',
+        });
+      }
+      list.add(_newShare(runId, scope: 'family', expiresAt: body['expires_at']));
+    } else if (scope == 'member') {
+      final viewers = <String>[];
+      void add(Object? v) {
+        final s = (v ?? '').toString().trim();
+        if (s.isNotEmpty && !viewers.contains(s)) viewers.add(s);
+      }
+      add(body['viewer_id']);
+      add(body['member_id']);
+      final many = body['member_ids'];
+      if (many is List) {
+        for (final v in many) {
+          add(v);
+        }
+      }
+      if (viewers.isEmpty) {
+        return FakeReply(400, <String, dynamic>{
+          'error': 'invalid_share_target',
+          'message': '指定成员共享需要 viewer_id',
+        });
+      }
+      for (final v in viewers) {
+        if (v == 'u1') {
+          return FakeReply(400, <String, dynamic>{
+            'error': 'invalid_share_target',
+            'message': '不能把购物计划共享给自己（owner 默认可见）',
+          });
+        }
+        list.add(
+          _newShare(
+            runId,
+            scope: 'member',
+            viewerId: v,
+            expiresAt: body['expires_at'],
+          ),
+        );
+      }
+    } else {
+      return FakeReply(400, <String, dynamic>{
+        'error': 'invalid_share_scope',
+        'message': 'scope 只能是 family 或 member',
+      });
+    }
+    return FakeReply(201, <String, dynamic>{
+      'run_id': runId,
+      'shares': <Map<String, dynamic>>[
+        for (final s in list) Map<String, dynamic>.from(s),
+      ],
+    });
+  }
+
+  FakeReply defaultRevokeRunShares(
+    RecordedRequest req,
+    FakePurchaseFlowServer srv,
+  ) {
+    final runId = _segment(req, 2);
+    if (!runs.containsKey(runId)) {
+      return FakeReply(404, <String, dynamic>{
+        'error': 'run_not_found',
+        'message': '购物计划不存在或无权访问',
+      });
+    }
+    final body = req.body;
+    final list = runShares.putIfAbsent(runId, () => <Map<String, dynamic>>[]);
+    final shareId = (body['share_id'] ?? '').toString().trim();
+    final scope = (body['scope'] ?? '').toString().trim();
+    final viewer = (body['viewer_id'] ?? '').toString().trim();
+    final all = body['all'] == true || (shareId.isEmpty && scope.isEmpty);
+    var revoked = 0;
+    for (final s in list) {
+      if (s['active'] != true) continue;
+      final match = all ||
+          (shareId.isNotEmpty && s['share_id'] == shareId) ||
+          (shareId.isEmpty &&
+              scope.isNotEmpty &&
+              s['scope'] == scope &&
+              (viewer.isEmpty || s['viewer_id'] == viewer));
+      if (!match) continue;
+      s['active'] = false;
+      s['status'] = 'revoked';
+      s['revoked_at'] = '2026-12-27T04:05:00.000Z';
+      revoked++;
+    }
+    return FakeReply(200, <String, dynamic>{
+      'run_id': runId,
+      'shares': <Map<String, dynamic>>[
+        for (final s in list) Map<String, dynamic>.from(s),
+      ],
+      'revoked_count': revoked,
+    });
+  }
 
   // ---------------------------------------------------------------------------
   // 默认实现：小票

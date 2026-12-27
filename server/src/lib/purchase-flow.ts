@@ -17,6 +17,13 @@ import { z } from 'zod';
 import { HttpError } from './sync.js';
 import { ensureInboxTables } from './ai-inbox.js';
 import {
+  associateVoucher,
+  associationFailure,
+  type AssociationChoice,
+  type AssociationResult,
+  type AssociationVoucher,
+} from './receipt-association.js';
+import {
   RECEIPT_STEPS,
   commitReceipt,
   ensureV19FinanceTables,
@@ -188,6 +195,7 @@ CREATE TABLE IF NOT EXISTS purchase_runs (
   title              TEXT NOT NULL,
   status             TEXT NOT NULL DEFAULT 'open',
   version            INTEGER NOT NULL DEFAULT 1,
+  instance_id        TEXT,
   receipt_id         TEXT,
   match_payload_hash TEXT,
   last_match_json    TEXT,
@@ -218,6 +226,28 @@ CREATE TABLE IF NOT EXISTS purchase_run_items (
   updated_at       TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_purchase_run_items_run ON purchase_run_items(run_id, kind);
+
+-- 家庭视图的显式共享授权：默认私有；只有 owner 显式授予且仍有效的授权才能被其他成员读取摘要。
+-- 每次读取都会重新核对查看者/被共享者是否仍为当前实例的活跃成员、授权是否被撤销或过期。
+CREATE TABLE IF NOT EXISTS purchase_run_shares (
+  id          TEXT PRIMARY KEY,
+  run_id      TEXT NOT NULL,
+  owner_id    TEXT NOT NULL,
+  scope       TEXT NOT NULL,             -- 'family'（当前实例全家） | 'member'（指定成员）
+  viewer_id   TEXT,                      -- family 为 NULL；member 为被授权成员 id
+  grant_key   TEXT NOT NULL,             -- 'family' | 'member:<viewer_id>'（唯一键，撤销后重新授予复用同一行）
+  instance_id TEXT NOT NULL,
+  status      TEXT NOT NULL DEFAULT 'active',  -- 'active' | 'revoked'
+  granted_by  TEXT NOT NULL,
+  granted_at  TEXT NOT NULL,
+  expires_at  TEXT,
+  revoked_at  TEXT,
+  revoked_by  TEXT,
+  created_at  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_purchase_run_shares_grant ON purchase_run_shares(run_id, grant_key);
+CREATE INDEX IF NOT EXISTS ix_purchase_run_shares_viewer ON purchase_run_shares(viewer_id, status);
 `;
 
 function ensureColumn(db: Database.Database, table: string, column: string, ddl: string): void {
@@ -244,6 +274,39 @@ export function ensurePurchaseFlowSchema(db: Database.Database): void {
   ensureColumn(db, 'purchase_receipts', 'txn_id', 'txn_id TEXT');
   ensureColumn(db, 'purchase_run_items', 'substitute_qty', 'substitute_qty REAL NOT NULL DEFAULT 0');
   ensureColumn(db, 'purchase_run_items', 'claim_released', 'claim_released INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'purchase_runs', 'instance_id', 'instance_id TEXT');
+  // 旧库本机运行记录归属当前实例；授权与读取都带 instance_id，迁移/复制来的其他实例数据不会被当成本实例数据。
+  const instanceId = currentInstanceId(db);
+  db.prepare(`UPDATE purchase_runs SET instance_id = ? WHERE instance_id IS NULL OR TRIM(instance_id) = ''`).run(instanceId);
+  db.prepare(`UPDATE purchase_run_shares SET instance_id = ? WHERE instance_id IS NULL OR TRIM(instance_id) = ''`).run(instanceId);
+}
+
+/** 当前服务端实例 id（持久化在 server_meta.instance_id，首次缺失时就地补建；与 db/index.ts 的保存约定一致）。 */
+function currentInstanceId(db: Database.Database): string {
+  db.exec(`CREATE TABLE IF NOT EXISTS server_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
+  const read = (): string => {
+    const row = db.prepare(`SELECT value FROM server_meta WHERE key = 'instance_id'`).get() as { value?: string } | undefined;
+    return typeof row?.value === 'string' ? row.value.trim() : '';
+  };
+  let id = read();
+  if (id === '') {
+    db.prepare(`INSERT OR IGNORE INTO server_meta (key, value) VALUES ('instance_id', ?)`).run(randomUUID());
+    id = read();
+  }
+  if (id === '') throw new Error('无法读取当前服务端实例标识');
+  return id;
+}
+
+type MemberStateRow = { id: string; is_active: number; deleted_at: string | null };
+
+/** 当前实例里仍然有效（未停用、未删除）的成员；仅凭请求里携带的成员编号不算有效身份。 */
+function loadLiveMember(db: Database.Database, memberId: unknown): MemberStateRow | undefined {
+  if (typeof memberId !== 'string' || memberId.trim() === '') return undefined;
+  const row = db
+    .prepare(`SELECT id, is_active, deleted_at FROM members WHERE id = ?`)
+    .get(memberId.trim()) as MemberStateRow | undefined;
+  if (!row || Number(row.is_active) !== 1 || row.deleted_at) return undefined;
+  return row;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -377,6 +440,7 @@ type RunRow = {
   title: string;
   status: string;
   version: number;
+  instance_id?: string | null;
   receipt_id: string | null;
   match_payload_hash: string | null;
   last_match_json: string | null;
@@ -803,20 +867,34 @@ function parseRequestedSteps(raw: unknown): ReceiptStep[] {
   return out;
 }
 
-type TransactionChoice = { mode: 'auto' } | { mode: 'new' } | { mode: 'link'; transaction_id: string };
+/**
+ * 交易归属的用户显式选择：
+ *   auto  —— 只在「没有任何同额同日候选/待绑定支付事件」时直接新建；存在候选时服务端返回 409 候选清单，
+ *            绝不因为只剩一笔就自动关联。
+ *   link  —— 关联原账（指定 transaction_id）。
+ *   new   —— 这是另一笔：新建交易，既有流水与待核对支付事件都不动。
+ *   later —— 稍后核对：本次不调用入账引擎，不写账本/清单/食材/价格/AI 子项，只保留小票草稿。
+ */
+type TransactionChoice =
+  | { mode: 'auto' }
+  | { mode: 'new' }
+  | { mode: 'link'; transaction_id: string }
+  | { mode: 'later' };
 
 function parseTransactionChoice(raw: unknown): TransactionChoice {
   if (raw === undefined || raw === null || raw === '' || raw === 'auto') return { mode: 'auto' };
   if (raw === 'new' || raw === 'create') return { mode: 'new' };
-  if (typeof raw === 'string') throw new HttpError(400, 'invalid_transaction_choice', 'transaction_choice 只能是 auto / new / {transaction_id}');
+  if (raw === 'later' || raw === 'postpone' || raw === 'defer') return { mode: 'later' };
+  if (typeof raw === 'string') throw new HttpError(400, 'invalid_transaction_choice', "transaction_choice 只能是 new / later / {transaction_id}（auto 仅为兼容缺省值，有候选时不会自动关联）");
   if (typeof raw === 'object' && !Array.isArray(raw)) {
     const o = raw as Record<string, unknown>;
     const tid = typeof o.transaction_id === 'string' ? o.transaction_id.trim() : typeof o.link_transaction_id === 'string' ? o.link_transaction_id.trim() : '';
     if (tid !== '') return { mode: 'link', transaction_id: tid };
     if (o.mode === 'new') return { mode: 'new' };
+    if (o.mode === 'later' || o.mode === 'postpone' || o.mode === 'defer') return { mode: 'later' };
     if (o.mode === 'auto' || o.mode === undefined) return { mode: 'auto' };
   }
-  throw new HttpError(400, 'invalid_transaction_choice', 'transaction_choice 只能是 auto / new / {transaction_id}');
+  throw new HttpError(400, 'invalid_transaction_choice', "transaction_choice 只能是 new / later / {transaction_id}（auto 仅为兼容缺省值，有候选时不会自动关联）");
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1158,13 +1236,16 @@ type TxnCandidate = {
   counterparty?: string | null;
   category?: string | null;
   source?: string | null;
+  /** B1 可信渠道交易号（旧库可能没有该列，此时恒为 null）。 */
+  channel_txn_no?: string | null;
   claimed_by_receipt_id: string | null;
 };
 
 function listSameAmountDayTxns(db: Database.Database, ownerId: string, paidCents: number, dayBj: string): TxnCandidate[] {
+  const channelCol = tableHasColumn(db, 'transactions', 'channel_txn_no') ? 'channel_txn_no' : 'NULL AS channel_txn_no';
   const rows = db
     .prepare(
-      `SELECT id, ROUND(amount, 2) AS amount, type, kind, note, occurred_at, confirm_status, counterparty, category, source
+      `SELECT id, ROUND(amount, 2) AS amount, type, kind, note, occurred_at, confirm_status, counterparty, category, source, ${channelCol}
          FROM transactions
         WHERE owner_id = ? AND deleted_at IS NULL AND type = 'expense'
           AND kind IN ('payment', 'auto_debit') AND confirm_status = 'confirmed'
@@ -1199,23 +1280,78 @@ function txnClaimedByOtherReceipts(db: Database.Database, ownerId: string, selfR
   return map;
 }
 
-function pendingPaymentEventsFor(db: Database.Database, ownerId: string, paidCents: number, dayBj: string): Array<{ id: string; amount_cents: number; occurred_at: string; merchant: string | null }> {
+function pendingPaymentEventsFor(
+  db: Database.Database,
+  ownerId: string,
+  paidCents: number,
+  dayBj: string,
+): Array<{ id: string; amount_cents: number; occurred_at: string; merchant: string | null; transaction_no: string | null }> {
   const hasTable = !!db.prepare(`SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'payment_events'`).get();
   if (!hasTable) return [];
+  const transactionNoCol = tableHasColumn(db, 'payment_events', 'transaction_no') ? 'transaction_no' : 'NULL AS transaction_no';
   const rows = db
     .prepare(
-      `SELECT id, amount_cents, direction, occurred_at, merchant
+      `SELECT id, amount_cents, direction, occurred_at, merchant, ${transactionNoCol}
          FROM payment_events
         WHERE owner_id = ? AND deleted_at IS NULL AND status IN ('pending', 'recorded')
           AND kind IN ('payment', 'auto_debit')
         ORDER BY occurred_at ASC, id ASC`,
     )
-    .all(ownerId) as Array<{ id: string; amount_cents: number | null; direction: string | null; occurred_at: string; merchant: string | null }>;
+    .all(ownerId) as Array<{
+    id: string;
+    amount_cents: number | null;
+    direction: string | null;
+    occurred_at: string;
+    merchant: string | null;
+    transaction_no: string | null;
+  }>;
   return rows
     .filter((e) => e.amount_cents !== null && e.amount_cents !== undefined && Number(e.amount_cents) === paidCents)
     .filter((e) => e.direction !== 'income' && e.direction !== 'refund')
     .filter((e) => beijingDayOfIso(e.occurred_at) === dayBj)
-    .map((e) => ({ id: e.id, amount_cents: Number(e.amount_cents), occurred_at: e.occurred_at, merchant: e.merchant }));
+    .map((e) => ({
+      id: e.id,
+      amount_cents: Number(e.amount_cents),
+      occurred_at: e.occurred_at,
+      merchant: e.merchant,
+      transaction_no: typeof e.transaction_no === 'string' && e.transaction_no.trim() ? e.transaction_no.trim() : null,
+    }));
+}
+
+/**
+ * B1：把购物小票的事实整理成与支付事件 / 账单导入 / 旧扫描 receipt-commit / AI 收件箱共用的关联凭证。
+ * 只填「可信」关系：
+ *  - `paymentEventId`：仅本人绑定且仍存在的事件；
+ *  - `transactionNo`：仅「本人绑定且处于待核对 / 已记录」的事件自带的渠道交易号（已 resolved 的事件以它指向的流水为准）；
+ *  - `confirmedTransactionId`：仅当 AI 收件箱恰好已落账一笔交易（已确认的凭证关系）。
+ * 其余情况 transactionNo / confirmedTransactionId 留空 → 即使只有一笔同日同额候选也只返回 needs_confirmation。
+ */
+function purchaseAssociationVoucher(
+  db: Database.Database,
+  ownerId: string,
+  receiptId: string,
+  payload: PurchasePayload,
+  aiCommittedTxnIds: string[],
+  explicit?: AssociationChoice | null,
+): AssociationVoucher {
+  const boundEvent = payload.matched_payment_event_id ? loadRow(db, 'payment_events', payload.matched_payment_event_id) : undefined;
+  const owned = !!boundEvent && boundEvent.owner_id === ownerId && !boundEvent.deleted_at;
+  const pendingBound = owned && (boundEvent!.status === 'pending' || boundEvent!.status === 'recorded');
+  const serial = pendingBound && typeof boundEvent!.transaction_no === 'string' ? boundEvent!.transaction_no.trim() : '';
+  return {
+    source: 'receipt',
+    voucherId: receiptId,
+    ownerId,
+    amountCents: payload.paid_cents,
+    direction: 'expense',
+    currency: 'CNY',
+    occurredAt: payload.occurred_at,
+    kind: 'payment',
+    transactionNo: serial || null,
+    paymentEventId: owned ? payload.matched_payment_event_id : null,
+    confirmedTransactionId: aiCommittedTxnIds.length === 1 ? (aiCommittedTxnIds[0] ?? null) : null,
+    explicit: explicit ?? null,
+  };
 }
 
 function ensureMatchedShoppingIdsValid(db: Database.Database, ownerId: string, ids: string[]): void {
@@ -1644,8 +1780,25 @@ export type PurchasePreviewResult = {
   steps: ReceiptStep[];
   version: number | null;
   status: string | null;
-  transaction_candidates: Array<TxnCandidate & { claimed_by_receipt_id: string | null }>;
-  pending_payment_events: Array<{ id: string; amount_cents: number; occurred_at: string; merchant: string | null }>;
+  transaction_candidates: Array<TxnCandidate & { claimed_by_receipt_id: string | null; selectable: boolean }>;
+  pending_payment_events: Array<{
+    id: string;
+    amount_cents: number;
+    occurred_at: string;
+    merchant: string | null;
+    transaction_no: string | null;
+  }>;
+  /** true = 提交时必须带显式 transaction_choice（关联原账 / 这是另一笔 / 稍后核对），不会自动关联。 */
+  transaction_choice_required: boolean;
+  /**
+   * B1 关联纯规则的预览结果（与提交层同一口径；additive，不改变既有字段语义）：
+   * - decision='reuse'：提交将复用 transactionId（可信关系：AI 唯一已落账 / 本人已 resolved 绑定事件 / 可信渠道交易号唯一匹配同号原账）；
+   * - decision='create'：提交将新建；
+   * - decision='needs_confirmation'：无可靠编号，candidates 为同日同额候选，必须带显式 transaction_choice（'new' 或 { transaction_id }），不会自动关联；
+   * - decision='conflict'：可信关系不符或被占用，differences / conflicts 说明原因；此情形 transaction_choice_required=false，
+   *   因为提交会直接 409（association_conflict / transaction_already_linked），不能用「选择另一笔」绕过。
+   */
+  transaction_association: AssociationResult;
   receipt: PurchaseReceiptView | null;
   ai_batch: { batch_id: string; items: Array<{ sub_item_id: string; action_type: string; title: string; status: string; result_id: string | null }> } | null;
   run: { id: string; status: string; version: number } | null;
@@ -1704,8 +1857,11 @@ export function previewPurchaseReceipt(db: Database.Database, member: PurchaseMe
 
   const claimedMap = txnClaimedByOtherReceipts(db, member.id, receiptId);
   const candidates = listSameAmountDayTxns(db, member.id, payload.paid_cents, beijingDayOfIso(payload.occurred_at))
-    .filter((c) => !claimedMap.has(c.id))
-    .map((c) => ({ ...c, claimed_by_receipt_id: claimedMap.get(c.id) ?? null }));
+    .map((c) => ({
+      ...c,
+      claimed_by_receipt_id: claimedMap.get(c.id) ?? null,
+      selectable: !claimedMap.has(c.id),
+    }));
   const events = pendingPaymentEventsFor(db, member.id, payload.paid_cents, beijingDayOfIso(payload.occurred_at));
 
   let aiBatch: PurchasePreviewResult['ai_batch'] = null;
@@ -1728,6 +1884,27 @@ export function previewPurchaseReceipt(db: Database.Database, member: PurchaseMe
     if (r && r.owner_id === member.id) run = { id: r.id, status: r.status, version: r.version };
   }
 
+  // 是否需要用户显式选择：与提交层同一口径，统一交给 lib/receipt-association.ts 的纯规则判断。
+  // 可信关系：AI 已落账的唯一一笔交易 / 本人已 resolved 的绑定事件 / 绑定事件带可信渠道交易号且恰好匹配唯一候选。
+  const aiCommittedTxnIds = aiBatch
+    ? [...new Set(aiBatch.items.filter((i) => i.action_type === 'transaction' && i.status === 'committed' && i.result_id).map((i) => i.result_id as string))]
+    : [];
+  const previewBoundEvent = payload.matched_payment_event_id ? loadRow(db, 'payment_events', payload.matched_payment_event_id) : undefined;
+  const previewBoundOwned = !!previewBoundEvent && previewBoundEvent.owner_id === member.id && !previewBoundEvent.deleted_at;
+  const previewAssoc = associateVoucher(db, purchaseAssociationVoucher(db, member.id, receiptId, payload, aiCommittedTxnIds));
+  let transactionChoiceRequired: boolean;
+  if (previewAssoc.decision === 'needs_confirmation') {
+    transactionChoiceRequired = true;
+  } else if (previewAssoc.decision === 'conflict') {
+    // 可信关系与候选不符 / 原账被占用：提交时会返回差异，不由「选择关联哪一笔」解决
+    transactionChoiceRequired = false;
+  } else if (previewAssoc.decision === 'create') {
+    // 新建：没有绑定本人事件、但存在同日同额待核对支付事件时仍需用户确认（“这是另一笔”）
+    transactionChoiceRequired = !previewBoundOwned && events.length > 0;
+  } else {
+    transactionChoiceRequired = false;
+  }
+
   return {
     receipt_id: receiptId,
     saved,
@@ -1744,6 +1921,8 @@ export function previewPurchaseReceipt(db: Database.Database, member: PurchaseMe
     status: row?.status ?? null,
     transaction_candidates: candidates,
     pending_payment_events: events,
+    transaction_choice_required: transactionChoiceRequired,
+    transaction_association: previewAssoc,
     receipt: existing ? buildReceiptView(db, existing) : null,
     ai_batch: aiBatch,
     run,
@@ -1772,8 +1951,22 @@ function yuanItems(payload: PurchasePayload) {
   }));
 }
 
+/**
+ * 与 receipt-commit 约定的交易关联选择（仅在用户显式选择、且没有可信支付事件/ AI 已确认关系时透传）：
+ *   { action: 'link', transaction_id } = 关联原账；{ action: 'new' } = 这是另一笔；{ action: 'skip' } = 暂不处理交易。
+ */
+export type ReceiptAssociationInput =
+  | { action: 'link'; transaction_id: string }
+  | { action: 'new' }
+  | { action: 'skip' };
+
 /** 唯一一次「分 → 元」换算；subtotal 纳入 surcharge 使既有 commitReceipt 的等式告警保持成立。 */
-export function buildReceiptYuanPayload(payload: PurchasePayload, matchedShoppingIds: string[], steps: ReceiptStep[]): Record<string, unknown> {
+export function buildReceiptYuanPayload(
+  payload: PurchasePayload,
+  matchedShoppingIds: string[],
+  steps: ReceiptStep[],
+  association?: ReceiptAssociationInput,
+): Record<string, unknown> {
   const subtotalYuan = payload.subtotal_cents === null ? null : (payload.subtotal_cents + payload.surcharge_cents) / 100;
   return {
     receipt_id: payload.receipt_id,
@@ -1788,6 +1981,7 @@ export function buildReceiptYuanPayload(payload: PurchasePayload, matchedShoppin
     receipt_url: payload.receipt_url,
     note: payload.note,
     category: payload.category,
+    ...(association ? { association } : {}),
     steps,
   };
 }
@@ -1805,6 +1999,32 @@ function hideCandidates(db: Database.Database, ids: string[]): string[] {
 function restoreHiddenCandidates(db: Database.Database, ids: string[]): void {
   const upd = db.prepare(`UPDATE transactions SET confirm_status = 'confirmed' WHERE id = ?`);
   for (const id of ids) upd.run(id);
+}
+
+type SuppressedEvent = { id: string; status: string };
+
+/**
+ * 在本次提交期间临时让「同日同额待核对支付事件」不满足 commitReceipt 的自动匹配条件
+ * （status IN pending/recorded）。用户选择「这是另一笔」或显式关联某笔原账时，绝不能顺带把
+ * 一笔待核对支付事件自动吸收进本次入账。提交结束（无论成功失败）立即恢复原状态，不产生净变更；
+ * 显式绑定 matched_payment_event_id 时不需要也不能调用本函数。
+ */
+function suppressPendingEventsForCommit(db: Database.Database, events: Array<{ id: string }>): SuppressedEvent[] {
+  const sel = db.prepare(`SELECT id, status FROM payment_events WHERE id = ? AND owner_id IS NOT NULL`);
+  const upd = db.prepare(`UPDATE payment_events SET status = 'ignored' WHERE id = ? AND status IN ('pending', 'recorded')`);
+  const suppressed: SuppressedEvent[] = [];
+  for (const e of events) {
+    const row = sel.get(e.id) as { id: string; status: string } | undefined;
+    if (!row) continue;
+    const info = upd.run(row.id);
+    if (info.changes > 0) suppressed.push({ id: row.id, status: row.status });
+  }
+  return suppressed;
+}
+
+function restoreSuppressedEvents(db: Database.Database, suppressed: SuppressedEvent[]): void {
+  const upd = db.prepare(`UPDATE payment_events SET status = ? WHERE id = ? AND status = 'ignored'`);
+  for (const e of suppressed) upd.run(e.status, e.id);
 }
 
 function actualLinesFromPayloadItems(payload: PurchasePayload): ActualLine[] {
@@ -1859,7 +2079,7 @@ export function commitPurchaseReceipt(
   db: Database.Database,
   member: PurchaseMember,
   rawBody: unknown,
-): PurchaseReceiptView & { idempotent: boolean } {
+): PurchaseReceiptView & { idempotent: boolean; deferred?: boolean } {
   ensurePurchaseFlowSchema(db);
   const raw = asRecord(rawBody);
   const receiptId = requireReceiptId(raw.receipt_id);
@@ -1945,6 +2165,22 @@ export function commitPurchaseReceipt(
     }
     db.prepare(`UPDATE purchase_receipts SET validation_json = ?, updated_at = ? WHERE receipt_id = ?`).run(JSON.stringify(validation), now, receiptId);
 
+    // 「稍后核对」：本次只保存/校验小票草稿，不调用入账引擎，不写账本、清单、食材、价格与 AI 子项。
+    // 这样用户之后补充支付事件绑定或选择原账时，不会撞上 commitReceipt 首次提交的 payload 哈希锁。
+    if (choice.mode === 'later') {
+      const progressedSteps = [...loadStepRows(db, receiptId).values()].filter((s) => s.status === 'ok' || s.status === 'failed');
+      if (progressedSteps.length > 0) {
+        // 已有入账（或失败重试中）步骤的小票不能再退回「稍后核对」，否则会把半提交小票当草稿返回。
+        throw new HttpError(409, 'receipt_in_progress', '该小票已有入账步骤，不能改为稍后核对；请继续原提交或先撤销', {
+          receipt_id: receiptId,
+          steps: progressedSteps.map((s) => s.step),
+        });
+      }
+      const draftFresh = loadReceipt(db, receiptId);
+      if (!draftFresh) throw new Error('purchase_receipts 读取失败');
+      return { ...buildReceiptView(db, draftFresh), idempotent: existedBefore, deferred: true };
+    }
+
     const prevSteps = loadStepRows(db, receiptId);
     const transactionAlreadyOk = prevSteps.get('transaction')?.status === 'ok';
     const txRequested = requestedSteps.includes('transaction');
@@ -1964,7 +2200,9 @@ export function commitPurchaseReceipt(
     let runReleaseIds: string[] = [];
     if (payload.run_id) {
       const r = loadRun(db, payload.run_id);
-      if (!r || r.owner_id !== member.id) throw new HttpError(404, 'run_not_found', '购物计划不存在或无权访问');
+      if (!r || r.owner_id !== member.id || !r.instance_id || r.instance_id !== currentInstanceId(db)) {
+        throw new HttpError(404, 'run_not_found', '购物计划不存在或无权访问');
+      }
       if (r.status === 'undone') throw new HttpError(409, 'run_undone', '购物计划已撤销，不能关联小票', { run_id: r.id });
       if (r.status === 'matched' && r.receipt_id !== receiptId) {
         throw new HttpError(409, 'run_not_open', '购物计划已匹配其他小票或已提交实际清单；如需重新关联请先撤销', {
@@ -2026,28 +2264,211 @@ export function commitPurchaseReceipt(
         if (!txnBefore.has(ev.linked_txn_id)) txnBefore.set(ev.linked_txn_id, loadCleanRow(db, 'transactions', ev.linked_txn_id));
       }
     }
-    // 自动匹配的支付事件（与 commitReceipt 的 predicate 一致）
-    let eventIdForUndo: string | null = null;
-    if (!payload.matched_payment_event_id) {
-      const evs = pendingPaymentEventsFor(db, member.id, payload.paid_cents, beijingDayOfIso(payload.occurred_at));
-      eventIdForUndo = evs[0]?.id ?? null;
-    } else {
-      eventIdForUndo = payload.matched_payment_event_id;
-    }
+    // 只有用户显式绑定的支付事件才算可靠关系；不再预选「第一笔待核对支付事件」去自动关联。
+    const eventIdForUndo: string | null = payload.matched_payment_event_id ?? null;
     const eventBefore = eventIdForUndo ? loadCleanRow(db, 'payment_events', eventIdForUndo) : null;
 
-    /* ---------- 4) 同额交易隔离决策（仅当 transaction 步骤本次要执行） ---------- */
+    /* ---------- 4) 同额交易隔离决策（仅当 transaction 步骤本次要执行） ----------
+     * 原则：没有任何可靠关系（显式选定的原账 / 显式绑定的支付事件 / AI 收件箱已落账交易）时，
+     * 即使只剩一笔同日同额候选或待核对支付事件，也不自动关联，而是 409 返回候选让用户明确选择：
+     *   {transaction_id} = 关联原账；'new' = 这是另一笔；'later' = 稍后核对（已在上方提前返回）。
+     * 「这是另一笔」和「关联原账」期间临时屏蔽待核对支付事件，避免 commitReceipt 内部自动吸收。
+     */
     let hiddenIds: string[] = [];
+    let suppressedEvents: SuppressedEvent[] = [];
+    /** 共用关联规则判定为「可信复用」的原账 id（由下面的关联决策写入，供透传给 commitReceipt）。 */
+    let autoLinkTxnId: string | null = null;
     let operationError: unknown = null;
     let result: ReceiptCommitResult | null = null;
     let aiPantryBefore: Map<string, Row | null> = new Map();
     try {
       if (txRequested && !transactionAlreadyOk) {
         const aiTxnIds = aiBinding ? aiBinding.committedTransactionIds : [];
-        if (aiTxnIds.length > 0) {
-          // AI 收件箱此前已直接落账的交易：必须领养它，不能另建/另链
-          const targetIds = [...new Set(aiTxnIds.map((x) => x.transaction_id))];
-          for (const t of targetIds) {
+        const aiTargetIds = [...new Set(aiTxnIds.map((x) => x.transaction_id))];
+        const boundEvent = payload.matched_payment_event_id ? loadRow(db, 'payment_events', payload.matched_payment_event_id) : undefined;
+        const boundEventOwned = !!boundEvent && boundEvent.owner_id === member.id && !boundEvent.deleted_at;
+        const boundEventResolvedTxnId =
+          boundEventOwned && boundEvent.status === 'resolved' && typeof boundEvent.linked_txn_id === 'string' && boundEvent.linked_txn_id
+            ? boundEvent.linked_txn_id
+            : null;
+        const boundEventPending = boundEventOwned && (boundEvent.status === 'pending' || boundEvent.status === 'recorded');
+        const unclaimed = txCandidates.filter((c) => !claimedByOther.has(c.id));
+        const pendingEvents = pendingPaymentEventsFor(db, member.id, payload.paid_cents, beijingDayOfIso(payload.occurred_at));
+        const candidateError = (assoc?: AssociationResult): HttpError => {
+          const candidateList: Array<Record<string, unknown>> = assoc
+            ? assoc.candidates.map((c) => ({
+                transaction_id: c.transaction_id,
+                id: c.transaction_id,
+                occurred_at: c.occurred_at,
+                note: c.note,
+                counterparty: c.counterparty ?? null,
+                claimed_by_receipt_id: null,
+              }))
+            : unclaimed.map((c) => ({
+                transaction_id: c.id,
+                id: c.id,
+                occurred_at: c.occurred_at,
+                note: c.note,
+                counterparty: c.counterparty ?? null,
+                claimed_by_receipt_id: null,
+              }));
+          return new HttpError(
+            409,
+            'receipt_transaction_candidates',
+            candidateList.length + pendingEvents.length > 1
+              ? '存在同额同日的交易候选或待核对支付事件，无法自动判断是否同一笔；请明确选择关联原账、这是另一笔或稍后核对'
+              : '有一笔同额同日的交易候选或待核对支付事件，系统不会自动关联；请明确选择关联原账、这是另一笔或稍后核对',
+            {
+              receipt_id: receiptId,
+              candidates: candidateList,
+              pending_payment_events: pendingEvents,
+              choices: {
+                link_existing: "transaction_choice: { transaction_id: '<候选 transaction_id>' }（关联原账）",
+                another: "transaction_choice: 'new'（这是另一笔，新建交易）",
+                later: "transaction_choice: 'later'（稍后核对，本次不入账）",
+              },
+              hint: "请明确选择：关联原账 / 这是另一笔('new') / 稍后核对('later')；金额日期相同本身不构成自动关联授权",
+            },
+          );
+        };
+        const requireLinkCandidate = (transactionId: string): TxnCandidate => {
+          const target = txCandidates.find((c) => c.id === transactionId);
+          if (!target) {
+            // 指定了不可用的交易编号：返回与候选的差异（不修改任何交易/小票），而不是静默落到新建或别的流水
+            const chosenRow = loadRow(db, 'transactions', transactionId);
+            const differences: Array<Record<string, unknown>> = [];
+            if (!chosenRow || chosenRow.owner_id !== member.id) {
+              differences.push({ field: 'transaction_id', chosen: transactionId, reason: 'not_found_or_not_owned' });
+            } else {
+              if (chosenRow.deleted_at) differences.push({ field: 'deleted_at', chosen: chosenRow.deleted_at, expected: null });
+              if (chosenRow.type !== 'expense') differences.push({ field: 'type', chosen: chosenRow.type, expected: 'expense' });
+              if (chosenRow.kind !== 'payment' && chosenRow.kind !== 'auto_debit') {
+                differences.push({ field: 'kind', chosen: chosenRow.kind, expected: ['payment', 'auto_debit'] });
+              }
+              if (chosenRow.confirm_status !== 'confirmed') {
+                differences.push({ field: 'confirm_status', chosen: chosenRow.confirm_status, expected: 'confirmed' });
+              }
+              const chosenCents = Math.round(Number(chosenRow.amount) * 100);
+              if (chosenCents !== payload.paid_cents) {
+                differences.push({ field: 'amount_cents', chosen: chosenCents, expected: payload.paid_cents });
+              }
+              const chosenDay = beijingDayOfIso(String(chosenRow.occurred_at ?? ''));
+              const expectedDay = beijingDayOfIso(payload.occurred_at);
+              if (chosenDay !== expectedDay) differences.push({ field: 'occurred_date_bj', chosen: chosenDay, expected: expectedDay });
+            }
+            throw new HttpError(400, 'invalid_transaction_choice', 'transaction_choice 指定的交易不在同成员、同额、同日、已确认的可关联支出候选中（未关联、未覆盖）', {
+              transaction_id: transactionId,
+              candidates: unclaimed.map((c) => ({ transaction_id: c.id, occurred_at: c.occurred_at })),
+              differences,
+            });
+          }
+          const claimedBy = claimedByOther.get(target.id);
+          if (claimedBy) {
+            throw new HttpError(409, 'transaction_already_linked', '该交易已被另一张仍有效的小票占用，不能再次关联（原账未被覆盖）', {
+              transaction_id: target.id,
+              linked_receipt_id: claimedBy,
+              differences: [{ field: 'txn_id', chosen: target.id, occupied_by: claimedBy }],
+            });
+          }
+          return target;
+        };
+        const associationConflict = (linkedTxnId: string, explicitChoice: string): HttpError =>
+          new HttpError(409, 'transaction_association_conflict', '支付事件已关联的原账与 transaction_choice 不一致；保留原关联，不覆盖', {
+            receipt_id: receiptId,
+            matched_payment_event_id: payload.matched_payment_event_id,
+            payment_event_linked_transaction_id: linkedTxnId,
+            transaction_choice: explicitChoice,
+            differences: [
+              { field: 'transaction_choice', chosen: explicitChoice, expected: linkedTxnId },
+              { field: 'payment_event.linked_txn_id', chosen: linkedTxnId, expected: explicitChoice },
+            ],
+          });
+
+        // ---- B1：关联判断统一交给 lib/receipt-association.ts 的纯规则（与支付事件 / 账单导入 / 旧扫描 / AI 收件箱同源）----
+        const associationChoice: AssociationChoice | null =
+          choice.mode === 'link' ? { action: 'link', transactionId: choice.transaction_id } : choice.mode === 'new' ? { action: 'new' } : null;
+        const assoc = associateVoucher(db, purchaseAssociationVoucher(db, member.id, receiptId, payload, aiTargetIds, associationChoice));
+
+        // 绑定事件不存在 / 属于他人 / 已忽略 / 状态不可用：沿用 commitReceipt 的既有校验报错，不自动关联任何东西
+        const deferBoundEventError =
+          !!payload.matched_payment_event_id && aiTargetIds.length === 0 && !boundEventResolvedTxnId && !boundEventPending;
+
+        // 旧契约适配：把共用规则的冲突翻译为原有错误码与字段（只读核对，不新增写操作、不覆盖原账）
+        const conflictError = (result: AssociationResult): HttpError => {
+          const occupied = result.conflicts.find((c) => c.code === 'transaction_occupied');
+          if (aiTargetIds.length > 0) {
+            // AI 收件箱此前已直接落账的交易：已确认的凭证关系，必须领养它，不能另建/另链
+            if (occupied && occupied.transactionId && claimedByOther.has(occupied.transactionId)) {
+              const claimedBy = claimedByOther.get(occupied.transactionId);
+              return new HttpError(409, 'transaction_already_linked', 'AI 收件箱已落账的原账已被另一张仍有效的小票占用，不能覆盖', {
+                transaction_id: occupied.transactionId,
+                linked_receipt_id: claimedBy,
+                differences: [{ field: 'txn_id', chosen: occupied.transactionId, occupied_by: claimedBy }],
+              });
+            }
+            if (boundEventResolvedTxnId && !aiTargetIds.includes(boundEventResolvedTxnId)) {
+              return associationConflict(boundEventResolvedTxnId, aiTargetIds.join(','));
+            }
+            if (choice.mode === 'new' || (choice.mode === 'link' && !aiTargetIds.includes(choice.transaction_id))) {
+              return new HttpError(409, 'ai_txn_already_committed', 'AI 收件箱已为该小票落账，请关联该交易（或先在 AI 收件箱撤销）', {
+                transaction_ids: aiTargetIds,
+              });
+            }
+            return new HttpError(409, 'ai_txn_incompatible', 'AI 收件箱已提交的交易与小票金额/日期/类型不一致，无法安全关联', {
+              transaction_id: result.transactionId ?? aiTargetIds[0] ?? null,
+              paid_cents: payload.paid_cents,
+              occurred_at: payload.occurred_at,
+              differences: result.differences,
+              conflicts: result.conflicts,
+            });
+          }
+          // 已 resolved 的支付事件绑定：显式 new / 改指其他流水 → 沿用 transaction_association_conflict，保留原关联
+          if (boundEventResolvedTxnId && (choice.mode === 'new' || (choice.mode === 'link' && choice.transaction_id !== boundEventResolvedTxnId))) {
+            return associationConflict(boundEventResolvedTxnId, choice.mode === 'new' ? 'new' : choice.transaction_id);
+          }
+          // 显式 link：目标不可用（400 invalid_transaction_choice）或被占用（409 transaction_already_linked）→ 沿用原有错误与差异
+          if (choice.mode === 'link') {
+            try {
+              requireLinkCandidate(choice.transaction_id);
+            } catch (e) {
+              if (e instanceof HttpError) return e;
+              throw e;
+            }
+          }
+          // 原账被另一张仍有效的小票 / 已确认凭证占用 → transaction_already_linked（附占用方与差异）
+          if (occupied) {
+            const occTxnId = occupied.transactionId ?? result.transactionId ?? null;
+            const occClaimed = occupied.claimedBy ?? null;
+            const linkedReceiptId = occClaimed && occClaimed.startsWith('receipt:') ? occClaimed.slice('receipt:'.length) : null;
+            return new HttpError(409, 'transaction_already_linked', '该交易已被另一张仍有效的小票或凭证占用，不能再次关联（原账未被覆盖）', {
+              receipt_id: receiptId,
+              transaction_id: occTxnId,
+              linked_receipt_id: linkedReceiptId,
+              ...(payload.matched_payment_event_id ? { matched_payment_event_id: payload.matched_payment_event_id } : {}),
+              differences: [{ field: 'txn_id', chosen: occTxnId, occupied_by: occClaimed }, ...result.differences],
+            });
+          }
+          // 其余（可信编号 / 事件绑定 / 已确认凭证关系与候选或所选流水不符）→ association_conflict，附差异与冲突，不覆盖
+          const failure = associationFailure(result);
+          return new HttpError(409, failure.code, failure.message, {
+            receipt_id: receiptId,
+            ...(payload.matched_payment_event_id ? { matched_payment_event_id: payload.matched_payment_event_id } : {}),
+            ...failure.extra,
+          });
+        };
+
+        if (deferBoundEventError) {
+          // 无效 / 他人 / 已忽略的绑定事件：不自动关联，交 commitReceipt 的既有校验报错
+          hiddenIds = [];
+        } else if (assoc.decision === 'needs_confirmation') {
+          // 无可靠关系时即使只有一笔同日同额候选也不自动关联：返回候选，要求用户明确选择
+          throw candidateError(assoc);
+        } else if (assoc.decision === 'conflict') {
+          // 可信关系 / 显式选择与候选不符，或原账已被占用：返回差异，不覆盖
+          throw conflictError(assoc);
+        } else if (aiTargetIds.length > 0) {
+          // AI 收件箱此前已直接落账的交易：已确认的凭证关系，必须领养它，不能另建/另链（规则已核对一致，这里保留旧错误码）
+          for (const t of aiTargetIds) {
             const c = txCandidates.find((x) => x.id === t);
             const txn = c ? loadRow(db, 'transactions', t) : undefined;
             if (!c || !txn) {
@@ -2057,50 +2478,71 @@ export function commitPurchaseReceipt(
                 occurred_at: payload.occurred_at,
               });
             }
+            const claimedBy = claimedByOther.get(t);
+            if (claimedBy) {
+              throw new HttpError(409, 'transaction_already_linked', 'AI 收件箱已落账的原账已被另一张仍有效的小票占用，不能覆盖', {
+                transaction_id: t,
+                linked_receipt_id: claimedBy,
+                differences: [{ field: 'txn_id', chosen: t, occupied_by: claimedBy }],
+              });
+            }
           }
-          if (choice.mode === 'new' || (choice.mode === 'link' && !targetIds.includes(choice.transaction_id))) {
+          if (boundEventResolvedTxnId && !aiTargetIds.includes(boundEventResolvedTxnId)) {
+            throw associationConflict(boundEventResolvedTxnId, aiTargetIds.join(','));
+          }
+          if (choice.mode === 'new' || (choice.mode === 'link' && !aiTargetIds.includes(choice.transaction_id))) {
             throw new HttpError(409, 'ai_txn_already_committed', 'AI 收件箱已为该小票落账，请关联该交易（或先在 AI 收件箱撤销）', {
-              transaction_ids: targetIds,
+              transaction_ids: aiTargetIds,
             });
           }
-          hiddenIds = txCandidates.filter((c) => !targetIds.includes(c.id)).map((c) => c.id);
+          hiddenIds = txCandidates.filter((c) => !aiTargetIds.includes(c.id)).map((c) => c.id);
+          if (assoc.decision === 'reuse' && assoc.transactionId) autoLinkTxnId = assoc.transactionId;
+          if (!(boundEventOwned && !boundEventResolvedTxnId)) {
+            // 没有可用的显式支付事件绑定：屏蔽自动事件匹配，确保领养的是 AI 已落账的交易
+            suppressedEvents = suppressPendingEventsForCommit(db, pendingEvents);
+          }
+        } else if (boundEventResolvedTxnId) {
+          // 显式绑定的支付事件已关联到一笔已确认交易：它是权威原账；规则已核对本人 / 方向 / 币种 / 金额 / 状态 / 占用
+          if (choice.mode === 'new') throw associationConflict(boundEventResolvedTxnId, 'new');
+          if (choice.mode === 'link' && choice.transaction_id !== boundEventResolvedTxnId) {
+            throw associationConflict(boundEventResolvedTxnId, choice.transaction_id);
+          }
+          hiddenIds = [];
+          if (assoc.decision === 'reuse' && assoc.transactionId) autoLinkTxnId = assoc.transactionId;
+        } else if (boundEventPending) {
+          // 显式绑定的是尚未关联交易的支付事件：事件本身是可靠来源，但尚未指向任何已有流水。
+          // 只有「事件带可信渠道交易号 且 与唯一一笔候选的 channel_txn_no 完全相同」才允许自动复用（由共用规则判断）；
+          // 其余只要有未占用候选（哪怕只有一笔），都必须由用户明确选择「关联原账 / 这是另一笔」，不自动合并。
+          if (choice.mode === 'new') {
+            hiddenIds = txCandidates.map((c) => c.id);
+          } else if (choice.mode === 'link') {
+            const target = requireLinkCandidate(choice.transaction_id);
+            hiddenIds = txCandidates.filter((c) => c.id !== target.id).map((c) => c.id);
+          } else if (assoc.decision === 'reuse' && assoc.transactionId) {
+            const trustedTxnId = assoc.transactionId;
+            hiddenIds = txCandidates.filter((c) => c.id !== trustedTxnId).map((c) => c.id);
+            autoLinkTxnId = trustedTxnId;
+          } else {
+            hiddenIds = txCandidates.map((c) => c.id);
+          }
+        } else if (payload.matched_payment_event_id) {
+          // 已由 deferBoundEventError 处理：交给 commitReceipt 的既有校验报错，这里不自动关联任何东西
+          hiddenIds = [];
         } else if (choice.mode === 'new') {
           hiddenIds = txCandidates.map((c) => c.id);
+          suppressedEvents = suppressPendingEventsForCommit(db, pendingEvents);
         } else if (choice.mode === 'link') {
-          const target = txCandidates.find((c) => c.id === choice.transaction_id);
-          if (!target) {
-            throw new HttpError(400, 'invalid_transaction_choice', 'transaction_choice 指定的交易不在同成员、同额、同日的可关联候选中', {
-              transaction_id: choice.transaction_id,
-              candidates: txCandidates
-                .filter((c) => !claimedByOther.has(c.id))
-                .map((c) => ({ transaction_id: c.id, occurred_at: c.occurred_at })),
-            });
-          }
-          const claimedBy = claimedByOther.get(target.id);
-          if (claimedBy) {
-            throw new HttpError(409, 'transaction_already_linked', '该交易已被另一张仍有效的小票占用，不能再次关联', {
-              transaction_id: target.id,
-              linked_receipt_id: claimedBy,
-            });
-          }
+          const target = requireLinkCandidate(choice.transaction_id);
           hiddenIds = txCandidates.filter((c) => c.id !== target.id).map((c) => c.id);
+          suppressedEvents = suppressPendingEventsForCommit(db, pendingEvents);
+        } else if (assoc.decision === 'reuse' && assoc.transactionId) {
+          hiddenIds = txCandidates.filter((c) => c.id !== assoc.transactionId).map((c) => c.id);
+          autoLinkTxnId = assoc.transactionId;
         } else {
-          const visible = txCandidates.filter((c) => !claimedByOther.has(c.id));
-          if (visible.length > 1) {
-            throw new HttpError(409, 'receipt_transaction_candidates', '存在多笔同额同日交易候选，无法自动判断是否同一笔；请传 transaction_choice', {
-              receipt_id: receiptId,
-              candidates: visible.map((c) => ({ transaction_id: c.id, occurred_at: c.occurred_at, note: c.note, counterparty: c.counterparty ?? null })),
-              hint: "transaction_choice: 'new' 新建交易，或 { transaction_id: '<候选 id>' } 关联已有交易",
-            });
-          }
-          if (visible.length === 0) {
-            hiddenIds = txCandidates.map((c) => c.id);
-          } else if (visible.length === 1) {
-            // 只剩一笔「未被其他 receipt 占用」的候选：把其余已被占用的候选临时隐藏（置 pending），
-            // 保证 commitReceipt 的自动关联只会挑到这一笔，而不是再次链到别人已认领的交易。
-            const visibleId = visible[0]?.id;
-            hiddenIds = txCandidates.filter((c) => c.id !== visibleId).map((c) => c.id);
-          }
+          // 没有任何可靠关系：不自动关联。只要存在待核对支付事件，就要求用户显式选择（“这是另一笔”）
+          if (pendingEvents.length > 0) throw candidateError();
+          // 无候选：正常新建交易（其余已占用候选临时隐藏，避免误链到别人已认领的流水）
+          hiddenIds = txCandidates.map((c) => c.id);
         }
         if (hiddenIds.length > 0) {
           const actuallyHidden = hideCandidates(db, hiddenIds);
@@ -2114,7 +2556,21 @@ export function commitPurchaseReceipt(
       }
 
       /* ---------- 6) 调既有 commitReceipt ---------- */
-      const yuanBody = buildReceiptYuanPayload(payload, matchedShoppingIds, requestedSteps);
+      // 把本层已核实的关联决定按 receipt-commit 的新约定透传给入账层（association 不参与 payload hash）：
+      //  - 用户显式 link/new：即使同时带 matched_payment_event_id 也透传（link=复用所选原账并让待处理事件指向它；new=另建一笔）；
+      //  - 共用规则判定为可信复用（AI 已落账交易 / 已 resolved 绑定事件 / 可信渠道交易号）：显式 link 该原账，由 commitReceipt 再做一次同样的核对；
+      //  - 无可靠关系且无候选：不传，由 receipt-commit 共用关联规则再核对一次后新建。
+      const associationForCommit: ReceiptAssociationInput | undefined =
+        txRequested && !transactionAlreadyOk
+          ? choice.mode === 'link'
+            ? { action: 'link', transaction_id: choice.transaction_id }
+            : choice.mode === 'new'
+              ? { action: 'new' }
+              : autoLinkTxnId
+                ? { action: 'link', transaction_id: autoLinkTxnId }
+                : undefined
+          : undefined;
+      const yuanBody = buildReceiptYuanPayload(payload, matchedShoppingIds, requestedSteps, associationForCommit);
       result = commitReceipt(db, member.id, yuanBody);
     } catch (err) {
       operationError = err;
@@ -2122,6 +2578,10 @@ export function commitPurchaseReceipt(
       if (hiddenIds.length > 0) {
         restoreHiddenCandidates(db, hiddenIds);
         hiddenIds = [];
+      }
+      if (suppressedEvents.length > 0) {
+        restoreSuppressedEvents(db, suppressedEvents);
+        suppressedEvents = [];
       }
     }
     if (operationError) throw operationError;
@@ -2542,8 +3002,8 @@ export function createShoppingRun(db: Database.Database, member: PurchaseMember,
     const now = nowIso();
     const runId = randomUUID();
     db.prepare(
-      `INSERT INTO purchase_runs (id, owner_id, title, status, version, created_at, updated_at) VALUES (?, ?, ?, 'open', 1, ?, ?)`,
-    ).run(runId, member.id, title, now, now);
+      `INSERT INTO purchase_runs (id, owner_id, title, status, version, instance_id, created_at, updated_at) VALUES (?, ?, ?, 'open', 1, ?, ?, ?)`,
+    ).run(runId, member.id, title, currentInstanceId(db), now, now);
     const journalCtx: JournalCtx = { ownerId: member.id, receiptId: null, runId, step: 'claim' };
     const sel = db.prepare(`SELECT * FROM shopping_items WHERE id = ?`);
     for (let i = 0; i < rawItems.length; i += 1) {
@@ -2602,8 +3062,50 @@ export function getShoppingRun(db: Database.Database, member: PurchaseMember, ra
   ensurePurchaseFlowSchema(db);
   const runId = typeof rawRunId === 'string' ? rawRunId.trim() : '';
   const row = runId ? loadRun(db, runId) : undefined;
-  if (!row || row.owner_id !== member.id) throw new HttpError(404, 'run_not_found', '购物计划不存在或无权访问');
+  if (!row || row.owner_id !== member.id || !runBelongsToCurrentInstance(db, row) || !loadLiveMember(db, member?.id)) {
+    throw new HttpError(404, 'run_not_found', '购物计划不存在或无权访问');
+  }
   return buildRunView(db, row);
+}
+
+/**
+ * 「照上次买」：只读返回当前成员本人最近一份「已核对且未撤销」的购物清单。
+ *  - 仅本人（owner_id）、当前实例（instance_id 一致）、当前仍有效的成员可读；
+ *  - 仅 status='matched' 且 undone_at 为空；open/draft/undone 及其他成员、其他实例清单一律不可见；
+ *  - 按 matched_at 倒序（缺失时退到 updated_at，再以 rowid 保证确定性）取 1 份；
+ *  - 返回完整 ShoppingRunView（沿用 buildRunView），不包含小票金额、支付或凭证字段。
+ * 无可返回清单时返回 { run: null }，不抛错、不写任何数据。
+ */
+export function getRecentMatchedShoppingRun(db: Database.Database, member: PurchaseMember): { run: ShoppingRunView | null } {
+  ensurePurchaseFlowSchema(db);
+  const memberId = typeof member?.id === 'string' ? member.id.trim() : '';
+  const live = loadLiveMember(db, memberId);
+  if (!live) return { run: null };
+  const instanceId = currentInstanceId(db);
+  const row = db
+    .prepare(
+      `SELECT * FROM purchase_runs
+        WHERE owner_id = ?
+          AND status = 'matched'
+          AND (undone_at IS NULL OR TRIM(undone_at) = '')
+          AND instance_id = ?
+        ORDER BY CASE WHEN matched_at IS NULL OR TRIM(matched_at) = '' THEN 1 ELSE 0 END ASC,
+                 matched_at DESC,
+                 updated_at DESC,
+                 rowid DESC
+        LIMIT 1`,
+    )
+    .get(live.id, instanceId) as RunRow | undefined;
+  if (
+    !row ||
+    row.owner_id !== live.id ||
+    row.status !== 'matched' ||
+    row.undone_at !== null ||
+    !runBelongsToCurrentInstance(db, row)
+  ) {
+    return { run: null };
+  }
+  return { run: buildRunView(db, row) };
 }
 
 export type FamilyRunResult = {
@@ -2613,12 +3115,88 @@ export type FamilyRunResult = {
   items: Array<{ title: string; qty: string; status: string }>;
 };
 
-/** 家庭视图：只返回 title、数量、状态；绝不包含价格/支付/账本/认领人/成员等私有信息。 */
-export function getShoppingRunFamily(db: Database.Database, _member: PurchaseMember, rawRunId: unknown): FamilyRunResult {
+function runBelongsToCurrentInstance(db: Database.Database, row: RunRow): boolean {
+  return typeof row.instance_id === 'string' && row.instance_id !== '' && row.instance_id === currentInstanceId(db);
+}
+
+type RunShareRow = {
+  id: string;
+  run_id: string;
+  owner_id: string;
+  scope: string;
+  viewer_id: string | null;
+  grant_key: string;
+  instance_id: string;
+  status: string;
+  granted_by: string;
+  granted_at: string;
+  expires_at: string | null;
+  revoked_at: string | null;
+  revoked_by: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+function shareStillActive(share: RunShareRow, nowMs = Date.now()): boolean {
+  if (share.status !== 'active' || share.revoked_at) return false;
+  if (share.expires_at) {
+    const t = Date.parse(share.expires_at);
+    if (!Number.isFinite(t) || t <= nowMs) return false;
+  }
+  return true;
+}
+
+/**
+ * 逐次核对家庭视图读取权限（不缓存、不信任请求里自带的角色/共享范围）：
+ *   1. 查看者必须是当前实例里仍有效（is_active=1 且未删除/未退出）的成员；仅登录或知道 run id 不算授权；
+ *   2. 清单必须属于当前实例（instance_id 一致），避免另一实例里同编号成员看到本实例/迁移来的数据；
+ *   3. owner 本人可读（仍要求 1、2）；其他成员必须有一条仍有效（active、未撤销、未过期、同实例、同 owner）的授权，
+ *      且授权范围在本次读取时仍然覆盖该查看者（family=当前实例全部活跃成员；member=被指定的那个成员）；
+ *   4. owner 已停用/删除或清单已撤销时，其他成员一律不能再看；
+ *   5. 每次读取都重新查 members 与 purchase_run_shares，撤权/停用/过期/退出即时生效。
+ */
+function authorizeFamilyRunRead(db: Database.Database, rawMember: PurchaseMember | null | undefined, row: RunRow): boolean {
+  const viewer = rawMember && typeof rawMember === 'object' ? rawMember : undefined;
+  const viewerRow = viewer ? loadLiveMember(db, viewer.id) : undefined;
+  if (!viewerRow) return false;
+  if (!runBelongsToCurrentInstance(db, row)) return false;
+  if (row.owner_id === viewerRow.id) return true;
+  if (row.status === 'undone') return false;
+  const ownerRow = loadLiveMember(db, row.owner_id);
+  if (!ownerRow) return false;
+  const instanceId = currentInstanceId(db);
+  const nowMs = Date.now();
+  const shares = db
+    .prepare(`SELECT * FROM purchase_run_shares WHERE run_id = ? AND status = 'active' AND revoked_at IS NULL`)
+    .all(row.id) as RunShareRow[];
+  for (const share of shares) {
+    if (share.instance_id !== instanceId || share.instance_id !== row.instance_id) continue;
+    if (share.owner_id !== row.owner_id) continue;
+    if (!shareStillActive(share, nowMs)) continue;
+    if (share.scope === 'family') {
+      // 有效范围 = 授权所属实例内的全部当前活跃成员（查看者已在上方核对为活跃成员）
+      return true;
+    }
+    if (share.scope === 'member' && share.viewer_id === viewerRow.id) {
+      // 被授权成员本身也必须仍是活跃成员（上方已核对），停用/退出后立即失效
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 家庭视图：只返回 title、数量、状态；绝不包含价格/支付/账本/认领人/成员/授权等私有信息。
+ * 未获授权（含仅登录、仅知道 run id、授权已撤销/过期、查看者或 owner 已停用）统一按不存在处理，避免枚举。
+ */
+export function getShoppingRunFamily(db: Database.Database, member: PurchaseMember, rawRunId: unknown): FamilyRunResult {
   ensurePurchaseFlowSchema(db);
   const runId = typeof rawRunId === 'string' ? rawRunId.trim() : '';
   const row = runId ? loadRun(db, runId) : undefined;
-  if (!row) throw new HttpError(404, 'run_not_found', '购物计划不存在');
+  if (!row) throw new HttpError(404, 'run_not_found', '购物计划不存在或未获共享授权');
+  if (!authorizeFamilyRunRead(db, member, row)) {
+    throw new HttpError(404, 'run_not_found', '购物计划不存在或未获共享授权');
+  }
   const items = loadRunItems(db, row.id);
   return {
     run_id: row.id,
@@ -2640,6 +3218,219 @@ function qtySuffix(text: string | null): string {
   if (!text) return '';
   const m = /^\s*\d+(?:\.\d+)?\s*(.*)$/.exec(text);
   return m && m[1] ? m[1].trim() : '';
+}
+
+/* -------------------------------------------------------------------------- */
+/* 家庭视图的共享授权管理（仅清单 owner 可管理；读取授权见 authorizeFamilyRunRead） */
+/* -------------------------------------------------------------------------- */
+
+export type ShoppingRunShareView = {
+  share_id: string;
+  run_id: string;
+  scope: 'family' | 'member';
+  viewer_id: string | null;
+  status: 'active' | 'revoked' | 'expired';
+  active: boolean;
+  granted_by: string;
+  granted_at: string;
+  expires_at: string | null;
+  revoked_at: string | null;
+  revoked_by: string | null;
+  updated_at: string;
+};
+
+export type ShoppingRunShareList = { run_id: string; shares: ShoppingRunShareView[] };
+export type ShoppingRunShareRevokeResult = ShoppingRunShareList & { revoked_count: number };
+
+function toShareView(share: RunShareRow): ShoppingRunShareView {
+  const expired = share.status === 'active' && !!share.expires_at && !(Date.parse(share.expires_at) > Date.now());
+  return {
+    share_id: share.id,
+    run_id: share.run_id,
+    scope: share.scope === 'family' ? 'family' : 'member',
+    viewer_id: share.viewer_id ?? null,
+    status: share.status === 'revoked' ? 'revoked' : expired ? 'expired' : 'active',
+    active: shareStillActive(share),
+    granted_by: share.granted_by,
+    granted_at: share.granted_at,
+    expires_at: share.expires_at,
+    revoked_at: share.revoked_at,
+    revoked_by: share.revoked_by,
+    updated_at: share.updated_at,
+  };
+}
+
+function loadRunShares(db: Database.Database, runId: string): RunShareRow[] {
+  return db
+    .prepare(`SELECT * FROM purchase_run_shares WHERE run_id = ? ORDER BY created_at ASC, id ASC`)
+    .all(runId) as RunShareRow[];
+}
+
+/** 授权管理入口：必须是当前实例里仍有效的清单 owner；已撤销的清单不允许再新增授权（但允许撤销旧授权）。 */
+function requireOwnedRunForShareAdmin(
+  db: Database.Database,
+  member: PurchaseMember,
+  rawRunId: unknown,
+  opts: { allowUndone: boolean },
+): RunRow {
+  const runId = typeof rawRunId === 'string' ? rawRunId.trim() : '';
+  const row = runId ? loadRun(db, runId) : undefined;
+  const viewer = loadLiveMember(db, member && typeof member === 'object' ? member.id : '');
+  if (!row || !viewer || row.owner_id !== viewer.id || !runBelongsToCurrentInstance(db, row)) {
+    throw new HttpError(404, 'run_not_found', '购物计划不存在或无权访问');
+  }
+  if (row.status === 'undone' && !opts.allowUndone) {
+    throw new HttpError(409, 'run_undone', '购物计划已撤销，不能再新增共享授权', { run_id: row.id });
+  }
+  return row;
+}
+
+function normalizeShareExpiresAt(raw: unknown): string | null {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw !== 'string') throw new HttpError(400, 'invalid_expires_at', 'expires_at 必须为 ISO 8601 时间字符串或 null');
+  const ms = Date.parse(raw);
+  if (!Number.isFinite(ms)) throw new HttpError(400, 'invalid_expires_at', 'expires_at 不是有效的时间');
+  if (ms <= Date.now()) throw new HttpError(400, 'share_expiry_in_past', 'expires_at 必须晚于当前时间');
+  return new Date(ms).toISOString();
+}
+
+const shareRunBodySchema = z.object({
+  scope: z.enum(['family', 'member']).nullish(),
+  viewer_id: z.string().nullish(),
+  member_id: z.string().nullish(),
+  member_ids: z.array(z.string()).nullish(),
+  expires_at: z.string().nullish(),
+});
+
+/**
+ * 显式共享家庭视图摘要。默认私有：不调用本函数就没有任何其他成员能看到该清单。
+ * - scope='family'：共享给当前实例内所有仍活跃的成员（新成员/退出成员在读取时按实时成员状态核对）；
+ * - scope='member' + viewer_id/member_id/member_ids：只共享给指定成员（必须是本实例活跃成员）；
+ * - expires_at：可选到期时间（ISO 8601，必须晚于当前时间），到期后读取即拒绝；
+ * - 重复授予同一范围/成员会复用同一条授权并重新激活（撤销后可再次授予）；
+ * - 每次调用都重新核对调用者仍是本实例活跃 owner。
+ */
+export function shareShoppingRun(
+  db: Database.Database,
+  member: PurchaseMember,
+  rawRunId: unknown,
+  rawBody: unknown,
+): ShoppingRunShareList {
+  ensurePurchaseFlowSchema(db);
+  const row = requireOwnedRunForShareAdmin(db, member, rawRunId, { allowUndone: false });
+  const parsed = shareRunBodySchema.safeParse(rawBody ?? {});
+  if (!parsed.success) throwZod(parsed.error, 'invalid_payload');
+  const b = parsed.data;
+  const explicitTargets = [b.viewer_id, b.member_id, ...(b.member_ids ?? [])]
+    .filter((x): x is string => typeof x === 'string' && x.trim() !== '')
+    .map((x) => x.trim());
+  const scope: 'family' | 'member' = b.scope ?? (explicitTargets.length > 0 ? 'member' : 'family');
+  const expiresAt = normalizeShareExpiresAt(b.expires_at);
+  let targets: Array<{ scope: 'family' | 'member'; viewerId: string | null; grantKey: string }>;
+  if (scope === 'family') {
+    if (explicitTargets.length > 0) {
+      throw new HttpError(400, 'invalid_share_scope', 'scope=family 时不能同时指定 viewer_id/member_id/member_ids');
+    }
+    targets = [{ scope: 'family', viewerId: null, grantKey: 'family' }];
+  } else {
+    const ids = [...new Set(explicitTargets)];
+    if (ids.length === 0) {
+      throw new HttpError(400, 'invalid_share_target', 'scope=member 时必须指定至少一个成员编号（viewer_id / member_id / member_ids）');
+    }
+    if (ids.length > 50) throw new HttpError(400, 'too_many_share_targets', '一次最多共享给 50 个成员');
+    for (const id of ids) {
+      if (id === row.owner_id) {
+        throw new HttpError(400, 'invalid_share_target', '不能把购物计划共享给自己（owner 默认可见）', { member_id: id });
+      }
+      if (!loadLiveMember(db, id)) {
+        throw new HttpError(404, 'share_target_not_found', '共享对象不存在或已停用/退出当前实例', { member_id: id });
+      }
+    }
+    targets = ids.map((id) => ({ scope: 'member' as const, viewerId: id, grantKey: `member:${id}` }));
+  }
+  const now = nowIso();
+  const instanceId = currentInstanceId(db);
+  const upsert = db.prepare(
+    `INSERT INTO purchase_run_shares
+       (id, run_id, owner_id, scope, viewer_id, grant_key, instance_id, status, granted_by, granted_at, expires_at,
+        revoked_at, revoked_by, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, NULL, NULL, ?, ?)
+     ON CONFLICT(run_id, grant_key) DO UPDATE SET
+       owner_id = excluded.owner_id, scope = excluded.scope, viewer_id = excluded.viewer_id,
+       instance_id = excluded.instance_id, status = 'active', granted_by = excluded.granted_by,
+       granted_at = excluded.granted_at, expires_at = excluded.expires_at,
+       revoked_at = NULL, revoked_by = NULL, updated_at = excluded.updated_at`,
+  );
+  for (const t of targets) {
+    upsert.run(randomUUID(), row.id, row.owner_id, t.scope, t.viewerId, t.grantKey, instanceId, member.id, now, expiresAt, now, now);
+  }
+  return { run_id: row.id, shares: loadRunShares(db, row.id).map(toShareView) };
+}
+
+/** 列出某清单的全部共享授权（含已撤销/已过期，便于 owner 审计）；仅当前实例活跃 owner 可读。 */
+export function listShoppingRunShares(db: Database.Database, member: PurchaseMember, rawRunId: unknown): ShoppingRunShareList {
+  ensurePurchaseFlowSchema(db);
+  const row = requireOwnedRunForShareAdmin(db, member, rawRunId, { allowUndone: true });
+  return { run_id: row.id, shares: loadRunShares(db, row.id).map(toShareView) };
+}
+
+const revokeShareBodySchema = z.object({
+  share_id: z.string().nullish(),
+  scope: z.enum(['family', 'member']).nullish(),
+  viewer_id: z.string().nullish(),
+  member_id: z.string().nullish(),
+  all: z.boolean().nullish(),
+});
+
+/**
+ * 撤销共享授权（仅当前实例活跃 owner；已撤销清单也允许清理旧授权）：
+ *   { share_id } | { scope: 'family' } | { scope: 'member', viewer_id } | { all: true }
+ * 撤销立即生效：下一次家庭视图读取就会重新查 purchase_run_shares 并拒绝。重复撤销幂等。
+ */
+export function revokeShoppingRunShare(
+  db: Database.Database,
+  member: PurchaseMember,
+  rawRunId: unknown,
+  rawBody: unknown,
+): ShoppingRunShareRevokeResult {
+  ensurePurchaseFlowSchema(db);
+  const row = requireOwnedRunForShareAdmin(db, member, rawRunId, { allowUndone: true });
+  const parsed = revokeShareBodySchema.safeParse(rawBody ?? {});
+  if (!parsed.success) throwZod(parsed.error, 'invalid_payload');
+  const b = parsed.data;
+  const shares = loadRunShares(db, row.id);
+  const shareId = typeof b.share_id === 'string' ? b.share_id.trim() : '';
+  let targets: RunShareRow[];
+  if (shareId !== '') {
+    targets = shares.filter((s) => s.id === shareId);
+    if (targets.length === 0) throw new HttpError(404, 'share_not_found', '没有找到对应的共享授权', { share_id: shareId });
+  } else if (b.all === true) {
+    targets = shares.filter((s) => s.status === 'active' && !s.revoked_at);
+  } else {
+    const scope = b.scope ?? (typeof (b.viewer_id ?? b.member_id) === 'string' && (b.viewer_id ?? b.member_id ?? '').trim() !== '' ? 'member' : undefined);
+    if (scope === 'family') {
+      targets = shares.filter((s) => s.scope === 'family' && s.status === 'active' && !s.revoked_at);
+    } else if (scope === 'member') {
+      const vid = String(b.viewer_id ?? b.member_id ?? '').trim();
+      if (vid === '') throw new HttpError(400, 'invalid_payload', '撤销指定成员的共享授权时必须提供 viewer_id（或 member_id）');
+      targets = shares.filter((s) => s.scope === 'member' && s.viewer_id === vid && s.status === 'active' && !s.revoked_at);
+    } else {
+      throw new HttpError(400, 'invalid_payload', "撤销共享需要 share_id，或 scope:'family' / scope:'member' + viewer_id / all:true");
+    }
+    if (targets.length === 0) throw new HttpError(404, 'share_not_found', '没有找到可撤销的共享授权');
+  }
+  const now = nowIso();
+  const upd = db.prepare(
+    `UPDATE purchase_run_shares
+        SET status = 'revoked', revoked_at = ?, revoked_by = ?, updated_at = ?
+      WHERE id = ? AND status = 'active' AND revoked_at IS NULL`,
+  );
+  let revokedCount = 0;
+  for (const t of targets) {
+    const info = upd.run(now, member.id, now, t.id);
+    if (info.changes > 0) revokedCount += 1;
+  }
+  return { run_id: row.id, shares: loadRunShares(db, row.id).map(toShareView), revoked_count: revokedCount };
 }
 
 function buildMatchResult(db: Database.Database, runId: string, receiptId: string | null, version: number, idempotent: boolean): Record<string, unknown> {
@@ -2675,7 +3466,9 @@ export function submitShoppingRunMatch(
   ensurePurchaseFlowSchema(db);
   const runId = typeof rawRunId === 'string' ? rawRunId.trim() : '';
   const row = runId ? loadRun(db, runId) : undefined;
-  if (!row || row.owner_id !== member.id) throw new HttpError(404, 'run_not_found', '购物计划不存在或无权访问');
+  if (!row || row.owner_id !== member.id || !runBelongsToCurrentInstance(db, row) || !loadLiveMember(db, member?.id)) {
+    throw new HttpError(404, 'run_not_found', '购物计划不存在或无权访问');
+  }
   const parsed = matchBodySchema.safeParse(rawBody ?? {});
   if (!parsed.success) throwZod(parsed.error, 'invalid_payload');
   const b = parsed.data;
@@ -2767,7 +3560,9 @@ export function undoPurchaseRun(
   if (!Number.isInteger(expected)) throw new HttpError(400, 'invalid_version', 'expected_version 必须为整数');
   return db.transaction(() => {
     const row = runId ? loadRun(db, runId) : undefined;
-    if (!row || row.owner_id !== member.id) throw new HttpError(404, 'run_not_found', '购物计划不存在或无权访问');
+    if (!row || row.owner_id !== member.id || !runBelongsToCurrentInstance(db, row) || !loadLiveMember(db, member?.id)) {
+      throw new HttpError(404, 'run_not_found', '购物计划不存在或无权访问');
+    }
     if (row.status === 'undone' && expected === row.version - 1) {
       return { ...buildRunView(db, row), idempotent: true };
     }

@@ -21,6 +21,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:lifeos_app/features/weekly_decisions/weekly_decisions_links.dart';
 import 'package:lifeos_app/features/weekly_decisions/weekly_decisions_models.dart';
 import 'package:lifeos_app/features/weekly_decisions/weekly_decisions_page.dart';
+import 'package:lifeos_app/features/after_sales/after_sales_detail_page.dart';
 import 'package:lifeos_app/pages/action_page.dart';
 import 'package:lifeos_app/services/api_client.dart';
 import 'package:lifeos_app/services/app_state.dart';
@@ -33,6 +34,7 @@ String _segmentFor(String sourceType) => switch (sourceType) {
   'subscription' => 'subscriptions',
   'recurring_rule' => 'recurring-rules',
   'reimbursement' => 'reimbursements',
+  'after_sales_item' => 'after-sales',
   _ => 'unknown',
 };
 
@@ -109,8 +111,19 @@ class _FakeDecisionClient extends LifeOsApiClient {
   Completer<void>? postGate;
   Map<String, dynamic> postResponse = <String, dynamic>{'ok': true};
 
+  /// 售后详情页按 caseId 拉取 GET /api/after-sales/<caseId> 时返回的假数据；
+  /// 未配置则保持原行为（抛错，由详情页展示错误态）。
+  final Map<String, Map<String, dynamic>> afterSalesDetails =
+      <String, Map<String, dynamic>>{};
+
   List<_RecordedCall> get weeklyGets =>
-      calls.where((c) => c.method == 'GET').toList();
+      calls
+          .where(
+            (c) =>
+                c.method == 'GET' &&
+                c.path.startsWith('/api/weekly-decisions/weekly'),
+          )
+          .toList();
 
   List<_RecordedCall> get actions =>
       calls.where((c) => c.method == 'POST').toList();
@@ -144,8 +157,69 @@ class _FakeDecisionClient extends LifeOsApiClient {
       final copy = jsonDecode(jsonEncode(postResponse)) as Map;
       return Map<String, dynamic>.from(copy);
     }
+    if (method == 'GET' && uri.path.startsWith('/api/after-sales/')) {
+      final caseId = uri.path.substring('/api/after-sales/'.length);
+      final detail = afterSalesDetails[caseId];
+      if (detail != null) {
+        final copy = jsonDecode(jsonEncode(detail)) as Map;
+        return Map<String, dynamic>.from(copy);
+      }
+    }
     throw StateError('unexpected request: $method $path');
   }
+}
+
+/// 售后详情页 `GET /api/after-sales/<caseId>` 的最小合法 CaseView。
+/// 用于验证周决策把 itemId 交给详情页后，真实详情页只给命中条目挂定位 key。
+Map<String, dynamic> _afterSalesCaseJson({
+  required String caseId,
+  required List<String> itemIds,
+}) {
+  const String ts = '2026-12-27T09:00:00.000Z';
+  final items = <Map<String, dynamic>>[
+    for (var i = 0; i < itemIds.length; i++)
+      <String, dynamic>{
+        'id': itemIds[i],
+        'case_id': caseId,
+        'line_no': i + 1,
+        'name': '商品 ${itemIds[i]}',
+        'quantity': 1,
+        'paid_cents': 12000,
+        'refundable_cents': 12000,
+        'refunded_cents': 0,
+        'remaining_cents': 12000,
+        'resolution': 'return',
+        'status': 'awaiting_refund',
+        'version': 1,
+        'created_at': ts,
+        'updated_at': ts,
+      },
+  ];
+  return <String, dynamic>{
+    'id': caseId,
+    'owner_id': 'u1',
+    'title': '机械键盘退货',
+    'note': null,
+    'status': 'open',
+    'deadline': null,
+    'source_txn_id': null,
+    'receipt_id': null,
+    'version': 1,
+    'created_at': ts,
+    'updated_at': ts,
+    'items': items,
+    'refunds': <Object>[],
+    'events': <Object>[],
+    'links': <Object>[],
+    'impact_receipts': <Object>[],
+    'totals': <String, dynamic>{
+      'item_count': items.length,
+      'settled_item_count': 0,
+      'refundable_cents': 12000 * items.length,
+      'refunded_cents': 0,
+      'remaining_cents': 12000 * items.length,
+    },
+  };
 }
 
 class _TestAppState extends AppState {
@@ -275,6 +349,183 @@ void main() {
         );
       }
     });
+
+    test('after_sales_item：复合 id <caseId>:<itemId> 映射到售后单详情，sourceParts 拆出原单与条目编号', () {
+      final link = resolveWeeklyDecisionLink(
+        parse(
+          sourceType: 'after_sales_item',
+          sourceId: 'case-1:item-1',
+          routeHint: '/after-sales/case-1/item-1',
+        ),
+      );
+      expect(link, isNotNull);
+      expect(link!.target, WeeklyDecisionTarget.afterSalesDetail);
+      expect(link.sourceType, 'after_sales_item');
+      expect(link.sourceId, 'case-1:item-1');
+      expect(link.sourceParts, <String>['case-1', 'item-1']);
+      expect(link.afterSalesCaseId, 'case-1');
+      expect(link.afterSalesItemId, 'item-1');
+      expect(link.routeHint, '/after-sales/case-1/item-1');
+      expect(link.destination, '对应售后单条目');
+      expect(weeklyDecisionOpenTooltip(link), '去原记录（对应售后单条目）');
+
+      // 尾斜杠、query、fragment 被容忍；百分号编码的 id 段解码后与 sourceParts 一致。
+      final tail = resolveWeeklyDecisionLink(
+        parse(
+          sourceType: 'after_sales_item',
+          sourceId: 'case 1:item/2?',
+          routeHint: '/after-sales/case%201/item%2F2%3F/?from=weekly#item',
+        ),
+      );
+      expect(tail, isNotNull);
+      expect(tail!.target, WeeklyDecisionTarget.afterSalesDetail);
+      expect(tail.sourceParts, <String>['case 1', 'item/2?']);
+      expect(tail.afterSalesCaseId, 'case 1');
+      expect(tail.afterSalesItemId, 'item/2?');
+      expect(tail.routeHint, '/after-sales/case%201/item%2F2%3F/');
+    });
+
+    test('after_sales_item：itemId 只从合法两段来源取第 2 段；其他来源/畸形结构返回 null', () {
+      final ordinary = resolveWeeklyDecisionLink(
+        parse(
+          sourceType: 'todo',
+          sourceId: 'todo-1',
+          routeHint: '/todos/todo-1',
+        ),
+      );
+      expect(ordinary, isNotNull);
+      expect(ordinary!.sourceParts, <String>['todo-1']);
+      expect(ordinary.afterSalesItemId, isNull);
+      expect(ordinary.afterSalesCaseId, isNull);
+
+      // 手工构造的畸形链接（脱离解析器）：段数不对、来源不符时不得读出 itemId。
+      const onePart = WeeklyDecisionRecordLink(
+        target: WeeklyDecisionTarget.afterSalesDetail,
+        sourceType: 'after_sales_item',
+        sourceId: 'case-1',
+        routeHint: '/after-sales/case-1',
+        destination: '对应售后单条目',
+        sourceParts: <String>['case-1'],
+      );
+      expect(onePart.afterSalesItemId, isNull);
+      expect(onePart.afterSalesCaseId, 'case-1');
+
+      const threeParts = WeeklyDecisionRecordLink(
+        target: WeeklyDecisionTarget.afterSalesDetail,
+        sourceType: 'after_sales_item',
+        sourceId: 'case-1:item-1:x',
+        routeHint: '/after-sales/case-1/item-1/x',
+        destination: '对应售后单条目',
+        sourceParts: <String>['case-1', 'item-1', 'x'],
+      );
+      expect(threeParts.afterSalesItemId, isNull);
+      expect(threeParts.afterSalesCaseId, 'case-1');
+
+      const wrongTarget = WeeklyDecisionRecordLink(
+        target: WeeklyDecisionTarget.reimbursementDetail,
+        sourceType: 'reimbursement',
+        sourceId: 'case-1:item-1',
+        routeHint: '/reimbursements/case-1:item-1',
+        destination: '对应报销单详情',
+        sourceParts: <String>['case-1', 'item-1'],
+      );
+      expect(wrongTarget.afterSalesItemId, isNull);
+      expect(wrongTarget.afterSalesCaseId, isNull);
+    });
+
+    test('after_sales_item：跨单拼错、缺段/多段、空段、挂到报销路径、外部地址或单段 id 一律不提供入口', () {
+      final cases = <WeeklyDecisionItem>[
+        parse(
+          sourceType: 'after_sales_item',
+          sourceId: 'case-1:item-1',
+          routeHint: '/after-sales/case-1/item-2',
+        ),
+        parse(
+          sourceType: 'after_sales_item',
+          sourceId: 'case-1:item-1',
+          routeHint: '/after-sales/case-2/item-1',
+        ),
+        parse(
+          sourceType: 'after_sales_item',
+          sourceId: 'case-1',
+          routeHint: '/after-sales/case-1',
+        ),
+        parse(
+          sourceType: 'after_sales_item',
+          sourceId: 'case-1:item-1',
+          routeHint: '/after-sales/case-1',
+        ),
+        parse(
+          sourceType: 'after_sales_item',
+          sourceId: 'case-1:item-1',
+          routeHint: '/after-sales/case-1/item-1/extra',
+        ),
+        parse(
+          sourceType: 'after_sales_item',
+          sourceId: 'case-1:item-1',
+          routeHint: '/after-sales/case-1//',
+        ),
+        parse(
+          sourceType: 'after_sales_item',
+          sourceId: 'case-1:item-1',
+          routeHint: '/after-sales//item-1',
+        ),
+        parse(
+          sourceType: 'after_sales_item',
+          sourceId: 'case-1:item-1',
+          routeHint: '/reimbursements/case-1%3Aitem-1',
+        ),
+        parse(
+          sourceType: 'after_sales_item',
+          sourceId: 'case-1:item-1',
+          routeHint: 'https://evil.example/after-sales/case-1/item-1',
+        ),
+        parse(
+          sourceType: 'after_sales_item',
+          sourceId: 'case-1:item-1',
+          routeHint: '//evil.example/after-sales/case-1/item-1',
+        ),
+        parse(
+          sourceType: 'after_sales_item',
+          sourceId: 'case-1:item-1',
+          routeHint: '/after-sales/case-1%3Aitem-1',
+        ),
+      ];
+      for (final item in cases) {
+        expect(
+          resolveWeeklyDecisionLink(item),
+          isNull,
+          reason: '${item.sourceType} ${item.sourceId} ${item.routeHint}',
+        );
+      }
+    });
+
+    test('未知/未来来源：不映射原记录入口，也不因 kind=refund 被当成报销', () {
+      final unknown = WeeklyDecisionItem.fromJson(
+        _decisionItem(
+          scope: 'personal',
+          kind: 'refund',
+          sourceType: 'auction_deposit',
+          sourceId: 'lot-1',
+          summary: '未来来源的待收',
+          routeHint: '/reimbursements/lot-1',
+          doneMeaning: 'acknowledge',
+        ),
+      );
+      expect(resolveWeeklyDecisionLink(unknown), isNull);
+      final invoice = WeeklyDecisionItem.fromJson(
+        _decisionItem(
+          scope: 'personal',
+          kind: 'refund',
+          sourceType: 'invoice',
+          sourceId: 'inv-1',
+          summary: '未知来源',
+          routeHint: '/reimbursements/inv-1',
+          doneMeaning: 'acknowledge',
+        ),
+      );
+      expect(resolveWeeklyDecisionLink(invoice), isNull);
+    });
   });
 
   group('WeeklyDecisionsPage（widget）', () {
@@ -379,6 +630,197 @@ void main() {
       );
       expect(find.text('知道了'), findsOneWidget);
       expect(find.text('「知道了」只会把这条提醒标记为已处理，不会修改订阅、账单或扣款状态。'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('新来源标签与说明：报销待到账/部分到账、售后退款（剩余/期限未知）；未知来源不冒充报销且不给入口', (
+      tester,
+    ) async {
+      final client = _FakeDecisionClient(<String, Map<String, dynamic>>{
+        'personal': _queue('personal', <Map<String, dynamic>>[
+          _decisionItem(
+            scope: 'personal',
+            kind: 'refund',
+            sourceType: 'after_sales_item',
+            sourceId: 'case-1:item-1',
+            summary: '售后退货部分到账（剩余 18.00 元）：机械键盘',
+            routeHint: '/after-sales/case-1/item-1',
+            doneMeaning: 'acknowledge',
+            rank: 1,
+          ),
+          _decisionItem(
+            scope: 'personal',
+            kind: 'refund',
+            sourceType: 'reimbursement',
+            sourceId: 'r-1',
+            summary: '报销待到账（部分到账，剩余 30.00 元）：差旅报销',
+            due: '2026-12-27',
+            rank: 2,
+          ),
+          _decisionItem(
+            scope: 'personal',
+            kind: 'refund',
+            sourceType: 'auction_deposit',
+            sourceId: 'lot-1',
+            summary: '未来来源的待收',
+            routeHint: '/reimbursements/lot-1',
+            doneMeaning: 'acknowledge',
+            rank: 3,
+          ),
+        ]),
+      });
+      client.afterSalesDetails['case-1'] = _afterSalesCaseJson(
+        caseId: 'case-1',
+        itemIds: <String>['other-item', 'item-1'],
+      );
+      await _pumpPage(tester, client);
+
+      for (final id in <String>[
+        'personal:after_sales_item:case-1:item-1',
+        'personal:reimbursement:r-1',
+        'personal:auction_deposit:lot-1',
+      ]) {
+        expect(find.byKey(ValueKey('wd-card-$id')), findsOneWidget, reason: id);
+      }
+
+      // 标签：只有 reimbursement 叫「报销」，after_sales_item 叫「售后退款」，未知来源落到「待决定」。
+      expect(find.text('售后退款'), findsOneWidget);
+      expect(find.text('报销'), findsOneWidget);
+      expect(find.text('待决定'), findsOneWidget);
+
+      // 期限：售后条目期限未知时留空，不编造日期；报销部分到账显示预计到账。
+      expect(find.text('退款期限未知'), findsOneWidget);
+      expect(find.text('预计到账 2026-12-27'), findsOneWidget);
+
+      // 原因说明：报销与售后分开；未知来源不借用「报销/退款」的结清说明。
+      expect(find.text('为什么出现：这笔售后退货退款还没有全部到账。'), findsOneWidget);
+      expect(find.text('为什么出现：这笔报销还没有结清到账。'), findsOneWidget);
+      expect(find.text('为什么出现：本周需要你确认的事项。'), findsOneWidget);
+
+      // 「知道了」不结款的说明：售后写明不改售后单/退款记录/金额；报销沿用原说明。
+      expect(
+        find.text('「知道了」只会把这条提醒标记为已处理，不会修改售后单、退款记录或金额。'),
+        findsOneWidget,
+      );
+      expect(
+        find.text('「知道了」只会把这条提醒标记为已处理，不会修改退款/报销原记录或金额。'),
+        findsOneWidget,
+      );
+      expect(find.text('完成待办'), findsNothing);
+
+      // 入口：售后与报销合法 hint 有入口；未知来源即使 hint 看起来像报销入口也不映射。
+      const afterSalesOpenKey = ValueKey(
+        'wd-open-personal:after_sales_item:case-1:item-1',
+      );
+      expect(find.byKey(afterSalesOpenKey), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('wd-open-personal:reimbursement:r-1')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('wd-open-personal:auction_deposit:lot-1')),
+        findsNothing,
+      );
+
+      // 点售后入口：打开原售后单详情（整单），由详情页按条目 id 定位；不打开报销页或编辑页。
+      await tester.tap(find.byKey(afterSalesOpenKey));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+
+      expect(find.byType(AfterSalesDetailPage), findsOneWidget);
+      final detail = tester.widget<AfterSalesDetailPage>(
+        find.byType(AfterSalesDetailPage),
+      );
+      expect(detail.caseId, 'case-1');
+      expect(detail.initial, isNull);
+      expect(
+        detail.focusItemId,
+        'item-1',
+        reason: '周决策来源是 <caseId>:<itemId>，必须把第 2 段作为条目 id 传给详情页定位',
+      );
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text('机械键盘退货'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('after-sales-focus-item-1')),
+        findsOneWidget,
+        reason: '详情页应只给命中的条目挂定位 key',
+      );
+      expect(
+        find.byKey(const ValueKey('after-sales-focus-other-item')),
+        findsNothing,
+      );
+      final detailGets = client.calls
+          .where(
+            (c) =>
+                c.method == 'GET' &&
+                c.path.startsWith('/api/after-sales/case-1'),
+          )
+          .toList();
+      expect(
+        detailGets.map((c) => c.path).toList(),
+        everyElement('/api/after-sales/case-1'),
+        reason: '应按原单 id 拉取售后详情，而不是把「case-1:item-1」整段当单号',
+      );
+      expect(detailGets, hasLength(1));
+      expect(client.weeklyGets, hasLength(1));
+      expect(client.actions, isEmpty, reason: '查看见详情不是「知道了」或「结款」');
+
+      Navigator.of(tester.element(find.byType(AfterSalesDetailPage))).pop();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.byType(WeeklyDecisionsPage), findsOneWidget);
+      expect(client.weeklyGets, hasLength(2), reason: '返回后应按服务端重算结果刷新');
+      expect(client.actions, isEmpty);
+      expect(tester.takeException(), isNull);
+      // 让可能出现的 SnackBar 计时器结束。
+      await tester.pump(const Duration(seconds: 4));
+    });
+
+    testWidgets('售后条目 hint 被篡改：仍按来源显示「售后退款」，但不渲染「去原记录」入口', (tester) async {
+      final client = _FakeDecisionClient(<String, Map<String, dynamic>>{
+        'personal': _queue('personal', <Map<String, dynamic>>[
+          _decisionItem(
+            scope: 'personal',
+            kind: 'refund',
+            sourceType: 'after_sales_item',
+            sourceId: 'case-1:item-1',
+            summary: '售后退货待到账：电饭煲',
+            routeHint: '/after-sales/case-1/item-2',
+            due: '2027-01-05',
+            rank: 1,
+          ),
+          _decisionItem(
+            scope: 'personal',
+            kind: 'refund',
+            sourceType: 'after_sales_item',
+            sourceId: 'case-2:item-9',
+            summary: '售后退货待到账：台灯',
+            routeHint: '/reimbursements/case-2%3Aitem-9',
+            rank: 2,
+          ),
+        ]),
+      });
+      await _pumpPage(tester, client);
+
+      expect(find.text('售后退货待到账：电饭煲'), findsOneWidget);
+      expect(find.text('售后退货待到账：台灯'), findsOneWidget);
+      expect(find.text('售后退款'), findsNWidgets(2));
+      expect(find.text('退款期限 2027-01-05'), findsOneWidget);
+      expect(
+        find.byKey(
+          const ValueKey('wd-open-personal:after_sales_item:case-1:item-1'),
+        ),
+        findsNothing,
+      );
+      expect(
+        find.byKey(
+          const ValueKey('wd-open-personal:after_sales_item:case-2:item-9'),
+        ),
+        findsNothing,
+      );
       expect(tester.takeException(), isNull);
     });
 

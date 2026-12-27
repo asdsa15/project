@@ -214,6 +214,7 @@ class TripPrepApi {
     String tripId, {
     required String departureDate,
     String? returnDate,
+    int? expectedVersion,
   }) => state.client.requestJson(
     'POST',
     '${_trip(tripId)}/reschedule/apply',
@@ -221,6 +222,8 @@ class TripPrepApi {
       'departure_date': departureDate,
       if (returnDate != null && returnDate.isNotEmpty)
         'return_date': returnDate,
+      // T13：确认时复查版本；旧调用不传时服务端按原行为处理（兼容）。
+      'expected_version': ?expectedVersion,
     },
   );
 

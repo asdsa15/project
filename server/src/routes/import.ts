@@ -10,12 +10,30 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { env } from '../config.js';
 import { getDb } from '../db/index.js';
-import { importTransactions } from '../lib/import-csv.js';
+import { importTransactions, previewImportTransactions, MAX_IMPORT_ROWS } from '../lib/import-csv.js';
 import { decideUploadAccess } from '../lib/upload-access.js';
 import { applyAuthorizedImport, previewAuthorizedImport } from '../lib/authorized-import.js';
 import { HttpError } from '../lib/sync.js';
 
-const importBody = z.object({ csv: z.string() });
+const importAssociationChoice = z
+  .object({
+    row: z.number().int().positive(),
+    action: z.enum(['link', 'new', 'skip']),
+    transaction_id: z.string().min(1).optional(),
+  })
+  .superRefine((v, ctx) => {
+    if (v.action === 'link' && !(typeof v.transaction_id === 'string' && v.transaction_id.trim() !== '')) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['transaction_id'], message: 'action=link 时必须提供 transaction_id' });
+    }
+  });
+
+const importBody = z.object({
+  csv: z.string(),
+  /** B1：逐行显式关联选择（needs_confirmation 的行必须给出 link/new/skip；缺省则保持未入账） */
+  associations: z.array(importAssociationChoice).max(MAX_IMPORT_ROWS).optional(),
+});
+
+const importPreviewBody = z.object({ csv: z.string() });
 
 const authorizedImportBody = z
   .object({
@@ -70,7 +88,19 @@ export function registerImportRoutes(app: FastifyInstance): void {
     if (body.data.csv.replace(/^\uFEFF/, '').trim() === '') {
       throw new HttpError(400, 'invalid_csv', 'CSV 内容为空');
     }
-    return importTransactions(getDb(), req.member, body.data.csv);
+    return importTransactions(getDb(), req.member, body.data.csv, { associations: body.data.associations });
+  });
+
+  // B1 账单补导预览（只读）：逐行分类 + 关联候选/冲突 + 事件可恢复/可解除关联标记
+  app.post('/api/transactions/import/preview', async (req) => {
+    const body = importPreviewBody.safeParse(req.body ?? {});
+    if (!body.success) {
+      throw new HttpError(400, 'invalid_body', '请求体需为 {"csv": "..."}');
+    }
+    if (body.data.csv.replace(/^\uFEFF/, '').trim() === '') {
+      throw new HttpError(400, 'invalid_csv', 'CSV 内容为空');
+    }
+    return previewImportTransactions(getDb(), req.member, body.data.csv);
   });
 
   app.post('/api/import/authorized', async (req) => {

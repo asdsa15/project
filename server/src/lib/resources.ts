@@ -669,10 +669,20 @@ export function parseMentionsJson(raw: unknown): string[] {
  * 解析消息所关联实体的实时状态（供 linked_status 字段使用）。
  * 返回值：handoff → offered/accepted/declined/withdrawn/completed；
  *         todo → open/completed；shopping → open/done；ledger → pending/recorded；
+ *         pickup_card → open/accepted/picked_up/closed/withdrawn/expired（卡片不设软删）；
  *         关联实体不存在或已软删 → 'unavailable'；未知类型 → null。
  */
 export function resolveLinkedStatus(db: BetterSqlite3.Database, linkedType: string, linkedId: string): string | null {
   try {
+    if (linkedType === 'pickup_card') {
+      // 代取卡的“实时状态”只由卡片行决定：聊天里只保存引用，打开时重新取。
+      // 表可能尚未建立（旧库/未启用代取）→ 视为不可用，不抛错。
+      const row = db.prepare('SELECT status FROM pickup_cards WHERE id = ?').get(linkedId) as
+        | { status: string }
+        | undefined;
+      if (!row) return 'unavailable';
+      return row.status;
+    }
     if (linkedType === 'handoff' || linkedType === 'task_handoff') {
       const row = db.prepare('SELECT status, deleted_at FROM task_handoffs WHERE id = ?').get(linkedId) as
         | { status: string; deleted_at: string | null }

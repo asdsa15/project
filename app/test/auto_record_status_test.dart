@@ -40,9 +40,16 @@ class _FakeHealthService extends CaptureHealthService {
   _FakeHealthService(this.health);
 
   final CaptureHealth health;
+  int notificationSettingsOpened = 0;
 
   @override
   Future<CaptureHealth> fetch() async => health;
+
+  @override
+  Future<bool> openNotificationSettings() async {
+    notificationSettingsOpened += 1;
+    return true;
+  }
 }
 
 Widget _app({
@@ -128,6 +135,131 @@ void main() {
       expect(status.lastCapture.tone, AutoRecordFactTone.neutral);
       expect(status.lastCapture.detail, contains('不等于掉线'));
       expect(status.explicitIssue, isNull);
+    });
+
+    test('尚未捕获或长期无新捕获时，心跳未连接也不报掉线；近期有捕获才提示监听故障', () {
+      final neverCaptured = projectAutoRecordStatus(
+        health: _health(lastEventAt: null, listenerConnected: false),
+        now: _now,
+      );
+      expect(neverCaptured.lastCapture.value, '尚未捕获');
+      expect(neverCaptured.explicitIssue, isNull);
+      expect(neverCaptured.hasExplicitIssue, isFalse);
+
+      final stale = projectAutoRecordStatus(
+        health: _health(
+          lastEventAt: _now.subtract(const Duration(days: 2)),
+          listenerConnected: false,
+        ),
+        now: _now,
+      );
+      expect(stale.lastCapture.tone, AutoRecordFactTone.neutral);
+      expect(stale.lastCapture.detail, contains('近期暂无新捕获（不等于掉线）'));
+      expect(stale.explicitIssue, isNull);
+      expect(stale.hasExplicitIssue, isFalse);
+
+      // 最近确实收到过支付通知，服务本应在线：此时心跳断连才是明确的引擎故障。
+      final freshButDisconnected = projectAutoRecordStatus(
+        health: _health(
+          lastEventAt: _now.subtract(const Duration(minutes: 5)),
+          listenerConnected: false,
+        ),
+        now: _now,
+      );
+      expect(freshButDisconnected.explicitIssue, contains('监听服务未连接'));
+      expect(freshButDisconnected.hasExplicitIssue, isTrue);
+    });
+
+    test('待上传在 0 笔与有积压时都明确标出统计范围', () {
+      final empty = projectAutoRecordStatus(health: _health(), now: _now);
+      expect(empty.pendingUpload.detail, startsWith('统计范围：仅离线写队列'));
+      expect(empty.pendingUpload.detail, contains('不含本机待确认 / 待核对的自动记账流水'));
+
+      final pendingOnly = projectAutoRecordStatus(
+        health: _health(),
+        now: _now,
+        pendingOutboxCount: 2,
+      );
+      expect(pendingOnly.pendingUpload.detail, startsWith('统计范围：仅统计离线写队列'));
+      expect(pendingOnly.pendingUpload.detail, contains('不含本机待核验账单'));
+
+      final withFailed = projectAutoRecordStatus(
+        health: _health(),
+        now: _now,
+        pendingOutboxCount: 2,
+        failedOutboxCount: 1,
+      );
+      expect(withFailed.pendingUpload.detail, startsWith('统计范围：仅统计离线写队列'));
+      expect(withFailed.pendingUpload.value, '3 笔');
+    });
+
+    test('状态卡主操作：权限 → 授权，失败积压 → 重试，无近期捕获 → 补导，健康 → 无主推', () {
+      final healthy = projectAutoRecordStatus(
+        health: _health(lastEventAt: _now.subtract(const Duration(minutes: 5))),
+        now: _now,
+      );
+      expect(autoRecordPrimaryAction(healthy), isNull);
+
+      final neverCaptured = projectAutoRecordStatus(
+        health: _health(lastEventAt: null),
+        now: _now,
+      );
+      expect(
+        autoRecordPrimaryAction(neverCaptured),
+        AutoRecordStatusAction.importBills,
+      );
+
+      final stale = projectAutoRecordStatus(
+        health: _health(lastEventAt: _now.subtract(const Duration(days: 7))),
+        now: _now,
+      );
+      expect(
+        autoRecordPrimaryAction(stale),
+        AutoRecordStatusAction.importBills,
+      );
+
+      final unreadable = projectAutoRecordStatus(health: null, now: _now);
+      expect(
+        autoRecordPrimaryAction(unreadable),
+        AutoRecordStatusAction.importBills,
+      );
+
+      final pendingOnly = projectAutoRecordStatus(
+        health: _health(lastEventAt: null),
+        now: _now,
+        pendingOutboxCount: 2,
+      );
+      expect(pendingOnly.pendingUpload.tone, AutoRecordFactTone.neutral);
+      // 只有待上传、没有失败时，不把「待重试」当作主操作。
+      expect(
+        autoRecordPrimaryAction(pendingOnly),
+        AutoRecordStatusAction.importBills,
+      );
+
+      final failedUpload = projectAutoRecordStatus(
+        health: _health(lastEventAt: _now.subtract(const Duration(minutes: 5))),
+        now: _now,
+        pendingOutboxCount: 2,
+        failedOutboxCount: 1,
+      );
+      expect(
+        autoRecordPrimaryAction(failedUpload),
+        AutoRecordStatusAction.retryUpload,
+      );
+
+      final permissionOff = projectAutoRecordStatus(
+        health: _health(
+          notificationAccess: false,
+          lastEventAt: _now.subtract(const Duration(minutes: 5)),
+        ),
+        now: _now,
+        pendingOutboxCount: 2,
+        failedOutboxCount: 1,
+      );
+      expect(
+        autoRecordPrimaryAction(permissionOff),
+        AutoRecordStatusAction.authorize,
+      );
     });
 
     test('只有明确的权限 / 引擎故障才产生异常说明', () {
@@ -388,6 +520,87 @@ void main() {
         findsNothing,
       );
       expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('权限未开启：状态卡直达「去授权通知」并调用系统授权入口', (tester) async {
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      final state = AppState();
+      final service = _FakeHealthService(
+        _health(
+          notificationAccess: false,
+          lastEventAt: _now.subtract(const Duration(minutes: 5)),
+        ),
+      );
+
+      await tester.pumpWidget(_app(service: service, state: state));
+      await tester.pumpAndSettle();
+
+      final authButton = find.byKey(
+        const ValueKey('auto_record_authorize_btn'),
+      );
+      expect(authButton, findsOneWidget);
+      expect(find.text('去授权通知'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('auto_record_import_bills_btn')),
+        findsOneWidget,
+      );
+
+      await tester.ensureVisible(authButton);
+      await tester.pumpAndSettle();
+      await tester.tap(authButton);
+      await tester.pump();
+      expect(service.notificationSettingsOpened, 1);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('有失败待上传：统计范围明确，状态卡可直接重试并提示剩余数量', (tester) async {
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        kOutboxPrefsKey: jsonEncode(<Map<String, Object>>[
+          <String, Object>{
+            'op': 'delete',
+            'resource': 'transactions',
+            'id': 'failed-1',
+            'status': 'failed',
+          },
+        ]),
+      });
+      final prefs = await SharedPreferences.getInstance();
+      final state = AppState();
+      state.outbox.attach(prefs);
+      final service = _FakeHealthService(
+        _health(lastEventAt: _now.subtract(const Duration(minutes: 5))),
+      );
+
+      await tester.pumpWidget(_app(service: service, state: state));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const ValueKey('auto_record_status_upload_issue')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('仅统计离线写队列，不含本机待核验账单'), findsOneWidget);
+      final detail = tester.widget<Text>(
+        find.byKey(const ValueKey('auto_record_status_pending_upload_detail')),
+      );
+      expect(detail.data, startsWith('统计范围：仅统计离线写队列'));
+      expect(detail.data, contains('待上传 0 笔，失败待重试 1 笔'));
+
+      final retryButton = find.byKey(
+        const ValueKey('auto_record_retry_upload_btn'),
+      );
+      expect(retryButton, findsOneWidget);
+      expect(find.text('重试上传'), findsOneWidget);
+      await tester.ensureVisible(retryButton);
+      await tester.pumpAndSettle();
+      await tester.tap(retryButton);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+
+      expect(find.textContaining('仍有 1 笔待上传或失败'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      // 让提示条自动收起，避免留下挂起的计时器。
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
     });
 
     testWidgets('窄屏 320 + 1.5 倍字号：状态卡片文字换行不溢出，补导按钮可见', (tester) async {

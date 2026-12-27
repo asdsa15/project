@@ -46,6 +46,7 @@ import {
   FEATURE_EXPERIMENT_IDS,
   effectiveFeatureMap,
   getFeatureExperimentRow,
+  isDefaultEnabledFeatureExperiment,
   isFeatureEnabledForMember,
   isKnownFeatureExperimentId,
   listExperimentConfigs,
@@ -772,7 +773,8 @@ export function registerAdminOpsRoutes(app: FastifyInstance): void {
       features: [...FEATURE_EXPERIMENT_IDS],
       effective: effectiveFeatureMap(db, req.member.id),
       ...(isAdmin ? { config: listExperimentConfigs(db) } : {}),
-      note: '未配置的功能默认开启；停用仅暂停新的外部调用/定时任务，保留已有数据与导出，重开回到原状态',
+      note:
+        '存量功能（sources.fetch / ai.web / search.external / briefing.external / offsite / weekly_ai）未配置默认开启；本轮新增写入口（purchase_flow.write / receipt.write / import.commit / payment_events.write / ai.write）未配置默认关闭，须显式按 self / selected / family 开启。停用仅暂停新的写入/外部调用与定时任务，保留已有数据、只读历史与撤销、解除误关联等纠错，重开可恢复',
     };
   });
 
@@ -805,10 +807,13 @@ export function registerAdminOpsRoutes(app: FastifyInstance): void {
       action: 'feature.experiment',
       module: 'features',
       targetScope: `feature:${id}`,
-      summary: `功能 ${id} 实验范围：${before?.scope ?? 'default(开启)'} → ${saved.scope}`,
+      summary: `功能 ${id} 实验范围：${before?.scope ?? (isDefaultEnabledFeatureExperiment(id) ? 'default(开启)' : 'default(关闭)')} → ${saved.scope}`,
       changeSummary: `scope=${saved.scope}; member_ids=${saved.member_ids_json}`,
       result: 'ok',
-      todo: saved.scope === 'off' ? '已暂停新的外部调用与定时任务；保留数据与导出，重开可回到原状态' : null,
+      todo:
+        saved.scope === 'off'
+          ? '已暂停新的写入/外部调用与定时任务；保留数据、只读历史与撤销、解除误关联等纠错，重开可恢复'
+          : null,
     });
     return { ok: true, experiment: presentExperiment(saved) };
   });

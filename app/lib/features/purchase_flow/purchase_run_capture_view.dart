@@ -9,10 +9,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../services/app_state.dart';
+import '../../pages/universal_scan_page.dart';
 import 'purchase_flow_models.dart';
 import 'purchase_flow_repository.dart';
 import 'purchase_flow_widgets.dart';
+import 'purchase_preview_dialog.dart';
 import 'purchase_receipt_result_page.dart';
+import 'purchase_scan_draft.dart';
 
 /// 打开填写区需要的全部输入：现有购物计划 [run] 与当前成员 [state]。
 class PurchaseRunCaptureView extends StatefulWidget {
@@ -24,6 +27,11 @@ class PurchaseRunCaptureView extends StatefulWidget {
     this.onAfterResult,
     this.onRunRefreshed,
     this.initialNotice,
+    this.initialScanDraft,
+    this.openReceiptScanner,
+    this.onCreateDraftRun,
+    this.standaloneDraft = false,
+    this.autoOpenReceiptScanner = false,
   });
 
   final AppState state;
@@ -42,6 +50,26 @@ class PurchaseRunCaptureView extends StatefulWidget {
 
   /// 顶部提示（例如撤销后重新填写）。
   final String? initialNotice;
+
+  /// 从家庭购物「拍小票」带入的商品行与实付草稿。只用于预填可编辑内容，
+  /// 不会自动提交；用户取消扫描或清空草稿仍可手填。
+  final ScanReceiptDraft? initialScanDraft;
+
+  /// 用户点「拍小票」时如何取得扫描草稿。默认打开 [UniversalScanPage] 的
+  /// 「带回采购清单」模式；测试可注入假扫描页，避免触达真实相机/识别。
+  final Future<ScanReceiptDraft?> Function(BuildContext context)?
+  openReceiptScanner;
+
+  /// 无 run_id 的本地草稿（家庭购物勾选商品后新建本次采购）在用户确认提交时
+  /// 才真正创建采购清单；返回服务端创建的 run。为 null 时不能提交。
+  final Future<ShoppingRun> Function()? onCreateDraftRun;
+
+  /// 原扫描页「单独记账」：runId 为空且不创建清单，只按小票提交一次。
+  final bool standaloneDraft;
+
+  /// 从家庭购物「拍小票」进入本地草稿清单时，首帧自动打开一次扫描页；
+  /// 只对还没有 run_id 的草稿生效，提交创建 run 后不会再次弹出。
+  final bool autoOpenReceiptScanner;
 
   @override
   State<PurchaseRunCaptureView> createState() => _PurchaseRunCaptureViewState();
@@ -145,13 +173,6 @@ class _AmountInput {
   final int surchargeCents;
 }
 
-class _PreviewDecision {
-  const _PreviewDecision({this.transactionChoice});
-
-  /// null（不发送，走服务端默认）、'auto'、'new' 或 {'transaction_id': id}。
-  final Object? transactionChoice;
-}
-
 class _FormProblem implements Exception {
   const _FormProblem(this.message);
 
@@ -177,6 +198,7 @@ class _PurchaseRunCaptureViewState extends State<PurchaseRunCaptureView> {
   bool _releaseRemaining = false;
 
   bool _submitting = false;
+  bool _applyingScan = false;
   String? _formError;
   List<PurchaseIssue> _issues = const <PurchaseIssue>[];
   String? _notice;
@@ -193,6 +215,15 @@ class _PurchaseRunCaptureViewState extends State<PurchaseRunCaptureView> {
     _lines = <_CaptureLine>[
       for (final item in _run.plannedItems) _CaptureLine(item),
     ];
+    final initial = widget.initialScanDraft;
+    if (initial != null) {
+      _applyScanDraft(initial);
+    }
+    if (widget.autoOpenReceiptScanner && widget.run.runId.trim().isEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _onScanReceipt();
+      });
+    }
   }
 
   @override
@@ -203,6 +234,10 @@ class _PurchaseRunCaptureViewState extends State<PurchaseRunCaptureView> {
     } else if (oldWidget.run.version != widget.run.version &&
         oldWidget.run.version != _run.version) {
       _adoptRun(widget.run);
+    }
+    final incoming = widget.initialScanDraft;
+    if (incoming != null && !identical(incoming, oldWidget.initialScanDraft)) {
+      _applyScanDraft(incoming);
     }
   }
 
@@ -227,6 +262,91 @@ class _PurchaseRunCaptureViewState extends State<PurchaseRunCaptureView> {
     _lines = <_CaptureLine>[
       for (final item in _run.plannedItems) _CaptureLine(item),
     ];
+  }
+
+  /// 把小票草稿预填进可编辑表单：只写商品行数量/行金额、临时加购、商户与实付，
+  /// 不触碰备选替代品、清单归属、库存或任何服务端数据。之后用户仍可逐项修改。
+  void _applyScanDraft(ScanReceiptDraft draft) {
+    if (!_run.isOpen) return;
+    final prefill = resolvePurchaseCapturePrefill(_run, draft);
+    for (final planned in prefill.planned) {
+      for (final line in _lines) {
+        final sid = (line.item.shoppingItemId ?? '').trim();
+        if (sid.isEmpty || sid != planned.shoppingItemId) continue;
+        line.useSubstitute = false;
+        line.directQty.text = formatQty(planned.qty);
+        final cents = planned.lineTotalCents;
+        line.directPrice.text = (cents != null && cents > 0)
+            ? (cents / 100).toStringAsFixed(2)
+            : '';
+      }
+    }
+    for (final extraDraft in prefill.extras) {
+      final extra = _ExtraLine();
+      extra.name.text = extraDraft.name.trim();
+      extra.qty.text = extraDraft.qty.trim();
+      final cents = extraDraft.lineTotalCents;
+      if (cents != null && cents > 0) {
+        extra.price.text = (cents / 100).toStringAsFixed(2);
+      }
+      _extras.add(extra);
+    }
+    _merchant.text = prefill.merchant.trim();
+    final when = DateTime.tryParse(prefill.occurredAt.trim());
+    if (when != null) _occurred = when.isUtc ? when.toLocal() : when;
+    _paid.text = (prefill.paidCents / 100).toStringAsFixed(2);
+    // 扫描草稿只带回商品行与实付；整单优惠/附加费不臆造，小计先留空以免误校验。
+    _subtotal.clear();
+    _discount.clear();
+    _surcharge.clear();
+    _releaseRemaining = false;
+    _receiptId = _repo.newReceiptId();
+    _formError = null;
+    _issues = const <PurchaseIssue>[];
+    _preview = null;
+    _notice =
+        '已从小票带入 ${prefill.planned.length} 行计划商品、'
+        '${prefill.extras.length} 行临时加购与实付 ${formatCents(prefill.paidCents)}；'
+        '请核对后再提交，未提交前不会产生任何记录。';
+  }
+
+  Future<void> _onScanReceipt() async {
+    if (_submitting || _applyingScan || !_run.isOpen) return;
+    setState(() {
+      _applyingScan = true;
+      _formError = null;
+    });
+    ScanReceiptDraft? draft;
+    try {
+      final open = widget.openReceiptScanner;
+      if (open != null) {
+        draft = await open(context);
+      } else {
+        draft = await Navigator.of(context).push<ScanReceiptDraft>(
+          MaterialPageRoute<ScanReceiptDraft>(
+            builder: (_) => UniversalScanPage(
+              state: widget.state,
+              returnToPurchaseLabel: '带回采购清单',
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _applyingScan = false;
+          _formError = '打开拍小票失败：$e';
+        });
+      }
+      return;
+    }
+    if (!mounted) return;
+    setState(() {
+      _applyingScan = false;
+      if (draft != null) {
+        _applyScanDraft(draft);
+      }
+    });
   }
 
   void _resetForRun(ShoppingRun run) {
@@ -484,7 +604,11 @@ class _PurchaseRunCaptureViewState extends State<PurchaseRunCaptureView> {
   // ---- 只更新清单，不记账 ----
 
   Future<void> _onMatchOnly() async {
-    if (_submitting) return;
+    if (_submitting || _applyingScan) return;
+    if (_run.runId.trim().isEmpty) {
+      _setFormProblem('这份采购清单还没有保存。填完实际买到什么后，请点「核对并记账」。');
+      return;
+    }
     FocusScope.of(context).unfocus();
     if (!_validateForm()) {
       _setFormProblem('请先修正标红的输入项。');
@@ -562,7 +686,7 @@ class _PurchaseRunCaptureViewState extends State<PurchaseRunCaptureView> {
   // ---- 核对并记账 ----
 
   Future<void> _onPreviewAndCommit() async {
-    if (_submitting) return;
+    if (_submitting || _applyingScan) return;
     FocusScope.of(context).unfocus();
     if (!_validateForm()) {
       _setFormProblem('请先修正标红的输入项。');
@@ -584,6 +708,9 @@ class _PurchaseRunCaptureViewState extends State<PurchaseRunCaptureView> {
     final merchant = _merchant.text.trim();
     final note = _note.text.trim();
     final occurredIso = _occurred.toIso8601String();
+    // 家庭购物「拍小票」新建的本地草稿还没有 run_id：先不带 run_id 预览，
+    // 等用户在核对弹窗明确确认后才创建采购清单，再把 run_id 带入提交。
+    final isDraftRun = _run.runId.trim().isEmpty;
     final draft = ReceiptPayloadDraft(
       receiptId: _receiptId,
       occurredAt: occurredIso,
@@ -606,7 +733,7 @@ class _PurchaseRunCaptureViewState extends State<PurchaseRunCaptureView> {
       discountCents: amounts.discountCents,
       surchargeCents: amounts.surchargeCents,
       note: note.isEmpty ? null : note,
-      runId: _run.runId,
+      runId: isDraftRun ? null : _run.runId,
       releaseRemainingClaims: _releaseRemaining,
     );
     setState(() {
@@ -641,11 +768,52 @@ class _PurchaseRunCaptureViewState extends State<PurchaseRunCaptureView> {
       _preview = preview;
       _issues = preview.allIssues;
     });
-    final decision = await _showPreviewDialog(preview, built);
+    final decision = await showPurchasePreviewDialog(
+      context,
+      preview,
+      summaryLine: '共 ${built.lines.length} 行：${built.summaryText}',
+    );
     if (!mounted || decision == null || _submitting) return;
 
+    setState(() => _submitting = true);
+    var runId = _run.runId.trim();
+    final basePayload = Map<String, dynamic>.of(preview.payload);
+    if (isDraftRun && !widget.standaloneDraft) {
+      final create = widget.onCreateDraftRun;
+      if (create == null) {
+        setState(() {
+          _submitting = false;
+          _formError = '这份采购清单还没有保存，暂时不能记账。请返回家庭购物重新开始。';
+        });
+        return;
+      }
+      try {
+        final created = await create();
+        if (!mounted) return;
+        runId = created.runId.trim();
+        if (runId.isEmpty) {
+          throw StateError('服务端没有返回清单号');
+        }
+        basePayload['run_id'] = runId;
+        _run = created;
+      } catch (e) {
+        if (!mounted) return;
+        setState(() {
+          _submitting = false;
+          _formError = '创建本次采购清单失败：${PurchaseFlowFailure.from(e).displayMessage}';
+        });
+        return;
+      }
+      if (!mounted) return;
+      setState(() {});
+    }
+    if (isDraftRun && widget.standaloneDraft) {
+      // 单独记账不创建采购清单、也不更新清单：run_id 明确为空。
+      basePayload['run_id'] = null;
+    }
+
     final request = <String, dynamic>{
-      ...preview.payload,
+      ...basePayload,
       'receipt_id': _receiptId,
       'steps': preview.steps.isNotEmpty
           ? List<dynamic>.of(preview.steps)
@@ -656,7 +824,7 @@ class _PurchaseRunCaptureViewState extends State<PurchaseRunCaptureView> {
     final pending = PendingReceipt(
       receiptId: _receiptId,
       request: request,
-      runId: _run.runId,
+      runId: runId.isEmpty ? null : runId,
       savedAt: DateTime.now().toIso8601String(),
       phase: 'sending',
       lastError: null,
@@ -666,7 +834,6 @@ class _PurchaseRunCaptureViewState extends State<PurchaseRunCaptureView> {
       occurredAt: occurredIso,
       steps: const <String>[],
     );
-    setState(() => _submitting = true);
     try {
       // 先把「同一 voucher + 同一 payload」写到本机，再发请求：
       // 即使进程被杀，重新打开也能从待确认列表继续，不会换号重记。
@@ -689,7 +856,7 @@ class _PurchaseRunCaptureViewState extends State<PurchaseRunCaptureView> {
             receiptId: _receiptId,
             pending: pending,
             autoSubmit: true,
-            runId: _run.runId,
+            runId: runId.isEmpty ? null : runId,
           ),
         ),
       );
@@ -702,180 +869,6 @@ class _PurchaseRunCaptureViewState extends State<PurchaseRunCaptureView> {
       }
     }
     widget.onAfterResult?.call();
-  }
-
-  Future<_PreviewDecision?> _showPreviewDialog(
-    PurchasePreview preview,
-    _BuiltLines built,
-  ) {
-    final candidates = preview.transactionCandidates
-        .where((c) => (c.claimedByReceiptId ?? '').trim().isEmpty)
-        .toList();
-    final blocking = !preview.ok || preview.allIssues.isNotEmpty;
-    String? initialChoice;
-    if (candidates.length == 1) initialChoice = 'auto';
-    if (candidates.length > 1) initialChoice = 'new';
-    final merchant = asString(preview.payload['merchant']).trim();
-
-    return showDialog<_PreviewDecision>(
-      context: context,
-      barrierDismissible: false,
-      builder: (dialogContext) {
-        String? choice = initialChoice;
-        return StatefulBuilder(
-          builder: (context, setDialogState) {
-            final canConfirm =
-                !blocking && (candidates.isEmpty || choice != null);
-            return AlertDialog(
-              title: const Text('核对后记账'),
-              content: SizedBox(
-                width: double.maxFinite,
-                child: SingleChildScrollView(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      Text(
-                        '${merchant.isEmpty ? '未填写商户' : merchant} · 实付 ${formatCents(preview.amounts.paidCents)}',
-                        style: Theme.of(context).textTheme.titleSmall,
-                      ),
-                      const SizedBox(height: 8),
-                      _AmountSummary(amounts: preview.amounts),
-                      const SizedBox(height: 8),
-                      Text(
-                        '共 ${built.lines.length} 行：${built.summaryText}',
-                        style: Theme.of(context).textTheme.bodyMedium,
-                      ),
-                      if (preview.warningTexts.isNotEmpty) ...<Widget>[
-                        const SizedBox(height: 8),
-                        PurchaseBanner(
-                          title: '提醒（不影响入账）',
-                          message: preview.warningTexts.join('\n'),
-                          tone: PurchaseTone.info,
-                          icon: Icons.info_outline,
-                        ),
-                      ],
-                      if (blocking) ...<Widget>[
-                        const SizedBox(height: 8),
-                        PurchaseBanner(
-                          title: '金额校验没通过，不能入账',
-                          message: preview.allIssues.isEmpty
-                              ? '请返回检查实付金额与商品金额。'
-                              : preview.allIssues
-                                    .map((i) => '· ${i.displayText}')
-                                    .join('\n'),
-                          tone: PurchaseTone.error,
-                          icon: Icons.error_outline,
-                        ),
-                      ],
-                      if (preview.pendingPaymentEvents.isNotEmpty) ...<Widget>[
-                        const SizedBox(height: 8),
-                        PurchaseBanner(
-                          message:
-                              '发现 ${preview.pendingPaymentEvents.length} 条待确认支付通知（同额同日）。'
-                              '入账时会优先补充到对应交易上，不会重复记一笔支出。',
-                          tone: PurchaseTone.info,
-                          icon: Icons.pending_actions_outlined,
-                        ),
-                      ],
-                      if (candidates.isNotEmpty) ...<Widget>[
-                        const SizedBox(height: 12),
-                        Text(
-                          '这笔钱怎么记账？',
-                          style: Theme.of(context).textTheme.titleSmall,
-                        ),
-                        const SizedBox(height: 6),
-                        if (candidates.length > 1)
-                          Padding(
-                            padding: const EdgeInsets.only(bottom: 6),
-                            child: Text(
-                              '发现多笔同额同日交易。默认新建一笔；如果就是其中某一笔，请点选它，避免重复记账。',
-                              style: Theme.of(context).textTheme.bodySmall,
-                            ),
-                          ),
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          children: <Widget>[
-                            if (candidates.length == 1)
-                              ChoiceChip(
-                                key: const ValueKey('txn-choice-auto'),
-                                label: const Text('自动关联同额交易'),
-                                selected: choice == 'auto',
-                                onSelected: (_) =>
-                                    setDialogState(() => choice = 'auto'),
-                              ),
-                            ChoiceChip(
-                              key: const ValueKey('txn-choice-new'),
-                              label: const Text('新建一笔交易'),
-                              selected: choice == 'new',
-                              onSelected: (_) =>
-                                  setDialogState(() => choice = 'new'),
-                            ),
-                            for (final c in candidates)
-                              ChoiceChip(
-                                key: ValueKey('txn-choice-${c.id}'),
-                                label: Text(
-                                  '关联：${_candidateLabel(c, preview.amounts.paidCents)}',
-                                ),
-                                selected: choice == 'txn:${c.id}',
-                                onSelected: (_) => setDialogState(
-                                  () => choice = 'txn:${c.id}',
-                                ),
-                              ),
-                          ],
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
-              ),
-              actions: <Widget>[
-                TextButton(
-                  onPressed: () => Navigator.of(dialogContext).pop(),
-                  child: const Text('返回修改'),
-                ),
-                FilledButton(
-                  key: const ValueKey('confirm-commit-button'),
-                  onPressed: canConfirm
-                      ? () {
-                          Object? transactionChoice;
-                          if (candidates.isNotEmpty && choice != null) {
-                            if (choice == 'auto' || choice == 'new') {
-                              transactionChoice = choice;
-                            } else if (choice!.startsWith('txn:')) {
-                              transactionChoice = <String, dynamic>{
-                                'transaction_id': choice!.substring(4),
-                              };
-                            }
-                          }
-                          Navigator.of(dialogContext).pop(
-                            _PreviewDecision(
-                              transactionChoice: transactionChoice,
-                            ),
-                          );
-                        }
-                      : null,
-                  child: const Text('确认记账并更新清单'),
-                ),
-              ],
-            );
-          },
-        );
-      },
-    );
-  }
-
-  String _candidateLabel(TransactionCandidate c, int fallbackPaidCents) {
-    final when = c.occurredAt.length >= 16
-        ? '${c.occurredAt.substring(5, 10)} ${c.occurredAt.substring(11, 16)}'
-        : c.occurredAt;
-    final parts = <String>[
-      if (when.trim().isNotEmpty) when.trim(),
-      c.displayLabel,
-      formatCents(c.amountCents ?? fallbackPaidCents),
-    ];
-    return parts.join(' · ');
   }
 
   void _addExtra() {
@@ -894,7 +887,8 @@ class _PurchaseRunCaptureViewState extends State<PurchaseRunCaptureView> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final busy = _submitting;
+    final busy = _submitting || _applyingScan;
+    final isDraftRun = _run.runId.trim().isEmpty;
 
     if (!_run.isOpen) {
       return Column(
@@ -971,6 +965,27 @@ class _PurchaseRunCaptureViewState extends State<PurchaseRunCaptureView> {
                 Text(
                   '逐行按实际买到修改数量：数量填 0 表示没买到，会留在「仍缺」里。'
                   '买了别的东西，打开「买了替代品」记替代品；清单外的商品记到「临时加购」。',
+                  style: theme.textTheme.bodySmall,
+                ),
+                const SizedBox(height: 10),
+                OutlinedButton.icon(
+                  key: const ValueKey('capture-scan-receipt'),
+                  onPressed: canSubmit && !_applyingScan
+                      ? _onScanReceipt
+                      : null,
+                  icon: _applyingScan
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.receipt_long_outlined),
+                  label: Text(_applyingScan ? '正在打开拍小票…' : '拍小票'),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  '选图 → 端侧检查 → 识别小票；只把可编辑的商品行与实付带回本页，'
+                  '不会自动入账。没有图片或识别失败时，直接在下面手填也可以。',
                   style: theme.textTheme.bodySmall,
                 ),
               ],
@@ -1194,12 +1209,13 @@ class _PurchaseRunCaptureViewState extends State<PurchaseRunCaptureView> {
                 label: const Text('核对并记账'),
               ),
               const SizedBox(height: 8),
-              OutlinedButton.icon(
-                key: const ValueKey('match-only-button'),
-                onPressed: canSubmit ? _onMatchOnly : null,
-                icon: const Icon(Icons.checklist_outlined),
-                label: const Text('只更新清单，不记账'),
-              ),
+              if (!isDraftRun)
+                OutlinedButton.icon(
+                  key: const ValueKey('match-only-button'),
+                  onPressed: canSubmit ? _onMatchOnly : null,
+                  icon: const Icon(Icons.checklist_outlined),
+                  label: const Text('只更新清单，不记账'),
+                ),
               if (_preview != null && busy)
                 Padding(
                   padding: const EdgeInsets.only(top: 8),
@@ -1503,59 +1519,6 @@ class _SectionTitle extends StatelessWidget {
           ),
         ),
       ],
-    );
-  }
-}
-
-class _AmountSummary extends StatelessWidget {
-  const _AmountSummary({required this.amounts});
-
-  final ReceiptAmounts amounts;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final subtotal = amounts.subtotalCents;
-    final rows = <String, String>{
-      '商品小计': subtotal == null ? '未填' : formatCents(subtotal),
-      '优惠': amounts.discountCents > 0
-          ? '-${formatCents(amounts.discountCents)}'
-          : formatCents(0),
-      '附加费': amounts.surchargeCents > 0
-          ? '+${formatCents(amounts.surchargeCents)}'
-          : formatCents(0),
-      '实付': formatCents(amounts.paidCents),
-    };
-    return Container(
-      padding: const EdgeInsets.all(10),
-      decoration: BoxDecoration(
-        color: theme.colorScheme.surfaceContainerHighest.withAlpha(120),
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          for (final entry in rows.entries)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 2),
-              child: Row(
-                children: <Widget>[
-                  Expanded(
-                    child: Text(entry.key, style: theme.textTheme.bodySmall),
-                  ),
-                  Text(
-                    entry.value,
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                      fontWeight: entry.key == '实付'
-                          ? FontWeight.w700
-                          : FontWeight.w500,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-        ],
-      ),
     );
   }
 }

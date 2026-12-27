@@ -211,6 +211,37 @@ Color faInvitationStatusColor(String status, {bool needsReconfirm = false}) {
   }
 }
 
+/// 参与同意状态（仅本人确认后才计入共同空闲）。
+String faConsentStatusLabel(String status) {
+  switch (status) {
+    case 'granted':
+      return '已同意参与';
+    case 'pending':
+      return '待本人同意';
+    case 'revoked':
+      return '已撤回同意';
+    case 'inactive':
+      return '账号已停用';
+    case 'not_participant':
+      return '未参与';
+    default:
+      return '未同意';
+  }
+}
+
+Color faConsentStatusColor(String status) {
+  switch (status) {
+    case 'granted':
+      return kSuccess;
+    case 'pending':
+      return const Color(0xFFB7791F);
+    case 'revoked':
+      return kWarning;
+    default:
+      return const Color(0xFF8A8F98);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 数据模型
 // ---------------------------------------------------------------------------
@@ -408,7 +439,10 @@ class FaMemberAvailability {
     required this.memberId,
     required this.name,
     required this.participant,
+    required this.consentStatus,
     required this.availability,
+    required this.shareCourses,
+    required this.shareEvents,
     required this.busy,
     required this.free,
   });
@@ -416,7 +450,10 @@ class FaMemberAvailability {
   final String memberId;
   final String name;
   final bool participant;
+  final String consentStatus;
   final String availability;
+  final bool shareCourses;
+  final bool shareEvents;
   final List<FaTimeRange> busy;
   final List<FaTimeRange> free;
 
@@ -425,7 +462,13 @@ class FaMemberAvailability {
         memberId: _asString(json['member_id']),
         name: _asString(json['name']),
         participant: _asBool(json['participant']),
+        consentStatus: _asString(
+          json['consent_status'],
+          _asBool(json['participant']) ? 'pending' : 'not_participant',
+        ),
         availability: _asString(json['availability'], 'unknown'),
+        shareCourses: _asBool(json['share_courses']),
+        shareEvents: _asBool(json['share_events']),
         busy: _asMapList(json['busy'])
             .map(FaTimeRange.fromJson)
             .toList(growable: false),
@@ -435,7 +478,36 @@ class FaMemberAvailability {
       );
 
   bool get isKnown => availability == 'known';
+  bool get isGranted => consentStatus == 'granted';
   String get displayName => name.trim().isEmpty ? '家人' : name.trim();
+}
+
+/// 共同空闲交集（仅发起人或已同意参与的本人可见）。未知时不带任何区间。
+class FaIntersection {
+  const FaIntersection({
+    required this.availability,
+    required this.knownParticipantCount,
+    required this.busy,
+    required this.free,
+  });
+
+  final String availability;
+  final int knownParticipantCount;
+  final List<FaTimeRange> busy;
+  final List<FaTimeRange> free;
+
+  factory FaIntersection.fromJson(Map<String, dynamic> json) => FaIntersection(
+    availability: _asString(json['availability'], 'unknown'),
+    knownParticipantCount: _asInt(json['known_participant_count']),
+    busy: _asMapList(json['busy'])
+        .map(FaTimeRange.fromJson)
+        .toList(growable: false),
+    free: _asMapList(json['free'])
+        .map(FaTimeRange.fromJson)
+        .toList(growable: false),
+  );
+
+  bool get isKnown => availability == 'known';
 }
 
 class FaSelected {
@@ -470,22 +542,28 @@ class FaPollDetail {
   const FaPollDetail({
     required this.poll,
     required this.members,
+    required this.intersection,
     required this.candidates,
     required this.selected,
   });
 
   final FaPoll poll;
   final List<FaMemberAvailability> members;
+  final FaIntersection? intersection;
   final List<FaSlot> candidates;
   final FaSelected? selected;
 
   factory FaPollDetail.fromJson(Map<String, dynamic> json) {
     final rawSelected = json['selected'];
+    final rawIntersection = json['intersection'];
     return FaPollDetail(
       poll: FaPoll.fromJson(_asMap(json['poll'])),
       members: _asMapList(json['members'])
           .map(FaMemberAvailability.fromJson)
           .toList(growable: false),
+      intersection: rawIntersection is Map
+          ? FaIntersection.fromJson(_asMap(rawIntersection))
+          : null,
       candidates: _asMapList(json['candidates'])
           .map(FaSlot.fromJson)
           .toList(growable: false),
@@ -508,15 +586,18 @@ class FaProposeOutcome {
   const FaProposeOutcome({
     required this.candidateCount,
     required this.knownParticipantCount,
+    required this.unknownParticipantCount,
   });
 
   final int candidateCount;
   final int knownParticipantCount;
+  final int unknownParticipantCount;
 
   factory FaProposeOutcome.fromJson(Map<String, dynamic> json) =>
       FaProposeOutcome(
         candidateCount: _asMapList(json['candidates']).length,
         knownParticipantCount: _asInt(json['known_participant_count']),
+        unknownParticipantCount: _asInt(json['unknown_participant_count']),
       );
 }
 
@@ -594,6 +675,21 @@ class FamilyAvailabilityApi {
     await _post('/invitations/${_enc(invitationId)}/respond', <String, dynamic>{
       'action': action,
     });
+  }
+
+  /// 仅本人可确认 / 撤回参与；`shareCourses` / `shareEvents` 仅在同意时可选开启。
+  Future<void> setConsent(
+    String pollId, {
+    required bool grant,
+    bool? shareCourses,
+    bool? shareEvents,
+  }) async {
+    final body = <String, dynamic>{
+      'action': grant ? 'grant' : 'revoke',
+      if (grant && shareCourses != null) 'share_courses': shareCourses,
+      if (grant && shareEvents != null) 'share_events': shareEvents,
+    };
+    await _post('/polls/${_enc(pollId)}/consent', body);
   }
 
   Future<void> cancelSlot(String pollId, String slotId) async {

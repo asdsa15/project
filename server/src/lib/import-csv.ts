@@ -13,6 +13,14 @@ import type Database from 'better-sqlite3';
 import { nowIso } from '../db/index.js';
 import { HttpError } from './sync.js';
 import { autoCategorizeTransactionRow } from './txn-rules.js';
+import {
+  associateVoucher,
+  type AssociationCandidate,
+  type AssociationChoice,
+  type AssociationConflict,
+  type AssociationDifference,
+  type AssociationVoucher,
+} from './receipt-association.js';
 
 export const MAX_IMPORT_ROWS = 2000;
 
@@ -445,10 +453,267 @@ export type ImportTransactionsResult = {
   pending_review?: PendingReviewStats;
   /** v2.5.15：内部划转已记录条数（不计收支） */
   recorded_internal?: number;
+  /** B1：按可信编号/已确认关系复用既有流水而未新建的导入行数 */
+  reused?: number;
+  /** B1：无可靠编号但存在同日同额候选、需用户显式选择（未自动关联、未入账）的行数 */
+  pending_confirmation?: number;
+  /** B1：编号/金额/方向等冲突未入账的行数 */
+  conflict_count?: number;
+  /** B1：本次导入中发生关联判断的行（复用/新建/待确认/冲突/显式跳过），供调用方展示 */
+  associations?: ImportAssociationIssue[];
 };
 
 /** CSV 写入 payment_events 时记录的规则版本 */
 export const PAYMENT_EVENT_IMPORT_RULE_VERSION = 'csv-import-2026.12.21.1';
+
+/** B1：导入行的显式关联选择（row = CSV 记录行号，表头为 1）。 */
+export type ImportAssociationChoice = {
+  row: number;
+  action: 'link' | 'new' | 'skip';
+  /** action='link' 时必填：要关联的既有流水 id（须为本人、已确认、方向/币种/金额一致且未被同来源占用） */
+  transaction_id?: string;
+};
+
+export type ImportAssociationIssue = {
+  row: number;
+  action: 'linked' | 'needs_confirmation' | 'conflict' | 'skipped';
+  message?: string;
+  transaction_id?: string | null;
+  matched_by?: string | null;
+  candidates?: AssociationCandidate[];
+  differences?: AssociationDifference[];
+  conflicts?: AssociationConflict[];
+};
+
+export type ImportPreviewRow = {
+  row: number;
+  occurred_at: string;
+  amount: number;
+  type: 'expense' | 'income';
+  kind: string;
+  direction: string;
+  serial: string | null;
+  category: string | null;
+  note: string | null;
+  counterparty: string | null;
+  related_txn_no: string | null;
+  /**
+   * 提交时将执行的动作：
+   *  import（可入账）| duplicate（重复/已由可信关系入账，将跳过）| event（记为支付事件）|
+   *  ignored（命中历史已忽略事件，可用 /restore 恢复）| needs_confirmation（需显式选择关联/新建）| conflict（编号或原账冲突）
+   */
+  action: 'import' | 'duplicate' | 'event' | 'ignored' | 'needs_confirmation' | 'conflict';
+  reason: string;
+  needs_amount: boolean;
+  exclude_from_ledger: boolean;
+  event_id?: string;
+  event_status?: string;
+  linked_txn_id?: string | null;
+  can_restore: boolean;
+  can_unlink: boolean;
+  candidates?: AssociationCandidate[];
+  differences?: AssociationDifference[];
+  conflicts?: AssociationConflict[];
+  transaction_id?: string | null;
+  matched_by?: string | null;
+};
+
+export type ImportPreviewResult = {
+  summary: {
+    total: number;
+    importable: number;
+    duplicates: number;
+    events: number;
+    ignored: number;
+    needs_confirmation: number;
+    conflicts: number;
+  };
+  rows: ImportPreviewRow[];
+};
+
+function importLedgerKind(row: ParsedImportRow): Exclude<PaymentKind, 'internal_move'> {
+  return (row.kind as Exclude<PaymentKind, 'internal_move'> | undefined) ?? 'payment';
+}
+
+function importLedgerType(row: ParsedImportRow): 'expense' | 'income' {
+  return importLedgerKind(row) === 'refund' ? 'income' : row.type;
+}
+
+function importLedgerSerial(row: ParsedImportRow): string | null {
+  return typeof row.serial === 'string' && row.serial.trim() !== '' ? row.serial.trim() : null;
+}
+
+/** B1：把一行「金额方向明确的 CSV 行」变成关联规则凭证（source=bill_import，voucherId=导入去重键）。 */
+function importLedgerVoucher(ownerId: string, row: ParsedImportRow, choice?: ImportAssociationChoice | null): AssociationVoucher {
+  const txnKind = importLedgerKind(row);
+  const txnType = importLedgerType(row);
+  const dedup = importDedupHash(ownerId, {
+    serial: row.serial,
+    occurred_at: row.occurred_at,
+    amount: row.amount,
+    type: txnType,
+    category: row.category,
+    note: row.note,
+  });
+  let explicit: AssociationChoice | null = null;
+  if (choice) {
+    if (choice.action === 'link' && typeof choice.transaction_id === 'string' && choice.transaction_id.trim() !== '') {
+      explicit = { action: 'link', transactionId: choice.transaction_id.trim() };
+    } else if (choice.action === 'new') {
+      explicit = { action: 'new' };
+    } else if (choice.action === 'skip') {
+      explicit = { action: 'skip' };
+    }
+  }
+  return {
+    source: 'bill_import',
+    voucherId: dedup,
+    ownerId,
+    amountCents: Math.round(row.amount * 100),
+    direction: txnType,
+    occurredAt: row.occurred_at,
+    currency: 'CNY',
+    kind: txnKind,
+    transactionNo: importLedgerSerial(row),
+    explicit,
+  };
+}
+
+function parseImportCsvOrThrow(csv: string): ParsedImportCsv {
+  const parsed = parseImportCsv(csv);
+  if (parsed.tooManyRows) {
+    throw new HttpError(400, 'too_many_rows', `单次最多导入 ${MAX_IMPORT_ROWS} 行（当前 ${parsed.dataRows} 行），请拆分文件后重试`);
+  }
+  if (parsed.fatal) {
+    throw new HttpError(400, 'invalid_csv', parsed.fatal);
+  }
+  return parsed;
+}
+
+/**
+ * B1 账单补导预览（只读，不写库）：逐行分类「入账 / 重复 / 支付事件 / 已忽略 / 需确认关联 / 冲突」，
+ * 对将入账的行用与提交一致的关联规则判断（可信编号→复用；无编号有同日同额候选→needs_confirmation），
+ * 并给出事件行的 event_id/status/linked_txn_id 及 can_restore/can_unlink，便于客户端直接调用
+ * POST /api/payment-events/:id/restore 或 /unlink。
+ */
+export function previewImportTransactions(db: Database.Database, member: { id: string }, csv: string): ImportPreviewResult {
+  const parsed = parseImportCsvOrThrow(csv);
+  const ownerId = member.id;
+  const txnExists = db.prepare(`SELECT id FROM transactions WHERE dedup_hash = ? AND deleted_at IS NULL LIMIT 1`);
+  const eventByDedup = db.prepare(
+    `SELECT id, status, linked_txn_id, needs_amount, exclude_from_ledger FROM payment_events
+      WHERE owner_id = ? AND dedup_hash = ? AND deleted_at IS NULL LIMIT 1`,
+  );
+  const rows: ImportPreviewRow[] = [];
+  const summary = { total: parsed.rows.length, importable: 0, duplicates: 0, events: 0, ignored: 0, needs_confirmation: 0, conflicts: 0 };
+
+  for (const row of parsed.rows) {
+    const isInternalMove = row.kind === 'internal_move';
+    const missingAmount = Boolean(row.needsAmount) || (row.kind !== undefined && (row.amountCents === null || row.amountCents === undefined || row.amount <= 0));
+    const unknownDir = row.direction === 'unknown' && !isInternalMove;
+    const base: ImportPreviewRow = {
+      row: row.row,
+      occurred_at: row.occurred_at,
+      amount: row.amount,
+      type: row.type,
+      kind: row.kind ?? 'payment',
+      direction: row.direction ?? row.type,
+      serial: row.serial ?? null,
+      category: row.category ?? null,
+      note: row.note ?? null,
+      counterparty: row.counterparty ?? null,
+      related_txn_no: row.relatedTxnNo ?? null,
+      action: 'import',
+      reason: 'ok',
+      needs_amount: missingAmount,
+      exclude_from_ledger: isInternalMove,
+      can_restore: false,
+      can_unlink: false,
+    };
+
+    if (isInternalMove || missingAmount || unknownDir) {
+      const eventDedup = paymentEventImportDedupHash(ownerId, row);
+      const ev = eventByDedup.get(ownerId, eventDedup) as
+        | { id: string; status: string; linked_txn_id: string | null; needs_amount: number; exclude_from_ledger: number }
+        | undefined;
+      if (ev) {
+        const ignored = ev.status === 'ignored';
+        rows.push({
+          ...base,
+          action: ignored ? 'ignored' : 'duplicate',
+          reason: ignored ? 'ignored_event' : 'duplicate_event',
+          event_id: ev.id,
+          event_status: ev.status,
+          linked_txn_id: ev.linked_txn_id,
+          can_restore: ignored,
+          can_unlink: ev.status === 'resolved' && Boolean(ev.linked_txn_id),
+          needs_amount: Boolean(ev.needs_amount),
+          exclude_from_ledger: Boolean(ev.exclude_from_ledger),
+        });
+        if (ignored) {
+          summary.ignored += 1;
+          summary.events += 1;
+        } else summary.duplicates += 1;
+      } else {
+        rows.push({
+          ...base,
+          action: 'event',
+          reason: isInternalMove ? 'non_ledger' : missingAmount ? 'missing_amount' : 'unknown_direction',
+        });
+        summary.events += 1;
+      }
+      continue;
+    }
+
+    const txnKind = importLedgerKind(row);
+    const txnType = importLedgerType(row);
+    const dedup = importDedupHash(ownerId, {
+      serial: row.serial,
+      occurred_at: row.occurred_at,
+      amount: row.amount,
+      type: txnType,
+      category: row.category,
+      note: row.note,
+    });
+    const existingTxn = txnExists.get(dedup) as { id: string } | undefined;
+    if (existingTxn) {
+      rows.push({ ...base, action: 'duplicate', reason: 'duplicate_txn', transaction_id: existingTxn.id });
+      summary.duplicates += 1;
+      continue;
+    }
+    const assoc = associateVoucher(db, importLedgerVoucher(ownerId, row));
+    if (assoc.decision === 'reuse') {
+      rows.push({
+        ...base,
+        action: 'duplicate',
+        reason: assoc.reason,
+        transaction_id: assoc.transactionId,
+        matched_by: assoc.matchedBy,
+      });
+      summary.duplicates += 1;
+    } else if (assoc.decision === 'conflict') {
+      rows.push({ ...base, action: 'conflict', reason: assoc.reason, differences: assoc.differences, conflicts: assoc.conflicts, candidates: [] });
+      summary.conflicts += 1;
+    } else if (assoc.decision === 'needs_confirmation') {
+      rows.push({ ...base, action: 'needs_confirmation', reason: assoc.reason, candidates: assoc.candidates });
+      summary.needs_confirmation += 1;
+    } else {
+      rows.push({ ...base, action: 'import', reason: 'ok' });
+      summary.importable += 1;
+    }
+  }
+  return { summary, rows };
+}
+
+export type ImportTransactionsOptions = {
+  /**
+   * B1：逐行显式关联选择（仅对「金额方向明确、且未命中导入去重」的行生效）：
+   *  - {action:'link', transaction_id} → 关联/复用该既有流水（不新建、不覆盖原账；导入行带交易单号时只补写空的 channel_txn_no）；
+   *  - {action:'new'} → 明确选择新建（即使存在同日同额候选）；
+   *  - {action:'skip'} → 本行跳过不入账。
+   */
+  associations?: ImportAssociationChoice[];
+};
 
 /**
  * 导入 CSV（同步事务）。数据行 > 2000 抛 HttpError(400, 'too_many_rows')。
@@ -461,23 +726,22 @@ export function importTransactions(
   db: Database.Database,
   member: { id: string },
   csv: string,
+  options?: ImportTransactionsOptions,
 ): ImportTransactionsResult {
-  const parsed = parseImportCsv(csv);
-  if (parsed.tooManyRows) {
-    throw new HttpError(400, 'too_many_rows', `单次最多导入 ${MAX_IMPORT_ROWS} 行（当前 ${parsed.dataRows} 行），请拆分文件后重试`);
-  }
-  if (parsed.fatal) {
-    throw new HttpError(400, 'invalid_csv', parsed.fatal);
-  }
+  const parsed = parseImportCsvOrThrow(csv);
 
   const ownerId = member.id;
   const ts = nowIso();
+  const choiceByRow = new Map<number, ImportAssociationChoice>();
+  for (const choice of options?.associations ?? []) {
+    if (choice && typeof choice.row === 'number' && Number.isFinite(choice.row)) choiceByRow.set(choice.row, choice);
+  }
   const exists = db.prepare(`SELECT 1 AS ok FROM transactions WHERE dedup_hash = ? AND deleted_at IS NULL LIMIT 1`);
   const insert = db.prepare(
     `INSERT OR IGNORE INTO transactions
        (id, owner_id, amount, type, category, note, source, dedup_hash, confirm_status,
-        occurred_at, created_at, updated_at, kind, counterparty, related_txn_no)
-     VALUES (?, ?, ?, ?, ?, ?, 'import', ?, 'confirmed', ?, ?, ?, ?, ?, ?)`,
+        occurred_at, created_at, updated_at, kind, counterparty, related_txn_no, channel_txn_no)
+     VALUES (?, ?, ?, ?, ?, ?, 'import', ?, 'confirmed', ?, ?, ?, ?, ?, ?, ?)`,
   );
   const eventExists = db.prepare(
     `SELECT 1 AS ok FROM payment_events WHERE owner_id = ? AND dedup_hash = ? AND deleted_at IS NULL LIMIT 1`,
@@ -498,6 +762,10 @@ export function importTransactions(
   let recordedInternal = 0;
   let pendingNeedsAmount = 0;
   let pendingUnknownDirection = 0;
+  let reused = 0;
+  let pendingConfirmation = 0;
+  let conflictCount = 0;
+  const associations: ImportAssociationIssue[] = [];
   const run = db.transaction(() => {
     for (const row of parsed.rows) {
       const isInternalMove = row.kind === 'internal_move';
@@ -565,6 +833,60 @@ export function importTransactions(
         skipped += 1;
         continue;
       }
+      // B1：金额方向明确的导入行先过关联规则——
+      // 可信渠道号命中既有流水且本人/方向/币种/金额/有效状态相符 → 复用（不新建、不覆盖原账）；
+      // 编号冲突或原账已被同来源占用 → 差异上报，不新建不覆盖；
+      // 无可靠编号但存在同日同额候选 → needs_confirmation（不自动关联），需 options.associations 显式选择。
+      const choice = choiceByRow.get(row.row) ?? null;
+      const assoc = associateVoucher(db, importLedgerVoucher(ownerId, row, choice));
+      if (assoc.decision === 'skip') {
+        skipped += 1;
+        associations.push({ row: row.row, action: 'skipped', message: '用户选择跳过该行' });
+        continue;
+      }
+      if (assoc.decision === 'conflict') {
+        conflictCount += 1;
+        associations.push({
+          row: row.row,
+          action: 'conflict',
+          message: assoc.reason,
+          differences: assoc.differences,
+          conflicts: assoc.conflicts,
+          candidates: [],
+        });
+        continue;
+      }
+      if (assoc.decision === 'needs_confirmation') {
+        pendingConfirmation += 1;
+        associations.push({
+          row: row.row,
+          action: 'needs_confirmation',
+          message: '存在同日同额候选流水，需用户明确选择关联既有流水还是新建',
+          candidates: assoc.candidates,
+        });
+        continue;
+      }
+      if (assoc.decision === 'reuse') {
+        reused += 1;
+        skipped += 1;
+        // 关联：导入行带可信交易单号且被选中的既有流水尚未记录渠道号时，只补写 channel_txn_no（不覆盖其他字段）
+        const serial = importLedgerSerial(row);
+        if (serial) {
+          db.prepare(
+            `UPDATE transactions SET channel_txn_no = ?
+              WHERE id = ? AND owner_id = ? AND deleted_at IS NULL
+                AND (channel_txn_no IS NULL OR TRIM(channel_txn_no) = '')`,
+          ).run(serial, assoc.transactionId, ownerId);
+        }
+        associations.push({
+          row: row.row,
+          action: 'linked',
+          transaction_id: assoc.transactionId,
+          matched_by: assoc.matchedBy,
+          message: '已关联既有流水，未新建',
+        });
+        continue;
+      }
       const insertedId = randomUUID();
       const info = insert.run(
         insertedId,
@@ -580,9 +902,13 @@ export function importTransactions(
         txnKind,
         row.counterparty ?? null,
         row.relatedTxnNo ?? null,
+        importLedgerSerial(row),
       );
       if (info.changes > 0) {
         imported += 1;
+        if (assoc.decision === 'create' && assoc.reason === 'explicit_new') {
+          associations.push({ row: row.row, action: 'linked', transaction_id: insertedId, matched_by: 'explicit_new', message: '按用户选择新建' });
+        }
         // 导入入账后未分类的流水自动套用轻量规则
         if (!txnCategory) {
           autoCategorizeTransactionRow(insertedId, db);
@@ -603,5 +929,9 @@ export function importTransactions(
     };
   }
   if (recordedInternal > 0) result.recorded_internal = recordedInternal;
+  if (reused > 0) result.reused = reused;
+  if (pendingConfirmation > 0) result.pending_confirmation = pendingConfirmation;
+  if (conflictCount > 0) result.conflict_count = conflictCount;
+  if (associations.length > 0) result.associations = associations;
   return result;
 }

@@ -287,6 +287,7 @@ export function migrateTransactions(db: Database.Database): void {
         kind            TEXT NOT NULL DEFAULT 'payment' CHECK (kind IN ('payment','transfer','red_packet','refund','auto_debit')),
         counterparty    TEXT,
         related_txn_no  TEXT,
+        channel_txn_no  TEXT,
         is_shared       INTEGER NOT NULL DEFAULT 0 CHECK (is_shared IN (0,1)),
         occurred_at     TEXT NOT NULL,
         created_at      TEXT NOT NULL,
@@ -298,12 +299,12 @@ export function migrateTransactions(db: Database.Database): void {
     db.exec(`
       INSERT INTO transactions_new
         (id, owner_id, amount, type, category, trip_id, source, dedup_hash, confirm_status, note,
-         split_json, kind, counterparty, related_txn_no, is_shared, occurred_at, created_at, updated_at, deleted_at, change_seq)
+         split_json, kind, counterparty, related_txn_no, channel_txn_no, is_shared, occurred_at, created_at, updated_at, deleted_at, change_seq)
       SELECT id, owner_id, amount, type, ${pick('category')}, ${pick('trip_id')}, ${pick('source', "'manual'")},
              ${pick('dedup_hash')}, ${pick('confirm_status', "'confirmed'")}, ${pick('note')},
              ${hasSplit ? '"split_json"' : 'NULL'}, ${pick('kind', "'payment'")}, ${pick('counterparty')},
-             ${pick('related_txn_no')}, ${pick('is_shared', '0')}, occurred_at, created_at, updated_at, ${pick('deleted_at')},
-             ${pick('change_seq', '0')}
+             ${pick('related_txn_no')}, ${pick('channel_txn_no')}, ${pick('is_shared', '0')}, occurred_at, created_at, updated_at,
+             ${pick('deleted_at')}, ${pick('change_seq', '0')}
         FROM transactions
     `);
     db.exec(`DROP TABLE transactions`);
@@ -990,6 +991,25 @@ export function migrateReportSnapshots(db: Database.Database): void {
 
 /** 追加列迁移（todos.completed_at / daily_briefings.weather_meta_json）；幂等，须在 daily_briefings 重建之后执行。 */
 export function migrateExtraColumns(db: Database.Database): void {
+  // B1 账单判断：transactions.channel_txn_no —— 可信渠道交易号（可空；已有列/最小测试库无此表时跳过；
+  // 旧数据保持 NULL，不回填、不批量重算）。
+  try {
+    const txnChannelCols = db.prepare(`PRAGMA table_info(transactions)`).all() as Array<{ name?: string }>;
+    if (txnChannelCols.length > 0 && !txnChannelCols.some((c) => c.name === 'channel_txn_no')) {
+      db.exec(`ALTER TABLE transactions ADD COLUMN channel_txn_no TEXT`);
+    }
+  } catch {
+    // 最小测试库没有 transactions：跳过
+  }
+  // B1：payment_events.ignored_prev_status —— 取消忽略时还原忽略前状态（可空，旧数据不回填）
+  try {
+    const peCols = db.prepare(`PRAGMA table_info(payment_events)`).all() as Array<{ name?: string }>;
+    if (peCols.length > 0 && !peCols.some((c) => c.name === 'ignored_prev_status')) {
+      db.exec(`ALTER TABLE payment_events ADD COLUMN ignored_prev_status TEXT`);
+    }
+  } catch {
+    // 最小测试库没有 payment_events：跳过
+  }
   // ai_actions：AI 动作证据链表（旧库幂等建表 + 索引）
   db.exec(`
     CREATE TABLE IF NOT EXISTS ai_actions (

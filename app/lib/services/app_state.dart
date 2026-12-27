@@ -22,6 +22,7 @@ import 'location_service.dart';
 import 'native_bridge.dart';
 import 'operation_trace.dart';
 import 'outbox.dart';
+import 'shopping_reuse_write.dart';
 import 'package_service.dart';
 import 'payment_inbox_service.dart';
 import 'perm_version_watcher.dart';
@@ -44,7 +45,12 @@ import '../utils/scene_inference.dart';
 import '../utils/solar_terms.dart' as st;
 import '../utils/time_format.dart';
 import '../utils/trip_scope.dart'
-    show kTripParticipantConfirmed, kTripParticipantOffered, kTripParticipantDeclined, normalizeTripParticipantStatus, tripFlagOn;
+    show
+        kTripParticipantConfirmed,
+        kTripParticipantOffered,
+        kTripParticipantDeclined,
+        normalizeTripParticipantStatus,
+        tripFlagOn;
 import '../utils/reconcile_cards.dart';
 
 // RegionOption 与地区纯函数定义在 utils/region.dart；这里继续对外导出，原有 import 不受影响。
@@ -97,12 +103,12 @@ class SceneSwitchNotice {
   final String toScene;
 
   Map<String, dynamic> toJson() => <String, dynamic>{
-        'contextKey': contextKey,
-        'contextLabel': contextLabel,
-        'reason': reason,
-        'fromScene': fromScene,
-        'toScene': toScene,
-      };
+    'contextKey': contextKey,
+    'contextLabel': contextLabel,
+    'reason': reason,
+    'fromScene': fromScene,
+    'toScene': toScene,
+  };
 
   static SceneSwitchNotice? fromJsonString(String? raw) {
     if (raw == null || raw.trim().isEmpty) return null;
@@ -110,8 +116,7 @@ class SceneSwitchNotice {
       final decoded = jsonDecode(raw);
       if (decoded is! Map) return null;
       final contextKey = (decoded['contextKey'] ?? '').toString().trim();
-      final contextLabel =
-          (decoded['contextLabel'] ?? '').toString().trim();
+      final contextLabel = (decoded['contextLabel'] ?? '').toString().trim();
       final reason = (decoded['reason'] ?? '').toString().trim();
       final fromScene = (decoded['fromScene'] ?? '').toString().trim();
       final toScene = (decoded['toScene'] ?? '').toString().trim();
@@ -178,7 +183,9 @@ class ConnectionSwitchPreview {
     if (outboxFailed > 0) parts.add('发送失败 $outboxFailed 条');
     if (chatPending > 0) {
       parts.add(
-        chatImages > 0 ? '聊天待发 $chatPending 条（含图片 $chatImages 条）' : '聊天待发 $chatPending 条',
+        chatImages > 0
+            ? '聊天待发 $chatPending 条（含图片 $chatImages 条）'
+            : '聊天待发 $chatPending 条',
       );
     }
     if (paymentInboxPending > 0) parts.add('支付待核对 $paymentInboxPending 条');
@@ -248,7 +255,6 @@ class AppState extends ChangeNotifier {
 
   /// v1.7：当前活跃实例（供必须无参可构造的 FamilyChatPage 兜底取用）。
   static AppState? activeInstance;
-
   AppState() {
     activeInstance = this;
   }
@@ -276,8 +282,10 @@ class AppState extends ChangeNotifier {
   List<Map<String, dynamic>> goals = [];
   List<Map<String, dynamic>> inbox = [];
   List<Map<String, dynamic>> transactions = [];
+
   /// v1.9：本机待核对通知队列（原生 review_queue_json + 本机缓存 `payment_reviews_cache_v1`）。
   List<Map<String, dynamic>> paymentReviews = [];
+
   /// v1.9：本机待核对通知的原生/网络接口（默认真实实现，测试可注入假实现）。
   /// 延迟初始化：默认实现内部持有 http.Client，不能在每次构造 AppState 时急切创建。
   NativePaymentReviewApi? _paymentReviewApi;
@@ -288,8 +296,10 @@ class AppState extends ChangeNotifier {
 
   /// v2.3 B3：同一待核对通知的提交互斥锁（连点/重复调用只执行一次；ack 失败重试期间仍保持）。
   final Set<String> _paymentReviewSubmitLocks = <String>{};
+
   /// v2.3 B3：正在重试原生 ack 的通知（只重试移除，不再写账）。
   final Set<String> _paymentReviewAckRetrying = <String>{};
+
   /// v2.3 B1：同步序号（迟到的 loadLocalReviews 响应按序号丢弃）。
   int _paymentReviewSyncSeq = 0;
 
@@ -306,9 +316,10 @@ class AppState extends ChangeNotifier {
     final memberId = currentMember?['id']?.toString();
     // 切人后旧成员的对账快照不再展示（快照所属成员为空时兼容直接注入的场景）。
     final snapshot =
-        _reconcileSnapshotMemberId.isEmpty || _reconcileSnapshotMemberId == memberId
-            ? lastReconcileSnapshot
-            : null;
+        _reconcileSnapshotMemberId.isEmpty ||
+            _reconcileSnapshotMemberId == memberId
+        ? lastReconcileSnapshot
+        : null;
     return buildReconcileBoard(
       localReviews: paymentReviews,
       serverResponse: snapshot,
@@ -347,6 +358,10 @@ class AppState extends ChangeNotifier {
   List<Map<String, dynamic>> grades = [];
   List<Map<String, dynamic>> medications = [];
   List<Map<String, dynamic>> packages = [];
+
+  /// 家庭代取卡（来自 GET /api/pickup-cards 的安全共享视图，随常规同步刷新并缓存）。
+  /// 首页聚焦卡、家庭责任区与本机提醒都复用这一份数据，不为每张卡单独发请求。
+  List<Map<String, dynamic>> pickupCards = [];
   List<Map<String, dynamic>> pantryItems = [];
   List<Map<String, dynamic>> recipes = [];
   List<Map<String, dynamic>> mealPlans = [];
@@ -566,16 +581,41 @@ class AppState extends ChangeNotifier {
   }
 
   static const List<String> _allSyncResources = <String>[
-    'todos', 'goals', 'transactions', 'inbox',
-    'metrics', 'subscriptions', 'certificates', 'trips',
-    'assets', 'reports', 'messages', 'courses',
-    'exams', 'budgets', 'wishlist', 'events',
-    'shopping', 'chores', 'grades', 'medications',
-    'packages', 'pantry-items', 'recipes', 'meal-plans',
-    'ingredient-aliases', 'member-settings',
-    'recurring-rules', 'family-photos', 'focus-sessions',
-    'homework', 'shift-templates', 'shift-exceptions',
-    'task-handoffs', 'trip-participants', 'trip-memories',
+    'todos',
+    'goals',
+    'transactions',
+    'inbox',
+    'metrics',
+    'subscriptions',
+    'certificates',
+    'trips',
+    'assets',
+    'reports',
+    'messages',
+    'courses',
+    'exams',
+    'budgets',
+    'wishlist',
+    'events',
+    'shopping',
+    'chores',
+    'grades',
+    'medications',
+    'packages',
+    'pantry-items',
+    'recipes',
+    'meal-plans',
+    'ingredient-aliases',
+    'member-settings',
+    'recurring-rules',
+    'family-photos',
+    'focus-sessions',
+    'homework',
+    'shift-templates',
+    'shift-exceptions',
+    'task-handoffs',
+    'trip-participants',
+    'trip-memories',
   ];
 
   static final Set<String> _allSyncResourceSet = _allSyncResources.toSet();
@@ -705,8 +745,8 @@ class AppState extends ChangeNotifier {
   }) {
     if (gen != null && gen != _sessionGen) return;
     final cur = _resourceDiag[resource];
-    _resourceDiag[resource] = (cur ?? ResourceSyncDiagnostic(resource: resource))
-        .copyWith(
+    _resourceDiag[resource] =
+        (cur ?? ResourceSyncDiagnostic(resource: resource)).copyWith(
           lastAttemptAt: DateTime.now(),
           status: status,
           transport: transport,
@@ -722,8 +762,8 @@ class AppState extends ChangeNotifier {
     if (gen != null && gen != _sessionGen) return;
     final now = DateTime.now();
     final cur = _resourceDiag[resource];
-    _resourceDiag[resource] = (cur ?? ResourceSyncDiagnostic(resource: resource))
-        .copyWith(
+    _resourceDiag[resource] =
+        (cur ?? ResourceSyncDiagnostic(resource: resource)).copyWith(
           lastAttemptAt: now,
           lastSuccessAt: now,
           status: SyncDiagStatus.ok,
@@ -755,8 +795,8 @@ class AppState extends ChangeNotifier {
     if (gen != null && gen != _sessionGen) return;
     final now = DateTime.now();
     final cur = _resourceDiag[resource];
-    _resourceDiag[resource] = (cur ?? ResourceSyncDiagnostic(resource: resource))
-        .copyWith(
+    _resourceDiag[resource] =
+        (cur ?? ResourceSyncDiagnostic(resource: resource)).copyWith(
           lastAttemptAt: now,
           status: SyncDiagStatus.failed,
           errorCode: errorCode,
@@ -773,8 +813,8 @@ class AppState extends ChangeNotifier {
     if (gen != null && gen != _sessionGen) return;
     final cur = _resourceDiag[resource];
     final now = DateTime.now();
-    _resourceDiag[resource] = (cur ?? ResourceSyncDiagnostic(resource: resource))
-        .copyWith(
+    _resourceDiag[resource] =
+        (cur ?? ResourceSyncDiagnostic(resource: resource)).copyWith(
           lastAttemptAt: cur?.lastAttemptAt ?? now,
           status: SyncDiagStatus.deferred,
           transport: transport,
@@ -791,8 +831,8 @@ class AppState extends ChangeNotifier {
     if (gen != null && gen != _sessionGen) return;
     final now = DateTime.now();
     final cur = _resourceDiag[resource];
-    _resourceDiag[resource] = (cur ?? ResourceSyncDiagnostic(resource: resource))
-        .copyWith(
+    _resourceDiag[resource] =
+        (cur ?? ResourceSyncDiagnostic(resource: resource)).copyWith(
           lastAttemptAt: now,
           status: SyncDiagStatus.skipped,
           transport: transport,
@@ -812,8 +852,7 @@ class AppState extends ChangeNotifier {
   }
 
   /// 调度器/旧路径统一的资源任务状态镜像（诊断/测试用）。
-  final Map<String, SyncTaskState> _syncTaskStates =
-      <String, SyncTaskState>{};
+  final Map<String, SyncTaskState> _syncTaskStates = <String, SyncTaskState>{};
   Map<String, SyncTaskState> get syncTaskStates =>
       Map<String, SyncTaskState>.unmodifiable(_syncTaskStates);
 
@@ -830,9 +869,7 @@ class AppState extends ChangeNotifier {
     final normalized = _normalizePriorityResource(resource);
     _completedPageResources.add(normalized);
     if (initCurrentPageReady) return;
-    final page = currentPageResources
-        .map(_normalizePriorityResource)
-        .toSet();
+    final page = currentPageResources.map(_normalizePriorityResource).toSet();
     if (page.isNotEmpty && page.every(_completedPageResources.contains)) {
       initCurrentPageReady = true;
       notifyListeners();
@@ -842,10 +879,8 @@ class AppState extends ChangeNotifier {
   void _loadBatchUnsupported(SharedPreferences prefs) {
     try {
       final scoped = _prefsFor(prefs);
-      _batchUnsupportedInstance =
-          scoped.getString(_kBatchUnsupportedPrefsKey);
-      _batchPullFailedInstance =
-          scoped.getString(_kBatchPullFailedPrefsKey);
+      _batchUnsupportedInstance = scoped.getString(_kBatchUnsupportedPrefsKey);
+      _batchPullFailedInstance = scoped.getString(_kBatchPullFailedPrefsKey);
     } catch (_) {
       _batchUnsupportedInstance = null;
       _batchPullFailedInstance = null;
@@ -873,13 +908,20 @@ class AppState extends ChangeNotifier {
   // ===== v1.7 权限版本号（trips 可见性/归属/删除变化后刷新本地缓存）=====
   PermVersionWatcher? _permWatcher;
   bool _permRefreshInFlight = false;
+
   /// 正在清缓存 + 重拉 trip 相关数据；UI 可选显示「权限更新中」。
   bool permSyncPending = false;
+
   /// 权限检查失败/重拉未完成时的提示（null 表示正常）；UI 可选显示该文案。
   String? permVersionError;
+
   /// 受 trips 权限变化影响的资源：任一重拉失败都不 markApplied，下次重试。
   static const Set<String> _permScopedResources = <String>{
-    'trips', 'trip-participants', 'trip-memories', 'family-photos', 'reports',
+    'trips',
+    'trip-participants',
+    'trip-memories',
+    'family-photos',
+    'reports',
   };
 
   OutboxService? _outbox;
@@ -916,9 +958,9 @@ class AppState extends ChangeNotifier {
 
   /// 待核对交易金额合计（元），用于首页/趋势提示「另有 ¥xx 待核对」。
   double get pendingTransactionAmount => pendingTransactions.fold<double>(
-        0,
-        (sum, tx) => sum + ((tx['amount'] as num?)?.toDouble() ?? 0),
-      );
+    0,
+    (sum, tx) => sum + ((tx['amount'] as num?)?.toDouble() ?? 0),
+  );
 
   /// v2.3 B1：统一待核对总数（不再简单相加 pending 交易与本机通知，避免同一笔被重复计数）。
   int get pendingReviewTotal => reconcileBoard.count;
@@ -981,10 +1023,12 @@ class AppState extends ChangeNotifier {
     sceneAuto = prefs.getBool(_kSceneAutoPrefs) ?? true;
     explicitRole = prefs.getString(_kExplicitRolePrefs) ?? '';
     scenePolicy = _decodeScenePolicy(prefs.getString(_kScenePolicyPrefs));
-    manualContextScenes =
-        _decodeSceneMap(prefs.getString(_kManualContextScenesPrefs));
-    sceneSwitchNotice =
-        SceneSwitchNotice.fromJsonString(prefs.getString(_kSceneNoticePrefs));
+    manualContextScenes = _decodeSceneMap(
+      prefs.getString(_kManualContextScenesPrefs),
+    );
+    sceneSwitchNotice = SceneSwitchNotice.fromJsonString(
+      prefs.getString(_kSceneNoticePrefs),
+    );
     _prefsCache = prefs;
     fontScale = prefs.getDouble('font_scale') ?? 1.0;
     // v2.1 P1-B §8 D：启动读盘即带入已持久化的主题/深色/字号 → 根部壳需要重取外观。
@@ -993,7 +1037,8 @@ class AppState extends ChangeNotifier {
     customBriefingTopics = prefs.getStringList('custom_briefing_topics') ?? [];
     customBriefingUrls = prefs.getStringList('custom_briefing_urls') ?? [];
     briefingNewsCount = prefs.getInt('briefing_news_count') ?? 15;
-    blockedPaymentKeywords = prefs.getStringList(_kBlockedPaymentKeywords) ?? <String>[];
+    blockedPaymentKeywords =
+        prefs.getStringList(_kBlockedPaymentKeywords) ?? <String>[];
     final rawTpl = prefs.getString('quick_expense_templates');
     if (rawTpl != null && rawTpl.isNotEmpty) {
       try {
@@ -1053,16 +1098,13 @@ class AppState extends ChangeNotifier {
     await _initRemoteAfterLocal();
   }
 
-  /// P0-C §5.1：本地缓存就绪之后的远端阶段（补发离线写队列 → 同步 → 地区/简报校正）。
+  /// P0-C §5.1：本地缓存就绪之后的远端阶段（同步确认身份 → 补发离线写队列 → 地区/简报校正）。
+  /// P0-A：`/api/me` 确认身份之前不补发离线写队列（同成员编号的另一个实例/账号不能收到旧队列）。
   /// 独立成方法便于 [init] 在本地阶段后先通知一次，再等待网络。
   Future<void> _initRemoteAfterLocal() async {
     try {
-      // 先补发上次离线/失败留下的待发送写操作（failed 的 4xx 需用户手动重试，不自动重发）。
-      try {
-        if (outbox.pendingCount > 0) await flushOutbox(includeFailed: false);
-      } catch (e) {
-        debugPrint('启动补发离线写队列失败：$e');
-      }
+      // 待发送写操作在 syncAll 内由 `/api/me` 确认账号分区之后再补发（见 _syncAllImpl），
+      // failed 的 4xx 需用户手动重试，不自动重发。
       await syncAll();
       // 当前页关键资源就绪（本阶段：整轮 syncAll 返回；下一阶段由调度器按资源推进）。
       if (!initCurrentPageReady) {
@@ -1157,6 +1199,7 @@ class AppState extends ChangeNotifier {
     grades = _decodeList(scoped.getString('cache_grades'));
     medications = _decodeList(scoped.getString('cache_medications'));
     packages = _decodeList(scoped.getString('cache_packages'));
+    pickupCards = _decodeList(scoped.getString('cache_pickup_cards'));
     pantryItems = _decodeList(scoped.getString('cache_pantry_items'));
     recipes = _decodeList(scoped.getString('cache_recipes'));
     mealPlans = _decodeList(scoped.getString('cache_meal_plans'));
@@ -1285,6 +1328,8 @@ class AppState extends ChangeNotifier {
         return 'cache_medications';
       case 'packages':
         return 'cache_packages';
+      case 'pickup-cards':
+        return 'cache_pickup_cards';
       case 'pantry-items':
         return 'cache_pantry_items';
       case 'recipes':
@@ -1367,6 +1412,8 @@ class AppState extends ChangeNotifier {
         return medications;
       case 'cache_packages':
         return packages;
+      case 'cache_pickup_cards':
+        return pickupCards;
       case 'cache_pantry_items':
         return pantryItems;
       case 'cache_recipes':
@@ -1399,46 +1446,45 @@ class AppState extends ChangeNotifier {
   }
 
   /// 全量缓存时写入的所有 (key, 列表) 对（与旧版 `_saveCache` 的 key 集合一致）。
-  List<(String, List<Map<String, dynamic>>)> _allCacheEntries() => <(
-    String,
-    List<Map<String, dynamic>>,
-  )>[
-    ('cache_todos', todos),
-    ('cache_goals', goals),
-    ('cache_inbox', inbox),
-    ('cache_transactions', transactions),
-    ('cache_metrics', metrics),
-    ('cache_subscriptions', subscriptions),
-    ('cache_certificates', certificates),
-    ('cache_trips', trips),
-    ('cache_assets', assets),
-    ('cache_reports', reports),
-    ('cache_messages', messages),
-    ('cache_courses', courses),
-    ('cache_exams', exams),
-    ('cache_budgets', budgets),
-    ('cache_family_members', familyMembers),
-    ('cache_wishlist', wishlist),
-    ('cache_events', events),
-    ('cache_shopping', shopping),
-    ('cache_chores', chores),
-    ('cache_grades', grades),
-    ('cache_medications', medications),
-    ('cache_packages', packages),
-    ('cache_pantry_items', pantryItems),
-    ('cache_recipes', recipes),
-    ('cache_meal_plans', mealPlans),
-    ('cache_ingredient_aliases', ingredientAliases),
-    ('cache_recurring_rules', recurringRules),
-    ('cache_family_photos', familyPhotos),
-    ('cache_focus_sessions', focusSessions),
-    ('cache_homework', homework),
-    ('cache_shift_templates', shiftTemplates),
-    ('cache_shift_exceptions', shiftExceptions),
-    ('cache_task_handoffs', taskHandoffs),
-    ('cache_trip_participants', tripParticipants),
-    ('cache_trip_memories', tripMemories),
-  ];
+  List<(String, List<Map<String, dynamic>>)> _allCacheEntries() =>
+      <(String, List<Map<String, dynamic>>)>[
+        ('cache_todos', todos),
+        ('cache_goals', goals),
+        ('cache_inbox', inbox),
+        ('cache_transactions', transactions),
+        ('cache_metrics', metrics),
+        ('cache_subscriptions', subscriptions),
+        ('cache_certificates', certificates),
+        ('cache_trips', trips),
+        ('cache_assets', assets),
+        ('cache_reports', reports),
+        ('cache_messages', messages),
+        ('cache_courses', courses),
+        ('cache_exams', exams),
+        ('cache_budgets', budgets),
+        ('cache_family_members', familyMembers),
+        ('cache_wishlist', wishlist),
+        ('cache_events', events),
+        ('cache_shopping', shopping),
+        ('cache_chores', chores),
+        ('cache_grades', grades),
+        ('cache_medications', medications),
+        ('cache_packages', packages),
+        ('cache_pickup_cards', pickupCards),
+        ('cache_pantry_items', pantryItems),
+        ('cache_recipes', recipes),
+        ('cache_meal_plans', mealPlans),
+        ('cache_ingredient_aliases', ingredientAliases),
+        ('cache_recurring_rules', recurringRules),
+        ('cache_family_photos', familyPhotos),
+        ('cache_focus_sessions', focusSessions),
+        ('cache_homework', homework),
+        ('cache_shift_templates', shiftTemplates),
+        ('cache_shift_exceptions', shiftExceptions),
+        ('cache_task_handoffs', taskHandoffs),
+        ('cache_trip_participants', tripParticipants),
+        ('cache_trip_memories', tripMemories),
+      ];
 
   // --- 增量同步游标持久化 ---
 
@@ -1468,7 +1514,8 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> _saveSyncCursor(SharedPreferences prefs) async {
-    await _prefsFor(prefs).setString(_kSyncCursorPrefsKey, jsonEncode(_syncCursor));
+    await _prefsFor(prefs)
+        .setString(_kSyncCursorPrefsKey, jsonEncode(_syncCursor));
   }
 
   /// 串行化游标持久化：并发资源完成不会互相覆盖（每次排队写入在执行时编码实时
@@ -1569,6 +1616,13 @@ class AppState extends ChangeNotifier {
     final oldUrl = serverUrl;
     final oldScopeKey = accountScopeKey;
 
+    // F2：连接切到新入口 / 新密钥后，不再沿用该入口旧账号的「最近确认」身份。
+    // 否则在 /api/me 确认新身份前进程被杀并重启，下一次冷启动会把旧 remembered
+    // identity 当作已确认身份，从而借旧分区自动 flush / 把新分享错归旧账号。
+    // 确认成功后由 /api/me 的 rememberConfirmed 重新写入；离线首启在确认前保持
+    // confirmedIdentity == null（只读不写、不消费分享），确认后自动恢复。
+    await AccountScope.forgetConfirmedFor(prefs, nextUrl);
+
     // 会话代次自增：切换前发出的网络回包在写内存/写盘前一律丢弃（旧请求晚回）。
     _sessionGen++;
     _scheduler?.advanceEpoch(_sessionGen);
@@ -1650,6 +1704,7 @@ class AppState extends ChangeNotifier {
     grades = [];
     medications = [];
     packages = [];
+    pickupCards = [];
     pantryItems = [];
     recipes = [];
     mealPlans = [];
@@ -1720,7 +1775,9 @@ class AppState extends ChangeNotifier {
     lastSyncTime = scoped.getString('last_sync_time');
     final cachedId = scoped.getString('cache_member_id');
     if (cachedId != null && cachedId.isNotEmpty) {
-      latestMonthlyInsight = _decodeJsonMap(scoped.getString('insight_$cachedId'));
+      latestMonthlyInsight = _decodeJsonMap(
+        scoped.getString('insight_$cachedId'),
+      );
     }
     _loadSyncCursor(prefs);
     _loadBatchUnsupported(prefs);
@@ -1923,7 +1980,10 @@ class AppState extends ChangeNotifier {
     return null;
   }
 
-  static List<String>? _readPrefsStringList(SharedPreferences prefs, String key) {
+  static List<String>? _readPrefsStringList(
+    SharedPreferences prefs,
+    String key,
+  ) {
     final raw = prefs.get(key);
     if (raw is List) return raw.map((e) => e.toString()).toList();
     if (raw is String) {
@@ -2016,10 +2076,8 @@ class AppState extends ChangeNotifier {
   }
 
   /// 只读探测服务器地址（P0-A §3.2.1）：不带 API Key、不保存配置、不改任何状态。
-  Future<ConnectionProbeResult> probeServer(String url) => ConnectionProbe.probe(
-    url.trim(),
-    timeout: const Duration(seconds: 6),
-  );
+  Future<ConnectionProbeResult> probeServer(String url) =>
+      ConnectionProbe.probe(url.trim(), timeout: const Duration(seconds: 6));
 
   /// 「保存并测试」里的测试连接：只读探测当前 [serverUrl]（不带 Key、不调用 `/api/me`、
   /// 不修改 `currentMember`/配置/队列）。密钥是否有效由随后的 `syncAll()` 验证。
@@ -2072,7 +2130,8 @@ class AppState extends ChangeNotifier {
   bool get isSyncSlow {
     final started = syncStartedAt;
     if (!isSyncing || started == null) return false;
-    return DateTime.now().difference(started) >= const Duration(milliseconds: 1500);
+    return DateTime.now().difference(started) >=
+        const Duration(milliseconds: 1500);
   }
 
   /// 同步已持续 ≥5 秒，或慢同步且已有资源失败：当前界面可能还是上次数据。
@@ -2173,12 +2232,14 @@ class AppState extends ChangeNotifier {
   /// 重试最近一次同步失败的资源（只重新请求失败项，不触发整轮全量同步）。
   Future<void> retryFailedResources() async {
     if (!isConfigured) return;
-    final failed = failedResources.where(
-      (r) =>
-          r == 'family-members' ||
-          r == 'member-settings' ||
-          _listForResource(r) != null,
-    ).toList(growable: false);
+    final failed = failedResources
+        .where(
+          (r) =>
+              r == 'family-members' ||
+              r == 'member-settings' ||
+              _listForResource(r) != null,
+        )
+        .toList(growable: false);
     if (failed.isEmpty) return;
     final op = OperationTraceStore.instance.begin('retry_failed');
     op.mark('queue');
@@ -2735,10 +2796,7 @@ class AppState extends ChangeNotifier {
   /// 单条同步链最多轮数（首轮 + 有界补跑）。
   static const int _kMaxSyncAllRounds = 3;
 
-  Future<void> _startSyncAllChain({
-    required bool force,
-    OperationHandle? op,
-  }) {
+  Future<void> _startSyncAllChain({required bool force, OperationHandle? op}) {
     late final Future<void> fut;
     fut = _runSyncAllRounds(force: force, op: op).whenComplete(() {
       if (identical(_syncAllFuture, fut)) _syncAllFuture = null;
@@ -2811,15 +2869,14 @@ class AppState extends ChangeNotifier {
   }) {
     if (!isConfigured) return;
     final failedNames = syncErrors.keys.toList()..sort();
-    final failedCore =
-        failedNames.where(_allSyncResourceSet.contains).length;
+    final failedCore = failedNames.where(_allSyncResourceSet.contains).length;
     final total = _allSyncResources.length;
     final ok = total - failedCore < 0 ? 0 : total - failedCore;
     final rawTransport = lastSyncTransport;
     final transport = rawTransport == 'batch'
         ? 'batch'
         : (_legacyTransportKind ??
-            (rawTransport == 'legacy' ? 'legacy_batches' : 'none'));
+              (rawTransport == 'legacy' ? 'legacy_batches' : 'none'));
     final limitedNames = failedNames
         .take(35)
         .map((n) => n.length > 35 ? n.substring(0, 35) : n)
@@ -2871,11 +2928,17 @@ class AppState extends ChangeNotifier {
     final memberId = _permMemberId;
     if (url.isEmpty || key.isEmpty || memberId.isEmpty) return null;
     final existing = _permWatcher;
-    if (existing != null && existing.baseUrl == url && existing.memberId == memberId) {
+    if (existing != null &&
+        existing.baseUrl == url &&
+        existing.memberId == memberId) {
       return existing;
     }
     existing?.dispose();
-    final watcher = PermVersionWatcher(baseUrl: url, apiKey: key, memberId: memberId);
+    final watcher = PermVersionWatcher(
+      baseUrl: url,
+      apiKey: key,
+      memberId: memberId,
+    );
     _permWatcher = watcher;
     return watcher;
   }
@@ -2977,7 +3040,9 @@ class AppState extends ChangeNotifier {
       if (didRun && failedScoped.isEmpty) {
         await watcher.markApplied(result.latest);
         applied = true;
-        debugPrint('权限版本已更新（${result.rollback ? 'rollback' : 'bump'}）：${result.resources.join('、')}');
+        debugPrint(
+          '权限版本已更新（${result.rollback ? 'rollback' : 'bump'}）：${result.resources.join('、')}',
+        );
       } else if (failedScoped.isNotEmpty) {
         debugPrint('权限变更后重拉未完成：${failedScoped.join('、')}');
       }
@@ -3035,7 +3100,8 @@ class AppState extends ChangeNotifier {
       <String, Completer<void>>{};
 
   /// 同资源在途去重：资源名 → 在途 Future。
-  final Map<String, Future<void>> _resourceSyncFutures = <String, Future<void>>{};
+  final Map<String, Future<void>> _resourceSyncFutures =
+      <String, Future<void>>{};
 
   /// 每个资源的本地写代次（乐观写/删除入队时自增）。
   /// 用于「提交后晚于拉取起点的写，须再拉一次对应资源」。
@@ -3136,10 +3202,7 @@ class AppState extends ChangeNotifier {
     return _sessionGen;
   }
 
-  Future<void> _syncAllImpl({
-    required bool force,
-    OperationHandle? op,
-  }) async {
+  Future<void> _syncAllImpl({required bool force, OperationHandle? op}) async {
     if (!isConfigured) return;
     // 会话代次：切换账号/分区后，旧请求的晚到回包不再写入任何状态。
     var gen = _sessionGen;
@@ -3160,17 +3223,6 @@ class AppState extends ChangeNotifier {
     Map<String, dynamic>? briefRes;
 
     try {
-      // 先把离线队列里 pending 的写操作补发掉（failed 的 4xx 记录不自动重试）。
-      try {
-        if (outbox.pendingCount > 0) {
-          final flushRes = await flushOutbox(includeFailed: false);
-          _lastSyncOutboxFlushed += flushRes.delivered;
-        }
-      } catch (e) {
-        debugPrint('同步前补发离线写队列失败：$e');
-      }
-      if (gen != _sessionGen) return;
-
       final syncUrl = serverUrl;
       final meRes = await client.me();
       op?.mark('http');
@@ -3199,7 +3251,6 @@ class AppState extends ChangeNotifier {
       // 时按独立配置隔离（`|noinstance|<member>`），不靠同名成员猜测；记住已确认身份，
       // 必要时迁移/封存旧缓存并切换账号分区。
       if (memberId.isNotEmpty) {
-        final scopeBefore = accountScopeKey;
         final nextGen = await _applyConfirmedIdentity(
           prefs: cachePrefs,
           url: syncUrl,
@@ -3213,13 +3264,14 @@ class AppState extends ChangeNotifier {
         currentMember = meMember;
         serverCapabilities = capsMap;
         serverTripsPermVersion = meTripsPerm;
-        // 切换分区后恢复了该分区自己的待发队列：补发到对应账号（旧账号队列不会发到新地址）。
-        if (accountScopeKey != scopeBefore && outbox.pendingCount > 0) {
+        // 身份已由 `/api/me` 确认并绑定到对应分区：此时才补发该分区自己的待发队列
+        // （旧账号/未确认身份的队列不会发到新地址或新账号）。
+        if (outbox.pendingCount > 0) {
           try {
             final flushRes = await flushOutbox(includeFailed: false);
             _lastSyncOutboxFlushed += flushRes.delivered;
           } catch (e) {
-            debugPrint('切换分区后补发离线写队列失败：$e');
+            debugPrint('确认身份后补发离线写队列失败：$e');
           }
           if (gen != _sessionGen) return;
         }
@@ -3243,8 +3295,8 @@ class AppState extends ChangeNotifier {
       final capVal = serverCapabilities?['sync_pull'];
       final capSupported = capVal is num && capVal >= 1;
       if (capSupported) {
-        final pullFailedSameInstance = instance.isNotEmpty &&
-            _batchPullFailedInstance == instance;
+        final pullFailedSameInstance =
+            instance.isNotEmpty && _batchPullFailedInstance == instance;
         if (pullFailedSameInstance) {
           _batchUnsupportedInstance = instance;
         } else {
@@ -3343,6 +3395,24 @@ class AppState extends ChangeNotifier {
       }
       if (gen != _sessionGen) return;
 
+      // 家庭代取卡：并入常规同步（一次拉取安全共享视图），供首页聚焦、家庭责任区
+      // 与本机提醒复用；失败不影响其它资源，下次同步重试。
+      try {
+        final pickupJson = await client.requestJson(
+          'GET',
+          '/api/pickup-cards?role=all&limit=100',
+        );
+        if (gen != _sessionGen) return;
+        final rows = pickupJson['cards'];
+        if (rows is List) {
+          final normalized = jsonDecode(jsonEncode(rows)) as List;
+          pickupCards = normalized.cast<Map<String, dynamic>>();
+        }
+      } catch (e) {
+        if (gen == _sessionGen) debugPrint('同步家庭代取卡失败：$e');
+      }
+      if (gen != _sessionGen) return;
+
       lastSyncTime = DateTime.now()
           .toIso8601String()
           .substring(0, 19)
@@ -3436,9 +3506,7 @@ class AppState extends ChangeNotifier {
     const maxRounds = 6;
     const maxPagesPerResource = 60;
 
-    for (var round = 0;
-        round < maxRounds && pending.isNotEmpty;
-        round++) {
+    for (var round = 0; round < maxRounds && pending.isNotEmpty; round++) {
       if (gen != _sessionGen) return const _BatchSyncOutcome('abort');
       final requested = List<String>.of(pending);
       final requestedSet = requested.toSet();
@@ -3456,10 +3524,7 @@ class AppState extends ChangeNotifier {
         if (!briefingObtained) 'want_briefing': true,
         'resources': <Map<String, dynamic>>[
           for (final r in requested)
-            <String, dynamic>{
-              'resource': r,
-              'after_seq': _syncCursor[r] ?? 0,
-            },
+            <String, dynamic>{'resource': r, 'after_seq': _syncCursor[r] ?? 0},
         ],
       };
 
@@ -3503,7 +3568,8 @@ class AppState extends ChangeNotifier {
       // 实例变化（顶层 instance_changed 或响应 instance 与当前不一致）：全部游标失效，
       // 清游标 + 重置本地库水位后从 after_seq=0 全量重建（只重试一次）。
       final respInstance = (resp['instance'] ?? '').toString().trim();
-      final instMismatch = resp['instance_changed'] == true ||
+      final instMismatch =
+          resp['instance_changed'] == true ||
           (respInstance.isNotEmpty &&
               serverInstance != null &&
               serverInstance!.isNotEmpty &&
@@ -3632,7 +3698,8 @@ class AppState extends ChangeNotifier {
       for (final result in results) {
         if (gen != _sessionGen) return const _BatchSyncOutcome('abort');
         final resource = (result['resource'] ?? '').toString();
-        if (!requestedSet.contains(resource) || !allResources.contains(resource)) {
+        if (!requestedSet.contains(resource) ||
+            !allResources.contains(resource)) {
           continue;
         }
         processed.add(resource);
@@ -3640,7 +3707,11 @@ class AppState extends ChangeNotifier {
         final permChangedFlag = result['perm_changed'] == true;
 
         if (status == 'ok') {
-          _diagMarkAttempt(resource, transport: SyncDiagTransport.batch, gen: gen);
+          _diagMarkAttempt(
+            resource,
+            transport: SyncDiagTransport.batch,
+            gen: gen,
+          );
           final buffers = <Map<String, dynamic>>[
             ..._extractBatchRows(result['rows']),
           ];
@@ -3814,11 +3885,13 @@ class AppState extends ChangeNotifier {
           }
           final oldCursor = cursorBeforeRound[resource] ?? 0;
           final rawNextSeq = lastResult['next_seq'];
-          final newWatermark =
-              rawNextSeq is num ? rawNextSeq.toInt() : oldCursor;
+          final newWatermark = rawNextSeq is num
+              ? rawNextSeq.toInt()
+              : oldCursor;
           final rawUpper = lastResult['upper_bound'];
           final upperBound = rawUpper is num ? rawUpper.toInt() : null;
-          final replace = force ||
+          final replace =
+              force ||
               oldCursor == 0 ||
               permChangedFlag ||
               result['perm_changed'] == true ||
@@ -3852,7 +3925,11 @@ class AppState extends ChangeNotifier {
           }
           syncErrors.remove(resource);
           _syncTaskStates[resource] = SyncTaskState.done;
-          _diagMarkSuccess(resource, transport: SyncDiagTransport.batch, gen: gen);
+          _diagMarkSuccess(
+            resource,
+            transport: SyncDiagTransport.batch,
+            gen: gen,
+          );
           _markResourceSettled(resource);
           continue;
         }
@@ -4046,8 +4123,7 @@ class AppState extends ChangeNotifier {
 
   Future<LocalDatabase> _openLocalDbForDelta() {
     final opener = localDbOpener;
-    final future =
-        opener != null ? opener() : LocalDatabase.open();
+    final future = opener != null ? opener() : LocalDatabase.open();
     return future.timeout(const Duration(seconds: 2));
   }
 
@@ -4143,9 +4219,7 @@ class AppState extends ChangeNotifier {
     lastSyncTransport = 'legacy';
     _legacyTransportKind = 'legacy_scheduled';
     final scheduler = _ensureScheduler();
-    final page = currentPageResources
-        .map(_normalizePriorityResource)
-        .toSet();
+    final page = currentPageResources.map(_normalizePriorityResource).toSet();
     _scheduledRoundActive = true;
     try {
       final futures = <Future<SyncTaskOutcome>>[];
@@ -4204,17 +4278,19 @@ class AppState extends ChangeNotifier {
         scheduler.advanceEpoch(scheduler.epoch);
       }
       unawaited(
-        outcomeFuture.then((outcome) {
-          if (!outcome.ok &&
-              !outcome.stale &&
-              outcome.error != null &&
-              !syncErrors.containsKey(resource)) {
-            syncErrors[resource] = outcome.error!;
-          }
-          if (!completer.isCompleted) completer.complete();
-        }).catchError((Object e) {
-          if (!completer.isCompleted) completer.complete();
-        }),
+        outcomeFuture
+            .then((outcome) {
+              if (!outcome.ok &&
+                  !outcome.stale &&
+                  outcome.error != null &&
+                  !syncErrors.containsKey(resource)) {
+                syncErrors[resource] = outcome.error!;
+              }
+              if (!completer.isCompleted) completer.complete();
+            })
+            .catchError((Object e) {
+              if (!completer.isCompleted) completer.complete();
+            }),
       );
       return fut;
     }
@@ -4227,7 +4303,8 @@ class AppState extends ChangeNotifier {
   /// 消费排队的单资源请求：若已有全量同步在跑，等其轮次结束后由 [_drainQueuedResourceRequests]
   /// 继续消费；若已有单资源链在跑，由那条链的 while 循环继续消费；否则立即开始新链。
   void _pumpResourceQueue() {
-    if (_syncAllFuture != null || _directSyncFuture != null || isSyncing) return;
+    if (_syncAllFuture != null || _directSyncFuture != null || isSyncing)
+      return;
     if (_pendingResourceRequests.isEmpty) return;
     late final Future<void> fut;
     fut = _drainQueuedResourceRequests().whenComplete(() {
@@ -4431,12 +4508,25 @@ class AppState extends ChangeNotifier {
   }
 
   void _flushOutboxInBackground() {
+    if (!_canAutoFlushOutbox) return;
     unawaited(
       flushOutbox(includeFailed: false).catchError((Object e) {
         debugPrint('后台补发写队列失败：$e');
         return const OutboxFlushResult();
       }),
     );
+  }
+
+  /// 后台自动补发的前置条件：账号身份已确认，且发件箱确实绑定在当前确认分区的
+  /// scoped key 上。身份未确认（旧全局 outbox_v1 / 切号待确认）时暂停自动重放，
+  /// 队列原样保留，待 `/api/me` 确认归属后由 syncAll 补发到对应账号。
+  bool get _canAutoFlushOutbox {
+    final id = confirmedIdentity;
+    if (id == null) return false;
+    if (accountScopeKey.isEmpty || accountScopeKey != id.scopeKey) return false;
+    if (outbox.isBoundEmpty || outbox.pendingCount == 0) return false;
+    final scopedKey = AccountScope.scopedKey(kOutboxPrefsKey, accountScopeId);
+    return outbox.storageKey == scopedKey;
   }
 
   /// 乐观 upsert：先改本地列表 + 写缓存 + 通知界面，再把写操作放入 outbox 并后台发送。
@@ -4506,7 +4596,8 @@ class AppState extends ChangeNotifier {
     if (me.isEmpty) return false;
     final row = tripParticipantRow(tripId, me);
     if (row == null || _isDeletedLocalRow(row)) return false;
-    return normalizeTripParticipantStatus(row['status']) == kTripParticipantOffered;
+    return normalizeTripParticipantStatus(row['status']) ==
+        kTripParticipantOffered;
   }
 
   /// 当前成员在 [tripId] 上是否已确认同行（owner 自己的行缺失时按「是 owner 即可」在
@@ -4516,7 +4607,8 @@ class AppState extends ChangeNotifier {
     if (me.isEmpty) return false;
     final row = tripParticipantRow(tripId, me);
     if (row == null || _isDeletedLocalRow(row)) return false;
-    return normalizeTripParticipantStatus(row['status']) == kTripParticipantConfirmed;
+    return normalizeTripParticipantStatus(row['status']) ==
+        kTripParticipantConfirmed;
   }
 
   bool _isTripOwnerOf(String tripId, String memberId) {
@@ -4549,7 +4641,8 @@ class AppState extends ChangeNotifier {
     if (row == null) return false;
     if (_isDeletedLocalRow(row)) return true;
     return _isTripOwnerOf(tripId, me) &&
-        normalizeTripParticipantStatus(row['status']) == kTripParticipantDeclined;
+        normalizeTripParticipantStatus(row['status']) ==
+            kTripParticipantDeclined;
   }
 
   /// 同行写操作统一入口：乐观写本地 + 入 outbox + 立即尝试 flush → 判定终态。
@@ -4566,8 +4659,12 @@ class AppState extends ChangeNotifier {
   }) async {
     final key = '$tripId|$memberId';
     final list = tripParticipants;
-    final oldIndex = list.indexWhere((e) => _rowKeyOf('trip-participants', e) == key);
-    final snapshot = oldIndex >= 0 ? Map<String, dynamic>.from(list[oldIndex]) : null;
+    final oldIndex = list.indexWhere(
+      (e) => _rowKeyOf('trip-participants', e) == key,
+    );
+    final snapshot = oldIndex >= 0
+        ? Map<String, dynamic>.from(list[oldIndex])
+        : null;
     if (delete) {
       await deleteItem('trip-participants', key);
     } else {
@@ -4597,7 +4694,9 @@ class AppState extends ChangeNotifier {
       // 服务端明确拒绝：回滚本地乐观值（失败的队列条目留在 outbox 供手动重试/清理）。
       list.removeWhere((e) => _rowKeyOf('trip-participants', e) == key);
       if (snapshot != null) {
-        final at = oldIndex < 0 ? 0 : (oldIndex > list.length ? list.length : oldIndex);
+        final at = oldIndex < 0
+            ? 0
+            : (oldIndex > list.length ? list.length : oldIndex);
         list.insert(at, snapshot);
       }
       notifyListeners();
@@ -4624,7 +4723,8 @@ class AppState extends ChangeNotifier {
     } else {
       final wantStatus = normalizeTripParticipantStatus(fields?['status']);
       final wantHidden = tripFlagOn(fields?['hidden']);
-      satisfied = after != null &&
+      satisfied =
+          after != null &&
           !_isDeletedLocalRow(after) &&
           normalizeTripParticipantStatus(after['status']) == wantStatus &&
           tripFlagOn(after['hidden']) == wantHidden;
@@ -4647,7 +4747,10 @@ class AppState extends ChangeNotifier {
   }) async {
     final me = (currentMember?['id'] ?? '').toString().trim();
     if (tripId.isEmpty || me.isEmpty) {
-      return const TripParticipantWriteResult(ok: false, message: '尚未识别当前成员，无法回应邀请');
+      return const TripParticipantWriteResult(
+        ok: false,
+        message: '尚未识别当前成员，无法回应邀请',
+      );
     }
     return _writeTripParticipant(
       tripId,
@@ -4690,7 +4793,9 @@ class AppState extends ChangeNotifier {
   /// - 行程 owner：不能删自己的行程，也不该把自己从自己的足迹里抹掉——把自己的参与者
   ///   行写成 status='declined'（行程保留，仍显示在「我」并计入本人城市；只是不再作为
   ///   「一起去过」里的同行人）。之后可再调用 [respondToTripInvitation] 重新加入同行。
-  Future<TripParticipantWriteResult> leaveTripCompanionship(String tripId) async {
+  Future<TripParticipantWriteResult> leaveTripCompanionship(
+    String tripId,
+  ) async {
     final me = (currentMember?['id'] ?? '').toString().trim();
     if (tripId.isEmpty || me.isEmpty) {
       return const TripParticipantWriteResult(ok: false, message: '尚未识别当前成员');
@@ -4965,7 +5070,8 @@ class AppState extends ChangeNotifier {
           : clean,
       'source': 'manual',
       'kind': kind,
-      'organize_status': kInboxOrganizeStatusValues[InboxOrganizeStatus.pending],
+      'organize_status':
+          kInboxOrganizeStatusValues[InboxOrganizeStatus.pending],
       'image_url': ?imageUrl,
       'url': ?extractedUrl,
     });
@@ -5127,19 +5233,277 @@ class AppState extends ChangeNotifier {
     });
   }
 
-  Future<String?> consumeSharedTextToInbox() async {
-    if (!isConfigured) return null;
-    final shared = await NativeBridge.consumeSharedText();
-    if (shared == null || shared.trim().isEmpty) return null;
-    final isLink = shared.contains('http://') || shared.contains('https://');
-    await _optimisticUpsert('inbox', {
-      'id': _uuid.v4(),
-      'content': shared.trim(),
+  static const String _kSharePendingDraftKey = 'share_pending_draft_v1';
+
+  /// 分享草稿是否已满足安全消费的前置条件：
+  /// 服务器已配置、身份已确认（/api/me 或离线记住的确认身份），
+  /// 当前读写分区与确认身份一致，且 outbox 已绑定到该分区的 scoped key（不是旧全局 / boundEmpty）。
+  ///
+  /// 未确认（冷启动 / 保存连接后等待 /api/me / 切号窗口）时为 false：
+  /// 此时绝不读取原生草稿，草稿保留在原生持久队列里等待确认后再消费。
+  bool get canConsumeSharedText {
+    final id = confirmedIdentity;
+    if (!isConfigured || id == null) return false;
+    if (accountScopeKey.isEmpty || accountScopeKey != id.scopeKey) return false;
+    // scopeKey 已含归一化入口；再核一次当前 serverUrl，避免连接已改而身份还停在旧入口。
+    final base = AccountScope.normalizeServerUrl(serverUrl);
+    if (base.isEmpty || base != id.baseUrl) return false;
+    if (outbox.isBoundEmpty) return false;
+    final scopedKey = AccountScope.scopedKey(kOutboxPrefsKey, accountScopeId);
+    return outbox.storageKey == scopedKey;
+  }
+
+  /// 可供监听器判断「就绪分区」的键：null 表示身份未确认 / 分区未绑定，此时禁止消费分享。
+  String? get shareReadyScopeKey =>
+      canConsumeSharedText ? accountScopeKey : null;
+
+  Map<String, dynamic>? _readPendingShareDraft(
+    SharedPreferences prefs,
+    String scopeId,
+  ) {
+    try {
+      final raw = ScopedPrefs(prefs, scopeId).getString(_kSharePendingDraftKey);
+      if (raw == null || raw.isEmpty) return null;
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return null;
+      final record = Map<String, dynamic>.from(decoded);
+      final id = record['id']?.toString() ?? '';
+      final text = record['text']?.toString() ?? '';
+      if (id.isEmpty || text.trim().isEmpty) return null;
+      return record;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 写入/清除本机分享草稿记录。始终写开始时捕获的原分区，切号后不会串到新账号分区。
+  Future<void> _writePendingShareDraft(
+    SharedPreferences prefs,
+    String scopeId,
+    Map<String, dynamic>? record,
+  ) async {
+    final scoped = ScopedPrefs(prefs, scopeId);
+    if (record == null) {
+      await scoped.remove(_kSharePendingDraftKey);
+    } else {
+      await scoped.setString(_kSharePendingDraftKey, jsonEncode(record));
+    }
+  }
+
+  bool _shareScopeStillReady(String scopeKey, int gen) =>
+      _sessionGen == gen && accountScopeKey == scopeKey && canConsumeSharedText;
+
+  /// 从指定分区的 cache_inbox 中移除这一条（保存失败回滚用；只动原分区，不影响新账号）。
+  Future<void> _scrubSharedRowFromCache(
+    SharedPreferences prefs,
+    String scopeId,
+    String id,
+  ) async {
+    try {
+      final key = AccountScope.scopedKey('cache_inbox', scopeId);
+      final raw = prefs.getString(key);
+      if (raw == null || raw.isEmpty) return;
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return;
+      final before = decoded.length;
+      final kept = decoded
+          .where((e) => !(e is Map && e['id']?.toString() == id))
+          .toList();
+      if (kept.length != before) {
+        await prefs.setString(key, jsonEncode(kept));
+      }
+    } catch (e) {
+      debugPrint('回滚分享缓存失败：$e');
+    }
+  }
+
+  /// 把一条分享草稿落到 inbox + 缓存 + outbox（可失败、可按同一 id 重试）。
+  ///
+  /// 任一步抛异常时回滚内存 inbox 行、原分区缓存里的这一行、以及可能只进了内存的 outbox 条目；
+  /// 原生草稿此时尚未 ack，因此稍后可以原样重试，且重试/续做只会得到同一条（id 稳定）。
+  Future<void> _persistSharedTextToInbox({
+    required String id,
+    required String rawText,
+    required String scopeKey,
+    required int gen,
+  }) async {
+    final text = rawText.trim();
+    if (text.isEmpty) return;
+    final isLink = text.contains('http://') || text.contains('https://');
+    final row = <String, dynamic>{
+      'id': id,
+      'content': text,
       'source': 'share',
       'kind': isLink ? 'link' : 'text',
-      'organize_status': kInboxOrganizeStatusValues[InboxOrganizeStatus.pending],
-    });
-    return shared.trim();
+      'organize_status':
+          kInboxOrganizeStatusValues[InboxOrganizeStatus.pending],
+    };
+    if (!_shareScopeStillReady(scopeKey, gen)) {
+      throw StateError('账号分区已切换，分享草稿保留待重试');
+    }
+    final list = inbox;
+    final idx = list.indexWhere((e) => e['id']?.toString() == id);
+    final previous = idx >= 0 ? Map<String, dynamic>.from(list[idx]) : null;
+    final inserted = idx < 0;
+    if (inserted) {
+      list.insert(0, Map<String, dynamic>.from(row));
+    } else {
+      list[idx] = {...list[idx], ...row};
+    }
+    _noteLocalWrite('inbox');
+    _bumpDataChangeTick();
+    notifyListeners();
+
+    final scopeId = AccountScope.scopeIdOf(scopeKey);
+    final outboxKey = AccountScope.scopedKey(kOutboxPrefsKey, scopeId);
+    try {
+      // 只写 inbox 一个缓存 key（不整库落盘）：缩小失败面，也更快。
+      await _saveCache(resources: const {'inbox'});
+      if (!_shareScopeStillReady(scopeKey, gen) ||
+          outbox.isBoundEmpty ||
+          outbox.storageKey != outboxKey) {
+        throw StateError('账号分区已切换，分享草稿保留待重试');
+      }
+      // 上次尝试已入队（例如进程在 ack 前被杀）时不再追加同一条 upsert。
+      final alreadyQueued = outbox.entries.any(
+        (e) =>
+            e.isPending &&
+            e.op == OutboxEntry.opUpsert &&
+            e.resource == 'inbox' &&
+            e.id == id,
+      );
+      if (!alreadyQueued) {
+        await outbox.enqueueUpsert('inbox', id, row);
+      }
+    } catch (e) {
+      // 1) 回滚内存 inbox 行（若分区已切走，当前 inbox 已是新账号列表，不能动）。
+      if (accountScopeKey == scopeKey) {
+        final cur = inbox;
+        final at = cur.indexWhere((x) => x['id']?.toString() == id);
+        if (inserted) {
+          if (at >= 0) cur.removeAt(at);
+        } else if (at >= 0 && previous != null) {
+          cur[at] = previous;
+        }
+        _noteLocalWrite('inbox');
+        _bumpDataChangeTick();
+        notifyListeners();
+      }
+      // 2) 回滚原分区缓存里的这一行（只删本 id；写失败时忽略，重试仍按同 id 覆盖）。
+      //    outbox.enqueueUpsert 持久化失败时已自行回滚内存并尽力恢复缓存，这里不再 attach。
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await _scrubSharedRowFromCache(prefs, scopeId, id);
+      } catch (_) {}
+      debugPrint('分享入箱失败，草稿保留待重试：$e');
+      rethrow;
+    }
+    _flushOutboxInBackground();
+  }
+
+  Future<({String id, String text})?> _finishPendingShareDraft({
+    required SharedPreferences prefs,
+    required String scopeId,
+    required Map<String, dynamic> record,
+    required String scopeKey,
+    required int gen,
+  }) async {
+    final id = record['id']?.toString() ?? '';
+    final text = record['text']?.toString() ?? '';
+    final draftId = record['draftId']?.toString() ?? '';
+    if (id.isEmpty || text.trim().isEmpty) return null;
+    if (record['done'] == true) {
+      // 上次已成功写入 inbox/outbox，只差 ack 原生：只补 ack，绝不重复入库 / 入队 / 提示。
+      final acked = await NativeBridge.ackSharedDraft(draftId);
+      if (!acked) return null;
+      try {
+        await _writePendingShareDraft(prefs, scopeId, null);
+      } catch (e) {
+        debugPrint('清理分享本机草稿记录失败：$e');
+      }
+      return null;
+    }
+    await _persistSharedTextToInbox(
+      id: id,
+      rawText: text,
+      scopeKey: scopeKey,
+      gen: gen,
+    );
+    // 保存已提交：先记 done，再 ack 原生；两步之间被杀，重启只补 ack，不会再建第二条。
+    record['done'] = true;
+    try {
+      await _writePendingShareDraft(prefs, scopeId, record);
+    } catch (e) {
+      debugPrint('标记分享草稿已入箱失败：$e');
+    }
+    final acked = await NativeBridge.ackSharedDraft(draftId);
+    if (!acked) return null;
+    try {
+      await _writePendingShareDraft(prefs, scopeId, null);
+    } catch (e) {
+      debugPrint('清理分享本机草稿记录失败：$e');
+    }
+    return (id: id, text: text.trim());
+  }
+
+  /// 兼容旧调用：返回分享文本。
+  Future<String?> consumeSharedTextToInbox() async =>
+      (await consumeSharedTextToInboxWithId())?.text;
+
+  /// 新路径：保存后同时返回本地条目 id；冷启动与热启动都由监听器串行消费。
+  ///
+  /// 两阶段 / 可回滚：
+  /// 1. 只有 [canConsumeSharedText]（身份已确认、分区与 outbox 绑定一致）才允许读取原生草稿；
+  /// 2. 先 peek（不清原生），把草稿登记到当前分区的本机 pending 记录（稳定 id），再写 inbox/缓存/outbox；
+  /// 3. 任一步失败：回滚内存/缓存/outbox 并抛出（watcher 捕获），原生草稿保留；
+  /// 4. 成功后记录 done=true 并 ack 原生，最后删除本机 pending 记录；中途任何时刻被杀，
+  ///    重启后按 pending 记录 / 原生草稿续做，同一条不会生成第二条。
+  Future<({String id, String text})?> consumeSharedTextToInboxWithId() async {
+    if (!canConsumeSharedText) return null;
+    final scopeKey = accountScopeKey;
+    final scopeId = accountScopeId;
+    final gen = _sessionGen;
+    final prefs = await SharedPreferences.getInstance();
+    if (!_shareScopeStillReady(scopeKey, gen)) return null;
+
+    // 1) 先续做上次没完成的草稿（已保存待 ack / 保存失败待重试），不被原生草稿再次读成新事件。
+    final pending = _readPendingShareDraft(prefs, scopeId);
+    if (pending != null) {
+      return _finishPendingShareDraft(
+        prefs: prefs,
+        scopeId: scopeId,
+        record: pending,
+        scopeKey: scopeKey,
+        gen: gen,
+      );
+    }
+
+    // 2) peek 原生持久草稿（不清）；旧原生/旧测试桩自动退回一次性 consume。
+    final draft = await NativeBridge.peekSharedDraft();
+    if (draft == null || draft.text.trim().isEmpty) return null;
+    if (!_shareScopeStillReady(scopeKey, gen)) return null;
+
+    // 原生草稿 id 直接作为 inbox 条目 id：同一草稿无论重试多少次都只会有一条。
+    final rowId = draft.id.isNotEmpty ? draft.id : _uuid.v4();
+    final record = <String, dynamic>{
+      'id': rowId,
+      'text': draft.text,
+      'draftId': draft.id,
+      'done': false,
+    };
+    try {
+      await _writePendingShareDraft(prefs, scopeId, record);
+    } catch (e) {
+      // 登记失败不阻断：新版原生草稿仍在，下次还能 peek 到；旧原生本次只能尽力保存。
+      debugPrint('登记分享草稿失败：$e');
+    }
+    return _finishPendingShareDraft(
+      prefs: prefs,
+      scopeId: scopeId,
+      record: record,
+      scopeKey: scopeKey,
+      gen: gen,
+    );
   }
 
   Future<void> addCertificate({
@@ -5233,10 +5597,8 @@ class AppState extends ChangeNotifier {
   ) async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      await _prefsFor(prefs).setString(
-        kPaymentReviewsCacheKey,
-        jsonEncode(reviews),
-      );
+      await _prefsFor(prefs)
+          .setString(kPaymentReviewsCacheKey, jsonEncode(reviews));
     } catch (_) {
       // ignore
     }
@@ -5366,7 +5728,9 @@ class AppState extends ChangeNotifier {
   }
 
   void _removeLocalPaymentReview(String id) {
-    paymentReviews = paymentReviews.where((r) => paymentReviewIdOf(r) != id).toList();
+    paymentReviews = paymentReviews
+        .where((r) => paymentReviewIdOf(r) != id)
+        .toList();
   }
 
   /// 确认一条本机待核对通知并入账：校验金额/方向 → 写 transactions（confirmed、去重键幂等）→
@@ -5394,7 +5758,13 @@ class AppState extends ChangeNotifier {
     if (type != 'expense' && type != 'income') {
       throw ArgumentError('方向必须为 expense 或 income');
     }
-    const allowedTxnKinds = {'payment', 'transfer', 'red_packet', 'refund', 'auto_debit'};
+    const allowedTxnKinds = {
+      'payment',
+      'transfer',
+      'red_packet',
+      'refund',
+      'auto_debit',
+    };
     final cleanKindIn = kind?.trim().toLowerCase() ?? '';
     if (cleanKindIn.isNotEmpty && !allowedTxnKinds.contains(cleanKindIn)) {
       throw ArgumentError('未知记账类型');
@@ -5414,26 +5784,34 @@ class AppState extends ChangeNotifier {
           break;
         }
       }
-      final reviewKind = (review?['kind'] ?? '').toString().trim().toLowerCase();
+      final reviewKind = (review?['kind'] ?? '')
+          .toString()
+          .trim()
+          .toLowerCase();
       final finalKind = cleanKindIn.isNotEmpty
           ? cleanKindIn
           : (allowedTxnKinds.contains(reviewKind) ? reviewKind : null);
       final dedupKey = 'review:$id';
       final titleRaw = (review?['title'] ?? '').toString().trim();
       final summaryRaw = (review?['raw_summary'] ?? '').toString().trim();
-      final title = titleRaw.isNotEmpty ? titleRaw : (summaryRaw.isNotEmpty ? summaryRaw : '本机通知');
+      final title = titleRaw.isNotEmpty
+          ? titleRaw
+          : (summaryRaw.isNotEmpty ? summaryRaw : '本机通知');
       final reviewOccurred = (review?['occurred_at'] ?? '').toString().trim();
       final occurredRaw = occurredAt != null
           ? occurredAt.toUtc().toIso8601String()
           : reviewOccurred;
-      final occurredAtText = occurredRaw.isNotEmpty && DateTime.tryParse(occurredRaw) != null
+      final occurredAtText =
+          occurredRaw.isNotEmpty && DateTime.tryParse(occurredRaw) != null
           ? occurredRaw
           : null;
       final cleanCategory = category?.trim() ?? '';
       final cleanNote = note?.trim() ?? '';
       // v2.0：AI 识别回填来源记为 llm，其余（人工确认/改分类）记为 user
-      final sourceHint =
-          (categorySource ?? review?['category_source'] ?? '').toString().trim().toLowerCase();
+      final sourceHint = (categorySource ?? review?['category_source'] ?? '')
+          .toString()
+          .trim()
+          .toLowerCase();
       final resolvedSource = sourceHint == 'llm' ? 'llm' : 'user';
       final payload = <String, dynamic>{
         'amount': amount,
@@ -5452,9 +5830,11 @@ class AppState extends ChangeNotifier {
       try {
         await saveTransaction(payload);
       } catch (e) {
-        final isDedupConflict = e is ApiException &&
+        final isDedupConflict =
+            e is ApiException &&
             e.statusCode == 409 &&
-            (e.message.contains('transactions.dedup_hash') || e.message.contains('dedup'));
+            (e.message.contains('transactions.dedup_hash') ||
+                e.message.contains('dedup'));
         if (!isDedupConflict) rethrow;
         // 同一去重键已有账目：视为已入账，继续移除本机待核对项（不重复记一笔）。
       }
@@ -5497,8 +5877,9 @@ class AppState extends ChangeNotifier {
 
   /// 调用服务端 LLM 兜底识别一条本机待核对通知（POST /api/payment-events/parse-text）：
   /// 只返回建议字段与置信度，绝不自动入账；失败/未配置等抛出 [PaymentInboxApiException]。
-  Future<PaymentAiParseResult> aiParsePaymentReview(Map<String, dynamic> review) =>
-      paymentReviewApi.aiParseReview(review);
+  Future<PaymentAiParseResult> aiParsePaymentReview(
+    Map<String, dynamic> review,
+  ) => paymentReviewApi.aiParseReview(review);
 
   // ===== v2.0：误识别拉黑 / 核对即学习 =====
 
@@ -5506,7 +5887,8 @@ class AppState extends ChangeNotifier {
   Future<void> loadBlockedPaymentKeywords() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      blockedPaymentKeywords = prefs.getStringList(_kBlockedPaymentKeywords) ?? <String>[];
+      blockedPaymentKeywords =
+          prefs.getStringList(_kBlockedPaymentKeywords) ?? <String>[];
     } catch (_) {
       // ignore
     }
@@ -5543,7 +5925,12 @@ class AppState extends ChangeNotifier {
   }
 
   /// 待导入通知是否命中拉黑关键词（counterparty/merchant/note/title 任一命中）。
-  bool isPaymentBlocked({String? counterparty, String? merchant, String? note, String? title}) {
+  bool isPaymentBlocked({
+    String? counterparty,
+    String? merchant,
+    String? note,
+    String? title,
+  }) {
     if (blockedPaymentKeywords.isEmpty) return false;
     for (final t in [counterparty, merchant, note, title]) {
       if (matchesBlockedPaymentKeyword(t, blockedPaymentKeywords)) return true;
@@ -5560,7 +5947,10 @@ class AppState extends ChangeNotifier {
   }
 
   /// 「这不是账单」（本机待核对通知）：拉黑来源关键词 + ack 并移除本机待核对条目。
-  Future<void> rejectPaymentReviewAsBill(String reviewId, {Map<String, dynamic>? review}) async {
+  Future<void> rejectPaymentReviewAsBill(
+    String reviewId, {
+    Map<String, dynamic>? review,
+  }) async {
     final id = reviewId.trim();
     if (id.isEmpty) return;
     Map<String, dynamic>? row = review;
@@ -5587,6 +5977,7 @@ class AppState extends ChangeNotifier {
   /// v2.0 核对即学习：改分类时调用 POST /api/txn-rules/learn 沉淀一条规则。
   /// 失败不阻塞（离线/超限/未配置返回 false）。
   Future<bool> learnTxnRule({
+    String? txnId,
     String? counterparty,
     String? merchant,
     String? note,
@@ -5596,6 +5987,7 @@ class AppState extends ChangeNotifier {
     if (cat.isEmpty || !isConfigured) return false;
     try {
       await txnRulesApi.learn(
+        txnId: txnId,
         counterparty: counterparty,
         merchant: merchant,
         note: note,
@@ -5671,7 +6063,11 @@ class AppState extends ChangeNotifier {
       final merchantRaw = item['merchant']?.toString().trim() ?? '';
       final itemCounterparty = cpRaw.isNotEmpty ? cpRaw : merchantRaw;
       final itemNote = item['note']?.toString().trim() ?? '';
-      if (isPaymentBlocked(counterparty: itemCounterparty, merchant: merchantRaw, note: itemNote)) {
+      if (isPaymentBlocked(
+        counterparty: itemCounterparty,
+        merchant: merchantRaw,
+        note: itemNote,
+      )) {
         await NativeBridge.ackPayment(rawHash);
         continue;
       }
@@ -5692,7 +6088,9 @@ class AppState extends ChangeNotifier {
           final deleted = tx['deleted_at']?.toString().trim() ?? '';
           if (deleted.isNotEmpty && deleted != 'null') return false;
           final owner = tx['owner_id']?.toString() ?? '';
-          if (activeMemberId.isNotEmpty && owner.isNotEmpty && owner != activeMemberId) {
+          if (activeMemberId.isNotEmpty &&
+              owner.isNotEmpty &&
+              owner != activeMemberId) {
             return false;
           }
           final a = tx['counterparty']?.toString().trim().toLowerCase() ?? '';
@@ -5700,7 +6098,8 @@ class AppState extends ChangeNotifier {
           return a == cpKey || b == cpKey;
         });
       }
-      final autoConfirm = !isRefund &&
+      final autoConfirm =
+          !isRefund &&
           shouldAutoConfirmAutoPayment(
             amountCents: cents,
             categoryConfidence: categoryConfidence,
@@ -5737,7 +6136,9 @@ class AppState extends ChangeNotifier {
       try {
         await client.upsertResource('transactions', payload);
         imported += 1;
-        final occ = DateTime.tryParse(item['occurred_at']?.toString() ?? '') ?? DateTime.now();
+        final occ =
+            DateTime.tryParse(item['occurred_at']?.toString() ?? '') ??
+            DateTime.now();
         unawaited(CaptureHealthService().recordCaptureEvent(occ));
       } catch (e) {
         if (e is! ApiException ||
@@ -5850,13 +6251,14 @@ class AppState extends ChangeNotifier {
   /// SSE `reconcile_update` 触发的轻量刷新结果（最近一次），以及版本号/时间。
   Map<String, dynamic>? lastReconcileSnapshot;
   DateTime? lastReconcileSnapshotAt;
+
   /// 最近一次对账快照所属成员；切人/换分区后旧快照作废。
   String _reconcileSnapshotMemberId = '';
   int reconcileSnapshotVersion = 0;
 
   /// 待核对页可订阅的回调（页面可不必轮询；不订阅也不影响其它逻辑）。
-  final List<void Function(Map<String, dynamic> snapshot)> reconcileUpdateListeners =
-      <void Function(Map<String, dynamic> snapshot)>[];
+  final List<void Function(Map<String, dynamic> snapshot)>
+  reconcileUpdateListeners = <void Function(Map<String, dynamic> snapshot)>[];
 
   /// SSE `reconcile_update` 触发的轻量刷新：拉取 `/api/reconcile/today`，更新本地
   /// 快照并通知订阅者；失败静默（debugPrint），不抛出、不清空旧快照。
@@ -5865,8 +6267,10 @@ class AppState extends ChangeNotifier {
     final genAtStart = _sessionGen;
     final memberAtStart = currentMember?['id']?.toString() ?? '';
     try {
-      final snapshot = await LifeOsApiClient(baseUrl: serverUrl, apiKey: apiKey)
-          .getReconcileToday();
+      final snapshot = await LifeOsApiClient(
+        baseUrl: serverUrl,
+        apiKey: apiKey,
+      ).getReconcileToday();
       // 迟到响应：会话已切换或成员已变化时直接丢弃，不覆盖新人的快照。
       if (genAtStart != _sessionGen ||
           memberAtStart != (currentMember?['id']?.toString() ?? '')) {
@@ -5877,7 +6281,8 @@ class AppState extends ChangeNotifier {
       _reconcileSnapshotMemberId = memberAtStart;
       reconcileSnapshotVersion++;
       for (final listener in List<void Function(Map<String, dynamic>)>.of(
-          reconcileUpdateListeners)) {
+        reconcileUpdateListeners,
+      )) {
         try {
           listener(snapshot);
         } catch (e) {
@@ -5896,7 +6301,10 @@ class AppState extends ChangeNotifier {
   /// 把未读摘要里第 [index] 条 `action_items` 建成待办（与既有 [addTodo] 同样的
   /// 乐观行结构：`source_type=manual`、`is_completed=0`）；重复调用返回同一 ID，
   /// 不重复创建。返回新建（或已存在）的待办 ID。
-  Future<String> createTodoFromChatSummary(int index, ChatActionItem item) async {
+  Future<String> createTodoFromChatSummary(
+    int index,
+    ChatActionItem item,
+  ) async {
     final existing = _chatSummaryTodoIds[index];
     if (existing != null) return existing;
     final title = item.title.trim();
@@ -5948,7 +6356,9 @@ class AppState extends ChangeNotifier {
   String? get displayMemberId {
     final id = currentMember?['id']?.toString().trim() ?? '';
     if (id.isNotEmpty) return id;
-    return isConfigured && accountScopeKey.isNotEmpty && _accountMemberId.isNotEmpty
+    return isConfigured &&
+            accountScopeKey.isNotEmpty &&
+            _accountMemberId.isNotEmpty
         ? _accountMemberId
         : null;
   }
@@ -5956,9 +6366,9 @@ class AppState extends ChangeNotifier {
   String get chatMemberId => _chatMemberId();
 
   String _currentChatScopeKey() => FamilyChatQueue.storageKeyFor(
-        FamilyChatQueue.normalizeInstance(serverUrl),
-        _chatMemberId(),
-      );
+    FamilyChatQueue.normalizeInstance(serverUrl),
+    _chatMemberId(),
+  );
 
   FamilyChatQueue? get _currentChatQueue {
     final q = _chatQueue;
@@ -5967,20 +6377,20 @@ class AppState extends ChangeNotifier {
   }
 
   Future<String> loadChatDraft() => FamilyChatQueue.loadDraft(
-        instanceId: chatInstanceId,
-        memberId: chatMemberId,
-      );
+    instanceId: chatInstanceId,
+    memberId: chatMemberId,
+  );
 
   Future<void> saveChatDraft(String text) => FamilyChatQueue.saveDraft(
-        instanceId: chatInstanceId,
-        memberId: chatMemberId,
-        text: text,
-      );
+    instanceId: chatInstanceId,
+    memberId: chatMemberId,
+    text: text,
+  );
 
   Future<void> clearChatDraft() => FamilyChatQueue.clearDraft(
-        instanceId: chatInstanceId,
-        memberId: chatMemberId,
-      );
+    instanceId: chatInstanceId,
+    memberId: chatMemberId,
+  );
 
   /// 取得当前 实例+成员 的待发队列；账号/实例切换时重新加载并切换视图。
   Future<FamilyChatQueue> _ensureChatQueue() async {
@@ -6062,8 +6472,10 @@ class AppState extends ChangeNotifier {
   /// 让内存中的本机未确认行与持久队列保持一致（队列是唯一真相）。
   bool _syncLocalRowsFromQueue(FamilyChatQueue q) {
     String sig() => messages
-        .map((m) =>
-            '${m['id']}|${m['_local_pending']}|${m['_local_status']}|${m['image_url']}|${m['_local_media_path']}|${m['_local_error']}')
+        .map(
+          (m) =>
+              '${m['id']}|${m['_local_pending']}|${m['_local_status']}|${m['image_url']}|${m['_local_media_path']}|${m['_local_error']}',
+        )
         .join(',');
     final before = sig();
     final byId = {for (final e in q.entries) e.id: e};
@@ -6273,12 +6685,7 @@ class AppState extends ChangeNotifier {
         }
         if (_chatCancelled.contains(id)) return;
         if (bytes == null || bytes.isEmpty) {
-          await _markChatFailed(
-            q,
-            entry,
-            '本地图片已丢失，请重新选图或删除',
-            rejected: true,
-          );
+          await _markChatFailed(q, entry, '本地图片已丢失，请重新选图或删除', rejected: true);
           return;
         }
         Map<String, dynamic> uploaded;
@@ -6322,22 +6729,13 @@ class AppState extends ChangeNotifier {
             }
           } catch (_) {}
           if (_chatCancelled.contains(id)) return;
-          await _markChatFailed(
-            q,
-            entry,
-            '图片上传结果不明，可重试（同一附件重传，不会重复发出消息）',
-          );
+          await _markChatFailed(q, entry, '图片上传结果不明，可重试（同一附件重传，不会重复发出消息）');
           return;
         }
         if (_chatCancelled.contains(id)) return;
         final rawUrl = uploaded['url']?.toString();
         if (rawUrl == null || rawUrl.isEmpty) {
-          await _markChatFailed(
-            q,
-            entry,
-            '图片上传失败：服务端未返回图片地址',
-            rejected: true,
-          );
+          await _markChatFailed(q, entry, '图片上传失败：服务端未返回图片地址', rejected: true);
           return;
         }
         entry = entry.copyWith(
@@ -6527,20 +6925,20 @@ class AppState extends ChangeNotifier {
       attachmentId: hasImage ? attachmentId : null,
       mediaMime: hasLocal
           ? (mediaMime ??
-              FamilyChatMediaStore.normalizeMime(null,
-                  pathHint: localMediaPath))
+                FamilyChatMediaStore.normalizeMime(
+                  null,
+                  pathHint: localMediaPath,
+                ))
           : null,
       mediaWidth: hasLocal ? mediaWidth : null,
       mediaHeight: hasLocal ? mediaHeight : null,
       replyToId: (replyToId == null || replyToId.trim().isEmpty)
           ? null
           : replyToId.trim(),
-      mentions: List<String>.unmodifiable(
-        <String>{
-          for (final m in mentions ?? const <String>[])
-            if (m.trim().isNotEmpty) m.trim(),
-        },
-      ),
+      mentions: List<String>.unmodifiable(<String>{
+        for (final m in mentions ?? const <String>[])
+          if (m.trim().isNotEmpty) m.trim(),
+      }),
     );
     // 先落盘再发送：落盘失败直接抛出，不产生“以为发出了”的内存行。
     await q.put(entry);
@@ -6832,9 +7230,9 @@ class AppState extends ChangeNotifier {
       final rawItems = res['items'];
       final page = rawItems is List
           ? rawItems
-              .whereType<Map>()
-              .map((e) => Map<String, dynamic>.from(e))
-              .toList()
+                .whereType<Map>()
+                .map((e) => Map<String, dynamic>.from(e))
+                .toList()
           : <Map<String, dynamic>>[];
       rows.addAll(page);
       final pageMax = maxMessageChangeSeq(page);
@@ -6927,13 +7325,12 @@ class AppState extends ChangeNotifier {
       _messageTombstones = merged.tombstones;
       final int? observedMax =
           (merged.maxSeq != null &&
-                  (fetched.maxSeq == null || merged.maxSeq! > fetched.maxSeq!))
-              ? merged.maxSeq
-              : fetched.maxSeq;
-      final newWatermark =
-          observedMax != null && observedMax > oldWatermark
-              ? observedMax
-              : oldWatermark;
+              (fetched.maxSeq == null || merged.maxSeq! > fetched.maxSeq!))
+          ? merged.maxSeq
+          : fetched.maxSeq;
+      final newWatermark = observedMax != null && observedMax > oldWatermark
+          ? observedMax
+          : oldWatermark;
       final failureStateChanged =
           messagesRefreshFailed || messagesRefreshError != null;
 
@@ -7286,10 +7683,10 @@ class AppState extends ChangeNotifier {
 
   /// v2.0：跨年场景使用（todayCourses / 首页 / 小组件）——相邻三年节假日并集。
   static Set<String> cnHolidaysAround(DateTime now) => <String>{
-        ...cnHolidaySetFor(now.year - 1),
-        ...cnHolidaySetFor(now.year),
-        ...cnHolidaySetFor(now.year + 1),
-      };
+    ...cnHolidaySetFor(now.year - 1),
+    ...cnHolidaySetFor(now.year),
+    ...cnHolidaySetFor(now.year + 1),
+  };
 
   /// 每节课参考开始/结束时间（第 1~12 节），数据源统一在 utils/course_time.dart；
   /// 保留这两个字段名供 schedule_page / today_page 直接读取。
@@ -7459,7 +7856,8 @@ class AppState extends ChangeNotifier {
     await _optimisticUpsert('inbox', {
       'id': item['id'],
       'processed_at': DateTime.now().toUtc().toIso8601String(),
-      kInboxOrganizeStatusKey: kInboxOrganizeStatusValues[InboxOrganizeStatus.done],
+      kInboxOrganizeStatusKey:
+          kInboxOrganizeStatusValues[InboxOrganizeStatus.done],
     });
   }
 
@@ -7478,7 +7876,8 @@ class AppState extends ChangeNotifier {
     await _optimisticUpsert('inbox', {
       'id': item['id'],
       'processed_at': DateTime.now().toUtc().toIso8601String(),
-      kInboxOrganizeStatusKey: kInboxOrganizeStatusValues[InboxOrganizeStatus.done],
+      kInboxOrganizeStatusKey:
+          kInboxOrganizeStatusValues[InboxOrganizeStatus.done],
     });
   }
 
@@ -7521,22 +7920,27 @@ class AppState extends ChangeNotifier {
   /// 每日 20:30 一条「核对账单」提醒（key pending-review-<yyyy-MM-dd>）；归零后不再产出该项。
   /// 只传 id 与发生时间（用于逾期条数），不把金额/商户等敏感明细交给通知栏。
   Map<String, List<Map<String, dynamic>>> reminderPlanData() => {
-        'todos': todos,
-        'subscriptions': subscriptions,
-        'certificates': certificates,
-        'exams': exams,
-        'medications': medicationSlots,
-        'packages': packages,
-        'chores': chores,
-        'pending_reviews': reconcileBoard.cards
-            .map((c) => <String, dynamic>{
-                  'id': c.reviewId.isNotEmpty
-                      ? c.reviewId
-                      : (c.txnId.isNotEmpty ? c.txnId : c.eventId),
-                  'occurred_at': c.occurredAt,
-                })
-            .toList(),
-      };
+    'todos': todos,
+    'subscriptions': subscriptions,
+    'certificates': certificates,
+    'exams': exams,
+    'medications': medicationSlots,
+    'packages': packages,
+    // 家庭代取卡带 reminders（open/accepted/picked_up/urge 各阶段）；
+    // 规划器按同一包裹合并、按阶段与成员去重，并丢弃已失效阶段的旧提醒。
+    'pickup_cards': pickupCards,
+    'chores': chores,
+    'pending_reviews': reconcileBoard.cards
+        .map(
+          (c) => <String, dynamic>{
+            'id': c.reviewId.isNotEmpty
+                ? c.reviewId
+                : (c.txnId.isNotEmpty ? c.txnId : c.eventId),
+            'occurred_at': c.occurredAt,
+          },
+        )
+        .toList(),
+  };
 
   /// 给定时刻的本机提醒计划（纯计算，不调用原生、不写网络/本地状态）。
   /// 提醒中心与 [scheduleReminders] 共用这一份生成逻辑，避免展示与实际排程分叉。
@@ -7570,6 +7974,29 @@ class AppState extends ChangeNotifier {
     return scheduleReminders();
   }
 
+  /// 代取卡动作（接手/反馈/催取/撤回/自取/确认/关闭）后刷新这份同步缓存，
+  /// 让首页聚焦、家庭责任区与提醒计划立即反映最新阶段（不再为每张卡单独拉详情）。
+  Future<void> refreshPickupCards() async {
+    try {
+      final json = await client.requestJson(
+        'GET',
+        '/api/pickup-cards?role=all&limit=100',
+      );
+      final rows = json['cards'];
+      if (rows is! List) return;
+      final normalized = jsonDecode(jsonEncode(rows)) as List;
+      pickupCards = normalized.cast<Map<String, dynamic>>();
+      notifyListeners();
+      await _saveCache(resources: const <String>{'pickup-cards'});
+      if (reminderTypes(memberSettings).isNotEmpty ||
+          memberSettings?['notify_prefs_json'] != null) {
+        await scheduleReminders();
+      }
+    } catch (e) {
+      debugPrint('刷新家庭代取卡失败：$e');
+    }
+  }
+
   // ===== v2.0：场景自动推断（角色 / 情境拆分、可撤销、学习） =====
 
   static const String _kSceneAutoPrefs = 'scene_auto';
@@ -7586,12 +8013,11 @@ class AppState extends ChangeNotifier {
     return prefs;
   }
 
-  String _encodeScenePolicy(AutoSwitchPolicy p) =>
-      jsonEncode(<String, dynamic>{
-        'minConfidence': p.minConfidence,
-        'disabledContexts': p.disabledContexts.toList(),
-        'undoCounts': p.undoCounts,
-      });
+  String _encodeScenePolicy(AutoSwitchPolicy p) => jsonEncode(<String, dynamic>{
+    'minConfidence': p.minConfidence,
+    'disabledContexts': p.disabledContexts.toList(),
+    'undoCounts': p.undoCounts,
+  });
 
   AutoSwitchPolicy _decodeScenePolicy(String? raw) {
     if (raw == null || raw.trim().isEmpty) return const AutoSwitchPolicy();
@@ -7784,8 +8210,9 @@ class AppState extends ChangeNotifier {
 
     final currentNorm = normalizeLifeSceneKey(sceneMode);
     final manualRaw = manualContextScenes[inf.context.key];
-    final manualTarget =
-        manualRaw == null ? null : normalizeLifeSceneKey(manualRaw);
+    final manualTarget = manualRaw == null
+        ? null
+        : normalizeLifeSceneKey(manualRaw);
     final autoTarget = normalizeLifeSceneKey(inf.sceneKey);
     final target = manualTarget ?? autoTarget;
 
@@ -8118,6 +8545,176 @@ class AppState extends ChangeNotifier {
     });
   }
 
+  // ===== F4「照上次买」：本地草稿确认后写入家庭共享购物清单 =====
+
+  final Map<String, Future<ShoppingReuseWriteResult>> _shoppingReuseInFlight =
+      {};
+
+  /// 把用户确认的「照上次买」草稿写入家庭共享购物清单。
+  ///
+  /// - 提交前再次比对清单指纹，变化返回 `stale`，一项都不写；
+  /// - 更新只发送 `id/title/qty`，不发送 `claimed_by`/金额/凭证/完成状态，保留原认领；
+  /// - 新增只带商品、标题内规格与数量，`added_by` 为当前成员，不复制旧负责人；
+  /// - 走现有乐观更新 + outbox；同批在途调用共享同一个 Future，防止连点重复写入；
+  /// - 任一项仍留在 outbox（4xx 或未同步）→ 回滚本批本地乐观改动并返回 `failed`，
+  ///   由 UI 保留草稿可重试；新增项 id 在草稿中固定，重试复用同一个 id，不会重复新增。
+  Future<ShoppingReuseWriteResult> applyShoppingReuseWrites(
+    ShoppingReuseBatch batch,
+  ) {
+    final writes = <ShoppingReuseWrite>[];
+    final seen = <String>{};
+    for (final w in batch.writes) {
+      if (seen.add('${w.kind.name}:${w.id}')) writes.add(w);
+    }
+    if (writes.isEmpty) {
+      return Future<ShoppingReuseWriteResult>.value(
+        const ShoppingReuseWriteResult(
+          status: ShoppingReuseWriteStatus.nothing,
+        ),
+      );
+    }
+    final key =
+        '${batch.baseFingerprint}|'
+        '${writes.map((w) => '${w.kind.name}:${w.id}|${w.title}|${w.qty}').join('||')}';
+    final active = _shoppingReuseInFlight[key];
+    if (active != null) return active;
+    final future = _applyShoppingReuseWrites(
+      ShoppingReuseBatch(
+        baseFingerprint: batch.baseFingerprint,
+        writes: writes,
+      ),
+    );
+    _shoppingReuseInFlight[key] = future;
+    return future.whenComplete(() {
+      if (identical(_shoppingReuseInFlight[key], future)) {
+        _shoppingReuseInFlight.remove(key);
+      }
+    });
+  }
+
+  Future<ShoppingReuseWriteResult> _applyShoppingReuseWrites(
+    ShoppingReuseBatch batch,
+  ) async {
+    final writes = batch.writes;
+    if (shoppingListFingerprint(shopping) != batch.baseFingerprint) {
+      return const ShoppingReuseWriteResult(
+        status: ShoppingReuseWriteStatus.stale,
+        message: '家庭购物清单已变化，请刷新预览后再确认',
+      );
+    }
+    final before = <String, Map<String, dynamic>>{
+      for (final row in shopping)
+        '${row['id'] ?? ''}': Map<String, dynamic>.from(row),
+    };
+    final touched = <String>[];
+    // 记录本批入队前的队列，回滚时只撤销本批新入队的条目（防止“提示失败却稍后自动写入”）。
+    final preExistingOutbox = Set<OutboxEntry>.identity()
+      ..addAll(outbox.entries);
+
+    Future<ShoppingReuseWriteResult> rollback(
+      ShoppingReuseWriteStatus status,
+      String message,
+    ) async {
+      await outbox.discardNewEntries(preExistingOutbox);
+      await _revertShoppingReuseOptimistic(before, touched);
+      return ShoppingReuseWriteResult(
+        status: status,
+        remaining: writes.length,
+        message: message,
+      );
+    }
+
+    for (final w in writes) {
+      final id = w.id.trim();
+      final title = w.title.trim();
+      final qty = w.qty.trim();
+      if (id.isEmpty || title.isEmpty || qty.isEmpty) {
+        return rollback(ShoppingReuseWriteStatus.failed, '写入内容不完整，请重新预览后再试');
+      }
+      if (w.isUpdate) {
+        final current = before[id];
+        final done =
+            current != null &&
+            (current['is_done'] == 1 ||
+                current['is_done'] == true ||
+                current['is_done'] == '1');
+        if (current == null || done) {
+          return rollback(ShoppingReuseWriteStatus.stale, '原购物项已变化，请刷新预览后再确认');
+        }
+        // 只提交商品/规格（标题）与数量：claimed_by、is_done 等字段不发送，服务端合并保留。
+        await _optimisticUpsert('shopping', <String, dynamic>{
+          'id': id,
+          'title': title,
+          'qty': qty,
+        }, triggerFlush: false);
+      } else {
+        if (before.containsKey(id)) {
+          return rollback(
+            ShoppingReuseWriteStatus.stale,
+            '家庭清单已存在同一项，请刷新预览后再确认',
+          );
+        }
+        await _optimisticUpsert('shopping', <String, dynamic>{
+          'id': id,
+          'title': title,
+          'qty': qty,
+          'added_by': currentMember?['name']?.toString() ?? '家人',
+          'is_done': 0,
+        }, triggerFlush: false);
+      }
+      touched.add(id);
+    }
+
+    try {
+      await flushOutbox(includeFailed: false);
+    } catch (_) {
+      // 网络/超时：本次不假装成功；回滚本地与队列，由用户用同一草稿重试。
+      return rollback(ShoppingReuseWriteStatus.failed, '写入未完成，草稿已保留，可重试');
+    }
+
+    final queued = <String>{
+      for (final e in outbox.entries)
+        if (e.resource == 'shopping' && touched.contains(e.id)) e.id,
+    };
+    if (queued.isEmpty) {
+      return ShoppingReuseWriteResult(
+        status: ShoppingReuseWriteStatus.done,
+        written: writes.length,
+      );
+    }
+    final pending = queued.length;
+    return rollback(
+      ShoppingReuseWriteStatus.failed,
+      '有 $pending 项写入失败，草稿已保留，可重试',
+    );
+  }
+
+  /// 把本批购物项的本地乐观改动恢复到提交前；本批 outbox 条目由调用方先撤销，
+  /// 重试时用草稿里固定的同一个 id 重新入队，不会重复新增。
+  Future<void> _revertShoppingReuseOptimistic(
+    Map<String, Map<String, dynamic>> before,
+    List<String> touched,
+  ) async {
+    if (touched.isEmpty) return;
+    final ids = touched.toSet();
+    final restored = <String>{};
+    final next = <Map<String, dynamic>>[];
+    for (final row in shopping) {
+      final id = '${row['id'] ?? ''}';
+      if (!ids.contains(id)) {
+        next.add(row);
+        continue;
+      }
+      if (!restored.add(id)) continue;
+      final old = before[id];
+      if (old != null) next.add(Map<String, dynamic>.from(old));
+      // before 中不存在的（本批新增）直接丢弃，回到“未添加”。
+    }
+    shopping = next;
+    await _saveCache();
+    notifyListeners();
+  }
+
   String memberDisplay(String value) {
     if (!value.startsWith('id:')) return value;
     for (final m in familyMembers) {
@@ -8362,7 +8959,9 @@ class AppState extends ChangeNotifier {
     String? mobileOverride,
   }) async {
     final no = (pkg['tracking_no'] ?? '').toString();
-    final rawMobile = (mobileOverride ?? pkg['phone_tail'] ?? '').toString().trim();
+    final rawMobile = (mobileOverride ?? pkg['phone_tail'] ?? '')
+        .toString()
+        .trim();
     final storedTail = rawMobile.length > 4
         ? rawMobile.substring(rawMobile.length - 4)
         : rawMobile;
@@ -8412,8 +9011,10 @@ class AppState extends ChangeNotifier {
       latestMonthlyInsight = result;
       if (memberId != null) {
         final prefs = await SharedPreferences.getInstance();
-        await ScopedPrefs(prefs, scopeId)
-            .setString('insight_$memberId', jsonEncode(result));
+        await ScopedPrefs(
+          prefs,
+          scopeId,
+        ).setString('insight_$memberId', jsonEncode(result));
       }
     } finally {
       isGeneratingReport = false;
@@ -8587,7 +9188,8 @@ class AppState extends ChangeNotifier {
     return res;
   }
 
-  static const String _kOfflineBillImportQueueKey = 'offline_bill_import_queue_v1';
+  static const String _kOfflineBillImportQueueKey =
+      'offline_bill_import_queue_v1';
 
   /// 本机离线暂存、等待用户手动上传到服务器的导入账单条数（绝不自动触发上传/拉取）。
   int pendingOfflineBillImportCount = 0;
@@ -8646,7 +9248,10 @@ class AppState extends ChangeNotifier {
       'row_count': preview.validRows,
       'csv': importCsv,
     });
-    await prefs.setString(_kOfflineBillImportQueueKey, jsonEncode(existingQueue));
+    await prefs.setString(
+      _kOfflineBillImportQueueKey,
+      jsonEncode(existingQueue),
+    );
 
     // 解析全量有效行写入本机 transactions（中性交易不计入收支）
     final fullPreview = buildBillImportPreview(importCsv, previewLimit: 100000);
@@ -8690,8 +9295,9 @@ class AppState extends ChangeNotifier {
     }
 
     transactions.sort(
-      (a, b) => (b['occurred_at']?.toString() ?? '')
-          .compareTo(a['occurred_at']?.toString() ?? ''),
+      (a, b) => (b['occurred_at']?.toString() ?? '').compareTo(
+        a['occurred_at']?.toString() ?? '',
+      ),
     );
     await loadOfflineBillImportCount();
     await _saveCache(resources: const {'transactions'});
@@ -8708,20 +9314,30 @@ class AppState extends ChangeNotifier {
     if (raw == null || raw.isEmpty) {
       pendingOfflineBillImportCount = 0;
       notifyListeners();
-      return const <String, dynamic>{'imported': 0, 'skipped': 0, 'errors': <dynamic>[]};
+      return const <String, dynamic>{
+        'imported': 0,
+        'skipped': 0,
+        'errors': <dynamic>[],
+      };
     }
     final decoded = jsonDecode(raw);
     if (decoded is! List || decoded.isEmpty) {
       await prefs.remove(_kOfflineBillImportQueueKey);
       pendingOfflineBillImportCount = 0;
       notifyListeners();
-      return const <String, dynamic>{'imported': 0, 'skipped': 0, 'errors': <dynamic>[]};
+      return const <String, dynamic>{
+        'imported': 0,
+        'skipped': 0,
+        'errors': <dynamic>[],
+      };
     }
 
     final allBatches = <CsvImportBatch>[];
     for (final item in decoded) {
       if (item is Map && item['csv'] is String) {
-        allBatches.addAll(splitImportCsvBatches(item['csv'] as String, batchSize: 800));
+        allBatches.addAll(
+          splitImportCsvBatches(item['csv'] as String, batchSize: 800),
+        );
       }
     }
 
@@ -8832,9 +9448,11 @@ class AppState extends ChangeNotifier {
       final prefs = await SharedPreferences.getInstance();
       final legacyKeys = prefs
           .getKeys()
-          .where((k) =>
-              k.startsWith('lifeos_ledger_ignored_dup_groups_v1_') ||
-              k.startsWith('lifeos_ignored_dup_fp_v1_'))
+          .where(
+            (k) =>
+                k.startsWith('lifeos_ledger_ignored_dup_groups_v1_') ||
+                k.startsWith('lifeos_ignored_dup_fp_v1_'),
+          )
           .toList(growable: false);
       if (legacyKeys.isEmpty) return;
 
@@ -8856,12 +9474,18 @@ class AppState extends ChangeNotifier {
             continue;
           }
           // 旧记账页组 key：id1|id2|...
-          final parts = entry.split('|').map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
+          final parts = entry
+              .split('|')
+              .map((e) => e.trim())
+              .where((e) => e.isNotEmpty)
+              .toList();
           if (parts.length >= 2) {
             for (final id in parts.skip(1)) {
               final tx = txById[id];
               if (tx != null) {
-                toUpload.add(duplicateContentFingerprintOfTx(tx, fallbackOwnerId: ownerId));
+                toUpload.add(
+                  duplicateContentFingerprintOfTx(tx, fallbackOwnerId: ownerId),
+                );
               }
             }
             continue;
@@ -8873,7 +9497,9 @@ class AppState extends ChangeNotifier {
                 : token;
             final tx = txById[cleanId];
             if (tx != null) {
-              toUpload.add(duplicateContentFingerprintOfTx(tx, fallbackOwnerId: ownerId));
+              toUpload.add(
+                duplicateContentFingerprintOfTx(tx, fallbackOwnerId: ownerId),
+              );
             }
           }
         }
@@ -8892,8 +9518,14 @@ class AppState extends ChangeNotifier {
   }
 
   /// v2.5.15：将疑似重复内容指纹持久化写入服务端，并同步更新内存真源。
-  Future<void> ignoreDuplicateFingerprints(Iterable<String> fingerprints) async {
-    final cleaned = fingerprints.map((e) => e.trim()).where((e) => e.isNotEmpty).toSet().toList(growable: false);
+  Future<void> ignoreDuplicateFingerprints(
+    Iterable<String> fingerprints,
+  ) async {
+    final cleaned = fingerprints
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toSet()
+        .toList(growable: false);
     if (cleaned.isEmpty) return;
     ignoredDuplicateFingerprints.addAll(cleaned);
     notifyListeners();
@@ -8912,8 +9544,14 @@ class AppState extends ChangeNotifier {
   /// - 已连接服务端时必须先 DELETE 成功，才移除本地指纹；请求失败会抛出异常且本地状态不变，
   ///   让界面能提示重试并保持当前忽略状态。
   /// - 未配置服务端（离线本机会话）时忽略只存在于内存，直接移除即可撤销。
-  Future<void> unignoreDuplicateFingerprints(Iterable<String> fingerprints) async {
-    final cleaned = fingerprints.map((e) => e.trim()).where((e) => e.isNotEmpty).toSet().toList(growable: false);
+  Future<void> unignoreDuplicateFingerprints(
+    Iterable<String> fingerprints,
+  ) async {
+    final cleaned = fingerprints
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toSet()
+        .toList(growable: false);
     if (cleaned.isEmpty) return;
     if (!isConfigured) {
       ignoredDuplicateFingerprints.removeAll(cleaned);
@@ -8962,8 +9600,17 @@ class AppState extends ChangeNotifier {
   }
 
   /// 导入 CSV 账单；成功后刷新交易列表并返回 `{imported, skipped, errors}`。
-  Future<Map<String, dynamic>> importTransactionsCsv(String csv) async {
-    final res = await client.importTransactionsCsv(csv);
+  ///
+  /// [associations] 为 B1 逐行显式选择（关联候选 / 显式新建 / 跳过），
+  /// 行号为本次 CSV 的数据行号；未选择的行不会被自动入账或覆盖。
+  Future<Map<String, dynamic>> importTransactionsCsv(
+    String csv, {
+    List<Map<String, dynamic>> associations = const <Map<String, dynamic>>[],
+  }) async {
+    final res = await client.importTransactionsCsv(
+      csv,
+      associations: associations,
+    );
     await syncResource('transactions');
     return <String, dynamic>{
       ...res,
@@ -8972,6 +9619,21 @@ class AppState extends ChangeNotifier {
       'errors': res['errors'] ?? <dynamic>[],
     };
   }
+
+  /// B1：账单补导服务端预览（只读，不写库）。
+  Future<Map<String, dynamic>> previewTransactionsCsv(String csv) =>
+      client.previewTransactionsCsv(csv);
+
+  /// B1：解除支付事件的错误关联；自动生成的交易会被软删，随后刷新交易列表。
+  Future<Map<String, dynamic>> unlinkPaymentEvent(String id) async {
+    final res = await client.unlinkPaymentEvent(id);
+    await syncResource('transactions');
+    return res;
+  }
+
+  /// B1：取消已忽略的支付事件（回到待核对）。
+  Future<Map<String, dynamic>> restorePaymentEvent(String id) =>
+      client.restorePaymentEvent(id);
 
   /// 上传家庭相册照片，返回可访问的 photo_url；上传失败向上抛异常。
   Future<String> uploadFamilyPhoto(
@@ -9097,36 +9759,81 @@ class AppState extends ChangeNotifier {
 
   /// 设备本机设置白名单中显式导出的 key（非敏感、重装后用于复现体验）。
   static const Set<String> _backupExplicitDevicePrefKeys = <String>{
-    'theme_key', 'dark_mode', 'font_scale', 'scene_mode', 'scene_auto',
-    'explicit_role', 'scene_auto_policy_v1', 'scene_manual_contexts_v1',
+    'theme_key',
+    'dark_mode',
+    'font_scale',
+    'scene_mode',
+    'scene_auto',
+    'explicit_role',
+    'scene_auto_policy_v1',
+    'scene_manual_contexts_v1',
     'scene_switch_notice_v1',
-    'region_label', 'region_province', 'region_city', 'region_district',
-    'region_province_code', 'region_city_code', 'region_district_code',
-    'region_lat', 'region_lng',
-    'custom_briefing_topics', 'custom_briefing_urls', 'briefing_news_count',
-    'show_ai_deals', 'enable_metrics_tracking', 'show_admin_family_ledger',
-    'term_start_date', 'quick_expense_templates', 'blocked_payment_keywords',
-    'allow_byok', 'ai_use_personal_data', 'ai_web_search',
-    'ai_message_feedback', 'ai_handled_actions', 'social_insurance_cfg_v1',
-    'gpa_goal_v1', 'announcement_popup_shown_v1',
+    'region_label',
+    'region_province',
+    'region_city',
+    'region_district',
+    'region_province_code',
+    'region_city_code',
+    'region_district_code',
+    'region_lat',
+    'region_lng',
+    'custom_briefing_topics',
+    'custom_briefing_urls',
+    'briefing_news_count',
+    'show_ai_deals',
+    'enable_metrics_tracking',
+    'show_admin_family_ledger',
+    'term_start_date',
+    'quick_expense_templates',
+    'blocked_payment_keywords',
+    'allow_byok',
+    'ai_use_personal_data',
+    'ai_web_search',
+    'ai_message_feedback',
+    'ai_handled_actions',
+    'social_insurance_cfg_v1',
+    'gpa_goal_v1',
+    'announcement_popup_shown_v1',
   };
 
   /// 设备本机设置白名单前缀（含并发迭代新增的 `elder_` 等分组）。
   static const List<String> _backupDevicePrefPrefixes = <String>[
-    'home_', 'feature_', 'toggle_', 'elder_', 'reminder_', 'auto_record_', 'pop_',
-    'ai_chat_', 'ai_conv_', 'ai_web_search', 'ai_message_feedback',
-    'ai_use_personal_data', 'ai_handled_actions',
+    'home_',
+    'feature_',
+    'toggle_',
+    'elder_',
+    'reminder_',
+    'auto_record_',
+    'pop_',
+    'ai_chat_',
+    'ai_conv_',
+    'ai_web_search',
+    'ai_message_feedback',
+    'ai_use_personal_data',
+    'ai_handled_actions',
   ];
 
   /// 密钥/凭证类词元：按 `_` 分词匹配（避免误伤 `blocked_payment_keywords`）。
   static const Set<String> _backupSecretTokens = <String>{
-    'key', 'keys', 'apikey', 'secret', 'token', 'password', 'vault',
-    'licence', 'license', 'invite', 'credential', 'credentials',
+    'key',
+    'keys',
+    'apikey',
+    'secret',
+    'token',
+    'password',
+    'vault',
+    'licence',
+    'license',
+    'invite',
+    'credential',
+    'credentials',
   };
 
   /// 任何情况下都不写入备份/不从备份恢复的 key（连接配置由用户重新输入）。
   static const Set<String> _backupNeverExportKeys = <String>{
-    'server_url', 'api_key', 'admin_key_vault_v1',
+    'server_url',
+    'api_key',
+    'admin_key_vault_v1',
   };
 
   /// 设备本机设置是否可写入本机备份/从备份恢复：白名单 + 排除任何疑似密钥。
@@ -9330,7 +10037,9 @@ class AppState extends ChangeNotifier {
         try {
           decodedScope = utf8.decode(
             base64Url.decode(
-              base64Url.normalize(key.substring('family_chat_draft_v1_'.length)),
+              base64Url.normalize(
+                key.substring('family_chat_draft_v1_'.length),
+              ),
             ),
           );
         } catch (_) {
@@ -9409,7 +10118,8 @@ class AppState extends ChangeNotifier {
           'filename': segs.isEmpty ? '' : segs.last,
           'bytes': bytes.length,
           'size': bytes.length,
-          'mime': e.mediaMime ??
+          'mime':
+              e.mediaMime ??
               FamilyChatMediaStore.normalizeMime(null, pathHint: path),
           'attachment_id': e.attachmentId,
           'base64': base64Encode(bytes),
@@ -9432,10 +10142,7 @@ class AppState extends ChangeNotifier {
       'format': kLocalBackupFormat,
       'format_version': kLocalBackupFormatVersion,
       'exported_at': capturedAt,
-      'app': <String, dynamic>{
-        'name': 'lifeos_app',
-        'version': kAppVersion,
-      },
+      'app': <String, dynamic>{'name': 'lifeos_app', 'version': kAppVersion},
       'server': <String, dynamic>{
         'url': AccountScope.normalizeServerUrl(serverUrl),
         'instance': (serverInstance ?? '').trim(),
@@ -9494,11 +10201,7 @@ class AppState extends ChangeNotifier {
       'media': media,
       'media_skipped': mediaSkipped,
     };
-    return LocalBackupSnapshot(
-      data: data,
-      capturedAt: now,
-      inFlight: inFlight,
-    );
+    return LocalBackupSnapshot(data: data, capturedAt: now, inFlight: inFlight);
   }
 
   /// 恢复设备级设置并重新载入到 AppState（不含 serverUrl/apiKey/账号业务数据）。
@@ -9539,26 +10242,30 @@ class AppState extends ChangeNotifier {
     sceneAuto = prefs.getBool(_kSceneAutoPrefs) ?? sceneAuto;
     explicitRole = prefs.getString(_kExplicitRolePrefs) ?? explicitRole;
     scenePolicy = _decodeScenePolicy(prefs.getString(_kScenePolicyPrefs));
-    manualContextScenes =
-        _decodeSceneMap(prefs.getString(_kManualContextScenesPrefs));
-    sceneSwitchNotice =
-        SceneSwitchNotice.fromJsonString(prefs.getString(_kSceneNoticePrefs));
+    manualContextScenes = _decodeSceneMap(
+      prefs.getString(_kManualContextScenesPrefs),
+    );
+    sceneSwitchNotice = SceneSwitchNotice.fromJsonString(
+      prefs.getString(_kSceneNoticePrefs),
+    );
     fontScale = prefs.getDouble('font_scale') ?? fontScale;
     termStartDate = prefs.getString('term_start_date') ?? termStartDate;
     customBriefingTopics =
         _readPrefsStringList(prefs, 'custom_briefing_topics') ??
-            customBriefingTopics;
+        customBriefingTopics;
     customBriefingUrls =
-        _readPrefsStringList(prefs, 'custom_briefing_urls') ?? customBriefingUrls;
-    briefingNewsCount = prefs.getInt('briefing_news_count') ?? briefingNewsCount;
+        _readPrefsStringList(prefs, 'custom_briefing_urls') ??
+        customBriefingUrls;
+    briefingNewsCount =
+        prefs.getInt('briefing_news_count') ?? briefingNewsCount;
     blockedPaymentKeywords =
         _readPrefsStringList(prefs, _kBlockedPaymentKeywords) ??
-            blockedPaymentKeywords;
+        blockedPaymentKeywords;
     final rawTpl = prefs.getString('quick_expense_templates');
     if (rawTpl != null && rawTpl.isNotEmpty) {
       try {
-        quickExpenseTemplates =
-            (jsonDecode(rawTpl) as List<dynamic>).cast<Map<String, dynamic>>();
+        quickExpenseTemplates = (jsonDecode(rawTpl) as List<dynamic>)
+            .cast<Map<String, dynamic>>();
       } catch (_) {}
     }
     _prefsCache = prefs;
@@ -9588,11 +10295,15 @@ class AppState extends ChangeNotifier {
     final rawSegs = path.split(RegExp(r'[\\/]'));
     if (rawSegs.any((s) => s == '..' || s == '.')) return null;
     try {
-      var root = FamilyChatMediaStore.root.absolute.uri.normalizePath().toFilePath();
+      var root = FamilyChatMediaStore.root.absolute.uri
+          .normalizePath()
+          .toFilePath();
       var candidate = File(path).absolute.uri.normalizePath().toFilePath();
       String norm(String p) => Platform.isWindows ? p.toLowerCase() : p;
       final sep = Platform.pathSeparator;
-      root = root.endsWith(sep) ? root.substring(0, root.length - sep.length) : root;
+      root = root.endsWith(sep)
+          ? root.substring(0, root.length - sep.length)
+          : root;
       candidate = candidate.endsWith(sep)
           ? candidate.substring(0, candidate.length - sep.length)
           : candidate;
@@ -9627,7 +10338,10 @@ class AppState extends ChangeNotifier {
       FamilyChatMediaStore.normalizeMime(mime, pathHint: base),
     );
     if (base.isEmpty || base == ext || !base.contains('.')) {
-      final id = (attachmentId ?? '').trim().replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
+      final id = (attachmentId ?? '').trim().replaceAll(
+        RegExp(r'[^A-Za-z0-9_-]'),
+        '_',
+      );
       base = base.isEmpty || base == ext
           ? '${id.isEmpty ? _uuid.v4() : id}.$ext'
           : '$base.$ext';
@@ -9761,7 +10475,8 @@ class AppState extends ChangeNotifier {
     final (bakBase, bakInstance, bakMember) = _splitScopeKey(backupScopeKey);
     // 同账号判定：完整分区键相同，或入口+成员相同（服务端实例变化/迁移视为同账号，
     // 业务数据可导入但同步游标必须清掉，见 cursorKept）。
-    final sameAccount = currentScopeKey == backupScopeKey ||
+    final sameAccount =
+        currentScopeKey == backupScopeKey ||
         (currentScopeKey.isNotEmpty &&
             backupScopeKey.isNotEmpty &&
             curBase == bakBase &&
@@ -9791,12 +10506,14 @@ class AppState extends ChangeNotifier {
       );
     }
 
-    final targetScopeKey =
-        currentScopeKey.isNotEmpty ? currentScopeKey : backupScopeKey;
+    final targetScopeKey = currentScopeKey.isNotEmpty
+        ? currentScopeKey
+        : backupScopeKey;
     final targetScopeId = targetScopeKey.isEmpty
         ? ''
         : AccountScope.scopeIdOf(targetScopeKey);
-    final canApplyToMemory = !outbox.isBoundEmpty &&
+    final canApplyToMemory =
+        !outbox.isBoundEmpty &&
         (currentScopeKey.isNotEmpty || backupScopeKey.isEmpty);
     String prefKeyFor(String baseKey) => targetScopeId.isEmpty
         ? baseKey
@@ -9917,7 +10634,9 @@ class AppState extends ChangeNotifier {
     final currentOutbox = useMemoryOutbox
         ? outbox.entries.map((e) => e.copy()).toList()
         : _parseOutboxJson(prefs.getString(targetOutboxKey));
-    final outboxKeys = currentOutbox.map((e) => '${e.resource}|${e.id}').toSet();
+    final outboxKeys = currentOutbox
+        .map((e) => '${e.resource}|${e.id}')
+        .toSet();
     var outboxRestoredCount = 0;
     var outboxKeptCount = 0;
     final mergedOutbox = <OutboxEntry>[...currentOutbox];
@@ -9944,8 +10663,8 @@ class AppState extends ChangeNotifier {
 
     // 6) 聊天队列合并（按 id，本机优先；备份独有 pending/failed 补回）
     final backupQueue = backup.chatQueue;
-    final backupQueueInstanceRaw =
-        (backupQueue['instance'] ?? backup.serverUrl).toString();
+    final backupQueueInstanceRaw = (backupQueue['instance'] ?? backup.serverUrl)
+        .toString();
     final backupQueueInstance = FamilyChatQueue.normalizeInstance(
       backupQueueInstanceRaw.isNotEmpty ? backupQueueInstanceRaw : serverUrl,
     );
@@ -9958,15 +10677,21 @@ class AppState extends ChangeNotifier {
     String targetQueueKey;
     String targetDraftKey;
     if (currentScopeKey.isNotEmpty) {
-      targetQueueKey =
-          FamilyChatQueue.storageKeyFor(chatInstanceId, chatMemberId);
-      targetDraftKey = FamilyChatQueue.draftKeyFor(chatInstanceId, chatMemberId);
+      targetQueueKey = FamilyChatQueue.storageKeyFor(
+        chatInstanceId,
+        chatMemberId,
+      );
+      targetDraftKey = FamilyChatQueue.draftKeyFor(
+        chatInstanceId,
+        chatMemberId,
+      );
     } else {
       final inst = backupQueueInstance.isNotEmpty
           ? backupQueueInstance
           : chatInstanceId;
-      final mem =
-          backupQueueMember.isNotEmpty ? backupQueueMember : chatMemberId;
+      final mem = backupQueueMember.isNotEmpty
+          ? backupQueueMember
+          : chatMemberId;
       targetQueueKey = FamilyChatQueue.storageKeyFor(inst, mem);
       targetDraftKey = FamilyChatQueue.draftKeyFor(inst, mem);
     }
@@ -10057,8 +10782,9 @@ class AppState extends ChangeNotifier {
           '${FamilyChatQueue.normalizeInstance(serverUrl)}|$chatMemberId|',
         );
         if (backupQueueInstance.isNotEmpty && backupQueueMember.isNotEmpty) {
-          isBackupScoped =
-              decodedScope.startsWith('$backupQueueInstance|$backupQueueMember|');
+          isBackupScoped = decodedScope.startsWith(
+            '$backupQueueInstance|$backupQueueMember|',
+          );
         }
       } catch (_) {}
       if (!isCurrentScoped && !isBackupScoped && key != backupDraftKey) {
@@ -10085,8 +10811,9 @@ class AppState extends ChangeNotifier {
       _loadCache(prefs);
       final cachedId = scoped.getString('cache_member_id');
       if (cachedId != null && cachedId.isNotEmpty) {
-        latestMonthlyInsight =
-            _decodeJsonMap(scoped.getString('insight_$cachedId'));
+        latestMonthlyInsight = _decodeJsonMap(
+          scoped.getString('insight_$cachedId'),
+        );
       }
       _chatQueue = null;
       _chatQueueScope = '';
@@ -10120,8 +10847,9 @@ class AppState extends ChangeNotifier {
         if (hasParked) {
           if (accountScopeKey == backupScopeKey) {
             final loaded = _parseOutboxJson(prefs.getString(pendingKey));
-            final loadedKeys =
-                loaded.map((e) => '${e.resource}|${e.id}').toSet();
+            final loadedKeys = loaded
+                .map((e) => '${e.resource}|${e.id}')
+                .toSet();
             final merged = <OutboxEntry>[...loaded];
             for (final e in _parseOutboxJson(parked)) {
               if (loadedKeys.add('${e.resource}|${e.id}')) merged.add(e);
@@ -10253,7 +10981,8 @@ class AppState extends ChangeNotifier {
     final chatFail = <FamilyChatPending>[];
     for (final e in List<FamilyChatPending>.of(q.entries)) {
       if (gen != _sessionGen) break;
-      final retryable = e.status == FamilyChatStatus.pending ||
+      final retryable =
+          e.status == FamilyChatStatus.pending ||
           e.status == FamilyChatStatus.unknown ||
           (e.status == FamilyChatStatus.failed && !e.rejected);
       if (!retryable) {

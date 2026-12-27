@@ -121,7 +121,10 @@ class _FakeState extends AppState {
   }
 
   @override
-  Future<Map<String, dynamic>> importTransactionsCsv(String csv) async {
+  Future<Map<String, dynamic>> importTransactionsCsv(
+    String csv, {
+    List<Map<String, dynamic>> associations = const <Map<String, dynamic>>[],
+  }) async {
     lastCsv = csv;
     return <String, dynamic>{
       ...importResult,

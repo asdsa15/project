@@ -1,8 +1,10 @@
-// ignore_for_file: deprecated_member_use
+﻿// ignore_for_file: deprecated_member_use
 // E2 行前准备：改期预览并应用（只移动未完成事项的到期日）。
 import 'package:flutter/material.dart';
 
+import '../change_impact/change_impact_sections.dart';
 import 'trip_prep_api.dart';
+import 'trip_reschedule_impact.dart';
 import 'trip_prep_widgets.dart';
 
 Future<Map<String, dynamic>?> showTripRescheduleSheet(
@@ -168,10 +170,13 @@ class _TripRescheduleSheetState extends State<_TripRescheduleSheet> {
     });
     try {
       final ret = _returnDate.text.trim();
+      // T13：带上本次预览所依据的行程版本，确认时由服务端复查；预览未带版本时保持旧调用。
+      final expectedVersion = asInt(_preview?['version'], 0);
       final res = await widget.api.rescheduleApply(
         widget.tripId,
         departureDate: _departure.text.trim(),
         returnDate: ret.isEmpty ? null : ret,
+        expectedVersion: expectedVersion > 0 ? expectedVersion : null,
       );
       if (!mounted) return;
       Navigator.of(context).pop(res);
@@ -179,7 +184,10 @@ class _TripRescheduleSheetState extends State<_TripRescheduleSheet> {
       if (!mounted) return;
       setState(() {
         _applyBusy = false;
-        _formError = describeTripPrepError(e);
+        // 任何失败都不沿用旧预览：冲突（409）时行程可能已被别人更新，网络失败时写入结果未知，
+        // 都必须重新拉取只读预览、核对最新影响后再确认；失败本身不产生任何写入。
+        _preview = null;
+        _formError = '${describeTripPrepError(e)} 已清除旧预览，请重新预览后再确认。';
       });
     }
   }
@@ -368,7 +376,7 @@ class _TripRescheduleSheetState extends State<_TripRescheduleSheet> {
   }
 }
 
-/// 改期影响：日期去向、计数、待办移动明细、已完成保持不动的明细。
+/// 改期影响：共享三栏（本次要改 / 保留不动 / 需要核对），下方保留原「应用改期」按钮。
 class _ReschedulePreviewCard extends StatelessWidget {
   const _ReschedulePreviewCard({
     required this.preview,
@@ -385,15 +393,7 @@ class _ReschedulePreviewCard extends StatelessWidget {
     final theme = Theme.of(context);
     final ts = theme.textTheme;
     final cs = theme.colorScheme;
-    final from = asMap(preview['from']);
-    final to = asMap(preview['to']);
-    final counts = asMap(preview['counts']);
-    final pending = asMapList(preview['pending']);
-    final completed = asMapList(preview['completed_unchanged']);
-    final pendingMoved = asInt(counts['pending_moving']);
-    final pendingSame = asInt(counts['pending_unchanged']);
-    final completedCount = asInt(counts['completed_untouched']);
-    final droppedCount = asInt(counts['dropped_untouched']);
+    final impact = buildTripRescheduleImpactPreview(preview);
 
     return TripPrepCard(
       padding: const EdgeInsets.all(14),
@@ -421,158 +421,29 @@ class _ReschedulePreviewCard extends StatelessWidget {
               ),
             ],
           ),
-          const SizedBox(height: 10),
-          _DateArrowRow(
-            label: '出发日期',
-            from: formatTripDateWeek(from['departure_date']),
-            to: formatTripDateWeek(to['departure_date']),
-          ),
           const SizedBox(height: 4),
-          _DateArrowRow(
-            label: '返程日期',
-            from: formatTripDateWeek(from['return_date']),
-            to: formatTripDateWeek(to['return_date']),
-          ),
-          const SizedBox(height: 10),
-          Wrap(
-            spacing: 6,
-            runSpacing: 6,
-            children: <Widget>[
-              TripPrepTag(
-                '待处理待办 ${asInt(counts['pending_total'])} 项',
-                dense: true,
-              ),
-              if (pendingMoved > 0)
-                TripPrepTag(
-                  '移动到期日 $pendingMoved 项',
-                  dense: true,
-                  color: cs.tertiaryContainer,
-                  foreground: cs.onTertiaryContainer,
-                ),
-              if (pendingSame > 0)
-                TripPrepTag('待办不变 $pendingSame 项', dense: true),
-              if (completedCount > 0)
-                TripPrepTag('已完成不动 $completedCount 项', dense: true),
-              if (droppedCount > 0)
-                TripPrepTag('已丢弃不动 $droppedCount 项', dense: true),
-            ],
-          ),
-          if (pending.isNotEmpty) ...<Widget>[
-            const SizedBox(height: 12),
-            Text(
-              '未完成事项（到期日变化）',
-              style: ts.labelMedium?.copyWith(color: cs.onSurfaceVariant),
-            ),
-            const SizedBox(height: 4),
-            for (final task in pending)
-              Padding(
-                padding: const EdgeInsets.only(top: 6),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Padding(
-                      padding: const EdgeInsets.only(top: 1),
-                      child: Icon(
-                        asBool(task['moves'])
-                            ? Icons.trending_flat_rounded
-                            : Icons.remove_rounded,
-                        size: 18,
-                        color: asBool(task['moves'])
-                            ? cs.primary
-                            : cs.onSurfaceVariant,
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          Text(
-                            asText(task['title'], '准备事项'),
-                            style: ts.bodyMedium?.copyWith(
-                              fontWeight: FontWeight.w600,
-                              height: 1.35,
-                            ),
-                          ),
-                          const SizedBox(height: 1),
-                          Text(
-                            asBool(task['moves'])
-                                ? '到期 ${formatTripDate(task['from_due_date'])} → ${formatTripDate(task['to_due_date'])}'
-                                : '到期 ${formatTripDate(task['to_due_date'])}（不变）',
-                            style: ts.bodySmall?.copyWith(
-                              color: cs.onSurfaceVariant,
-                              height: 1.35,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-          ],
-          if (completed.isNotEmpty) ...<Widget>[
-            const SizedBox(height: 12),
-            Text(
-              '已完成（到期日与完成时间保持不动）',
-              style: ts.labelMedium?.copyWith(color: cs.onSurfaceVariant),
-            ),
-            const SizedBox(height: 4),
-            for (final task in completed)
-              Padding(
-                padding: const EdgeInsets.only(top: 6),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Padding(
-                      padding: const EdgeInsets.only(top: 1),
-                      child: Icon(
-                        Icons.lock_clock_outlined,
-                        size: 18,
-                        color: cs.onSurfaceVariant,
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          Text(
-                            asText(task['title'], '准备事项'),
-                            style: ts.bodyMedium?.copyWith(
-                              fontWeight: FontWeight.w600,
-                              height: 1.35,
-                            ),
-                          ),
-                          const SizedBox(height: 1),
-                          Text(
-                            '保持到期 ${formatTripDate(task['due_date'])}，不随改期移动',
-                            style: ts.bodySmall?.copyWith(
-                              color: cs.onSurfaceVariant,
-                              height: 1.35,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-          ],
-          const SizedBox(height: 10),
           Text(
-            '应用后：未完成事项的到期日按新出发日重算；已完成事项保持原到期日与完成状态，不会重复，也不会有任何事项被删除。',
+            '确认前只做了只读预览，不会改动行程或任何提醒；点「先不改签」直接关闭、零写入。',
             style: ts.bodySmall?.copyWith(
               color: cs.onSurfaceVariant,
-              height: 1.45,
+              height: 1.4,
             ),
           ),
+          const SizedBox(height: 2),
+          Text(
+            tripRescheduleImpactCounts(impact),
+            style: ts.bodySmall?.copyWith(
+              color: cs.onSurfaceVariant,
+              height: 1.4,
+            ),
+          ),
+          const SizedBox(height: 10),
+          ChangeImpactSections(preview: impact),
           const SizedBox(height: 12),
           SizedBox(
             width: double.infinity,
             child: FilledButton.icon(
+              key: const ValueKey('trip-reschedule-apply'),
               onPressed: busy ? null : onApply,
               icon: busy
                   ? const SizedBox(
@@ -586,79 +457,6 @@ class _ReschedulePreviewCard extends StatelessWidget {
           ),
         ],
       ),
-    );
-  }
-}
-
-class _DateArrowRow extends StatelessWidget {
-  const _DateArrowRow({
-    required this.label,
-    required this.from,
-    required this.to,
-  });
-
-  final String label;
-  final String from;
-  final String to;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final ts = theme.textTheme;
-    final cs = theme.colorScheme;
-    final same = from == to;
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: <Widget>[
-        SizedBox(
-          width: 64,
-          child: Padding(
-            padding: const EdgeInsets.only(top: 1),
-            child: Text(
-              label,
-              style: ts.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-            ),
-          ),
-        ),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              Text(
-                from,
-                style: ts.bodyMedium?.copyWith(
-                  color: same ? cs.onSurface : cs.onSurfaceVariant,
-                  decoration: same ? null : TextDecoration.lineThrough,
-                ),
-              ),
-              if (!same)
-                Padding(
-                  padding: const EdgeInsets.only(top: 1),
-                  child: Row(
-                    children: <Widget>[
-                      Icon(
-                        Icons.arrow_forward_rounded,
-                        size: 14,
-                        color: cs.primary,
-                      ),
-                      const SizedBox(width: 4),
-                      Expanded(
-                        child: Text(
-                          to,
-                          style: ts.bodyMedium?.copyWith(
-                            color: cs.primary,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-            ],
-          ),
-        ),
-      ],
     );
   }
 }

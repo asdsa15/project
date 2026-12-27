@@ -512,8 +512,30 @@ void main() {
     });
     expect(find.text('已发起换班请求，等待对方回应'), findsOneWidget);
 
-    // 接受待回应的换班：携带该请求当前的 version（7），而不是轮值的 version（2）。
+    // 接受待回应的换班（T13）：先看三栏影响；预览与取消都不发写请求，确认后才携带该请求
+    // 当前的 version（7），而不是轮值的 version（2）。
     await tester.tap(find.byKey(const ValueKey('ft-swap-accept:swap_in:occ')));
+    await tester.pumpAndSettle();
+    expect(find.text('接下这次换班前，先看影响'), findsOneWidget);
+    expect(find.byKey(const ValueKey('change-impact-section-will_change')), findsOneWidget);
+    expect(find.byKey(const ValueKey('change-impact-section-keep')), findsOneWidget);
+    expect(find.byKey(const ValueKey('change-impact-section-manual_check')), findsOneWidget);
+    expect(find.textContaining('后续轮值仍按原顺序进行'), findsOneWidget);
+    expect(find.textContaining('不改家务的轮值顺序'), findsOneWidget);
+    // 只打开预览：还没调用 respondSwap，任何写入都没有发生。
+    expect(api.actions.last, 'proposeSwap');
+    expect(find.widgetWithText(FilledButton, '确认接下'), findsOneWidget);
+
+    // 先点「先不接」：关闭弹层，仍然是零写入。
+    await tester.tap(find.byKey(const ValueKey('change-impact-cancel')));
+    await tester.pumpAndSettle();
+    expect(find.text('接下这次换班前，先看影响'), findsNothing);
+    expect(api.actions.last, 'proposeSwap');
+
+    // 再打开并确认：此时才调用原来的 respondSwap（带预览时的请求 version）。
+    await tester.tap(find.byKey(const ValueKey('ft-swap-accept:swap_in:occ')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('ft-swap-confirm:swap_in')));
     await tester.pumpAndSettle();
     expect(api.actions.last, 'respondSwap:accept');
     expect(api.targets.last, 'swap_in');

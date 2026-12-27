@@ -46,6 +46,7 @@ import { registerFamilyChatRoutes } from './routes/family-chat.js';
 import { registerSummarizeRoutes } from './routes/summarize.js';
 import { runAutomationRules } from './lib/rules.js';
 import { HttpError } from './lib/sync.js';
+import { assertWriteFeatureEnabled, requiredWriteExperimentId } from './lib/feature-experiments.js';
 import { setMemberQuota } from './lib/quota.js';
 import { getBackupStatus, listBackups, readBackupRuntimeState, runBackup, verifyBackup } from './lib/backup.js';
 import { extractPickupCode, extractPickupStation, parsePickupSms } from './lib/package-parse.js';
@@ -75,7 +76,7 @@ import { getTelemetry } from './lib/telemetry.js';
 import { scrubText, scrubUrl } from './lib/redact.js';
 
 /** 服务端与客户端对齐版本（不在此处改版本号；版本升级另行走版本流程） */
-const APP_VERSION = '2.5.17';
+const APP_VERSION = '2.5.18';
 
 /** 请求起始时间（performance.now）——用于 x-processing-ms */
 const REQUEST_START = Symbol('lifeosRequestStart');
@@ -318,7 +319,7 @@ export async function buildApp(
 app.get('/api/app/version', async () => ({
   version: APP_VERSION,
   build_date: '2026-12-27',
-  changelog: '2.5.17 首页焦点与家庭协作入口、家庭任务交接与闲置流转、采购决策与收据、售后跟进、资金日历、周决策、行前清单、提醒中心、收件箱整理与 AI 出站边界。',
+  changelog: '2.5.18 账单关联确认与撤销、导入预览、自动记账状态、采购拍照与照上次买、代取入口、周决策分流、售后与改期影响预览、首页提醒与快捷录入偏好。',
     download_hint: '请联系管理员获取最新安装包，或在正式服启用自托管下载',
   }));
 
@@ -408,6 +409,18 @@ app.get('/api/app/version', async () => ({
       reply.code(403).send({ error: 'forbidden', message: '仅管理员可执行此操作' });
       return;
     }
+  });
+
+  // §6.3 统一写能力门禁：鉴权之后、任何业务路由之前执行（preValidation 已解析 JSON，可识别旧入口上的新载荷；
+  // 也支持更新版客户端用 X-LifeOS-Write-Feature 头显式声明走新能力）。
+  // 只拦本轮真正新增的写端点/新载荷/显式能力头；旧客户端（v2.5.17）原载荷不因这些开关被拦。
+  // 关闭时直接 403 feature_disabled + feature_id，业务处理器不执行，不落库、不改状态；
+  // 只读 GET、撤销/纠错（undo / unlink / restore / revoke 等）不会命中门禁。
+  app.addHook('preValidation', async (req) => {
+    if (!req.member) return;
+    const featureId = requiredWriteExperimentId(req.method, req.url, req.body, req.headers);
+    if (!featureId) return;
+    assertWriteFeatureEnabled(getDb(), featureId, req.member.id);
   });
 
   app.get('/', async () => ({

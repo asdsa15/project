@@ -13,6 +13,8 @@
  *    超出剩余可退金额一律 409 over_refund；换货/资产/保修条目不可登记退款；
  *  - 原账本 transactions 只读：源交易与退款流水通过 after_sales_ledger_links 关联，
  *    本模块不新增、不修改、不删除任何 transactions 行，也不自动伪造退款；
+ *  - 跨模块流水分配互斥（见 ledger-allocations.ts）：一笔实际退款流水只能占用一次，已被报销到账 settlement
+ *    或其它退款记录占用的流水一律拒绝新写入，本次退款金额也不得超过流水金额；同一幂等键的合法重试仍先返回原结果；
  *  - 所有写操作带 case.version 乐观锁（expected_version），冲突返回 409 + latest；
  *    退款另有 (owner_id, idempotency_key) 幂等：同键同载荷重放原结果，同键异载荷 409；
  *  - 仅 owner 可读写；其他成员对已存在售后单返回 403，列表只返回本人数据。
@@ -23,6 +25,7 @@ import { z } from 'zod';
 import { nowIso } from '../db/index.js';
 import { HttpError, validDay } from './sync.js';
 import { shanghaiYmd } from './period.js';
+import { ensureTxnAllocationIndexes, findTxnAllocationConflict, throwTxnAllocationConflict } from './ledger-allocations.js';
 
 /* -------------------------------------------------------------------------- */
 /* 常量与类型                                                                  */
@@ -299,6 +302,26 @@ export type AfterSalesLinkView = {
   created_at: string;
 };
 
+export type AfterSalesImpactAction =
+  | 'return_shipped'
+  | 'adjust_inventory'
+  | 'readd_shopping'
+  | 'inventory_correct'
+  | 'shopping_correct';
+
+/** 「改一处先看影响」逐项回执：每个选择独立一条，重试时据此跳过已完成项。 */
+export type AfterSalesImpactReceiptView = {
+  id: string;
+  case_id: string;
+  item_id: string;
+  action: AfterSalesImpactAction;
+  status: 'ok' | 'skipped';
+  result: Record<string, unknown> | null;
+  source_receipt_id: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
 export type AfterSalesCaseView = {
   id: string;
   owner_id: string;
@@ -315,6 +338,7 @@ export type AfterSalesCaseView = {
   refunds: AfterSalesRefundView[];
   events: AfterSalesEventView[];
   links: AfterSalesLinkView[];
+  impact_receipts: AfterSalesImpactReceiptView[];
   totals: {
     item_count: number;
     settled_item_count: number;
@@ -432,6 +456,27 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_after_sales_links_refund_txn
 CREATE UNIQUE INDEX IF NOT EXISTS ux_after_sales_links_refund
   ON after_sales_ledger_links(refund_id) WHERE refund_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS ix_after_sales_links_case ON after_sales_ledger_links(case_id);
+
+CREATE TABLE IF NOT EXISTS after_sales_impact_receipts (
+  id                TEXT PRIMARY KEY,
+  owner_id          TEXT NOT NULL,
+  case_id           TEXT NOT NULL REFERENCES after_sales_cases(id) ON DELETE CASCADE,
+  item_id           TEXT NOT NULL,
+  action            TEXT NOT NULL,
+  idempotency_key   TEXT NOT NULL,
+  fingerprint       TEXT NOT NULL,
+  status            TEXT NOT NULL CHECK (status IN ('ok','skipped')),
+  result_json       TEXT,
+  source_receipt_id TEXT,
+  created_at        TEXT NOT NULL,
+  updated_at        TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_after_sales_impact_idem
+  ON after_sales_impact_receipts(owner_id, idempotency_key, action);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_after_sales_impact_correction
+  ON after_sales_impact_receipts(owner_id, source_receipt_id, action) WHERE source_receipt_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ix_after_sales_impact_case
+  ON after_sales_impact_receipts(case_id, item_id, created_at);
 `;
 
 /** 幂等建表（不触碰任何既有表；旧库升级时可直接调用）。 */
@@ -829,6 +874,7 @@ export function buildCaseView(db: Database.Database, caseRow: CaseRow, today: st
       amount_cents: l.amount_cents ?? null,
       created_at: l.created_at,
     })),
+    impact_receipts: loadImpactReceipts(db, caseRow.id),
     totals: {
       item_count: itemViews.length,
       settled_item_count: settledCount,
@@ -1422,15 +1468,25 @@ export function recordAfterSalesRefund(
       if (refundTxn.kind !== 'refund' || refundTxn.type !== 'income') {
         throw new HttpError(400, 'refund_transaction_invalid', '关联流水须为已记入账本的退款收入交易（kind=refund, type=income）');
       }
-      const linked = db
-        .prepare(`SELECT id, case_id, item_id FROM after_sales_ledger_links WHERE relation_type = 'refund' AND txn_id = ?`)
-        .get(txnId) as { id: string; case_id: string; item_id: string | null } | undefined;
-      if (linked) {
-        throw new HttpError(409, 'refund_transaction_already_linked', '该退款流水已关联到其它退款记录', {
-          latest: buildCaseView(db, caseRow),
-          linked_case_id: linked.case_id,
-          linked_item_id: linked.item_id,
-        });
+      // 统一分配校验（同一写事务内、INSERT 退款记录之前）：
+      //  - 已被其它售后退款占用：保留旧错误码 refund_transaction_already_linked + latest / linked_*；
+      //  - 已被报销 settlement 占用、归属不一致、或本次金额超过流水金额：409 txn_already_allocated /
+      //    txn_allocation_owner_mismatch / txn_allocation_exceeds_amount；
+      //  - 同一幂等键重试在上方已提前返回原结果，不会走到这里被误判为重复占用。
+      ensureTxnAllocationIndexes(db);
+      const conflict = findTxnAllocationConflict(db, { txnId, ownerId, requestedCents: body.amount_cents });
+      if (conflict) {
+        const refundAllocs = conflict.extra.allocations.filter((a) => a.module === 'after_sales_refund');
+        if (conflict.code === 'txn_already_allocated' && refundAllocs.length > 0) {
+          const linked = refundAllocs[0]!;
+          throw new HttpError(409, 'refund_transaction_already_linked', '该退款流水已关联到其它退款记录', {
+            latest: buildCaseView(db, caseRow),
+            linked_case_id: linked.case_id ?? linked.parent_id,
+            linked_item_id: linked.item_id ?? null,
+            allocations: conflict.extra.allocations,
+          });
+        }
+        throwTxnAllocationConflict(conflict);
       }
     }
 
@@ -1830,4 +1886,1661 @@ export function listAfterSalesReminders(
 
   const deduped = dedupeAfterSalesReminders(candidates);
   return { items: deduped, count: deduped.length, today, within_days: withinDays };
+}
+
+/* ========================================================================== */
+/* P1 F1「改一处先看影响」：确认寄回前的影响清单 / 库存调整 / 重新待购 / 更正        */
+/* ========================================================================== */
+/*
+ * 设计要点：
+ *  - 影响清单（GET /impact）只读：按售后条目的具体商品名回到授权的 receipt_commits 小票行，
+ *    再看 note = '小票:<receiptId>' 的本人 pantry_items 行与共享 shopping_items 未完成行；
+ *    只接受“具体商品名 + 可计件单位 + 入库后未被改动”的单一匹配，其余一律提示手工核对；
+ *  - 提交（POST /impact）每一步各用一个事务并各写一条回执（after_sales_impact_receipts）：
+ *    return_shipped（确认寄回）先独立提交，选项 adjust_inventory / readd_shopping 随后各自独立；
+ *    某选项冲突只回滚它自己，已成功的步骤保留回执，客户端用同一幂等键只重试未完成项；
+ *  - 本模块从不写 after_sales_refunds，也不改 transactions；确认寄回与库存调整都不产生退款；
+ *  - 更正（mode=correct）只把“当时新增的差额”反向抵消：库存加回、待购减回/还原/软删，
+ *    不回滚售后状态、不碰退款与其他商品，保留后来消耗后的现状与家人认领；
+ *  - 幂等键 (owner, idempotency_key, action) 唯一：同键同载荷重放跳过已完成项，同键异载荷 409。
+ */
+
+type ImpactReceiptRow = {
+  id: string;
+  owner_id: string;
+  case_id: string;
+  item_id: string;
+  action: AfterSalesImpactAction;
+  idempotency_key: string;
+  fingerprint: string;
+  status: 'ok' | 'skipped';
+  result_json: string | null;
+  source_receipt_id: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type ImpactRow = { key: string; title: string; detail: string };
+
+export type ImpactOptionKey = 'adjust_inventory' | 'readd_shopping' | 'inventory_correct' | 'shopping_correct';
+
+export type AfterSalesImpactOption = {
+  key: ImpactOptionKey;
+  label: string;
+  description: string;
+  available: boolean;
+  reason: string | null;
+  default_checked: boolean;
+  effect: ImpactRow | null;
+  snapshot: Record<string, unknown> | null;
+};
+
+export type AfterSalesImpactPreview = {
+  mode: 'return' | 'correct';
+  phase: 'confirm' | 'retry' | 'correct';
+  case_id: string;
+  item_id: string;
+  item_name: string;
+  item_quantity: number;
+  case_version: number;
+  item_status: string;
+  sections: { will_change: ImpactRow[]; keep: ImpactRow[]; manual_check: ImpactRow[] };
+  options: AfterSalesImpactOption[];
+  receipts: AfterSalesImpactReceiptView[];
+  message: string | null;
+};
+
+export type AfterSalesImpactOutcome = {
+  action: AfterSalesImpactAction;
+  status: 'ok' | 'skipped' | 'conflict';
+  detail: string | null;
+  receipt_id: string | null;
+};
+
+export type AfterSalesImpactSubmitResult = AfterSalesCaseView & {
+  results: AfterSalesImpactOutcome[];
+  receipts: AfterSalesImpactReceiptView[];
+  completed: boolean;
+  idempotent: boolean;
+};
+
+function impactReceiptView(r: ImpactReceiptRow): AfterSalesImpactReceiptView {
+  return {
+    id: r.id,
+    case_id: r.case_id,
+    item_id: r.item_id,
+    action: r.action,
+    status: r.status,
+    result: parseJsonObject(r.result_json),
+    source_receipt_id: r.source_receipt_id ?? null,
+    created_at: r.created_at,
+    updated_at: r.updated_at,
+  };
+}
+
+function loadImpactReceipts(db: Database.Database, caseId: string): AfterSalesImpactReceiptView[] {
+  try {
+    const rows = db
+      .prepare(`SELECT * FROM after_sales_impact_receipts WHERE case_id = ? ORDER BY created_at ASC, rowid ASC`)
+      .all(caseId) as ImpactReceiptRow[];
+    return rows.map(impactReceiptView);
+  } catch {
+    return [];
+  }
+}
+
+function insertImpactReceipt(
+  db: Database.Database,
+  ownerId: string,
+  caseId: string,
+  itemId: string,
+  action: AfterSalesImpactAction,
+  idempotencyKey: string,
+  fingerprint: string,
+  status: 'ok' | 'skipped',
+  result: Record<string, unknown>,
+  sourceReceiptId: string | null,
+  ts: string,
+): AfterSalesImpactReceiptView {
+  const row: ImpactReceiptRow = {
+    id: randomUUID(),
+    owner_id: ownerId,
+    case_id: caseId,
+    item_id: itemId,
+    action,
+    idempotency_key: idempotencyKey,
+    fingerprint,
+    status,
+    result_json: JSON.stringify(result),
+    source_receipt_id: sourceReceiptId,
+    created_at: ts,
+    updated_at: ts,
+  };
+  db.prepare(
+    `INSERT INTO after_sales_impact_receipts
+       (id, owner_id, case_id, item_id, action, idempotency_key, fingerprint, status, result_json, source_receipt_id, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    row.id,
+    row.owner_id,
+    row.case_id,
+    row.item_id,
+    row.action,
+    row.idempotency_key,
+    row.fingerprint,
+    row.status,
+    row.result_json,
+    row.source_receipt_id,
+    row.created_at,
+    row.updated_at,
+  );
+  return impactReceiptView(row);
+}
+
+/* ------------------------------ 数量与名称解析 ------------------------------ */
+
+type ParsedQty = { num: number; unit: string };
+
+const COUNT_UNITS = new Set<string>([
+  '个', '件', '盒', '瓶', '袋', '包', '罐', '支', '条', '桶', '箱', '提', '组', '卷', '张', '片', '只', '双', '套',
+  '对', '枚', '颗', '粒', '根', '棵', '把', '束', '杯', '碗', '听', '板', '排', '块', '本', '台', '部', '顶', '份',
+  '斤装', '袋装', '盒装', '瓶装',
+]);
+
+const WEIGHT_VOLUME_RE = /^(kg|g|mg|ml|l|oz|lb|斤|两|克|千克|公斤|毫升|升|盎司|磅)$/i;
+const GENERIC_ITEM_RE = /^(商品|物品|东西|杂项|其他|其它|未知|不详|日用品|用品|配件|零食|饮料|食品|水果|蔬菜|食材|百货)$/;
+
+function roundQtyNum(n: number): number {
+  return Math.round(n * 1000) / 1000;
+}
+
+function impactNum(n: number): string {
+  return String(roundQtyNum(n));
+}
+
+function impactQty(n: number, unit: string): string {
+  return `${impactNum(n)}${unit}`;
+}
+
+function parseQtyText(raw: unknown): ParsedQty | null {
+  if (raw === null || raw === undefined) return null;
+  const s = String(raw).trim();
+  if (!s) return null;
+  const m = /^(\d+(?:\.\d+)?)\s*(.*)$/.exec(s);
+  if (!m) return null;
+  const num = Number(m[1]);
+  if (!Number.isFinite(num) || num < 0) return null;
+  return { num, unit: (m[2] ?? '').trim() };
+}
+
+function countUnitOf(parsed: ParsedQty, metaUnit: string | null | undefined): { ok: true; unit: string } | { ok: false; reason: string } {
+  const textUnit = parsed.unit;
+  const meta = (metaUnit ?? '').trim();
+  if (textUnit) {
+    if (WEIGHT_VOLUME_RE.test(textUnit)) return { ok: false, reason: `按重量/容量计（${textUnit}），无法按件扣减` };
+    if (!COUNT_UNITS.has(textUnit)) return { ok: false, reason: `单位「${textUnit}」无法确认为可计件单位` };
+    return { ok: true, unit: textUnit };
+  }
+  if (meta) {
+    if (WEIGHT_VOLUME_RE.test(meta)) return { ok: false, reason: `按重量/容量计（${meta}），无法按件扣减` };
+    if (!COUNT_UNITS.has(meta)) return { ok: false, reason: `单位「${meta}」无法确认为可计件单位` };
+    return { ok: true, unit: meta };
+  }
+  return { ok: true, unit: '' };
+}
+
+function normItemName(s: string): string {
+  return s.normalize('NFKC').toLowerCase().replace(/\s+/g, '');
+}
+
+function memberDisplayName(db: Database.Database, id: string): string | null {
+  if (!tableExists(db, 'members')) return null;
+  try {
+    const r = db.prepare(`SELECT name FROM members WHERE id = ?`).get(id) as { name: string } | undefined;
+    return r?.name ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/* ------------------------------ 来源小票行定位 ------------------------------ */
+
+type ReceiptLineInfo = { receiptId: string; qtyText: string; unit: string };
+type ReceiptLineLocate = { ok: true; info: ReceiptLineInfo } | { ok: false; reason: string };
+
+function locateReceiptLine(
+  db: Database.Database,
+  ownerId: string,
+  caseRow: CaseRow,
+  itemName: string,
+  forPantry: boolean,
+): ReceiptLineLocate {
+  if (!caseRow.receipt_id) {
+    return { ok: false, reason: '整单来源或未关联小票，无法定位具体商品的购买行，请手工核对库存与待购清单' };
+  }
+  if (!tableExists(db, 'receipt_commits')) {
+    return { ok: false, reason: '小票提交记录不存在，无法按商品行核对，请手工核对' };
+  }
+  const row = db
+    .prepare(`SELECT owner_id, payload_json FROM receipt_commits WHERE receipt_id = ?`)
+    .get(caseRow.receipt_id) as { owner_id: string; payload_json: string } | undefined;
+  if (!row || row.owner_id !== ownerId) {
+    return { ok: false, reason: '来源小票不存在或不属于当前成员，无法按商品行核对，请手工核对' };
+  }
+  let payload: { items?: unknown } | null = null;
+  try {
+    payload = JSON.parse(row.payload_json) as { items?: unknown };
+  } catch {
+    payload = null;
+  }
+  const items = Array.isArray(payload?.items) ? (payload!.items as Array<Record<string, unknown>>) : [];
+  const key = normItemName(itemName);
+  if (key.length <= 1 || GENERIC_ITEM_RE.test(key)) {
+    return { ok: false, reason: `「${itemName}」不是具体商品名，无法按商品行匹配，请手工核对` };
+  }
+  const lines = items.filter((it) => it && typeof it.name === 'string' && normItemName(it.name) === key);
+  if (lines.length === 0) {
+    return { ok: false, reason: '来源小票里没有同名商品行，无法确认规格与数量，请手工核对' };
+  }
+  if (lines.length > 1) {
+    return { ok: false, reason: '来源小票里有多个同名商品行，规格不明，请手工核对' };
+  }
+  const line = lines[0]!;
+  if (line.selected === false) {
+    return { ok: false, reason: '该商品购买时未纳入本张小票，无法确认实际购买，请手工核对' };
+  }
+  if (forPantry && line.save_pantry === false) {
+    return { ok: false, reason: '购买时未勾选「加入库存」，没有对应的授权入库行，请手工核对' };
+  }
+  const parsed = parseQtyText(line.qty);
+  if (!parsed) return { ok: false, reason: '购买数量无法识别，请手工核对' };
+  const unitRes = countUnitOf(parsed, typeof line.unit === 'string' ? line.unit : null);
+  if (!unitRes.ok) return { ok: false, reason: `${unitRes.reason}，请手工核对库存与待购清单` };
+  return { ok: true, info: { receiptId: caseRow.receipt_id, qtyText: String(line.qty).trim(), unit: unitRes.unit } };
+}
+
+/* ------------------------------ 调整库存计划 ------------------------------ */
+
+type InvAdjustPlan =
+  | {
+      state: 'ready';
+      pantry_id: string;
+      before_text: string;
+      before_num: number;
+      after_num: number;
+      after_text: string;
+      unit: string;
+      delta: number;
+      updated_at: string;
+    }
+  | { state: 'manual'; reason: string };
+
+function planInventoryAdjust(db: Database.Database, ownerId: string, caseRow: CaseRow, item: ItemRow): InvAdjustPlan {
+  const loc = locateReceiptLine(db, ownerId, caseRow, item.name, true);
+  if (!loc.ok) return { state: 'manual', reason: loc.reason };
+  const info = loc.info;
+  const need = roundQtyNum(Number(item.quantity) || 0);
+  if (!(need > 0)) return { state: 'manual', reason: '售后条目数量无效，请手工核对' };
+  if (!tableExists(db, 'pantry_items')) return { state: 'manual', reason: '冰箱库存表不存在，请手工核对' };
+  const rows = db
+    .prepare(`SELECT id, name, qty, updated_at FROM pantry_items WHERE owner_id = ? AND deleted_at IS NULL AND note = ?`)
+    .all(ownerId, `小票:${info.receiptId}`) as Array<{ id: string; name: string; qty: string | null; updated_at: string }>;
+  const hits = rows.filter((r) => normItemName(r.name) === normItemName(item.name));
+  if (hits.length === 0) {
+    return { state: 'manual', reason: '对应的授权入库行已不存在（可能已删除或消耗完），请手工核对库存' };
+  }
+  if (hits.length > 1) {
+    return { state: 'manual', reason: '有多条同名入库行，无法确定扣减哪一条，请手工核对' };
+  }
+  const p = hits[0]!;
+  const parsed = parseQtyText(p.qty);
+  if (!parsed) return { state: 'manual', reason: '当前库存数量无法识别，请手工核对' };
+  if ((parsed.unit || '') !== '' && info.unit && parsed.unit !== info.unit) {
+    return { state: 'manual', reason: `当前库存单位（${parsed.unit}）与购入单位（${info.unit}）不一致，请手工核对` };
+  }
+  if (String(p.qty ?? '').trim() !== info.qtyText) {
+    return {
+      state: 'manual',
+      reason: `入库后数量已变化（购入 ${info.qtyText}，现为 ${String(p.qty ?? '—').trim()}），可能已消耗或调整，请手工核对`,
+    };
+  }
+  if (parsed.num + 1e-9 < need) {
+    return {
+      state: 'manual',
+      reason: `当前库存只有 ${String(p.qty ?? '').trim()}，少于本次退回数量 ${impactQty(need, info.unit)}，请手工核对`,
+    };
+  }
+  const afterNum = roundQtyNum(parsed.num - need);
+  const suffix = parsed.unit || '';
+  return {
+    state: 'ready',
+    pantry_id: p.id,
+    before_text: String(p.qty ?? '').trim(),
+    before_num: parsed.num,
+    after_num: afterNum,
+    after_text: impactQty(afterNum, suffix),
+    unit: suffix || info.unit,
+    delta: -need,
+    updated_at: p.updated_at,
+  };
+}
+
+/* ------------------------------ 重新待购计划 ------------------------------ */
+
+type ShopPlan =
+  | {
+      state: 'ready';
+      mode: 'create';
+      shopping_id: null;
+      title: string;
+      before_text: null;
+      qty_text: string;
+      claimed_by: null;
+      claimed_by_name: null;
+      updated_at: null;
+      diff: number;
+      unit: string;
+    }
+  | {
+      state: 'ready';
+      mode: 'increment' | 'enough';
+      shopping_id: string;
+      title: string;
+      before_text: string;
+      qty_text: string;
+      claimed_by: string | null;
+      claimed_by_name: string | null;
+      updated_at: string;
+      diff: number;
+      unit: string;
+    }
+  | { state: 'manual'; reason: string };
+
+function planReaddShopping(db: Database.Database, ownerId: string, caseRow: CaseRow, item: ItemRow): ShopPlan {
+  const loc = locateReceiptLine(db, ownerId, caseRow, item.name, false);
+  if (!loc.ok) return { state: 'manual', reason: loc.reason };
+  const info = loc.info;
+  const need = roundQtyNum(Number(item.quantity) || 0);
+  if (!(need > 0)) return { state: 'manual', reason: '售后条目数量无效，请手工核对' };
+  if (!tableExists(db, 'shopping_items')) return { state: 'manual', reason: '共享待购清单不可用，请手工核对' };
+  const rows = db
+    .prepare(`SELECT id, title, qty, claimed_by, updated_at FROM shopping_items WHERE deleted_at IS NULL AND is_done = 0`)
+    .all() as Array<{ id: string; title: string; qty: string | null; claimed_by: string | null; updated_at: string }>;
+  const hits = rows.filter((r) => normItemName(r.title) === normItemName(item.name));
+  if (hits.length > 1) {
+    return { state: 'manual', reason: '共享待购清单里有多条同名条目，无法确定更新哪一条，请手工核对' };
+  }
+  if (hits.length === 0) {
+    return {
+      state: 'ready',
+      mode: 'create',
+      shopping_id: null,
+      title: item.name,
+      before_text: null,
+      qty_text: impactQty(need, info.unit),
+      claimed_by: null,
+      claimed_by_name: null,
+      updated_at: null,
+      diff: need,
+      unit: info.unit,
+    };
+  }
+  const s = hits[0]!;
+  const parsed = parseQtyText(s.qty);
+  if (!parsed) {
+    return { state: 'manual', reason: `共享待购清单已有「${item.name}」但数量无法识别，请手工核对（不会覆盖家人认领）` };
+  }
+  const curUnit = parsed.unit || '';
+  if (curUnit !== info.unit && (curUnit !== '' || info.unit !== '')) {
+    return {
+      state: 'manual',
+      reason: `共享待购清单已有同规格条目但单位不一致（清单 ${curUnit || '未写单位'}，本次 ${info.unit || '未写单位'}），请手工核对`,
+    };
+  }
+  const claimedBy = s.claimed_by ?? null;
+  const claimedName = claimedBy ? memberDisplayName(db, claimedBy) : null;
+  const beforeText = String(s.qty ?? '').trim();
+  const afterText = impactQty(need, curUnit || info.unit);
+  if (parsed.num + 1e-9 >= need) {
+    return {
+      state: 'ready',
+      mode: 'enough',
+      shopping_id: s.id,
+      title: s.title,
+      before_text: beforeText,
+      qty_text: afterText,
+      claimed_by: claimedBy,
+      claimed_by_name: claimedName,
+      updated_at: s.updated_at,
+      diff: 0,
+      unit: curUnit || info.unit,
+    };
+  }
+  return {
+    state: 'ready',
+    mode: 'increment',
+    shopping_id: s.id,
+    title: s.title,
+    before_text: beforeText,
+    qty_text: afterText,
+    claimed_by: claimedBy,
+    claimed_by_name: claimedName,
+    updated_at: s.updated_at,
+    diff: roundQtyNum(need - parsed.num),
+    unit: curUnit || info.unit,
+  };
+}
+
+/* ------------------------------ 更正计划 ------------------------------ */
+
+type InvCorrectPlan =
+  | {
+      state: 'ready';
+      pantry_id: string;
+      current_text: string;
+      current_num: number;
+      after_text: string;
+      updated_at: string;
+      back: number;
+      unit: string;
+    }
+  | { state: 'manual'; reason: string };
+
+function planInventoryCorrect(db: Database.Database, ownerId: string, receipt: AfterSalesImpactReceiptView): InvCorrectPlan {
+  const res = receipt.result ?? {};
+  const pantryId = typeof res.pantry_id === 'string' ? res.pantry_id : null;
+  const delta = typeof res.delta === 'number' ? res.delta : null;
+  if (!pantryId || delta === null || delta >= 0) {
+    return { state: 'manual', reason: '当时的库存调整回执不完整，请手工核对' };
+  }
+  const row = db
+    .prepare(`SELECT id, qty, updated_at FROM pantry_items WHERE id = ? AND owner_id = ? AND deleted_at IS NULL`)
+    .get(pantryId, ownerId) as { id: string; qty: string | null; updated_at: string } | undefined;
+  if (!row) return { state: 'manual', reason: '当时调整的库存行已不存在（可能已删除或消耗完），请手工核对' };
+  const parsed = parseQtyText(row.qty);
+  if (!parsed) return { state: 'manual', reason: '当前库存数量无法识别，请手工核对' };
+  const prevParsed = parseQtyText(res.after_text);
+  const prevUnit = prevParsed?.unit ?? '';
+  if ((parsed.unit || '') !== prevUnit) {
+    return { state: 'manual', reason: '当前库存单位与当时调整后的写法不一致（可能已被修改），请手工核对' };
+  }
+  const back = roundQtyNum(Math.abs(delta));
+  const afterNum = roundQtyNum(parsed.num + back);
+  return {
+    state: 'ready',
+    pantry_id: pantryId,
+    current_text: String(row.qty ?? '').trim(),
+    current_num: parsed.num,
+    after_text: impactQty(afterNum, parsed.unit || ''),
+    updated_at: row.updated_at,
+    back,
+    unit: parsed.unit || '',
+  };
+}
+
+type ShopCorrectPlan =
+  | {
+      state: 'ready';
+      shopping_id: string;
+      mode: 'restore' | 'delete' | 'subtract';
+      title: string;
+      current_text: string;
+      updated_at: string;
+      claimed_by: string | null;
+      claimed_by_name: string | null;
+      next_qty_text: string | null;
+      unit: string;
+    }
+  | { state: 'manual'; reason: string };
+
+function planShoppingCorrect(db: Database.Database, receipt: AfterSalesImpactReceiptView): ShopCorrectPlan {
+  const res = receipt.result ?? {};
+  const shoppingId = typeof res.shopping_id === 'string' ? res.shopping_id : null;
+  const delta = typeof res.delta === 'number' ? res.delta : null;
+  if (
+    !shoppingId ||
+    delta === null ||
+    delta <= 0 ||
+    (res.mode !== 'create' && res.mode !== 'increment')
+  ) {
+    return { state: 'manual', reason: '当时的重新待购回执不完整，请手工核对' };
+  }
+  if (!tableExists(db, 'shopping_items')) return { state: 'manual', reason: '共享待购清单不可用，请手工核对' };
+  const row = db
+    .prepare(`SELECT id, title, qty, claimed_by, is_done, deleted_at, updated_at FROM shopping_items WHERE id = ?`)
+    .get(shoppingId) as
+    | { id: string; title: string; qty: string | null; claimed_by: string | null; is_done: number; deleted_at: string | null; updated_at: string }
+    | undefined;
+  if (!row || row.deleted_at) {
+    return { state: 'manual', reason: '当时新增/更新的待购条目已被删除，请手工核对清单' };
+  }
+  if (row.is_done === 1) {
+    return { state: 'manual', reason: '待购条目已被家人勾选完成（已购买），请手工核对清单' };
+  }
+  const parsed = parseQtyText(row.qty);
+  if (!parsed) return { state: 'manual', reason: '待购条目当前数量无法识别，请手工核对' };
+  const origUnit = typeof res.unit === 'string' ? res.unit : '';
+  if ((parsed.unit || '') !== origUnit) {
+    return { state: 'manual', reason: '待购条目的单位已变化（可能被家人修改），请手工核对' };
+  }
+  const claimed = row.claimed_by ?? null;
+  const claimedName = claimed ? memberDisplayName(db, claimed) : null;
+  const currentText = String(row.qty ?? '').trim();
+  const afterText = typeof res.after_text === 'string' ? res.after_text : null;
+  const afterUpdatedAt = typeof res.after_updated_at === 'string' ? res.after_updated_at : null;
+  const claimedBefore = res.claimed_by === null || res.claimed_by === undefined ? null : String(res.claimed_by);
+  const untouched = afterText !== null && currentText === afterText && row.updated_at === afterUpdatedAt && claimed === claimedBefore;
+  const base = {
+    state: 'ready' as const,
+    shopping_id: shoppingId,
+    title: row.title,
+    current_text: currentText,
+    updated_at: row.updated_at,
+    claimed_by: claimed,
+    claimed_by_name: claimedName,
+    unit: origUnit,
+  };
+  if (untouched) {
+    if (res.mode === 'create') return { ...base, mode: 'delete', next_qty_text: null };
+    const beforeText = typeof res.before_text === 'string' ? res.before_text : null;
+    if (!beforeText) return { state: 'manual', reason: '当时的重新待购回执缺少原数量，请手工核对' };
+    return { ...base, mode: 'restore', next_qty_text: beforeText };
+  }
+  const newNum = roundQtyNum(parsed.num - delta);
+  if (newNum < -1e-9) {
+    return {
+      state: 'manual',
+      reason: `待购条目当前数量（${currentText}）小于当时新增的差额 ${impactQty(delta, origUnit)}，可能已被购买/修改，请手工核对`,
+    };
+  }
+  if (newNum <= 1e-9) {
+    if (res.mode === 'create' && claimed === null) return { ...base, mode: 'delete', next_qty_text: null };
+    return { state: 'manual', reason: '更正后数量会减到 0 且待购条目已被认领或修改，请手工核对清单' };
+  }
+  return { ...base, mode: 'subtract', next_qty_text: impactQty(newNum, parsed.unit || origUnit) };
+}
+
+/* ------------------------------ 选项构建 ------------------------------ */
+
+function claimHint(name: string | null): string {
+  return name ? `（${name} 已认领）` : '';
+}
+
+function inventoryAdjustOption(plan: InvAdjustPlan, item: ItemRow): AfterSalesImpactOption {
+  if (plan.state === 'manual') {
+    return {
+      key: 'adjust_inventory',
+      label: '调整库存',
+      description: '按商品行从本次购买对应的冰箱入库行扣减退回数量。',
+      available: false,
+      reason: plan.reason,
+      default_checked: false,
+      effect: null,
+      snapshot: null,
+    };
+  }
+  return {
+    key: 'adjust_inventory',
+    label: '调整库存',
+    description: '从本次购买对应的冰箱入库行扣减退回数量；只动这一条具体商品的库存行。',
+    available: true,
+    reason: null,
+    default_checked: false,
+    effect: {
+      key: 'adjust_inventory',
+      title: '调整库存',
+      detail: `「${item.name}」冰箱库存：${plan.before_text} → ${plan.after_text}（扣减 ${impactQty(-plan.delta, plan.unit)}）`,
+    },
+    snapshot: { id: plan.pantry_id, qty_text: plan.before_text, updated_at: plan.updated_at },
+  };
+}
+
+function readdShoppingOption(plan: ShopPlan, item: ItemRow): AfterSalesImpactOption {
+  if (plan.state === 'manual') {
+    return {
+      key: 'readd_shopping',
+      label: '重新待购',
+      description: '把这次退回的商品重新放回共享待购清单（只补差额）。',
+      available: false,
+      reason: plan.reason,
+      default_checked: false,
+      effect: null,
+      snapshot: null,
+    };
+  }
+  if (plan.mode === 'create') {
+    return {
+      key: 'readd_shopping',
+      label: '重新待购',
+      description: '在共享待购清单新增这一具体商品（全家可见，未认领）。',
+      available: true,
+      reason: null,
+      default_checked: false,
+      effect: {
+        key: 'readd_shopping',
+        title: '重新待购',
+        detail: `在共享待购清单新增「${item.name}」${plan.qty_text}`,
+      },
+      snapshot: null,
+    };
+  }
+  const hint = claimHint(plan.claimed_by_name);
+  if (plan.mode === 'enough') {
+    return {
+      key: 'readd_shopping',
+      label: '重新待购',
+      description: '共享待购清单已有同规格条目且数量足够；勾选后只记录「无需处理」的回执，不写清单。',
+      available: true,
+      reason: null,
+      default_checked: false,
+      effect: {
+        key: 'readd_shopping',
+        title: '重新待购（无需增加）',
+        detail: `共享待购清单已有「${item.name}」${plan.before_text}${hint}，数量已够，不新增也不改动`,
+      },
+      snapshot: {
+        id: plan.shopping_id,
+        qty_text: plan.before_text,
+        updated_at: plan.updated_at,
+        claimed_by: plan.claimed_by,
+      },
+    };
+  }
+  return {
+    key: 'readd_shopping',
+    label: '重新待购',
+    description: '共享待购清单已有同规格条目，只补数量差，不改标题、不覆盖家人认领。',
+    available: true,
+    reason: null,
+    default_checked: false,
+    effect: {
+      key: 'readd_shopping',
+      title: '重新待购',
+      detail: `共享待购清单已有「${item.name}」${plan.before_text}${hint}，本次只补差额 ${impactQty(plan.diff, plan.unit)}：${plan.before_text} → ${plan.qty_text}（保留认领人）`,
+    },
+    snapshot: {
+      id: plan.shopping_id,
+      qty_text: plan.before_text,
+      updated_at: plan.updated_at,
+      claimed_by: plan.claimed_by,
+    },
+  };
+}
+
+function inventoryCorrectOption(plan: InvCorrectPlan, item: ItemRow): AfterSalesImpactOption {
+  if (plan.state === 'manual') {
+    return {
+      key: 'inventory_correct',
+      label: '更正库存调整',
+      description: '把当时扣减的库存差额加回去，保留后来消耗后的现状。',
+      available: false,
+      reason: plan.reason,
+      default_checked: false,
+      effect: null,
+      snapshot: null,
+    };
+  }
+  const unit = plan.unit;
+  return {
+    key: 'inventory_correct',
+    label: '更正库存调整',
+    description: '只把当时扣减的库存差额加回去；保留后来消耗与调整后的现状，不回滚售后状态。',
+    available: true,
+    reason: null,
+    default_checked: false,
+    effect: {
+      key: 'inventory_correct',
+      title: '更正库存',
+      detail: `「${item.name}」冰箱库存：${plan.current_text} → ${plan.after_text}（只加回当时扣减的 ${impactQty(plan.back, unit)}）`,
+    },
+    snapshot: { id: plan.pantry_id, qty_text: plan.current_text, updated_at: plan.updated_at },
+  };
+}
+
+function shoppingCorrectOption(plan: ShopCorrectPlan): AfterSalesImpactOption {
+  const desc = '只抵消当时补进待购清单的差额，保留后来修改与家人认领，不回滚售后状态。';
+  if (plan.state === 'manual') {
+    return {
+      key: 'shopping_correct',
+      label: '更正重新待购',
+      description: desc,
+      available: false,
+      reason: plan.reason,
+      default_checked: false,
+      effect: null,
+      snapshot: null,
+    };
+  }
+  const hint = claimHint(plan.claimed_by_name);
+  let detail: string;
+  if (plan.mode === 'restore') {
+    detail = `把共享待购清单「${plan.title}」${plan.current_text} 改回 ${plan.next_qty_text}${hint}（抵消当时新增的差额）`;
+  } else if (plan.mode === 'delete') {
+    detail = `删除当时新增的共享待购条目「${plan.title}」${plan.current_text}（未被认领或修改）`;
+  } else {
+    detail = `共享待购清单「${plan.title}」：${plan.current_text} → ${plan.next_qty_text}（只减去当时新增的差额，保留后来修改与认领${plan.claimed_by_name ? `：${plan.claimed_by_name}` : ''}）`;
+  }
+  return {
+    key: 'shopping_correct',
+    label: '更正重新待购',
+    description: desc,
+    available: true,
+    reason: null,
+    default_checked: false,
+    effect: { key: 'shopping_correct', title: '更正待购清单', detail },
+    snapshot: {
+      id: plan.shopping_id,
+      qty_text: plan.current_text,
+      updated_at: plan.updated_at,
+      claimed_by: plan.claimed_by,
+    },
+  };
+}
+
+/* ------------------------------ 预览（只读） ------------------------------ */
+
+const impactPreviewQuerySchema = z.object({
+  item_id: idSchema,
+  mode: z.enum(['return', 'correct']).optional(),
+});
+
+export function previewAfterSalesImpact(
+  db: Database.Database,
+  ownerId: string,
+  caseId: string,
+  rawQuery: unknown,
+): AfterSalesImpactPreview {
+  const parsed = impactPreviewQuerySchema.safeParse(rawQuery ?? {});
+  if (!parsed.success) throw invalidBody(parsed.error);
+  const mode = parsed.data.mode ?? 'return';
+  const caseRow = getOwnCaseRow(db, ownerId, caseId);
+  const item = loadItem(db, caseId, parsed.data.item_id);
+  const receipts = loadImpactReceipts(db, caseId).filter((r) => r.item_id === item.id);
+  const validReceipts = receipts.filter((r) => r.status === 'ok' || r.status === 'skipped');
+  const handledActions = new Set(validReceipts.map((r) => r.action as string));
+  const shippedReceipts = validReceipts.filter((r) => r.action === 'return_shipped' && r.status === 'ok');
+  const sections: AfterSalesImpactPreview['sections'] = { will_change: [], keep: [], manual_check: [] };
+  const options: AfterSalesImpactOption[] = [];
+
+  if (item.resolution !== 'return') {
+    throw new HttpError(409, 'invalid_transition', '仅退货条目可确认寄回或调整库存', {
+      latest: buildCaseView(db, caseRow),
+      item_id: item.id,
+      current_status: item.status,
+    });
+  }
+
+  const pushCommonKeep = (): void => {
+    sections.keep.push({
+      key: 'refund',
+      title: '退款与原账本',
+      detail: '不会自动登记退款到账，也不改动原交易、退款流水或其他账本记录；退款仍需之后单独登记。',
+    });
+    sections.keep.push({
+      key: 'other_items',
+      title: '同一售后单的其他商品',
+      detail: '只影响本商品条目，其他商品的进度与金额不变。',
+    });
+    sections.keep.push({
+      key: 'claims',
+      title: '家人认领与清单其他条目',
+      detail: '共享待购清单里已有条目的认领人、标题与其他条目保持原样。',
+    });
+  };
+
+  let phase: AfterSalesImpactPreview['phase'];
+  let message: string | null = null;
+
+  if (mode === 'return') {
+    if (item.status === 'opened') {
+      phase = 'confirm';
+      sections.will_change.push({
+        key: 'return_shipped',
+        title: '确认寄回',
+        detail: `「${item.name}」：待处理 → 已寄回（只登记寄回，不登记退款到账）`,
+      });
+      pushCommonKeep();
+      sections.keep.push({
+        key: 'timeline',
+        title: '寄回事件与版本',
+        detail: '寄回事件写入售后时间线并递增售后单版本，避免与家人的同时操作互相覆盖。',
+      });
+      for (const action of ['adjust_inventory', 'readd_shopping'] as const) {
+        if (handledActions.has(action)) continue;
+        if (action === 'adjust_inventory') {
+          const plan = planInventoryAdjust(db, ownerId, caseRow, item);
+          const opt = inventoryAdjustOption(plan, item);
+          options.push(opt);
+          if (!opt.available) sections.manual_check.push({ key: action, title: opt.label, detail: opt.reason ?? '请手工核对' });
+        } else {
+          const plan = planReaddShopping(db, ownerId, caseRow, item);
+          const opt = readdShoppingOption(plan, item);
+          options.push(opt);
+          if (!opt.available) sections.manual_check.push({ key: action, title: opt.label, detail: opt.reason ?? '请手工核对' });
+        }
+      }
+    } else if (shippedReceipts.length > 0) {
+      phase = 'retry';
+      const chosen: string[] = [];
+      for (const r of shippedReceipts) {
+        const arr = r.result?.options;
+        if (Array.isArray(arr)) {
+          for (const a of arr) if (typeof a === 'string' && !chosen.includes(a)) chosen.push(a);
+        }
+      }
+      const pending = chosen.filter(
+        (a): a is 'adjust_inventory' | 'readd_shopping' =>
+          (a === 'adjust_inventory' || a === 'readd_shopping') && !handledActions.has(a),
+      );
+      pushCommonKeep();
+      message =
+        pending.length > 0
+          ? '寄回已经成功登记，不会重复登记或重做退款；只需重新确认未完成的库存处理。'
+          : '寄回已经成功登记，当时勾选的库存处理均已完成，没有需要重试的项目。';
+      for (const action of pending) {
+        if (action === 'adjust_inventory') {
+          const plan = planInventoryAdjust(db, ownerId, caseRow, item);
+          const opt = inventoryAdjustOption(plan, item);
+          options.push(opt);
+          if (!opt.available) sections.manual_check.push({ key: action, title: opt.label, detail: opt.reason ?? '请手工核对' });
+        } else {
+          const plan = planReaddShopping(db, ownerId, caseRow, item);
+          const opt = readdShoppingOption(plan, item);
+          options.push(opt);
+          if (!opt.available) sections.manual_check.push({ key: action, title: opt.label, detail: opt.reason ?? '请手工核对' });
+        }
+      }
+    } else {
+      throw new HttpError(409, 'invalid_transition', '当前状态不可确认寄回（需为待处理 opened）', {
+        latest: buildCaseView(db, caseRow),
+        item_id: item.id,
+        current_status: item.status,
+      });
+    }
+  } else {
+    phase = 'correct';
+    const originals = validReceipts.filter(
+      (r) => r.status === 'ok' && (r.action === 'adjust_inventory' || r.action === 'readd_shopping'),
+    );
+    if (originals.length === 0) {
+      throw new HttpError(409, 'nothing_to_correct', '该条目没有可更正的库存调整记录', {
+        latest: buildCaseView(db, caseRow),
+        item_id: item.id,
+      });
+    }
+    const correctedSources = new Set(
+      validReceipts
+        .filter((r) => (r.action === 'inventory_correct' || r.action === 'shopping_correct') && r.source_receipt_id)
+        .map((r) => r.source_receipt_id as string),
+    );
+    sections.keep.push({
+      key: 'case_progress',
+      title: '售后状态与进展',
+      detail: '已寄回等状态、寄回事件与退款进度保持不动；更正只处理冰箱库存与共享待购清单。',
+    });
+    pushCommonKeep();
+    sections.keep.push({
+      key: 'later_changes',
+      title: '后来消耗与修改',
+      detail: '只抵消本次新增的差额，保留后来消耗、家人修改与其他商品。',
+    });
+    const pendingOriginals = originals
+      .filter((r) => !correctedSources.has(r.id))
+      .sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0));
+    for (const orig of pendingOriginals) {
+      if (orig.action === 'adjust_inventory') {
+        const plan = planInventoryCorrect(db, ownerId, orig);
+        const opt = inventoryCorrectOption(plan, item);
+        options.push(opt);
+        if (!opt.available) sections.manual_check.push({ key: opt.key, title: opt.label, detail: opt.reason ?? '请手工核对' });
+      } else {
+        const plan = planShoppingCorrect(db, orig);
+        const opt = shoppingCorrectOption(plan);
+        options.push(opt);
+        if (!opt.available) sections.manual_check.push({ key: opt.key, title: opt.label, detail: opt.reason ?? '请手工核对' });
+      }
+    }
+    if (options.length === 0) message = '当时的库存调整都已更正，没有可再更正的项目。';
+  }
+
+  return {
+    mode,
+    phase,
+    case_id: caseId,
+    item_id: item.id,
+    item_name: item.name,
+    item_quantity: item.quantity,
+    case_version: caseRow.version,
+    item_status: item.status,
+    sections,
+    options,
+    receipts,
+    message,
+  };
+}
+
+/* ------------------------------ 提交 ------------------------------ */
+
+const impactSnapshotSchema = z
+  .object({
+    id: idSchema,
+    qty_text: z.string().max(80).nullable().optional(),
+    updated_at: z.string().max(80).nullable().optional(),
+    claimed_by: idSchema.nullable().optional(),
+  })
+  .strict();
+
+const impactSubmitSchema = z
+  .object({
+    mode: z.enum(['return', 'correct']),
+    item_id: idSchema,
+    expected_version: z.number().int().positive(),
+    idempotency_key: z.string().trim().min(1).max(128),
+    options: z
+      .object({
+        adjust_inventory: z.boolean().optional(),
+        readd_shopping: z.boolean().optional(),
+        inventory_correct: z.boolean().optional(),
+        shopping_correct: z.boolean().optional(),
+      })
+      .strict()
+      .optional(),
+    expected: z
+      .object({
+        inventory: impactSnapshotSchema.nullable().optional(),
+        shopping: impactSnapshotSchema.nullable().optional(),
+      })
+      .strict()
+      .optional(),
+    note: optionalText(2000).nullable().optional(),
+    shipment: shipmentSchema.nullable().optional(),
+    occurred_at: z
+      .string()
+      .trim()
+      .max(40)
+      .refine((s) => Number.isFinite(Date.parse(s)), '时间格式无效')
+      .optional(),
+  })
+  .strict();
+
+function snapshotMatches(exp: unknown, want: { id: string; qty_text: string; updated_at: string; claimed_by?: string | null }): boolean {
+  if (!exp || typeof exp !== 'object') return false;
+  const e = exp as Record<string, unknown>;
+  if (e.id !== want.id) return false;
+  if ((e.qty_text ?? null) !== want.qty_text) return false;
+  if ((e.updated_at ?? null) !== want.updated_at) return false;
+  if (want.claimed_by !== undefined && (e.claimed_by ?? null) !== want.claimed_by) return false;
+  return true;
+}
+
+type ConflictInfo = { action: AfterSalesImpactAction; code: string; reason: string };
+type AttemptResult = { ok: true; outcome: AfterSalesImpactOutcome } | { ok: false; conflict: ConflictInfo };
+
+export function submitAfterSalesImpact(
+  db: Database.Database,
+  ownerId: string,
+  caseId: string,
+  rawBody: unknown,
+): AfterSalesImpactSubmitResult {
+  const parsed = impactSubmitSchema.safeParse(rawBody ?? {});
+  if (!parsed.success) throw invalidBody(parsed.error);
+  const body = parsed.data;
+  const mode = body.mode;
+  const itemId = body.item_id;
+  const RETURN_OPTIONS = ['adjust_inventory', 'readd_shopping'] as const;
+  const CORRECT_OPTIONS = ['inventory_correct', 'shopping_correct'] as const;
+  const selectedReturn = RETURN_OPTIONS.filter((k) => body.options?.[k] === true);
+  const selectedCorrect = CORRECT_OPTIONS.filter((k) => body.options?.[k] === true);
+  if (mode === 'return' && selectedCorrect.length > 0) {
+    throw new HttpError(400, 'invalid_options', '确认寄回时只能选择「调整库存」或「重新待购」');
+  }
+  if (mode === 'correct' && selectedReturn.length > 0) {
+    throw new HttpError(400, 'invalid_options', '更正时只能选择「更正库存调整」或「更正重新待购」');
+  }
+  if (mode === 'correct' && selectedCorrect.length === 0) {
+    throw new HttpError(400, 'invalid_options', '更正至少需要选择一项');
+  }
+  const selected: ImpactOptionKey[] = [...(mode === 'return' ? selectedReturn : selectedCorrect)] as ImpactOptionKey[];
+  const shipmentForFp = mode === 'return' && body.shipment !== undefined ? cleanShipment(body.shipment ?? null) : null;
+  const fingerprint = JSON.stringify({
+    v: 1,
+    mode,
+    item_id: itemId,
+    options: [...selected].sort(),
+    note: mode === 'return' ? (body.note ?? null) : null,
+    shipment: shipmentForFp,
+  });
+
+  let caseRow = getOwnCaseRow(db, ownerId, caseId);
+  if (!tableExists(db, 'after_sales_impact_receipts')) {
+    throw new HttpError(500, 'after_sales_impact_unavailable', '库存影响回执表不可用');
+  }
+
+  // 同键重放 / 同键异载荷
+  const existingForKey = db
+    .prepare(`SELECT * FROM after_sales_impact_receipts WHERE owner_id = ? AND idempotency_key = ?`)
+    .all(ownerId, body.idempotency_key) as ImpactReceiptRow[];
+  for (const r of existingForKey) {
+    if (r.fingerprint !== fingerprint || r.case_id !== caseId) {
+      throw new HttpError(409, 'idempotency_conflict', '该幂等键已用于另一组库存处理选择；请关闭后重新打开影响清单再确认', {
+        latest: buildCaseView(db, caseRow),
+      });
+    }
+  }
+  const doneActions = (): Set<string> => new Set(existingOrAll().map((r) => r.action as string));
+  const existingOrAll = (): AfterSalesImpactReceiptView[] =>
+    loadImpactReceipts(db, caseId).filter((r) => r.item_id === itemId);
+
+  const versionConflict = (): HttpError =>
+    new HttpError(409, 'version_conflict', '售后单已被其他操作更新，请载入最新状态后重试', {
+      latest: buildCaseView(db, caseRow),
+      current_version: caseRow.version,
+      expected_version: body.expected_version,
+    });
+
+  const results: AfterSalesImpactOutcome[] = [];
+  let idempotent = false;
+  let didAnything = false;
+
+  const item0 = loadItem(db, caseId, itemId);
+  if (item0.resolution !== 'return') {
+    throw new HttpError(409, 'invalid_transition', '仅退货条目可确认寄回或调整库存', {
+      latest: buildCaseView(db, caseRow),
+      item_id: item0.id,
+      current_status: item0.status,
+    });
+  }
+
+  /* ---------------------------- 确认寄回（基础事件） ---------------------------- */
+  if (mode === 'return') {
+    const anyShipped = existingOrAll().some((r) => r.action === 'return_shipped' && r.status === 'ok');
+    if (!anyShipped) {
+      if (item0.status !== 'opened') {
+        throw new HttpError(409, 'invalid_transition', '当前状态不可确认寄回（需为待处理 opened）', {
+          latest: buildCaseView(db, caseRow),
+          item_id: item0.id,
+          current_status: item0.status,
+        });
+      }
+      if (body.expected_version !== caseRow.version) throw versionConflict();
+      const baseTx = db.transaction(() => {
+        const ts = nowIso();
+        const row = getOwnCaseRow(db, ownerId, caseId);
+        if (row.version !== body.expected_version) {
+          throw new HttpError(409, 'version_conflict', '售后单已被其他操作更新，请载入最新状态后重试', {
+            latest: buildCaseView(db, row),
+            current_version: row.version,
+            expected_version: body.expected_version,
+          });
+        }
+        const fresh = loadItem(db, caseId, itemId);
+        if (fresh.status !== 'opened') {
+          throw new HttpError(409, 'invalid_transition', '该条目已不是待处理状态，请刷新后核对', {
+            latest: buildCaseView(db, row),
+            item_id: fresh.id,
+            current_status: fresh.status,
+          });
+        }
+        const cleanedShipment = body.shipment !== undefined ? cleanShipment(body.shipment ?? null) : null;
+        const nextShipmentJson =
+          body.shipment !== undefined ? (cleanedShipment ? JSON.stringify(cleanedShipment) : null) : fresh.shipment_json ?? null;
+        db.prepare(
+          `UPDATE after_sales_items SET status = 'return_shipped', shipment_json = ?, version = version + 1, updated_at = ?
+            WHERE id = ? AND case_id = ?`,
+        ).run(nextShipmentJson, ts, fresh.id, caseId);
+        const ev = insertEvent(db, ownerId, caseId, ts, {
+          itemId: fresh.id,
+          type: 'return_shipped',
+          fromStatus: 'opened',
+          toStatus: 'return_shipped',
+          note: body.note ?? null,
+          occurredAt: normalizeOccurredAt(body.occurred_at, ts),
+          meta: { shipment: parseJsonObject(nextShipmentJson), options: [...selected], source: 'impact' },
+        });
+        const status = deriveCaseStatus(loadItems(db, caseId));
+        db.prepare(`UPDATE after_sales_cases SET status = ?, version = version + 1, updated_at = ? WHERE id = ?`).run(status, ts, caseId);
+        const after = getOwnCaseRow(db, ownerId, caseId);
+        insertImpactReceipt(
+          db,
+          ownerId,
+          caseId,
+          itemId,
+          'return_shipped',
+          body.idempotency_key,
+          fingerprint,
+          'ok',
+          { event_id: ev.id, case_version_after: after.version, options: [...selected], note: body.note ?? null, detail: '已确认寄回' },
+          null,
+          ts,
+        );
+        const receiptRow = db
+          .prepare(
+            `SELECT id FROM after_sales_impact_receipts WHERE owner_id = ? AND idempotency_key = ? AND action = 'return_shipped'`,
+          )
+          .get(ownerId, body.idempotency_key) as { id: string } | undefined;
+        return { version: after.version, receiptId: receiptRow?.id ?? null };
+      });
+      const baseDone = baseTx.immediate();
+      didAnything = true;
+      caseRow = getOwnCaseRow(db, ownerId, caseId);
+      results.push({ action: 'return_shipped', status: 'ok', detail: '已确认寄回', receipt_id: baseDone.receiptId });
+    } else {
+      caseRow = getOwnCaseRow(db, ownerId, caseId);
+      idempotent = true;
+    }
+  }
+
+  /* ---------------------------- 选项：调整库存 / 重新待购 ---------------------------- */
+  const handledAfterBase = doneActions();
+  const pendingReturn = selectedReturn.filter((k) => !handledAfterBase.has(k));
+  if (mode === 'return' && pendingReturn.length > 0) {
+    // 若刚才是本请求完成的寄回（版本 +1），以新版本为准；否则要求客户端带上最新版本
+    const freshCase = getOwnCaseRow(db, ownerId, caseId);
+    const baseWasDoneByThisRequest = didAnything && results.some((r) => r.action === 'return_shipped');
+    if (!baseWasDoneByThisRequest && body.expected_version !== freshCase.version) {
+      caseRow = freshCase;
+      throw new HttpError(409, 'version_conflict', '售后单已被其他操作更新，请载入最新状态后重试', {
+        latest: buildCaseView(db, caseRow),
+        current_version: caseRow.version,
+        expected_version: body.expected_version,
+        results,
+      });
+    }
+  }
+
+  for (const action of pendingReturn) {
+    let outcome: AttemptResult;
+    if (action === 'adjust_inventory') {
+      const tx = db.transaction((): AttemptResult => {
+        const ts = nowIso();
+        const freshCase = getOwnCaseRow(db, ownerId, caseId);
+        const freshItem = loadItem(db, caseId, itemId);
+        const plan = planInventoryAdjust(db, ownerId, freshCase, freshItem);
+        if (plan.state === 'manual') {
+          return { ok: false, conflict: { action: 'adjust_inventory', code: 'inventory_needs_check', reason: plan.reason } };
+        }
+        const exp = body.expected?.inventory ?? null;
+        if (!snapshotMatches(exp, { id: plan.pantry_id, qty_text: plan.before_text, updated_at: plan.updated_at })) {
+          return {
+            ok: false,
+            conflict: {
+              action: 'adjust_inventory',
+              code: 'inventory_conflict',
+              reason: `冰箱库存与核对时不一致（现为 ${plan.before_text}），请按最新库存重新确认`,
+            },
+          };
+        }
+        const upd = db
+          .prepare(
+            `UPDATE pantry_items SET qty = ?, updated_at = ?
+              WHERE id = ? AND owner_id = ? AND deleted_at IS NULL AND qty IS ? AND updated_at = ?`,
+          )
+          .run(plan.after_text, ts, plan.pantry_id, ownerId, plan.before_text, plan.updated_at);
+        if (upd.changes !== 1) {
+          return {
+            ok: false,
+            conflict: { action: 'adjust_inventory', code: 'inventory_conflict', reason: '冰箱库存刚被其他操作修改，请按最新库存重新确认' },
+          };
+        }
+        const detail = `「${freshItem.name}」冰箱库存：${plan.before_text} → ${plan.after_text}`;
+        const receipt = insertImpactReceipt(
+          db,
+          ownerId,
+          caseId,
+          itemId,
+          'adjust_inventory',
+          body.idempotency_key,
+          fingerprint,
+          'ok',
+          { pantry_id: plan.pantry_id, unit: plan.unit, delta: plan.delta, before_text: plan.before_text, after_text: plan.after_text, detail },
+          null,
+          ts,
+        );
+        return { ok: true, outcome: { action: 'adjust_inventory', status: 'ok', detail, receipt_id: receipt.id } };
+      });
+      outcome = tx.immediate();
+    } else {
+      const tx = db.transaction((): AttemptResult => {
+        const ts = nowIso();
+        const freshCase = getOwnCaseRow(db, ownerId, caseId);
+        const freshItem = loadItem(db, caseId, itemId);
+        const plan = planReaddShopping(db, ownerId, freshCase, freshItem);
+        if (plan.state === 'manual') {
+          return { ok: false, conflict: { action: 'readd_shopping', code: 'shopping_needs_check', reason: plan.reason } };
+        }
+        if (plan.mode === 'create') {
+          if (body.expected?.shopping !== null) {
+            return {
+              ok: false,
+              conflict: {
+                action: 'readd_shopping',
+                code: 'shopping_conflict',
+                reason: '共享待购清单与核对时不一致（出现了同名条目），请按最新清单重新确认',
+              },
+            };
+          }
+          const sid = randomUUID();
+          db.prepare(
+            `INSERT INTO shopping_items (id, owner_id, title, qty, added_by, claimed_by, is_done, from_pantry, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, NULL, 0, 0, ?, ?)`,
+          ).run(sid, ownerId, freshItem.name, plan.qty_text, memberDisplayName(db, ownerId), ts, ts);
+          const detail = `在共享待购清单新增「${freshItem.name}」${plan.qty_text}`;
+          const receipt = insertImpactReceipt(
+            db,
+            ownerId,
+            caseId,
+            itemId,
+            'readd_shopping',
+            body.idempotency_key,
+            fingerprint,
+            'ok',
+            {
+              shopping_id: sid,
+              mode: 'create',
+              title: freshItem.name,
+              before_text: null,
+              after_text: plan.qty_text,
+              after_updated_at: ts,
+              claimed_by: null,
+              unit: plan.unit,
+              delta: plan.diff,
+              detail,
+            },
+            null,
+            ts,
+          );
+          return { ok: true, outcome: { action: 'readd_shopping', status: 'ok', detail, receipt_id: receipt.id } };
+        }
+        const exp = body.expected?.shopping ?? null;
+        if (
+          !snapshotMatches(exp, {
+            id: plan.shopping_id,
+            qty_text: plan.before_text,
+            updated_at: plan.updated_at,
+            claimed_by: plan.claimed_by,
+          })
+        ) {
+          return {
+            ok: false,
+            conflict: {
+              action: 'readd_shopping',
+              code: 'shopping_conflict',
+              reason: `共享待购清单与核对时不一致（现为 ${plan.before_text}${claimHint(plan.claimed_by_name)}），请按最新清单重新确认`,
+            },
+          };
+        }
+        if (plan.mode === 'enough') {
+          const detail = `共享待购清单已有「${freshItem.name}」${plan.before_text}，数量已够，未改动清单`;
+          const receipt = insertImpactReceipt(
+            db,
+            ownerId,
+            caseId,
+            itemId,
+            'readd_shopping',
+            body.idempotency_key,
+            fingerprint,
+            'skipped',
+            {
+              shopping_id: plan.shopping_id,
+              mode: 'enough',
+              title: plan.title,
+              before_text: plan.before_text,
+              after_text: plan.before_text,
+              after_updated_at: plan.updated_at,
+              claimed_by: plan.claimed_by,
+              unit: plan.unit,
+              delta: 0,
+              detail,
+            },
+            null,
+            ts,
+          );
+          return { ok: true, outcome: { action: 'readd_shopping', status: 'skipped', detail, receipt_id: receipt.id } };
+        }
+        const upd = db
+          .prepare(
+            `UPDATE shopping_items SET qty = ?, updated_at = ?
+              WHERE id = ? AND deleted_at IS NULL AND is_done = 0 AND qty IS ? AND updated_at = ? AND claimed_by IS ?`,
+          )
+          .run(plan.qty_text, ts, plan.shopping_id, plan.before_text, plan.updated_at, plan.claimed_by);
+        if (upd.changes !== 1) {
+          return {
+            ok: false,
+            conflict: { action: 'readd_shopping', code: 'shopping_conflict', reason: '共享待购清单刚被其他操作修改，请按最新清单重新确认' },
+          };
+        }
+        const detail = `共享待购清单「${freshItem.name}」：${plan.before_text} → ${plan.qty_text}（仅补差额 ${impactQty(plan.diff, plan.unit)}，保留认领人）`;
+        const receipt = insertImpactReceipt(
+          db,
+          ownerId,
+          caseId,
+          itemId,
+          'readd_shopping',
+          body.idempotency_key,
+          fingerprint,
+          'ok',
+          {
+            shopping_id: plan.shopping_id,
+            mode: 'increment',
+            title: plan.title,
+            before_text: plan.before_text,
+            after_text: plan.qty_text,
+            after_updated_at: ts,
+            claimed_by: plan.claimed_by,
+            unit: plan.unit,
+            delta: plan.diff,
+            detail,
+          },
+          null,
+          ts,
+        );
+        return { ok: true, outcome: { action: 'readd_shopping', status: 'ok', detail, receipt_id: receipt.id } };
+      });
+      outcome = tx.immediate();
+    }
+    if (!outcome.ok) {
+      throwImpactConflict(db, ownerId, caseId, itemId, mode, outcome.conflict, body.idempotency_key, results);
+    }
+    results.push(outcome.outcome);
+    didAnything = true;
+  }
+
+  /* ---------------------------- 更正：只抵消本次新增差额 ---------------------------- */
+  if (mode === 'correct') {
+    const handledForCorrect = doneActions();
+    const pendingCorrect = selectedCorrect.filter((k) => !handledForCorrect.has(k));
+    if (pendingCorrect.length === 0) {
+      // 同键重放（已核对过指纹）原样返回；换一个新键再点一次更正必须明确告知「已经更正过」，
+      // 不能伪装成成功，否则界面会让人以为又抵消了一次。
+      if (existingForKey.length > 0) {
+        return finishImpact(db, ownerId, caseId, itemId, results, body.idempotency_key, true, true);
+      }
+      caseRow = getOwnCaseRow(db, ownerId, caseId);
+      throw new HttpError(409, 'already_corrected', '这次库存调整已被更正过，请刷新查看', {
+        latest: buildCaseView(db, caseRow),
+        item_id: itemId,
+        actions: selectedCorrect,
+      });
+    }
+    caseRow = getOwnCaseRow(db, ownerId, caseId);
+    if (body.expected_version !== caseRow.version) throw versionConflict();
+
+    for (const action of pendingCorrect) {
+      const tx = db.transaction((): AttemptResult => {
+        const ts = nowIso();
+        const all = loadImpactReceipts(db, caseId).filter((r) => r.item_id === itemId);
+        const originalAction: AfterSalesImpactAction = action === 'inventory_correct' ? 'adjust_inventory' : 'readd_shopping';
+        const orig = [...all].reverse().find((r) => r.action === originalAction && r.status === 'ok');
+        if (!orig) {
+          return {
+            ok: false,
+            conflict: { action, code: 'nothing_to_correct', reason: '该条目没有可更正的库存调整记录' },
+          };
+        }
+        const already = all.find((r) => r.action === action && r.source_receipt_id === orig.id);
+        if (already) {
+          return {
+            ok: false,
+            conflict: { action, code: 'already_corrected', reason: '这次库存调整已被更正过，请刷新查看' },
+          };
+        }
+        if (action === 'inventory_correct') {
+          const plan = planInventoryCorrect(db, ownerId, orig);
+          if (plan.state === 'manual') {
+            return { ok: false, conflict: { action, code: 'inventory_needs_check', reason: plan.reason } };
+          }
+          const exp = body.expected?.inventory ?? null;
+          if (!snapshotMatches(exp, { id: plan.pantry_id, qty_text: plan.current_text, updated_at: plan.updated_at })) {
+            return {
+              ok: false,
+              conflict: {
+                action,
+                code: 'inventory_conflict',
+                reason: `冰箱库存与核对时不一致（现为 ${plan.current_text}），请按最新库存重新确认`,
+              },
+            };
+          }
+          const upd = db
+            .prepare(
+              `UPDATE pantry_items SET qty = ?, updated_at = ?
+                WHERE id = ? AND owner_id = ? AND deleted_at IS NULL AND qty IS ? AND updated_at = ?`,
+            )
+            .run(plan.after_text, ts, plan.pantry_id, ownerId, plan.current_text, plan.updated_at);
+          if (upd.changes !== 1) {
+            return {
+              ok: false,
+              conflict: { action, code: 'inventory_conflict', reason: '冰箱库存刚被其他操作修改，请按最新库存重新确认' },
+            };
+          }
+          const item = loadItem(db, caseId, itemId);
+          const detail = `「${item.name}」冰箱库存：${plan.current_text} → ${plan.after_text}（只加回当时扣减的 ${impactQty(plan.back, plan.unit)}）`;
+          const receipt = insertImpactReceipt(
+            db,
+            ownerId,
+            caseId,
+            itemId,
+            'inventory_correct',
+            body.idempotency_key,
+            fingerprint,
+            'ok',
+            {
+              original_receipt_id: orig.id,
+              original_action: originalAction,
+              original_idempotency_key: null,
+              pantry_id: plan.pantry_id,
+              delta: plan.back,
+              before_text: plan.current_text,
+              after_text: plan.after_text,
+              unit: plan.unit,
+              mode: 'add_back',
+              detail,
+            },
+            orig.id,
+            ts,
+          );
+          return { ok: true, outcome: { action, status: 'ok', detail, receipt_id: receipt.id } };
+        }
+        const plan = planShoppingCorrect(db, orig);
+        if (plan.state === 'manual') {
+          return { ok: false, conflict: { action, code: 'shopping_needs_check', reason: plan.reason } };
+        }
+        const exp = body.expected?.shopping ?? null;
+        if (
+          !snapshotMatches(exp, {
+            id: plan.shopping_id,
+            qty_text: plan.current_text,
+            updated_at: plan.updated_at,
+            claimed_by: plan.claimed_by,
+          })
+        ) {
+          return {
+            ok: false,
+            conflict: {
+              action,
+              code: 'shopping_conflict',
+              reason: `共享待购清单与核对时不一致（现为 ${plan.current_text}${claimHint(plan.claimed_by_name)}），请按最新清单重新确认`,
+            },
+          };
+        }
+        if (plan.mode === 'delete') {
+          const upd = db
+            .prepare(
+              `UPDATE shopping_items SET deleted_at = ?, updated_at = ?
+                WHERE id = ? AND deleted_at IS NULL AND is_done = 0 AND qty IS ? AND updated_at = ? AND claimed_by IS ?`,
+            )
+            .run(ts, ts, plan.shopping_id, plan.current_text, plan.updated_at, plan.claimed_by);
+          if (upd.changes !== 1) {
+            return {
+              ok: false,
+              conflict: { action, code: 'shopping_conflict', reason: '共享待购清单刚被其他操作修改，请按最新清单重新确认' },
+            };
+          }
+          const detail = `删除当时新增的共享待购条目「${plan.title}」${plan.current_text}（未被认领或修改）`;
+          const receipt = insertImpactReceipt(
+            db,
+            ownerId,
+            caseId,
+            itemId,
+            'shopping_correct',
+            body.idempotency_key,
+            fingerprint,
+            'ok',
+            {
+              original_receipt_id: orig.id,
+              original_action: originalAction,
+              original_idempotency_key: null,
+              shopping_id: plan.shopping_id,
+              title: plan.title,
+              mode: 'delete',
+              delta: 0,
+              before_text: plan.current_text,
+              after_text: null,
+              unit: plan.unit,
+              detail,
+            },
+            orig.id,
+            ts,
+          );
+          return { ok: true, outcome: { action, status: 'ok', detail, receipt_id: receipt.id } };
+        }
+        const nextQty = plan.next_qty_text ?? plan.current_text;
+        const upd = db
+          .prepare(
+            `UPDATE shopping_items SET qty = ?, updated_at = ?
+              WHERE id = ? AND deleted_at IS NULL AND is_done = 0 AND qty IS ? AND updated_at = ? AND claimed_by IS ?`,
+          )
+          .run(nextQty, ts, plan.shopping_id, plan.current_text, plan.updated_at, plan.claimed_by);
+        if (upd.changes !== 1) {
+          return {
+            ok: false,
+            conflict: { action, code: 'shopping_conflict', reason: '共享待购清单刚被其他操作修改，请按最新清单重新确认' },
+          };
+        }
+        const detail = `共享待购清单「${plan.title}」：${plan.current_text} → ${nextQty}`;
+        const receipt = insertImpactReceipt(
+          db,
+          ownerId,
+          caseId,
+          itemId,
+          'shopping_correct',
+          body.idempotency_key,
+          fingerprint,
+          'ok',
+          {
+            original_receipt_id: orig.id,
+            original_action: originalAction,
+            original_idempotency_key: null,
+            shopping_id: plan.shopping_id,
+            title: plan.title,
+            mode: plan.mode,
+            delta: 0,
+            before_text: plan.current_text,
+            after_text: nextQty,
+            unit: plan.unit,
+            detail,
+          },
+          orig.id,
+          ts,
+        );
+        return { ok: true, outcome: { action, status: 'ok', detail, receipt_id: receipt.id } };
+      });
+      const outcome = tx.immediate();
+      if (!outcome.ok) {
+        throwImpactConflict(db, ownerId, caseId, itemId, mode, outcome.conflict, body.idempotency_key, results);
+      }
+      results.push(outcome.outcome);
+      didAnything = true;
+    }
+  }
+
+  return finishImpact(db, ownerId, caseId, itemId, results, body.idempotency_key, true, idempotent || !didAnything);
+}
+
+function finishImpact(
+  db: Database.Database,
+  ownerId: string,
+  caseId: string,
+  itemId: string,
+  results: AfterSalesImpactOutcome[],
+  idempotencyKey: string,
+  completed: boolean,
+  idempotent: boolean,
+): AfterSalesImpactSubmitResult {
+  const view = reloadCaseView(db, caseId);
+  const rows = db
+    .prepare(
+      `SELECT * FROM after_sales_impact_receipts WHERE case_id = ? AND item_id = ? AND idempotency_key = ? ORDER BY created_at ASC, rowid ASC`,
+    )
+    .all(caseId, itemId, idempotencyKey) as ImpactReceiptRow[];
+  const receipts = rows.map(impactReceiptView);
+  const merged: AfterSalesImpactOutcome[] = [...results];
+  for (const r of receipts) {
+    if (!merged.some((m) => m.action === r.action)) {
+      merged.push({
+        action: r.action,
+        status: r.status,
+        detail: typeof r.result?.detail === 'string' ? (r.result.detail as string) : null,
+        receipt_id: r.id,
+      });
+    }
+  }
+  merged.sort((a, b) => a.action.localeCompare(b.action));
+  return {
+    ...view,
+    impact_receipts: view.impact_receipts,
+    results: merged,
+    receipts,
+    completed,
+    idempotent,
+  };
+}
+
+function throwImpactConflict(
+  db: Database.Database,
+  ownerId: string,
+  caseId: string,
+  itemId: string,
+  mode: 'return' | 'correct',
+  conflict: ConflictInfo,
+  idempotencyKey: string,
+  results: AfterSalesImpactOutcome[],
+): never {
+  let latest: AfterSalesCaseView;
+  let preview: AfterSalesImpactPreview | null = null;
+  try {
+    latest = reloadCaseView(db, caseId);
+  } catch {
+    latest = buildCaseView(db, getOwnCaseRow(db, ownerId, caseId));
+  }
+  try {
+    preview = previewAfterSalesImpact(db, ownerId, caseId, { item_id: itemId, mode });
+  } catch {
+    preview = null;
+  }
+  const own = loadImpactReceipts(db, caseId).filter((r) => r.item_id === itemId);
+  const resultsOut = [...results];
+  for (const r of own.filter((x) => x.action === conflict.action)) {
+    if (!resultsOut.some((m) => m.action === r.action)) {
+      resultsOut.push({
+        action: r.action,
+        status: r.status,
+        detail: typeof r.result?.detail === 'string' ? (r.result.detail as string) : null,
+        receipt_id: r.id,
+      });
+    }
+  }
+  resultsOut.push({ action: conflict.action, status: 'conflict', detail: conflict.reason, receipt_id: null });
+  throw new HttpError(409, conflict.code, conflict.reason, {
+    latest,
+    preview,
+    results: resultsOut,
+    receipts: db
+      .prepare(`SELECT * FROM after_sales_impact_receipts WHERE case_id = ? AND item_id = ? ORDER BY created_at ASC, rowid ASC`)
+      .all(caseId, itemId)
+      .map((r) => impactReceiptView(r as ImpactReceiptRow)),
+    idempotency_key: idempotencyKey,
+    conflict,
+    item_id: itemId,
+    mode,
+  });
 }

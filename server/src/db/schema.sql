@@ -69,6 +69,8 @@ CREATE TABLE IF NOT EXISTS transactions (
   counterparty    TEXT,
   category_source TEXT,
   related_txn_no  TEXT,
+  -- B1 账单判断：可信渠道交易号（支付事件 resolve / AI 收件箱入账时回填；旧数据保持 NULL，不回填不批量重算）
+  channel_txn_no  TEXT,
   -- v1.7 §4.1：本人主动共享标记（0=私有，默认；1=共享给家庭只读账本视图）。只有 owner 本人可切换。
   is_shared       INTEGER NOT NULL DEFAULT 0 CHECK (is_shared IN (0,1)),
   occurred_at     TEXT NOT NULL,
@@ -106,6 +108,8 @@ CREATE TABLE IF NOT EXISTS payment_events (
   occurred_at         TEXT NOT NULL,
   resolved_at         TEXT,
   linked_txn_id       TEXT,
+  -- B1：忽略前的状态（pending/recorded），用于取消忽略时精确还原；旧数据保持 NULL
+  ignored_prev_status TEXT,
   created_at          TEXT NOT NULL,
   updated_at          TEXT NOT NULL,
   deleted_at          TEXT,

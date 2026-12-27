@@ -79,6 +79,8 @@ const toggleSchema = z.object({
 const rescheduleSchema = z.object({
   departure_date: dateOnly,
   return_date: dateOnly.nullable().optional(),
+  // 可选：确认改期时复查行程版本（F1/T13）；不传仍兼容旧客户端。
+  expected_version: z.number().int().positive().nullable().optional(),
 });
 
 const cancelApplySchema = z

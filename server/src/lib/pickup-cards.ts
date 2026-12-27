@@ -14,6 +14,7 @@
 import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { ExpressStatus } from './express-track.js';
+import { publishAfterCommit, familyMessageEvent } from './event-bus.js';
 
 type Db = Database.Database;
 
@@ -604,6 +605,38 @@ function cancelReminders(db: Db, cardId: string, ts: string): void {
   ).run(ts, cardId);
 }
 
+function getFamilyMessageRow(db: Db, id: string): Record<string, unknown> | undefined {
+  return db.prepare('SELECT * FROM family_messages WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+}
+
+/**
+ * 代取卡状态变化后：若此前已把卡片引用发到家庭群，只推进原消息的 change_seq 并广播
+ * family_message(linked_update)（payload 仅 linked_entity_type/id/status 等，无正文）。
+ * 不新发消息、不改消息正文；消息已删除或旧库缺少聊天表时静默跳过，不影响代取主流程。
+ */
+function syncLinkedPickupMessage(db: Db, cardId: string, ts: string): void {
+  try {
+    const card = db
+      .prepare('SELECT id, status, family_message_id FROM pickup_cards WHERE id = ?')
+      .get(cardId) as { id: string; status: string; family_message_id: string | null } | undefined;
+    if (!card || !card.family_message_id) return;
+    const before = getFamilyMessageRow(db, card.family_message_id);
+    if (!before || before['deleted_at']) return;
+    db.prepare('UPDATE family_messages SET updated_at = ? WHERE id = ?').run(ts, card.family_message_id);
+    const fresh = getFamilyMessageRow(db, card.family_message_id) ?? before;
+    publishAfterCommit(
+      db,
+      familyMessageEvent(fresh, 'linked_update', {
+        linked_entity_type: 'pickup_card',
+        linked_entity_id: card.id,
+        linked_status: card.status,
+      }),
+    );
+  } catch {
+    /* 家庭聊天表/列缺失时不影响代取状态机 */
+  }
+}
+
 function fail(
   status: number,
   error: string,
@@ -682,6 +715,7 @@ function closeDeliveredInTxn(db: Db, ts: string): string[] {
     if (info.changes > 0) {
       ids.push(r.id);
       cancelReminders(db, r.id, ts);
+      syncLinkedPickupMessage(db, r.id, ts);
     }
   }
   return ids;
@@ -706,6 +740,7 @@ function expireOverdueInTxn(db: Db, ts: string): string[] {
     if (info.changes > 0) {
       ids.push(r.id);
       cancelReminders(db, r.id, ts);
+      syncLinkedPickupMessage(db, r.id, ts);
     }
   }
   return ids;
@@ -801,6 +836,7 @@ export function acceptPickupCard(
     }
     // 接手后，open 阶段的催办提醒失效；接手人不再收到其他人的催办。
     cancelReminders(db, cardId, ts);
+    syncLinkedPickupMessage(db, cardId, ts);
     return { ok: true, card: getPickupCardRow(db, cardId) as PickupCardRow };
   });
 }
@@ -865,6 +901,7 @@ export function markPickupCardPickedUp(
     // 进入 picked_up 后，之前阶段（open/accepted）的提醒全部失效。
     cancelReminders(db, cardId, ts);
     const fresh = getPickupCardRow(db, cardId) as PickupCardRow;
+    syncLinkedPickupMessage(db, cardId, ts);
     if (delivered) return { ok: true, card: fresh };
 
     // 反馈已取但物流未签收：不关单，仅生成一条给货主的核对提醒（每卡每阶段唯一）。
@@ -977,6 +1014,7 @@ export function withdrawPickupCard(
       return fail(409, 'version_conflict', '代取卡已被更新，请刷新后重试', fresh);
     }
     cancelReminders(db, cardId, ts);
+    syncLinkedPickupMessage(db, cardId, ts);
     return { ok: true, card: getPickupCardRow(db, cardId) as PickupCardRow };
   });
 }
@@ -1013,6 +1051,7 @@ export function switchPickupCardToSelf(
       return fail(409, 'version_conflict', '代取卡已被更新，请刷新后重试', fresh);
     }
     cancelReminders(db, cardId, ts);
+    syncLinkedPickupMessage(db, cardId, ts);
     return { ok: true, card: getPickupCardRow(db, cardId) as PickupCardRow };
   });
 }
@@ -1049,6 +1088,7 @@ export function confirmPickupCard(
       return fail(409, 'version_conflict', '代取卡已被更新，请刷新后重试', fresh);
     }
     cancelReminders(db, cardId, ts);
+    syncLinkedPickupMessage(db, cardId, ts);
     return { ok: true, card: getPickupCardRow(db, cardId) as PickupCardRow };
   });
 }
@@ -1085,6 +1125,7 @@ export function closePickupCard(
       return fail(409, 'version_conflict', '代取卡已被更新，请刷新后重试', fresh);
     }
     cancelReminders(db, cardId, ts);
+    syncLinkedPickupMessage(db, cardId, ts);
     return { ok: true, card: getPickupCardRow(db, cardId) as PickupCardRow };
   });
 }
@@ -1148,6 +1189,7 @@ export function syncPickupCardsFromLogistics(
         if (info.changes > 0) {
           closedIds.push(card.id);
           cancelReminders(db, card.id, ts);
+          syncLinkedPickupMessage(db, card.id, ts);
         }
       }
     } else {
@@ -1163,4 +1205,107 @@ export function syncPickupCardsFromLogistics(
     return { matched: cards.length, closed_card_ids: closedIds, status };
   });
   return run.immediate();
+}
+
+// ============================================================================
+// 8) 发到家庭群：只发卡片引用 + 允许的脱敏摘要（幂等，只重发同一引用）
+// ============================================================================
+
+export interface PickupCardShareResult {
+  ok: boolean;
+  status: number;
+  error?: string;
+  message?: string;
+  card?: PickupCardRow;
+  family_message?: Record<string, unknown>;
+  /** true = 本次新建了消息；false = 已存在同一引用的消息（幂等返回） */
+  created?: boolean;
+}
+
+/** 截止时间展示文案：按北京时间给出 YYYY-MM-DD HH:mm。 */
+export function formatPickupDeadlineLabel(iso: string): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return iso;
+  const sh = new Date(ms + 8 * 3600_000).toISOString();
+  return `${sh.slice(0, 10)} ${sh.slice(11, 16)}`;
+}
+
+/** 家庭群消息正文：仅脱敏标题、驿站简称、时限与可选留言，不含凭证/单号/手机号/原始待办。 */
+export function buildPickupCardShareText(
+  row: Pick<PickupCardRow, 'title' | 'station' | 'pickup_by' | 'note'>,
+): string {
+  const lines = [`请家人帮忙代取快递：${(row.title ?? '').trim() || PICKUP_TITLE_FALLBACK}`];
+  if (row.station && row.station.trim()) lines.push(`驿站：${row.station.trim()}`);
+  lines.push(`请于 ${formatPickupDeadlineLabel(row.pickup_by)} 前取件`);
+  if (row.note && row.note.trim()) lines.push(`留言：${row.note.trim()}`);
+  return lines.join('\n');
+}
+
+/**
+ * 把代取卡作为“聊天引用”发到家庭群。
+ *  - 仅货主可发；卡必须存在且仍处于活动状态（open/accepted/picked_up）。
+ *  - 聊天消息只写入 linked_entity_type='pickup_card' + linked_entity_id=卡号 与安全摘要正文；
+ *    不写入包裹 id、原始待办、取件凭证、完整单号、手机号。
+ *  - 幂等：卡上已有 family_message_id 且对应消息未删除 → 原样返回那条消息（created=false，不新发）；
+ *    同一包裹再次发起代取会被路由以 409 + 原卡收敛，因此不会产生第二条引用。
+ *  - 不推进卡片 version；状态变化通过 syncLinkedPickupMessage 以 linked_update 事件推给原消息。
+ */
+export function sharePickupCardToFamilyChat(
+  db: Db,
+  cardId: string,
+  actorId: string,
+  now?: string,
+): PickupCardShareResult {
+  ensurePickupCardsSchema(db);
+  const ts = normalizeNow(now);
+  return db
+    .transaction((): PickupCardShareResult => {
+      // 先对账：已签收/已过期的卡不能借分享“复活”或被重新发到群里。
+      reconcileInTxn(db, ts);
+      const row = getPickupCardRow(db, cardId);
+      if (!row) return { ok: false, status: 404, error: 'not_found', message: '代取卡不存在' };
+      if (row.owner_id !== actorId) {
+        return { ok: false, status: 403, error: 'forbidden', message: '只有货主可以把代取卡发到家庭群' };
+      }
+      if (!activeMemberExists(db, actorId)) {
+        return { ok: false, status: 403, error: 'forbidden', message: '成员不存在或已停用' };
+      }
+
+      if (row.family_message_id) {
+        const existing = getFamilyMessageRow(db, row.family_message_id);
+        if (existing && !existing['deleted_at'] && isActivePickupStatus(row.status)) {
+          // 幂等重发：同一引用原样返回（仅活动卡；已结束的卡即使曾发过群也按无效状态处理）。
+          return { ok: true, status: 200, card: row, family_message: existing, created: false };
+        }
+      }
+
+      if (!isActivePickupStatus(row.status)) {
+        return {
+          ok: false,
+          status: 409,
+          error: 'invalid_transition',
+          message: '代取卡已结束，不能再发到家庭群',
+          card: row,
+        };
+      }
+
+      const authorName = memberName(db, actorId) ?? '家人';
+      const messageId = randomUUID();
+      const nextSeq = (
+        db.prepare('SELECT COALESCE(MAX(seq), 0) + 1 AS n FROM family_messages').get() as { n: number }
+      ).n;
+      const content = buildPickupCardShareText(row);
+      db.prepare(
+        `INSERT INTO family_messages
+           (id, owner_id, author_name, content, image_url, is_pinned, pinned_by, pinned_at, edited_at,
+            seq, created_at, updated_at, reply_to_id, mentions_json, linked_entity_type, linked_entity_id)
+         VALUES (?, ?, ?, ?, NULL, 0, NULL, NULL, NULL, ?, ?, ?, NULL, '[]', 'pickup_card', ?)`,
+      ).run(messageId, actorId, authorName, content, nextSeq, ts, ts, row.id);
+      db.prepare('UPDATE pickup_cards SET family_message_id = ? WHERE id = ?').run(messageId, row.id);
+      const msgRow = getFamilyMessageRow(db, messageId) as Record<string, unknown>;
+      publishAfterCommit(db, familyMessageEvent(msgRow, 'created'));
+      const fresh = getPickupCardRow(db, cardId) ?? row;
+      return { ok: true, status: 201, card: fresh, family_message: msgRow, created: true };
+    })
+    .immediate();
 }

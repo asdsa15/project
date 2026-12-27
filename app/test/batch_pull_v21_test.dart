@@ -74,6 +74,8 @@ class _FakeServer {
     '/api/healthz',
     // v2.5.15 新增的疑似重复忽略指纹专用接口（附属读，非 legacy 单资源回退）。
     '/api/reconcile/duplicate-ignores',
+    // 家庭代取卡安全共享视图（附属读，走专用卡片接口而非批量资源/legacy 回退）。
+    '/api/pickup-cards',
   };
 
   void seed(String resource, Map<String, dynamic> row) {
@@ -144,6 +146,8 @@ class _FakeServer {
         result = <String, dynamic>{
           'versions': <String, dynamic>{'trips': watcherTripsVersion},
         };
+      } else if (method == 'GET' && path == '/api/pickup-cards') {
+        result = <String, dynamic>{'cards': <Map<String, dynamic>>[]};
       } else if (method == 'POST' && path == '/api/sync/pull') {
         pullCallCount++;
         final idx = pullCallCount;

@@ -4,7 +4,8 @@ import 'chat_c4_models.dart';
 
 /// 消息下方的「关联状态条」（v1.9 C4）：展示该消息已转成什么实体、当前状态。
 /// 交接：待接受/已接受/已完成/已拒绝/已撤回；待办：未完成/已完成；
-/// 购物：未完成/已购买；记一笔：待确认/已记一笔；不可见/失效：关联已失效/已关联。
+/// 购物：未完成/已购买；记一笔：待确认/已记一笔；家庭代取：待接手/已接手/已取待确认/已结束；
+/// 不可见/失效：关联已失效/已关联。
 class ChatLinkedStatusBar extends StatelessWidget {
   const ChatLinkedStatusBar({
     super.key,
@@ -32,7 +33,8 @@ class ChatLinkedStatusBar extends StatelessWidget {
   Widget build(BuildContext context) {
     if (!hasLink) return const SizedBox.shrink();
     final scheme = Theme.of(context).colorScheme;
-    final (Color fg, Color bg) = switch (chatLinkedTone(status)) {
+    final (Color fg, Color bg) =
+        switch (chatLinkedTone(status, linkedType: linkedEntityType)) {
       ChatLinkedTone.info => (scheme.primary, scheme.primaryContainer.withValues(alpha: 0.55)),
       ChatLinkedTone.success => (scheme.tertiary, scheme.tertiaryContainer.withValues(alpha: 0.6)),
       ChatLinkedTone.danger => (scheme.error, scheme.errorContainer.withValues(alpha: 0.5)),
@@ -40,7 +42,8 @@ class ChatLinkedStatusBar extends StatelessWidget {
       ChatLinkedTone.neutral => (scheme.onSurfaceVariant, scheme.surfaceContainerHighest),
     };
     final typeLabel = chatLinkedTypeLabel(linkedEntityType);
-    final statusLabel = chatLinkedStatusLabel(status);
+    final statusLabel =
+        chatLinkedStatusLabel(status, linkedType: linkedEntityType);
     final label = typeLabel == null ? '关联 · $statusLabel' : '关联$typeLabel · $statusLabel';
     final idSuffix = (linkedEntityId != null && linkedEntityId!.isNotEmpty)
         ? linkedEntityId!

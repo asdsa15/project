@@ -686,6 +686,8 @@ export interface LearnRuleResult {
   keyword: string;
   match_field: MatchField;
   log_id: string;
+  /** B1：保存规则后按该规则补上分类的既有流水数（不含被单笔纠正的 txnId）。 */
+  applied: number;
 }
 
 function pickLearnField(input: LearnRuleCorrectionInput): { field: MatchField; keyword: string } | null {
@@ -704,11 +706,14 @@ function pickLearnField(input: LearnRuleCorrectionInput): { field: MatchField; k
 }
 
 /**
- * 核对即学习：把用户对一条交易的分类修正沉淀为一条 txn_rule（同名规则存在则更新）。
+ * 显式「以后同类也这样分」：保存/更新一条 txn_rule（同名规则存在则更新）。
  * - 优先 match_field='counterparty'（有 counterparty 时）；无 counterparty 用 merchant / note 关键词；
  * - 同名规则（同 field + 归一后同 keyword）存在 → 更新 category / priority / enabled=1；
  * - 不存在则创建（受 TXN_RULE_LIMIT 限制，超限抛 409 rule_limit_reached）；
- * - 每次学习写 category_learning_log 审计。
+ * - 每次学习写 category_learning_log 审计；
+ * - B1：单笔纠正只改本笔（txnId 指定，category_source='user'），随后仅用刚保存的本人规则补
+ *   其他未分类/仅解析器猜测的流水（category_source='rule'，每条被改流水该规则 hit_count+1）；
+ *   已有可信分类（手工/规则/历史/LLM）、他人流水、已删流水、非支付类、停用规则均不变。
  */
 export function learnRuleFromCorrection(
   ownerId: string,
@@ -786,7 +791,47 @@ export function learnRuleFromCorrection(
       (rawInput.source ?? '').trim() || 'correction',
       ts,
     );
-    return { rule, created, keyword, match_field: picked.field, log_id: logId };
+    // B1：显式学习才扩散。先把本次纠正的那一笔定为 user 分类（不经过规则），
+    // 再只让刚保存的本人规则补其他缺口；已有分类、他人账、已删账、非支付类都不动。
+    let applied = 0;
+    const currentId = typeof rawInput.txnId === 'string' && rawInput.txnId.length > 0 ? rawInput.txnId : null;
+    if (currentId) {
+      db.prepare(
+        `UPDATE transactions
+            SET category = ?, category_source = 'user', updated_at = ?
+          WHERE id = ? AND owner_id = ? AND deleted_at IS NULL`,
+      ).run(category, ts, currentId, ownerId);
+    }
+    const candidates = db
+      .prepare(
+        `SELECT id, counterparty, note, category
+           FROM transactions
+          WHERE ${UNCATEGORIZED_PAYMENT_WHERE} AND id <> ?
+          ORDER BY occurred_at DESC, created_at DESC, id ASC`,
+      )
+      .all(ownerId, currentId ?? '') as { id: string; counterparty: string | null; note: string | null; category: string | null }[];
+    const updateTxn = db.prepare(
+      `UPDATE transactions SET category = ?, category_source = 'rule', updated_at = ?
+        WHERE id = ? AND ${UNCATEGORIZED_PAYMENT_WHERE}`,
+    );
+    const bumpHit = db.prepare(
+      'UPDATE transaction_rules SET hit_count = hit_count + 1 WHERE id = ? AND owner_id = ?',
+    );
+    for (const row of candidates) {
+      const matchedRow = ruleMatchesText(rule, {
+        merchant: null,
+        counterparty: row.counterparty,
+        note: row.note,
+        category: row.category,
+      });
+      if (!matchedRow) continue;
+      const info = updateTxn.run(rule.category, ts, row.id, ownerId);
+      if (info.changes > 0) {
+        applied += 1;
+        bumpHit.run(rule.id, ownerId);
+      }
+    }
+    return { rule, created, keyword, match_field: picked.field, log_id: logId, applied };
   });
   return tx.immediate();
 }

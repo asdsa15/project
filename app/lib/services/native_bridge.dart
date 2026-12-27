@@ -113,6 +113,52 @@ class NativeBridge {
     }
   }
 
+  /// 两阶段读取分享草稿：只读取最早一条，**不清除**原生草稿。
+  ///
+  /// 新版原生返回 `{id, text}`（持久化在 SharedPreferences，进程被杀也不丢），
+  /// 入箱成功后必须调用 [ackSharedDraft] 才会删除。
+  ///
+  /// 兼容旧原生/旧测试桩：
+  /// - 方法不存在（MissingPluginException / NOT_IMPLEMENTED）或对未知方法直接返回 null 时，
+  ///   退回旧的一次性 [consumeSharedText]（id 为空，表示原生侧已清除、由 Dart 侧记录兜底）。
+  /// - 新版原生没有草稿时 peek 也返回 null，此时再调用旧接口同样返回 null，不会误删草稿
+  ///   （有草稿时 peek 一定先返回非空 map，不会走到旧接口）。
+  static Future<SharedTextDraft?> peekSharedDraft() async {
+    try {
+      final res = await _channel.invokeMapMethod<String, dynamic>('peekSharedText');
+      if (res == null) return await _consumeLegacySharedDraft();
+      final text = res['text']?.toString() ?? '';
+      if (text.trim().isEmpty) return null;
+      return SharedTextDraft(id: res['id']?.toString() ?? '', text: text);
+    } on MissingPluginException {
+      return await _consumeLegacySharedDraft();
+    } on PlatformException catch (e) {
+      if (e.code == 'NOT_IMPLEMENTED') return await _consumeLegacySharedDraft();
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<SharedTextDraft?> _consumeLegacySharedDraft() async {
+    final text = await consumeSharedText();
+    if (text == null || text.trim().isEmpty) return null;
+    // id 为空：旧接口没有草稿 id，也没有 ack 步骤。
+    return SharedTextDraft(id: '', text: text);
+  }
+
+  /// 确认分享草稿已经保存进收集箱，删除原生持久草稿。
+  /// 返回 true 表示原生侧已清除（或旧接口本来就无草稿 id）；false 表示删除失败、可下次重试。
+  static Future<bool> ackSharedDraft(String id) async {
+    if (id.isEmpty) return true;
+    try {
+      final ok = await _channel.invokeMethod<bool>('ackSharedText', id);
+      return ok ?? true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// 申请 Android 10+ 媒体位置权限（ACCESS_MEDIA_LOCATION），防止系统剥离相册原图 EXIF GPS 坐标。
   static Future<bool> requestMediaLocationPermission() async {
     try {
@@ -156,4 +202,14 @@ class NativeBridge {
       return false;
     }
   }
+}
+
+/// 原生持久化的分享草稿（两阶段 peek/ack）。
+class SharedTextDraft {
+  const SharedTextDraft({required this.id, required this.text});
+
+  /// 原生草稿 id（同时作为收件箱本地条目 id，重试/重复 resume 不会生成第二条）。
+  /// 旧版原生一次性 consume 返回的草稿此值为空。
+  final String id;
+  final String text;
 }

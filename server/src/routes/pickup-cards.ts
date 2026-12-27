@@ -5,7 +5,10 @@
  *   POST /api/pickup-cards/preview     货主预览（只返回脱敏后的可共享字段与可选包裹状态）
  *   POST /api/pickup-cards             货主从本人包裹创建共享代取卡
  *   GET  /api/pickup-cards             列表（货主/接手人/待接手的 open 卡）
+ *   GET  /api/pickup-cards/active?package_id=…  货主按当前包裹查活动代取卡（有卡直达，无卡再创建）
  *   GET  /api/pickup-cards/:id         详情（按卡号读取最新状态；进入详情把当前查看者的提醒标为已看）
+ *   POST /api/pickup-cards/:id/share       货主把卡片引用发到家庭群（幂等；只带引用与允许的脱敏摘要；
+ *                                          创建成功而聊天发送失败后，只重发同一引用即可）
  *   POST /api/pickup-cards/:id/accept      接手（首个成功，其余 409 + 最新安全卡）
  *   POST /api/pickup-cards/:id/feedback    接手人反馈“我已取”
  *   POST /api/pickup-cards/:id/urge        货主催办（每阶段一次，幂等）
@@ -21,6 +24,8 @@ import type { FastifyInstance, FastifyReply } from 'fastify';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { getDb } from '../db/index.js';
+import { publishAfterCommit, familyMessageEvent } from '../lib/event-bus.js';
+import { decorateFamilyMessageRow } from '../lib/resources.js';
 import {
   acceptPickupCard,
   buildPickupCardView,
@@ -38,6 +43,7 @@ import {
   sanitizePickupNote,
   sanitizePickupStation,
   sanitizePickupTitle,
+  sharePickupCardToFamilyChat,
   switchPickupCardToSelf,
   urgePickupCard,
   withdrawPickupCard,
@@ -88,6 +94,15 @@ const ActionBody = z
       .positive('expected_version 必须为正整数'),
   })
   .strict();
+
+const ActiveQuery = z
+  .object({
+    package_id: z.string().trim().min(1, 'package_id 不能为空').max(128),
+  })
+  .strict();
+
+/** 分享接口不接收任何字段：引用、摘要都只从已脱敏的卡片行派生。 */
+const ShareBody = z.object({}).strict();
 
 const ListQuery = z
   .object({
@@ -340,6 +355,28 @@ export function registerPickupCardsRoutes(app: FastifyInstance): void {
           }
           throw err;
         }
+        if (familyMessageId) {
+          // 旧流程带过来的消息：只把它变成同一张卡的“聊天引用”（指针 + 时间戳），不复制/不改写正文。
+          // 新流程不再携带 family_message_id；页面默认走 POST /share 只发引用。
+          db.prepare(
+            `UPDATE family_messages
+                SET linked_entity_type = 'pickup_card', linked_entity_id = ?, updated_at = ?
+              WHERE id = ? AND deleted_at IS NULL`,
+          ).run(id, ts, familyMessageId);
+          const msgRow = db.prepare('SELECT * FROM family_messages WHERE id = ?').get(familyMessageId) as
+            | Record<string, unknown>
+            | undefined;
+          if (msgRow) {
+            publishAfterCommit(
+              db,
+              familyMessageEvent(msgRow, 'linked_update', {
+                linked_entity_type: 'pickup_card',
+                linked_entity_id: id,
+                linked_status: 'open',
+              }),
+            );
+          }
+        }
         return { card: getPickupCardRow(db, id) as PickupCardRow };
       })
       .immediate();
@@ -405,6 +442,27 @@ export function registerPickupCardsRoutes(app: FastifyInstance): void {
     };
   });
 
+  // 3.1) 按当前包裹查货主的活动代取卡：有卡直达，无卡再创建（客户端“请家人代取”入口用）。
+  app.get('/api/pickup-cards/active', async (req, reply) => {
+    const member = req.member;
+    if (!member) return reply.code(401).send({ error: 'unauthorized', message: '缺少成员身份' });
+    const parsed = ActiveQuery.safeParse(req.query ?? {});
+    if (!parsed.success) return sendInvalid(reply, parsed.error, 'invalid_query');
+
+    const db = getDb();
+    ensurePickupCardsSchema(db);
+    reconcilePickupCards(db);
+    const pkg = findOwnedPackage(db, member.id, parsed.data.package_id);
+    if (!pkg) return reply.code(404).send({ error: 'not_found', message: '包裹不存在或不属于当前成员' });
+
+    const active = findActiveCardForPackage(db, member.id, pkg.id);
+    return {
+      card: active ? buildPickupCardView(db, active, member.id) : null,
+      package_status: pkg.status,
+      server_time: new Date().toISOString(),
+    };
+  });
+
   // 4) 详情：按卡号读取最新状态；不复制可编辑正文，无权限成员一律 403（不泄露卡片是否存在）。
   app.get('/api/pickup-cards/:id', async (req, reply) => {
     const member = req.member;
@@ -438,6 +496,31 @@ export function registerPickupCardsRoutes(app: FastifyInstance): void {
   registerAction(app, '/api/pickup-cards/:id/self-pickup', switchPickupCardToSelf);
   registerAction(app, '/api/pickup-cards/:id/confirm', confirmPickupCard);
   registerAction(app, '/api/pickup-cards/:id/close', closePickupCard);
+
+  // 6) 发到家庭群：只发卡片引用 + 允许的脱敏摘要；幂等。
+  //    卡片已创建但聊天发送失败（网络/超时）时，客户端只重调本接口重发同一引用，不重建卡片。
+  app.post('/api/pickup-cards/:id/share', async (req, reply) => {
+    const member = req.member;
+    if (!member) return reply.code(401).send({ error: 'unauthorized', message: '缺少成员身份' });
+    const parsed = ShareBody.safeParse(req.body ?? {});
+    if (!parsed.success) return sendInvalid(reply, parsed.error);
+    const id = String((req.params as { id?: string }).id ?? '');
+    const db = getDb();
+    const result = sharePickupCardToFamilyChat(db, id, member.id);
+    if (!result.ok) {
+      return reply.code(result.status).send({
+        error: result.error ?? 'invalid_transition',
+        message: result.message ?? '无法发到家庭群',
+        ...(result.card ? { card: buildPickupCardView(db, result.card, member.id) } : {}),
+      });
+    }
+    const card = getPickupCardRow(db, id) as PickupCardRow;
+    return reply.code(result.status).send({
+      card: buildPickupCardView(db, card, member.id),
+      message: decorateFamilyMessageRow(db, result.family_message ?? {}, member),
+      created: result.created === true,
+    });
+  });
 }
 
 // 便于验收脚本/后续定时任务直接触发过期对账（路由内部已按需调用）。

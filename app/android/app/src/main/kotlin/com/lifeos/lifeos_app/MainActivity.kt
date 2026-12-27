@@ -30,6 +30,7 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
 import java.util.TimeZone
+import java.util.UUID
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -46,7 +47,22 @@ import java.nio.charset.StandardCharsets
 
 class MainActivity : AudioServiceActivity() {
     private val channelName = "com.lifeos/native"
-    private var pendingSharedText: String? = null
+
+    /**
+     * 分享草稿的持久队列（仅本 Activity 主线程读写）。
+     *
+     * - 接收分享时同步 commit 到 SharedPreferences：进程在 Flutter 确认保存前被杀也不丢原文。
+     * - 两阶段：Dart 先 peek 读取（不清），入箱成功后再 ack(id) 删除；重复 peek/resume 不重复消费。
+     * - 旧接口 consumeSharedText 保持兼容：返回最早一条并删除（旧客户端行为）。
+     */
+    private val shareDraftPrefs by lazy {
+        getSharedPreferences(SHARE_DRAFT_PREFS_NAME, Context.MODE_PRIVATE)
+    }
+    private val shareDrafts: JSONArray by lazy { loadShareDrafts() }
+
+    /** 上次从启动 Intent 接收分享的指纹；仅用于避免重建 Activity 时把同一个 Intent 再记一遍。 */
+    private var lastHandledShareIntentKey: String? = null
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val geocodeExecutor: ExecutorService = Executors.newCachedThreadPool()
     private val mainExecutor: Executor = Executor { command -> mainHandler.post(command) }
@@ -170,8 +186,14 @@ class MainActivity : AudioServiceActivity() {
 
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
         super.onCreate(savedInstanceState)
-        handleShareIntent(intent)
+        lastHandledShareIntentKey = savedInstanceState?.getString(STATE_SHARE_INTENT_KEY)
+        handleShareIntent(intent, fromCreate = true)
         PaymentNotificationListener.scheduleWatchdog(this)
+    }
+
+    override fun onSaveInstanceState(outState: android.os.Bundle) {
+        super.onSaveInstanceState(outState)
+        lastHandledShareIntentKey?.let { outState.putString(STATE_SHARE_INTENT_KEY, it) }
     }
 
     override fun onResume() {
@@ -195,16 +217,98 @@ class MainActivity : AudioServiceActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        handleShareIntent(intent)
+        // singleTop 热启动：每次 onNewIntent 都是用户新发起的一次分享，即使文本相同也要另记一条。
+        handleShareIntent(intent, fromCreate = false)
     }
 
-    private fun handleShareIntent(intent: Intent?) {
+    private fun handleShareIntent(intent: Intent?, fromCreate: Boolean) {
         if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
             val shared = intent.getStringExtra(Intent.EXTRA_TEXT)
             if (!shared.isNullOrBlank()) {
-                pendingSharedText = shared
+                val key = intent.toUri(Intent.URI_INTENT_SCHEME)
+                // 旋转/进程重建时系统会重投同一个启动 Intent：已记录过就不再追加。
+                if (!(fromCreate && key == lastHandledShareIntentKey)) {
+                    val drafts = shareDrafts
+                    while (drafts.length() >= MAX_SHARE_DRAFTS) {
+                        drafts.remove(0)
+                    }
+                    drafts.put(
+                        JSONObject()
+                            .put("id", UUID.randomUUID().toString())
+                            .put("text", shared)
+                            .put("ts", System.currentTimeMillis())
+                    )
+                    persistShareDrafts()
+                }
+                lastHandledShareIntentKey = key
             }
         }
+    }
+
+    private fun loadShareDrafts(): JSONArray {
+        val cleaned = JSONArray()
+        try {
+            val raw = shareDraftPrefs.getString(SHARE_DRAFT_PREFS_KEY, null)
+            if (!raw.isNullOrBlank()) {
+                val parsed = JSONArray(raw)
+                for (i in 0 until parsed.length()) {
+                    val obj = parsed.optJSONObject(i) ?: continue
+                    val id = obj.optString("id", "")
+                    val text = obj.optString("text", "")
+                    if (id.isNotBlank() && text.isNotBlank()) {
+                        cleaned.put(JSONObject().put("id", id).put("text", text))
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return cleaned
+    }
+
+    private fun persistShareDrafts() {
+        try {
+            // commit 同步落盘：只有确认写入成功后才认为草稿已安全接收。
+            shareDraftPrefs.edit().putString(SHARE_DRAFT_PREFS_KEY, shareDrafts.toString()).commit()
+        } catch (_: Exception) {
+        }
+    }
+
+    /** 两阶段读取：只返回最早一条草稿 {id, text}，不删除；没有则 null。 */
+    private fun peekSharedDraft(): Map<String, String>? {
+        val drafts = shareDrafts
+        if (drafts.length() == 0) return null
+        val first = drafts.optJSONObject(0) ?: return null
+        val id = first.optString("id", "")
+        val text = first.optString("text", "")
+        if (id.isBlank() || text.isBlank()) return null
+        return mapOf("id" to id, "text" to text)
+    }
+
+    /** 入箱成功后确认删除对应草稿；返回是否确实删除了一条。 */
+    private fun ackSharedDraft(id: String?): Boolean {
+        if (id.isNullOrBlank()) return false
+        val drafts = shareDrafts
+        var removed = false
+        for (i in drafts.length() - 1 downTo 0) {
+            val obj = drafts.optJSONObject(i) ?: continue
+            if (obj.optString("id", "") == id) {
+                drafts.remove(i)
+                removed = true
+            }
+        }
+        if (removed) persistShareDrafts()
+        return removed
+    }
+
+    /** 旧接口：返回最早一条并立即删除（旧版 Flutter 客户端仍按此协议工作）。 */
+    private fun consumeSharedDraftLegacy(): String? {
+        val drafts = shareDrafts
+        if (drafts.length() == 0) return null
+        val first = drafts.optJSONObject(0)
+        drafts.remove(0)
+        persistShareDrafts()
+        val text = first?.optString("text", "") ?: ""
+        return if (text.isBlank()) null else text
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -285,11 +389,11 @@ class MainActivity : AudioServiceActivity() {
                         }
                     }
                     "drainReminderEvents" -> result.success(drainReminderEvents())
-                    "consumeSharedText" -> {
-                        val txt = pendingSharedText
-                        pendingSharedText = null
-                        result.success(txt)
-                    }
+                    // 两阶段新接口：peek 不清、ack 才清（进程重启/保存失败都可重试）。
+                    "peekSharedText" -> result.success(peekSharedDraft())
+                    "ackSharedText" -> result.success(ackSharedDraft(call.arguments as? String))
+                    // 旧接口保留：返回文本并删除，旧 Dart 客户端仍可工作。
+                    "consumeSharedText" -> result.success(consumeSharedDraftLegacy())
                     "pickTextFile" -> startPickTextFile(result)
                     "scheduleFocusAlarm" -> {
                         val args = call.arguments as? Map<*, *>
@@ -1017,6 +1121,12 @@ class MainActivity : AudioServiceActivity() {
         /** 自动记账健康检查的本地水位（只存最近一次观测到的支付通知时间，不存通知内容）。 */
         private const val CAPTURE_HEALTH_PREFS_NAME = "lifeos_capture_health"
         private const val CAPTURE_HEALTH_KEY_LAST_EVENT_AT = "last_event_at_ms"
+        /** 分享草稿持久队列（独立文件，不随 Flutter 账号分区变化；归属由 Dart 侧确认身份决定）。 */
+        private const val SHARE_DRAFT_PREFS_NAME = "lifeos_share_drafts"
+        private const val SHARE_DRAFT_PREFS_KEY = "drafts_v1"
+        private const val STATE_SHARE_INTENT_KEY = "lifeos_handled_share_intent"
+        /** 最多保留的待处理分享条数；超出丢弃最旧的，避免异常情况下无限增长。 */
+        private const val MAX_SHARE_DRAFTS = 20
     }
 
     /** 一次定位请求的状态；completed 保证 MethodChannel.Result 只回一次，attemptId 丢弃迟到的旧回调。 */

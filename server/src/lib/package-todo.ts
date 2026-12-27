@@ -9,6 +9,7 @@
 import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { ExpressStatus } from './express-track.js';
+import { syncPickupCardsFromLogistics } from './pickup-cards.js';
 
 export type PackageTodoSyncAction = 'created' | 'updated' | 'completed' | 'none';
 
@@ -71,6 +72,20 @@ export function syncPackagePickupTodo(
   const ts = params.nowIso ?? new Date().toISOString();
   const dueDate = params.todayYmd ?? shanghaiTodayYmd();
 
+  // 快递查单联动共享代取卡：delivered 时关闭货主活动卡并停止相关提醒；乱序旧状态不会重开已结束的卡。
+  // 任何异常都不影响取件待办的既有行为（例如老测试库没有 pickup_cards 相关表）。
+  try {
+    syncPickupCardsFromLogistics(db, {
+      ownerId: params.ownerId,
+      packageId: params.packageId,
+      trackingNo: params.trackingNo,
+      status: params.status,
+      nowIso: ts,
+    });
+  } catch {
+    /* ignore */
+  }
+
   if (params.status === 'pickup') {
     let pkgTitle = (params.packageTitle ?? '').trim();
     if (!pkgTitle && params.packageId) {
@@ -91,14 +106,21 @@ export function syncPackagePickupTodo(
       pickupCode: params.pickupCode,
     });
 
+    // 含已删除行：同一 source_key 的待办只要存在过（未完成、已完成或已被用户删除），
+    // 乱序到达的旧 pickup 状态都不能把它重新激活/重建——签收或删除后不重开。
     const existing = db
       .prepare(
-        `SELECT id, title, is_completed FROM todos
-          WHERE source_key = ? AND owner_id = ? AND deleted_at IS NULL`,
+        `SELECT id, title, is_completed, deleted_at FROM todos
+          WHERE source_key = ? AND owner_id = ?`,
       )
-      .get(sourceKey, params.ownerId) as { id: string; title: string; is_completed: number } | undefined;
+      .get(sourceKey, params.ownerId) as
+      | { id: string; title: string; is_completed: number; deleted_at: string | null }
+      | undefined;
 
     if (existing) {
+      if (existing.deleted_at !== null) {
+        return { action: 'none', todo_id: existing.id, title: existing.title };
+      }
       if (existing.is_completed === 0 && existing.title !== title) {
         db.prepare(`UPDATE todos SET title = ?, updated_at = ? WHERE id = ?`).run(title, ts, existing.id);
         return { action: 'updated', todo_id: existing.id, title };

@@ -182,7 +182,7 @@ class _FamilyAvailabilityPageState extends State<FamilyAvailabilityPage> {
         ),
         const SizedBox(height: 24),
         Text(
-          '只有被选中的成员才会参与计算；未参与成员的日程不会出现在这里。',
+          '只有被选中的家人会收到邀请；对方本人同意参与后，才会公开忙/闲并计入共同空闲。未参与成员的日程不会出现在这里。',
           textAlign: TextAlign.center,
           style: theme.textTheme.bodySmall?.copyWith(
             color: cs.onSurfaceVariant,
@@ -309,7 +309,7 @@ class _FamilyAvailabilityPageState extends State<FamilyAvailabilityPage> {
                 const SizedBox(width: 6),
                 Expanded(
                   child: Text(
-                    '班次有变化，需要重新确认',
+                    '安排有变化，需要重新确认',
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: kWarning,
                       fontWeight: FontWeight.w600,
@@ -801,7 +801,7 @@ class _FamilyAvailabilityCreatePageState
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  '只有你选中的家人才会参与计算；系统只返回忙/闲与共同空闲时段，不会展示任何班次详情。',
+                  '只有你选中的家人会被邀请；对方本人同意参与后才会公开忙/闲并计入共同空闲。系统只返回聚合的忙/闲与共同空闲时段，不会展示任何班次详情。',
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: cs.onSurfaceVariant,
                     height: 1.45,
@@ -823,7 +823,7 @@ class _FamilyAvailabilityCreatePageState
                 _sectionTitle(
                   context,
                   '参与成员',
-                  hint: '只邀请你选中的家人，未选中的成员不参与，也不公开日程。',
+                  hint: '只邀请你选中的家人；对方本人同意后才会公开忙闲并计入共同空闲，未选中的成员不参与。',
                 ),
                 _buildMemberPicker(context),
                 _sectionTitle(context, '日期范围', hint: '最多 31 天；只会在这个范围内寻找空闲。'),
@@ -970,7 +970,7 @@ class _FamilyAvailabilityCreatePageState
                 ),
                 const SizedBox(height: 8),
                 Text(
-                  '发起后可以在详情里计算最多 3 个候选时段，再选定一个邀请大家确认。',
+                  '发起后，其他参与成员需要本人在约定详情中同意参与（你默认同意自己的邀请）。随后可计算最多 3 个候选时段，再选定一个邀请大家确认。',
                   textAlign: TextAlign.center,
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: cs.onSurfaceVariant,

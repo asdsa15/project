@@ -247,6 +247,9 @@ class OutboxService extends ChangeNotifier {
     Map<String, dynamic> payload, {
     String? baseUpdatedAt,
   }) async {
+    // 持久化失败时整体回滚内存队列：调用方（如分享入箱）以「进 outbox」作为可安全
+    // ack/清除草稿的提交点，若只入内存不落盘，重启后会丢失这条写操作。
+    final snapshot = List<OutboxEntry>.of(_entries);
     _entries.removeWhere(
       (e) => e.isFailed && e.resource == resource && e.id == id,
     );
@@ -260,7 +263,24 @@ class OutboxService extends ChangeNotifier {
       ),
     );
     _version++;
-    await _persist();
+    try {
+      await _persist();
+    } catch (e) {
+      _entries = snapshot;
+      _version++;
+      try {
+        // SharedPreferences 在写盘失败前已更新了进程内缓存：尽力用旧队列覆盖回去，
+        // 避免同进程后续 attach/load 读到这条并未真正落盘的记录。
+        final prefs = _prefs;
+        if (prefs != null && !_boundEmpty) {
+          await prefs.setString(
+            storageKey,
+            jsonEncode(_entries.map((e) => e.toJson()).toList()),
+          );
+        }
+      } catch (_) {}
+      rethrow;
+    }
     notifyListeners();
   }
 
@@ -491,6 +511,18 @@ class OutboxService extends ChangeNotifier {
       failed: failed,
       retryable: retryable,
     );
+  }
+
+  /// F4「照上次买」：回滚时撤销本批新入队、尚未送达的条目，避免界面已提示失败并
+  /// 恢复本地状态后，后台补发又把它们写进去。只移除不在 [preExisting] 里的条目
+  /// （按对象身份比较），不碰此前就存在的队列项；已成功送达的条目已自行出队。
+  Future<void> discardNewEntries(Set<OutboxEntry> preExisting) async {
+    final before = _entries.length;
+    _entries.removeWhere((e) => !preExisting.contains(e));
+    if (_entries.length == before) return;
+    _version++;
+    await _persist();
+    notifyListeners();
   }
 }
 

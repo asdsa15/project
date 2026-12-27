@@ -15,8 +15,10 @@ import 'package:flutter/material.dart';
 
 import '../services/app_state.dart';
 import '../services/sharing_service.dart';
+import '../utils/feature_usage_scope.dart';
 import '../utils/home_card_display.dart';
 import '../utils/home_dashboard_model.dart';
+import '../utils/home_pref_reset.dart';
 import '../utils/home_prefs.dart';
 
 /// 登记当前 AppState，供无参构造的页面（`HomePreferencesPage()` / `WeekViewPage()`）
@@ -65,6 +67,10 @@ class _HomePreferencesPageState extends State<HomePreferencesPage> {
   int _saveGeneration = 0;
   /// 进入本页时的原始 home_json（H11「恢复原值」用；为空表示原配置未落盘，无从恢复）。
   String? _initialHomeJson;
+
+  /// 用户确认「恢复默认」时所在已确认账号的 scope；保存成功时只清该账号的本机工具记忆。
+  /// 未确认时为 null（只重置布局），确认后切号也不会误清旧号或新号的记忆。
+  String? _resetToolMemoryScope;
 
   static const List<String> _knownIds = HomeCardIds.all;
 
@@ -352,6 +358,144 @@ class _HomePreferencesPageState extends State<HomePreferencesPage> {
     });
   }
 
+  /// 只把当前成员的首页卡片布局恢复为出厂默认草稿：顺序、显隐、固定、尺寸、展示方式和密度。
+  /// 同时标记保存时清理当前已确认账号的本机工具记忆（最近使用/次数、常用固定、
+  /// 全部功能目录视图、购物清单筛选记忆）；不修改场景、字号、本周起始日、家庭共享开关、
+  /// 未识别的扩展字段，也不触碰任何业务数据或其他成员的设置。
+  void _restoreDefaultLayout() {
+    if (_saving) return;
+    final scope = _state == null ? null : featureScopeIdOf(_state!);
+    setState(() {
+      _unknownOrder = <String>[];
+      _order = <String>[...HomeCardIds.defaultOrder];
+      _hidden = <String>{
+        for (final id in _knownIds)
+          if (!_order.contains(id)) id,
+      }..remove(HomeCardIds.quick);
+      _pinned = <String>{};
+      _sizes = <String, String>{};
+      _display = <String, String>{};
+      _density = HomePrefs.densityCompact;
+      _resetToolMemoryScope = scope;
+    });
+  }
+
+  Widget _resetChecklistRow(String keyName, String text) {
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(top: 2),
+            child: Icon(
+              Icons.check_circle_outline,
+              size: 16,
+              color: cs.primary,
+            ),
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(text, key: ValueKey(keyName), style: tt.bodyMedium),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _confirmRestoreDefaultLayout() async {
+    if (_saving) return;
+    final scope = _state == null ? null : featureScopeIdOf(_state!);
+    final tt = Theme.of(context).textTheme;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('恢复默认偏好？'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                scope == null
+                    ? '当前账号尚未确认，仅重置当前成员的以下布局草稿：'
+                    : '仅重置当前已确认账号 / 当前成员的以下偏好：',
+              ),
+              const SizedBox(height: 8),
+              _resetChecklistRow(
+                'home_pref_reset_item_layout',
+                '首页卡片顺序、固定与隐藏状态（恢复默认模块）',
+              ),
+              _resetChecklistRow(
+                'home_pref_reset_item_size_density',
+                '卡片尺寸与展示方式、首页密度（恢复紧凑）',
+              ),
+              if (scope != null) ...[
+                _resetChecklistRow(
+                  'home_pref_reset_item_recent',
+                  '「最近使用」与功能使用次数（清空本机记录）',
+                ),
+                _resetChecklistRow(
+                  'home_pref_reset_item_favorites',
+                  '「常用工具」固定项（恢复默认 8 项）',
+                ),
+                _resetChecklistRow(
+                  'home_pref_reset_item_directory_view',
+                  '「全部功能」目录视图（恢复仅常用、图标网格）',
+                ),
+                _resetChecklistRow(
+                  'home_pref_reset_item_list_filter',
+                  '家庭购物清单筛选记忆（恢复不记住、显示全部）',
+                ),
+              ],
+              if (scope == null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 2, bottom: 6),
+                  child: Text(
+                    '当前账号尚未确认：本次只重置本页布局草稿；为免误删其他账号的本机记忆，'
+                    '不会清除最近使用、常用固定、目录视图或清单筛选记忆。',
+                    key: const ValueKey('home_pref_reset_unconfirmed_note'),
+                    style: tt.bodySmall,
+                  ),
+                ),
+              const SizedBox(height: 6),
+              Text(
+                '不重置：使用场景、字号、本周起始日、家庭共享开关，以及业务记录、草稿、'
+                '共享授权和其他成员设置；未知扩展字段也保留。',
+                key: const ValueKey('home_pref_reset_keep_note'),
+                style: tt.bodySmall,
+              ),
+              const SizedBox(height: 6),
+              Text(
+                scope == null
+                    ? '确认后只改变本页草稿；点击本页「保存」后才会写入布局。取消不会改动任何内容。'
+                    : '确认后先重置本页草稿；点击本页「保存」后写入布局，并清除当前账号的上述本机记忆。'
+                          '取消不会改动任何内容。',
+                key: const ValueKey('home_pref_reset_apply_note'),
+                style: tt.bodySmall,
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            key: const ValueKey('home_pref_reset_default_cancel'),
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const ValueKey('home_pref_reset_default_confirm'),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('恢复默认'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true && mounted) _restoreDefaultLayout();
+  }
+
   void _selectScene(String key) {
     setState(() => _scene = key);
     final preset = HomePreset.byKey(key);
@@ -430,6 +574,8 @@ class _HomePreferencesPageState extends State<HomePreferencesPage> {
       return;
     }
     final gen = ++_saveGeneration;
+    // 「恢复默认」确认后：保存成功时只清理确认当时那个已确认账号的本机工具记忆。
+    final resetScope = _resetToolMemoryScope;
     // H11：新的保存会话从 idle 开始；旧回包以 generation 校验后丢弃。
     s.homePrefsSavePhase = HomePrefsSavePhase.idle;
     s.homePrefsSaveError = null;
@@ -473,6 +619,13 @@ class _HomePreferencesPageState extends State<HomePreferencesPage> {
           const SnackBar(content: Text('尚未找到当前成员，无法保存偏好')),
         );
         return;
+      }
+      if (resetScope != null) {
+        if (featureScopeIdOf(s) == resetScope) {
+          await clearScopedToolMemoryPrefs(resetScope);
+        }
+        _resetToolMemoryScope = null;
+        if (!mounted || gen != _saveGeneration) return;
       }
       if (s.homePrefsSavePhase == HomePrefsSavePhase.pending) {
         // 本机已保存、远端待同步：保留草稿停留在本页，可重试或恢复原值。
@@ -530,12 +683,14 @@ class _HomePreferencesPageState extends State<HomePreferencesPage> {
         _loadFromState();
         // 本机当前值已是原值；保留 original 作为重试 / 再次恢复的目标。
         _initialHomeJson = original;
+        _resetToolMemoryScope = null;
         _saving = false;
       });
       return;
     }
     setState(() {
       _loadFromState();
+      _resetToolMemoryScope = null;
       _saving = false;
     });
     ScaffoldMessenger.of(context).showSnackBar(
@@ -618,11 +773,25 @@ class _HomePreferencesPageState extends State<HomePreferencesPage> {
             ),
           ),
 
+          // 存储位置说明：每个偏好分区下方都有对应的「本机 / 同步」标记。
+          Padding(
+            padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
+            child: Text(
+              '存储说明：标注「本机 + 账号同步」的项先保存在本机，连接服务器后同步到当前成员账号；'
+              '标注「仅本机」的项只保存在本机 SharedPreferences，不上传，按已确认账号分别记住。',
+              key: const ValueKey('home_pref_storage_legend'),
+              style: tt.bodySmall,
+            ),
+          ),
+
           // 2. 场景预设（点选即套用该场景的卡片组合 + 尺寸）。
           _section(
             title: '使用场景',
             hint: '选择场景会套用对应的一屏模块组合与尺寸（学生/工作/轮班/家庭/个人）；'
                 '旧「标准/长辈」模式会归入个人生活，字号保留',
+            storageKey: 'home_pref_storage_scene',
+            storageText: '本机 + 账号同步',
+            storageIcon: Icons.sync_outlined,
             child: Wrap(
               spacing: 8,
               runSpacing: 6,
@@ -642,6 +811,9 @@ class _HomePreferencesPageState extends State<HomePreferencesPage> {
           _section(
             title: '字号',
             hint: '当前 ${(_fontScale * 100).round()}% · 保存后全局生效',
+            storageKey: 'home_pref_storage_font',
+            storageText: '本机 + 账号同步',
+            storageIcon: Icons.sync_outlined,
             child: Wrap(
               spacing: 8,
               runSpacing: 6,
@@ -663,6 +835,9 @@ class _HomePreferencesPageState extends State<HomePreferencesPage> {
           _section(
             title: '本周起始日',
             hint: '影响「本周视图」和按周统计的起始日',
+            storageKey: 'home_pref_storage_week_start',
+            storageText: '本机 + 账号同步',
+            storageIcon: Icons.sync_outlined,
             child: SegmentedButton<int>(
               key: const ValueKey('home_pref_week_start'),
               showSelectedIcon: false,
@@ -690,6 +865,9 @@ class _HomePreferencesPageState extends State<HomePreferencesPage> {
           _section(
             title: '首页密度',
             hint: '紧凑：信息更密集；舒适：行距更宽松',
+            storageKey: 'home_pref_storage_density',
+            storageText: '本机 + 账号同步',
+            storageIcon: Icons.sync_outlined,
             child: SegmentedButton<String>(
               key: const ValueKey('home_pref_density'),
               showSelectedIcon: false,
@@ -729,6 +907,19 @@ class _HomePreferencesPageState extends State<HomePreferencesPage> {
                         Text('家庭共享', style: tt.titleMedium),
                         const SizedBox(height: 2),
                         Text('只影响我自己的默认行为，可随时关闭', style: tt.bodySmall),
+                        const SizedBox(height: 4),
+                        _storageBadge(
+                          keyName: 'home_pref_storage_share',
+                          text: '家庭共享偏好 · 账号同步',
+                          icon: Icons.family_restroom_outlined,
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          '三项先保存到当前成员的 home_json（本机 + 账号同步），保存时也更新'
+                          '家庭共享服务的 trips 模块；不改变其他成员的设置。',
+                          key: const ValueKey('home_pref_storage_share_note'),
+                          style: tt.bodySmall,
+                        ),
                       ],
                     ),
                   ),
@@ -760,6 +951,51 @@ class _HomePreferencesPageState extends State<HomePreferencesPage> {
                   subtitle: const Text('接收家庭动态与共享内容的提醒'),
                   value: _notifyFamily,
                   onChanged: (v) => setState(() => _notifyFamily = v),
+                ),
+              ],
+            ),
+          ),
+
+          // 8. 本机工具记忆：只读说明，供用户确认存储位置与恢复默认范围。
+          _section(
+            title: '工具目录记忆（仅本机）',
+            hint:
+                '以下内容不上传服务端，也不随账号同步；切换账号不读取对方记录，'
+                '未确认账号时不读不写。',
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _memoryRow(
+                  keyName: 'home_pref_memory_recent',
+                  title: '最近使用分区',
+                  storageKey: 'home_pref_storage_recent',
+                  description:
+                      '记录最近打开的功能与使用次数，用于「全部功能」的最近使用/常用；'
+                      '不跨账号。',
+                ),
+                _memoryRow(
+                  keyName: 'home_pref_memory_favorites',
+                  title: '常用工具固定',
+                  storageKey: 'home_pref_storage_favorites',
+                  description:
+                      '「全部功能」与首页「我的常用」里固定的工具顺序；'
+                      '未确认身份时不读取或清除旧账号的固定项。',
+                ),
+                _memoryRow(
+                  keyName: 'home_pref_memory_directory_view',
+                  title: '全部功能目录视图偏好',
+                  storageKey: 'home_pref_storage_directory_view',
+                  description:
+                      '记住「仅常用 / 全部」和「图标网格 / 说明」；默认均为关闭，'
+                      '未确认身份时不读不写，旧全局 key 不读取。',
+                ),
+                _memoryRow(
+                  keyName: 'home_pref_memory_list_filter',
+                  title: '家庭购物清单筛选记忆',
+                  storageKey: 'home_pref_storage_list_filter',
+                  description:
+                      '在家庭购物清单开启「记住筛选」后才保存；默认关闭、不记住，'
+                      '切换账号不读取。',
                 ),
               ],
             ),
@@ -884,7 +1120,32 @@ class _HomePreferencesPageState extends State<HomePreferencesPage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text('模块管理', style: tt.titleMedium),
+                  Row(
+                    children: [
+                      Expanded(child: Text('模块管理', style: tt.titleMedium)),
+                      TextButton.icon(
+                        key: const ValueKey('home_pref_reset_default'),
+                        onPressed: _saving
+                            ? null
+                            : _confirmRestoreDefaultLayout,
+                        icon: const Icon(Icons.restore_rounded, size: 18),
+                        label: const Text('恢复默认'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  _storageBadge(
+                    keyName: 'home_pref_storage_modules',
+                    text: '本机 + 账号同步',
+                    icon: Icons.sync_outlined,
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '固定、隐藏、排序、尺寸、展示方式和密度先存本机当前成员；保存后同步到'
+                    '当前成员账号（member-settings.home_json）。',
+                    key: const ValueKey('home_pref_storage_modules_note'),
+                    style: tt.bodySmall,
+                  ),
                   const SizedBox(height: 2),
                   Text(
                     '拖动左侧手柄调整顺序；点 S/M/L 切换尺寸；关闭开关移出首页，'
@@ -1239,10 +1500,74 @@ class _HomePreferencesPageState extends State<HomePreferencesPage> {
     );
   }
 
+  /// 存储位置小标签（本机 / 账号同步 / 家庭共享），随分区一起显示。
+  Widget _storageBadge({
+    required String keyName,
+    required String text,
+    IconData icon = Icons.phone_android_outlined,
+  }) {
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    return Container(
+      key: ValueKey(keyName),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(
+        color: cs.secondaryContainer,
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 13, color: cs.onSecondaryContainer),
+          const SizedBox(width: 4),
+          Flexible(
+            child: Text(
+              text,
+              style: tt.labelSmall?.copyWith(color: cs.onSecondaryContainer),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _memoryRow({
+    required String keyName,
+    required String title,
+    required String storageKey,
+    required String description,
+  }) {
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    return Container(
+      key: ValueKey(keyName),
+      width: double.infinity,
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerHighest.withValues(alpha: 0.55),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(title, style: tt.titleSmall),
+          const SizedBox(height: 4),
+          _storageBadge(keyName: storageKey, text: '仅本机 · 按账号分别保存，不上传'),
+          const SizedBox(height: 4),
+          Text(description, style: tt.bodySmall),
+        ],
+      ),
+    );
+  }
+
   Widget _section({
     required String title,
     String? hint,
     required Widget child,
+    String? storageKey,
+    String? storageText,
+    IconData storageIcon = Icons.phone_android_outlined,
   }) {
     final tt = Theme.of(context).textTheme;
     return Card(
@@ -1252,6 +1577,14 @@ class _HomePreferencesPageState extends State<HomePreferencesPage> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(title, style: tt.titleMedium),
+            if (storageText != null) ...[
+              const SizedBox(height: 4),
+              _storageBadge(
+                keyName: storageKey ?? 'home_pref_storage_unknown',
+                text: storageText,
+                icon: storageIcon,
+              ),
+            ],
             if (hint != null) ...[
               const SizedBox(height: 2),
               Text(hint, style: tt.bodySmall),

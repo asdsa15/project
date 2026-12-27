@@ -467,6 +467,7 @@ class PickupCard {
     required this.reminders,
     required this.ownerContext,
     required this.ownerCheckRequired,
+    this.familyMessageId,
   });
 
   final String id;
@@ -499,7 +500,16 @@ class PickupCard {
   final PickupOwnerContext? ownerContext;
   final bool ownerCheckRequired;
 
+  /// 已发到家庭群时对应那条聊天消息的 id（服务端只存引用匹配，不含正文）。
+  final String? familyMessageId;
+
   bool get isActive => status == 'open' || status == 'accepted' || status == 'picked_up';
+
+  /// 是否已经把这张卡片的引用发到过家庭群（原消息被删后再次分享会重建一条新引用）。
+  bool get sharedToFamilyChat => (familyMessageId ?? '').trim().isNotEmpty;
+
+  /// 货主在活动阶段可把卡片引用发到家庭群 / 重发同一引用。
+  bool get showOwnerShare => isOwner && isActive;
 
   String get displayTitle => safeSharedTitle(title);
   String? get displayStation => safeSharedStation(station);
@@ -606,6 +616,29 @@ class PickupCard {
           ? PickupOwnerContext.fromJson(pickupMap(context))
           : null,
       ownerCheckRequired: _bool(json['owner_check_required']),
+      familyMessageId: _optStr(json['family_message_id']),
+    );
+  }
+}
+
+/// POST /api/pickup-cards/:id/share 的返回：只带引用（消息 id）与是否本次新建。
+class PickupShareResult {
+  const PickupShareResult({
+    required this.card,
+    required this.messageId,
+    required this.created,
+  });
+
+  final PickupCard card;
+  final String messageId;
+  final bool created;
+
+  factory PickupShareResult.fromJson(Map<String, dynamic> json) {
+    final msg = pickupMap(json['message']);
+    return PickupShareResult(
+      card: PickupCard.fromJson(pickupMap(json['card'])),
+      messageId: _str(msg['id']),
+      created: _bool(json['created']),
     );
   }
 }

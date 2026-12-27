@@ -411,6 +411,7 @@ class _AutoRecordGuidePageState extends State<AutoRecordGuidePage>
   CaptureHealth? _health;
   bool _loading = true;
   bool _opening = false;
+  bool _retryingOutbox = false;
   int _loadSeq = 0;
 
   DateTime _now() => widget.now?.call() ?? DateTime.now();
@@ -664,6 +665,9 @@ class _AutoRecordGuidePageState extends State<AutoRecordGuidePage>
       lastSyncTime: state?.lastSyncTime,
       hasLocalState: state != null,
     );
+    final primaryAction = autoRecordPrimaryAction(status);
+    final permissionOff = health.available && !health.notificationAccess;
+    final failedUpload = state?.failedOutboxCount ?? 0;
     return AppCard(
       key: const ValueKey('guide_status_overview'),
       padding: const EdgeInsets.all(14),
@@ -732,14 +736,81 @@ class _AutoRecordGuidePageState extends State<AutoRecordGuidePage>
             _buildStatusFact(context, status.facts[i]),
           ],
           const SizedBox(height: 8),
-          SizedBox(
-            width: double.infinity,
-            child: FilledButton.tonalIcon(
-              key: const ValueKey('auto_record_import_bills_btn'),
-              onPressed: () => unawaited(_openBillImport()),
-              icon: const Icon(Icons.upload_file_outlined, size: 18),
-              label: const Text('补导账单'),
+          if (failedUpload > 0) ...[
+            Container(
+              key: const ValueKey('auto_record_status_upload_issue'),
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: cs.errorContainer,
+                borderRadius: BorderRadius.circular(kRadiusControl),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(
+                    Icons.cloud_off_outlined,
+                    size: 18,
+                    color: cs.onErrorContainer,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '有 $failedUpload 笔上传失败，可重试或稍后再试；'
+                      '仅统计离线写队列，不含本机待核验账单。',
+                      style: tt.bodySmall?.copyWith(
+                        color: cs.onErrorContainer,
+                        height: 1.4,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
             ),
+            const SizedBox(height: 10),
+          ],
+          // 按状态给不同的直达操作：权限关闭 → 去授权；上传失败 → 重试；
+          // 尚未捕获 / 近期无捕获 → 主推补导账单。补导入口始终可达。
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              if (permissionOff)
+                FilledButton.icon(
+                  key: const ValueKey('auto_record_authorize_btn'),
+                  onPressed: () => unawaited(
+                    _openSetting(_service.openNotificationSettings, '通知使用权'),
+                  ),
+                  icon: const Icon(
+                    Icons.notifications_active_outlined,
+                    size: 18,
+                  ),
+                  label: const Text('去授权通知'),
+                ),
+              if (failedUpload > 0)
+                FilledButton.icon(
+                  key: const ValueKey('auto_record_retry_upload_btn'),
+                  onPressed: _retryingOutbox
+                      ? null
+                      : () => unawaited(_retryOutboxUpload()),
+                  icon: const Icon(Icons.refresh, size: 18),
+                  label: Text(_retryingOutbox ? '正在重试…' : '重试上传'),
+                ),
+              if (primaryAction == AutoRecordStatusAction.importBills)
+                FilledButton.icon(
+                  key: const ValueKey('auto_record_import_bills_btn'),
+                  onPressed: () => unawaited(_openBillImport()),
+                  icon: const Icon(Icons.upload_file_outlined, size: 18),
+                  label: const Text('补导账单'),
+                )
+              else
+                FilledButton.tonalIcon(
+                  key: const ValueKey('auto_record_import_bills_btn'),
+                  onPressed: () => unawaited(_openBillImport()),
+                  icon: const Icon(Icons.upload_file_outlined, size: 18),
+                  label: const Text('补导账单'),
+                ),
+            ],
           ),
           const SizedBox(height: 6),
           Text(
@@ -815,6 +886,31 @@ class _AutoRecordGuidePageState extends State<AutoRecordGuidePage>
       MaterialPageRoute<void>(builder: (_) => BillImportPage(state: state)),
     );
     if (mounted) unawaited(_load());
+  }
+
+  /// 从状态卡直接重试离线写队列里失败 / 待上传的条目，并给出剩余数量。
+  Future<void> _retryOutboxUpload() async {
+    final state = _state;
+    if (state == null || _retryingOutbox) {
+      if (state == null && mounted) {
+        _snack('本机离线队列暂不可用，请先完成登录后重试');
+      }
+      return;
+    }
+    setState(() => _retryingOutbox = true);
+    try {
+      final res = await state.flushOutbox(includeFailed: true);
+      if (!mounted) return;
+      final left = res.pendingRemaining + res.failedRemaining;
+      _snack(left == 0 ? '离线队列已全部上传' : '已重试，仍有 $left 笔待上传或失败');
+    } catch (_) {
+      if (mounted) _snack('重试未完成，请检查网络后再试');
+    } finally {
+      if (mounted) {
+        setState(() => _retryingOutbox = false);
+        unawaited(_load());
+      }
+    }
   }
 
   ({String title, String subtitle, IconData icon}) _overallCopy(

@@ -41,7 +41,8 @@ export type WeeklyDecisionSourceType =
   | 'todo'
   | 'subscription'
   | 'recurring_rule'
-  | 'reimbursement';
+  | 'reimbursement'
+  | 'after_sales_item';
 export type WeeklyDecisionAction = 'done' | 'snooze' | 'ignore';
 export type WeeklyDecisionDoneMeaning = 'accept_handoff' | 'complete_todo' | 'acknowledge';
 
@@ -541,16 +542,26 @@ function collectRecurringCandidates(db: Db, memberId: string, scope: WeeklyDecis
   return out;
 }
 
+function yuanText(cents: number): string {
+  return (Math.max(0, Math.round(cents)) / 100).toFixed(2);
+}
+
+/**
+ * 报销待到账：只取本人名下 open/partial 的报销单。
+ * 摘要文案与退款/售后明确区分；部分到账时带出剩余金额（分 → 元，保留两位）。
+ */
 function collectReimbursementCandidates(db: Db, memberId: string, scope: WeeklyDecisionScope): InternalCandidate[] {
   if (scope !== 'personal') return []; // 私有账务，绝不进入家庭队列
   if (!tableExists(db, 'reimbursements')) return []; // 模块表不存在时静默跳过，不硬依赖
   const cols = tableColumns(db, 'reimbursements');
   if (!cols.has('id') || !cols.has('owner_id') || !cols.has('title') || !cols.has('status')) return [];
   const dueExpr = cols.has('due_date') ? 'due_date' : 'NULL AS due_date';
+  const expectedExpr = cols.has('expected_amount_cents') ? 'expected_amount_cents' : 'NULL AS expected_amount_cents';
+  const settledExpr = cols.has('settled_amount_cents') ? 'settled_amount_cents' : 'NULL AS settled_amount_cents';
   const deletedClause = cols.has('deleted_at') ? 'AND deleted_at IS NULL' : '';
   const rows = db
     .prepare(
-      `SELECT id, title, status, ${dueExpr} FROM reimbursements
+      `SELECT id, title, status, ${dueExpr}, ${expectedExpr}, ${settledExpr} FROM reimbursements
         WHERE owner_id = ? AND status IN ('open','partial') ${deletedClause}`,
     )
     .all(memberId) as Row[];
@@ -559,6 +570,15 @@ function collectReimbursementCandidates(db: Db, memberId: string, scope: WeeklyD
     const id = str(r['id']);
     const due = str(r['due_date']).trim().slice(0, 10) || null;
     const partial = str(r['status']) === 'partial';
+    let partialLabel = '部分到账';
+    if (partial) {
+      const expected = Number(r['expected_amount_cents']);
+      const settled = Number(r['settled_amount_cents']);
+      if (Number.isFinite(expected) && Number.isFinite(settled)) {
+        const remaining = Math.max(0, Math.round(expected) - Math.max(0, Math.round(settled)));
+        if (remaining > 0) partialLabel = `部分到账，剩余 ${yuanText(remaining)} 元`;
+      }
+    }
     out.push({
       id: `${scope}:reimbursement:${id}`,
       scope,
@@ -567,7 +587,7 @@ function collectReimbursementCandidates(db: Db, memberId: string, scope: WeeklyD
       source_id: id,
       due,
       when: due,
-      summary: `${partial ? '退款待到账（部分）' : '退款待到账'}：${sanitizeText(r['title'])}`,
+      summary: `${partial ? `报销待到账（${partialLabel}）` : '报销待到账'}：${sanitizeText(r['title'])}`,
       route: `/reimbursements/${encodeURIComponent(id)}`,
       route_hint: `/reimbursements/${encodeURIComponent(id)}`,
       api_path: `/api/reimbursements/${encodeURIComponent(id)}`,
@@ -575,6 +595,89 @@ function collectReimbursementCandidates(db: Db, memberId: string, scope: WeeklyD
       actions: ['done', 'snooze', 'ignore'],
       done_meaning: 'acknowledge',
       _key: `reimbursement:${id}`,
+      _bucket: 2,
+      _dateKey: due ?? '9999-12-31',
+      _tie: '',
+    });
+  }
+  return out;
+}
+
+/**
+ * 售后退货待到账：仅本人售后单中 resolution='return' 且状态为
+ * awaiting_refund / partially_refunded、剩余可退金额 > 0 的条目。
+ *
+ * - 寄回（return_shipped）、换货、资产、保修、已结清条目一律不算退款待到账；
+ * - 实际到账只认 after_sales_refunds 的登记（与已确认流水关联是售后模块的职责），
+ *   本收集器只做只读投影，不写任何售后/退款表；
+ * - 身份用「原售后单 id + 条目 id」复合，避免同名条目或跨单冲突；
+ * - 期限只取条目上已确认的 deadline，缺失/非法时为 null（不猜、不用今天兜底）；
+ * - 仅进入本人 personal 队列，绝不进入 family。
+ */
+function collectAfterSalesItemCandidates(db: Db, memberId: string, scope: WeeklyDecisionScope): InternalCandidate[] {
+  if (scope !== 'personal') return [];
+  if (!tableExists(db, 'after_sales_cases') || !tableExists(db, 'after_sales_items')) return [];
+  const caseCols = tableColumns(db, 'after_sales_cases');
+  const itemCols = tableColumns(db, 'after_sales_items');
+  for (const col of ['id', 'owner_id', 'title']) {
+    if (!caseCols.has(col)) return [];
+  }
+  for (const col of ['id', 'case_id', 'owner_id', 'name', 'resolution', 'status', 'refundable_cents']) {
+    if (!itemCols.has(col)) return [];
+  }
+  const itemDeadlineExpr = itemCols.has('deadline') ? 'i.deadline AS item_deadline' : 'NULL AS item_deadline';
+  const caseDeadlineExpr = caseCols.has('deadline') ? 'c.deadline AS case_deadline' : 'NULL AS case_deadline';
+  const refundsReady = tableExists(db, 'after_sales_refunds') && tableColumns(db, 'after_sales_refunds').has('amount_cents');
+  const refundedExpr = refundsReady
+    ? `COALESCE((SELECT SUM(r.amount_cents) FROM after_sales_refunds r
+                 WHERE r.item_id = i.id AND r.case_id = i.case_id AND r.owner_id = i.owner_id), 0)`
+    : '0';
+  const rows = db
+    .prepare(
+      `SELECT i.id AS item_id, i.case_id AS case_id, i.name AS item_name, i.status AS status,
+              i.refundable_cents AS refundable_cents, ${itemDeadlineExpr}, ${caseDeadlineExpr},
+              c.title AS case_title, ${refundedExpr} AS refunded_cents
+         FROM after_sales_items i
+         JOIN after_sales_cases c ON c.id = i.case_id AND c.owner_id = i.owner_id
+        WHERE i.owner_id = ? AND i.resolution = 'return'
+          AND i.status IN ('awaiting_refund','partially_refunded')`,
+    )
+    .all(memberId) as Row[];
+  const out: InternalCandidate[] = [];
+  for (const r of rows) {
+    const caseId = str(r['case_id']);
+    const itemId = str(r['item_id']);
+    if (!caseId || !itemId) continue;
+    const refundableRaw = Number(r['refundable_cents']);
+    const refundedRaw = Number(r['refunded_cents']);
+    const refundable = Number.isFinite(refundableRaw) ? Math.max(0, Math.round(refundableRaw)) : 0;
+    const refunded = Number.isFinite(refundedRaw) ? Math.max(0, Math.round(refundedRaw)) : 0;
+    // 与 after-sales.ts computeAfterSalesItemMoney 同口径：已退封顶于可退，剩余 > 0 才算待收。
+    const remaining = refundable - Math.min(refundable, refunded);
+    if (remaining <= 0) continue;
+    const deadlineRaw = str(r['item_deadline']).trim().slice(0, 10);
+    const due = validDay(deadlineRaw) ? deadlineRaw : null;
+    const sourceId = `${caseId}:${itemId}`;
+    const status = str(r['status']);
+    const partial = status === 'partially_refunded';
+    const itemName = sanitizeText(r['item_name']);
+    out.push({
+      // 稳定 id：<scope>:after_sales_item:<case_id>:<item_id>。
+      id: `${scope}:after_sales_item:${sourceId}`,
+      scope,
+      kind: 'refund',
+      source_type: 'after_sales_item',
+      source_id: sourceId,
+      due,
+      when: due,
+      summary: `${partial ? `售后退货部分到账（剩余 ${yuanText(remaining)} 元）` : '售后退货待到账'}：${itemName}`,
+      route: `/after-sales/${encodeURIComponent(caseId)}/${encodeURIComponent(itemId)}`,
+      route_hint: `/after-sales/${encodeURIComponent(caseId)}/${encodeURIComponent(itemId)}`,
+      api_path: `/api/after-sales/${encodeURIComponent(caseId)}`,
+      actionable: true,
+      actions: ['done', 'snooze', 'ignore'],
+      done_meaning: 'acknowledge',
+      _key: `after_sales_item:${caseId}:${itemId}`,
       _bucket: 2,
       _dateKey: due ?? '9999-12-31',
       _tie: '',
@@ -598,6 +701,7 @@ function collectUniqueCandidates(db: Db, memberId: string, scope: WeeklyDecision
     ...collectHandoffCandidates(db, memberId, scope),
     ...collectTodoCandidates(db, memberId, scope, today),
     ...collectReimbursementCandidates(db, memberId, scope),
+    ...collectAfterSalesItemCandidates(db, memberId, scope),
     ...collectSubscriptionCandidates(db, scope, today),
     ...collectRecurringCandidates(db, memberId, scope, today),
   ];

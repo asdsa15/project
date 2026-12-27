@@ -31,7 +31,7 @@ class _FamilyFakeState extends AppState {
 
 const List<String> _hubTitles = <String>[
   '本次买了什么',
-  '取件码与驿站',
+  '家庭代取',
   '找共同空闲',
   '家庭任务',
   '每周待决定',

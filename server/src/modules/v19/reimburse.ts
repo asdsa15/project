@@ -23,6 +23,7 @@ import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { nowIso } from '../../db/index.js';
 import { HttpError } from '../../lib/sync.js';
+import { ensureTxnAllocationIndexes, findTxnAllocationConflict, throwTxnAllocationConflict } from '../../lib/ledger-allocations.js';
 
 /* -------------------------------------------------------------------------- */
 /* 常量与类型                                                                  */
@@ -1021,6 +1022,9 @@ export function deleteReimbursement(
  *  - 0 < settled < expected → partial；settled ≥ expected → settled；
  *  - txn_id 给了必须属于当前成员且未删且 type='income'（不存在/非本人 → 404 txn_not_found；非收入 → 400 txn_not_income），
  *    该到账交易会写入备注标记并在统一口径中不计入普通收入（按 settlement.txn_id 反查）。
+ *  - 跨模块分配互斥（ledger-allocations）：txn_id 已被任一报销结算或售后退款占用 → 409 txn_already_allocated；
+ *    本次金额超过流水金额（分） → 409 txn_allocation_exceeds_amount；归属不一致 → 409 txn_allocation_owner_mismatch。
+ *    校验与 INSERT settlement / 累加 settled_amount / 回写交易备注在同一个 BEGIN IMMEDIATE 写事务内完成，防并发重复占用。
  */
 export function settleReimbursement(
   db: Database.Database,
@@ -1038,37 +1042,47 @@ export function settleReimbursement(
     txnId = body.txn_id.trim();
     if (txnId === '') txnId = null;
   }
-  if (txnId) {
-    const txn = db
-      .prepare(`SELECT id, type, note FROM transactions WHERE id = ? AND owner_id = ? AND deleted_at IS NULL LIMIT 1`)
-      .get(txnId, ownerId) as { id: string; type: string; note: string | null } | undefined;
-    if (!txn) throw new HttpError(404, 'txn_not_found', '关联的到账交易不存在或不属于当前成员');
-    if (txn.type !== 'income') throw new HttpError(400, 'txn_not_income', '仅收入方向的交易可关联报销到账');
-  }
-
-  const row = findOwnRow(db, ownerId, id);
-  if (!row) throw new HttpError(404, 'reimbursement_not_found', '报销单不存在');
-  const settles = loadSettlementsFor(db, id);
-  const eff = reimbursementEffect(row, settles);
-  if (row.status === 'settled' || eff.status === 'settled') {
-    throw new HttpError(409, 'reimbursement_settled', '报销单已结清，不能继续结算');
-  }
-  if (row.status === 'written_off' || eff.status === 'written_off') {
-    throw new HttpError(409, 'reimbursement_written_off', '报销单已核销，不能继续结算');
-  }
-  if (amount > eff.remaining_cents) {
-    throw new HttpError(
-      400,
-      'amount_exceeds_remaining',
-      `结算金额超过剩余应收：剩余 ${eff.remaining_yuan.toFixed(2)} 元（${eff.remaining_cents} 分），本次 ${round2(amount / 100).toFixed(2)} 元`,
-      { remaining_cents: eff.remaining_cents, expected_amount_cents: eff.expected_cents, settled_amount_cents: eff.settled_cents },
-    );
-  }
   const ts = nowIso();
-  const newSettled = eff.settled_cents + amount;
-  const newStatus: ReimbursementStatus = newSettled >= eff.expected_cents ? 'settled' : 'partial';
   const settlementId = randomUUID();
   const run = db.transaction(() => {
+    // 共享分配校验需要的唯一索引：惰性补建，旧库有重复数据时跳过且不改历史
+    ensureTxnAllocationIndexes(db);
+
+    if (txnId) {
+      const txn = db
+        .prepare(`SELECT id, type, note FROM transactions WHERE id = ? AND owner_id = ? AND deleted_at IS NULL LIMIT 1`)
+        .get(txnId, ownerId) as { id: string; type: string; note: string | null } | undefined;
+      if (!txn) throw new HttpError(404, 'txn_not_found', '关联的到账交易不存在或不属于当前成员');
+      if (txn.type !== 'income') throw new HttpError(400, 'txn_not_income', '仅收入方向的交易可关联报销到账');
+    }
+
+    const row = findOwnRow(db, ownerId, id);
+    if (!row) throw new HttpError(404, 'reimbursement_not_found', '报销单不存在');
+    const settles = loadSettlementsFor(db, id);
+    const eff = reimbursementEffect(row, settles);
+    if (row.status === 'settled' || eff.status === 'settled') {
+      throw new HttpError(409, 'reimbursement_settled', '报销单已结清，不能继续结算');
+    }
+    if (row.status === 'written_off' || eff.status === 'written_off') {
+      throw new HttpError(409, 'reimbursement_written_off', '报销单已核销，不能继续结算');
+    }
+    if (amount > eff.remaining_cents) {
+      throw new HttpError(
+        400,
+        'amount_exceeds_remaining',
+        `结算金额超过剩余应收：剩余 ${eff.remaining_yuan.toFixed(2)} 元（${eff.remaining_cents} 分），本次 ${round2(amount / 100).toFixed(2)} 元`,
+        { remaining_cents: eff.remaining_cents, expected_amount_cents: eff.expected_cents, settled_amount_cents: eff.settled_cents },
+      );
+    }
+
+    // 跨模块占用互斥：在权限/状态/剩余应收校验之后、INSERT settlement 之前；同一写事务内先查后写
+    if (txnId) {
+      const conflict = findTxnAllocationConflict(db, { txnId, ownerId, requestedCents: amount });
+      if (conflict) throwTxnAllocationConflict(conflict);
+    }
+
+    const newSettled = eff.settled_cents + amount;
+    const newStatus: ReimbursementStatus = newSettled >= eff.expected_cents ? 'settled' : 'partial';
     db.prepare(
       `INSERT INTO reimbursement_settlements (id, reimbursement_id, txn_id, amount_cents, settled_at) VALUES (?, ?, ?, ?, ?)`,
     ).run(settlementId, id, txnId, amount, settledAt);
@@ -1091,7 +1105,7 @@ export function settleReimbursement(
       }
     }
   });
-  run();
+  run.immediate();
   const view = getReimbursement(db, ownerId, id);
   const settlement = view.settlements.find((s) => s.id === settlementId) ?? {
     id: settlementId,
