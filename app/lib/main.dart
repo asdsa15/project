@@ -3,6 +3,8 @@ import 'package:just_audio_background/just_audio_background.dart';
 import 'services/local_playback.dart';
 import 'services/leisure_store.dart';
 import 'pages/leisure/music_player_page.dart';
+import 'pages/leisure/music_search_page.dart';
+import 'services/native_bridge.dart';
 import 'dart:ui' show PlatformDispatcher;
 
 import 'package:flutter/material.dart';
@@ -91,6 +93,10 @@ class LifeOsApp extends StatefulWidget {
 class _LifeOsAppState extends State<LifeOsApp> with WidgetsBindingObserver {
   final AppState _state = AppState();
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
+  final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
+  bool _consumingMusicShare = false;
+  String? _lastMusicShareText;
+  DateTime? _lastMusicShareAt;
   late final SharedTextInboxWatcher _shareWatcher;
   int _index = 0;
 
@@ -176,6 +182,7 @@ class _LifeOsAppState extends State<LifeOsApp> with WidgetsBindingObserver {
       _localPhaseHandled = true;
       // 未确认身份时 watcher 会跳过（原生草稿保留），确认后由 readiness 自动补消费。
       _shareWatcher.consumeNow();
+      unawaited(_consumeMusicShareAtRoot());
       _syncEventsService();
       // v2.0（widget-drift）：把 AppState 快照推给桌面小组件；冷启动点击深链只处理一次。
       unawaited(WidgetService.instance.syncFromState(_state));
@@ -193,6 +200,7 @@ class _LifeOsAppState extends State<LifeOsApp> with WidgetsBindingObserver {
       unawaited(WidgetService.instance.syncFromState(_state));
       // 后台同步期间新到的分享事件再消费一次（已消费过的不会重复入箱）。
       _shareWatcher.consumeNow();
+      unawaited(_consumeMusicShareAtRoot());
       // 自动消费本机待入账支付通知（无需用户手动点右上角铃铛）。
       if (_state.isConfigured) {
         unawaited(_state.syncPendingPaymentNotifications());
@@ -231,6 +239,35 @@ class _LifeOsAppState extends State<LifeOsApp> with WidgetsBindingObserver {
   void _onLifeOsEvent(LifeOsEvent event) {
     if (event.type == 'reconcile_update') {
       unawaited(_state.refreshReconcileLight());
+    }
+  }
+
+  /// 「分享到 LifeOS 音乐」统一在根部消费：无论当前停在哪个页面或冷启动，都能直接打开音乐搜索。
+  Future<void> _consumeMusicShareAtRoot() async {
+    if (!mounted || _consumingMusicShare || !_state.initLocalReady) return;
+    _consumingMusicShare = true;
+    try {
+      await WidgetsBinding.instance.endOfFrame;
+      final raw = await NativeBridge.consumeMusicShareText();
+      final q = raw == null ? '' : extractSongQueryFromShare(raw);
+      if (q.isEmpty || !mounted) return;
+      final now = DateTime.now();
+      if (_lastMusicShareText == q &&
+          _lastMusicShareAt != null &&
+          now.difference(_lastMusicShareAt!).inSeconds < 5) {
+        return;
+      }
+      final nav = _navigatorKey.currentState;
+      if (nav == null) return;
+      _lastMusicShareText = q;
+      _lastMusicShareAt = now;
+      await nav.push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => MusicSearchPage(state: _state, initialQuery: q),
+        ),
+      );
+    } finally {
+      _consumingMusicShare = false;
     }
   }
 
@@ -432,6 +469,7 @@ class _LifeOsAppState extends State<LifeOsApp> with WidgetsBindingObserver {
       return;
     }
     if (state == AppLifecycleState.resumed) {
+      unawaited(_consumeMusicShareAtRoot());
       final now = DateTime.now();
       final last = _lastResumeAt;
       _lastResumeAt = now;
@@ -543,6 +581,7 @@ class _LifeOsAppState extends State<LifeOsApp> with WidgetsBindingObserver {
       listenable: Listenable.merge([_state.uiRevision, HomeTemplateStore.instance]),
       builder: (context, _) {
         return MaterialApp(
+          navigatorKey: _navigatorKey,
           title: 'LifeOS',
           builder:(ctx,child)=> MediaQuery(
             data:MediaQuery.of(ctx).copyWith(textScaler:TextScaler.linear(_state.fontScale)),

@@ -103,7 +103,6 @@ class _MusicSearchPageState extends State<MusicSearchPage> with WidgetsBindingOb
       });
     }
     _loadDiscovery();
-    _checkMusicShareText();
   }
 
   @override
@@ -118,17 +117,7 @@ class _MusicSearchPageState extends State<MusicSearchPage> with WidgetsBindingOb
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
-      unawaited(_checkMusicShareText());
-    }
-  }
-
-  Future<void> _checkMusicShareText() async {
-    final text = await NativeBridge.consumeMusicShareText();
-    final q = text != null ? extractSongQueryFromShare(text) : '';
-    if (q.isEmpty || !mounted) return;
-    _ctrl.text = q;
-    await _doSearch(q);
+    // 音乐分享文本由应用根部统一消费；此页只响应 initialQuery。
   }
 
   void _onScroll() {

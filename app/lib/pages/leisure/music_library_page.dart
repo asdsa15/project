@@ -16,7 +16,6 @@ import '../../services/app_state.dart';
 import '../../services/leisure_store.dart';
 import '../../services/music_background_service.dart';
 import '../../services/music_stream_helper.dart';
-import '../../services/native_bridge.dart';
 import '../../widgets/leisure/music_atmosphere_background.dart';
 import '../../utils/txt_reader_engine.dart';
 import 'music_player_page.dart';
@@ -135,7 +134,6 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> with WidgetsBinding
     MusicCoverCache.instance.addListener(_changed);
     _loadDiscovery();
     _loadSavedPlaylists();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _checkMusicShareText());
     _repeatOne = _audio.player?.loopMode == LoopMode.one;
     _shuffle = _audio.player?.shuffleModeEnabled ?? false;
     widget.state.addListener(_onMemberCheck);
@@ -173,36 +171,11 @@ class _MusicLibraryPageState extends State<MusicLibraryPage> with WidgetsBinding
     super.dispose();
   }
 
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) unawaited(_checkMusicShareText());
-  }
-
   void _onPlaybackNotice() {
     final msg = _audio.playbackNotice.value;
     if (msg == null || msg.isEmpty || !mounted) return;
     _audio.playbackNotice.value = null;
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
-  }
-
-  /// 系统「分享文本到 LifeOS 音乐」：读取独立分享草稿，自动开搜。
-  Future<void> _checkMusicShareText() async {
-    final raw = await NativeBridge.consumeMusicShareText();
-    if (raw == null || raw.trim().isEmpty || !mounted) return;
-    final q = extractSongQueryFromShare(raw);
-    if (q.isEmpty || !mounted) return;
-    await Navigator.push<void>(
-      context,
-      MaterialPageRoute<void>(
-        builder: (_) => MusicSearchPage(
-          state: widget.state,
-          savedIds: _tracks.map((e) => e.id).toSet(),
-          initialQuery: q,
-          onPlayRemoteTrack: (results, track) => _playRemoteResults(results, track),
-          onSaveRemoteTrack: _saveRemoteTrack,
-        ),
-      ),
-    );
   }
 
   Future<void> _playRemoteResults(List<LeisureRemoteTrack> results, LeisureRemoteTrack track) async {
