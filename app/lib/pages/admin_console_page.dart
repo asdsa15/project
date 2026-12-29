@@ -39,6 +39,7 @@ class AdminConsolePage extends StatefulWidget {
     this.service,
     this.opsService,
     this.elevationStore,
+    this.initialTabIndex = 0,
   });
 
   final AppState state;
@@ -51,6 +52,9 @@ class AdminConsolePage extends StatefulWidget {
 
   /// 测试注入：提权会话存储（缺省进程内单例 [AdminElevationStore.instance]）。
   final AdminElevationStore? elevationStore;
+
+  /// 初始 Tab 索引（0 成员 / 1 AI 配额 / 2 备份 / 3 公告 / 4 运维）。
+  final int initialTabIndex;
 
   @override
   State<AdminConsolePage> createState() => _AdminConsolePageState();
@@ -94,8 +98,20 @@ class _AdminConsolePageState extends State<AdminConsolePage>
   final Map<String, String> _scopeDrafts = <String, String>{};
   final Map<String, Set<String>> _memberDrafts = <String, Set<String>>{};
   final Set<String> _experimentBusy = <String>{};
+  final Set<String> _expandedExperiments = <String>{};
+  final Set<String> _unverifiedExperiments = <String>{};
+  bool _legacyExperimentsExpanded = false;
+  int _experimentsReqSeq = 0;
+  String _accountFingerprint = '';
 
   bool get _isAdmin => widget.state.isAdmin;
+
+  String _currentAccountFingerprint() {
+    final mid = (widget.state.currentMember?['id'] ?? '').toString().trim();
+    final url = widget.state.serverUrl.trim();
+    final key = widget.state.apiKey.trim();
+    return '$url|$key|$mid';
+  }
 
   @override
   void initState() {
@@ -106,11 +122,18 @@ class _AdminConsolePageState extends State<AdminConsolePage>
     _ops = widget.opsService ?? AdminOpsService();
     _ownsOps = widget.opsService == null;
     _elevationStore = widget.elevationStore ?? AdminElevationStore.instance;
-    _tab = TabController(length: 5, vsync: this);
+    final initialTab = widget.initialTabIndex.clamp(0, 4);
+    _tab = TabController(length: 5, vsync: this, initialIndex: initialTab);
     _tab.addListener(_onTabChanged);
+    _accountFingerprint = _currentAccountFingerprint();
+    widget.state.addListener(_onAppStateChanged);
     if (_isAdmin) {
       _loading = true;
       unawaited(_fetchAll());
+      if (initialTab == 4) {
+        unawaited(_fetchOps());
+        unawaited(_loadExperiments());
+      }
     } else {
       _loading = false;
     }
@@ -118,11 +141,37 @@ class _AdminConsolePageState extends State<AdminConsolePage>
 
   @override
   void dispose() {
+    widget.state.removeListener(_onAppStateChanged);
     _tab.removeListener(_onTabChanged);
     _tab.dispose();
     if (_ownsService) _service.close();
     if (_ownsOps) _ops.close();
     super.dispose();
+  }
+
+  void _onAppStateChanged() {
+    final next = _currentAccountFingerprint();
+    if (next == _accountFingerprint) return;
+    _accountFingerprint = next;
+    _experimentsReqSeq++;
+    if (!mounted) return;
+    setState(() {
+      _opsSnapshot = null;
+      _opsError = null;
+      _experiments = const <FeatureExperiment>[];
+      _experimentsLoaded = false;
+      _experimentsLoading = false;
+      _experimentsError = null;
+      _scopeDrafts.clear();
+      _memberDrafts.clear();
+      _experimentBusy.clear();
+      _expandedExperiments.clear();
+      _unverifiedExperiments.clear();
+    });
+    if (_isAdmin && _tab.index == 4) {
+      unawaited(_fetchOps());
+      unawaited(_loadExperiments());
+    }
   }
 
   void _onTabChanged() {
@@ -261,58 +310,106 @@ class _AdminConsolePageState extends State<AdminConsolePage>
     }
   }
 
-  Future<void> _loadExperiments() async {
-    if (_experimentsLoading) return;
+  bool _setsEqual(Set<String> a, Set<String> b) =>
+      a.length == b.length && a.containsAll(b);
+
+  bool _isExperimentDirty(FeatureExperiment e) {
+    final draftScope = _scopeDrafts[e.id] ?? (e.scopeKnown ? e.scope : '');
+    if (draftScope.isEmpty) return false;
+    final baselineScope = e.scopeKnown ? e.scope : '';
+    if (draftScope != baselineScope) return true;
+    if (draftScope == 'selected') {
+      final draftMembers = _memberDrafts[e.id] ?? e.memberIds.toSet();
+      if (!_setsEqual(draftMembers, e.memberIds.toSet())) return true;
+    }
+    return false;
+  }
+
+  Future<void> _loadExperiments({bool preserveOtherDrafts = false, String? resetDraftForId}) async {
+    if (_experimentsLoading && !preserveOtherDrafts) return;
+    final seq = ++_experimentsReqSeq;
+    final fp = _accountFingerprint;
     setState(() => _experimentsLoading = true);
     try {
       final list = await _ops.listExperiments();
-      if (!mounted) return;
+      if (!mounted || seq != _experimentsReqSeq || fp != _accountFingerprint) return;
+      final prevDirtyIds = <String>{};
+      if (preserveOtherDrafts) {
+        for (final prev in _experiments) {
+          if (prev.id != resetDraftForId && _isExperimentDirty(prev)) {
+            prevDirtyIds.add(prev.id);
+          }
+        }
+      }
       setState(() {
         _experiments = list;
         _experimentsLoaded = true;
         _experimentsLoading = false;
         _experimentsError = null;
+        if (resetDraftForId != null) {
+          _unverifiedExperiments.remove(resetDraftForId);
+        } else if (!preserveOtherDrafts) {
+          _unverifiedExperiments.clear();
+        }
+        final nextScopes = <String, String>{};
+        final nextMembers = <String, Set<String>>{};
+        for (final item in list) {
+          if (preserveOtherDrafts && prevDirtyIds.contains(item.id)) {
+            nextScopes[item.id] = _scopeDrafts[item.id] ?? (item.scopeKnown ? item.scope : '');
+            nextMembers[item.id] = Set<String>.of(_memberDrafts[item.id] ?? item.memberIds.toSet());
+          } else {
+            nextScopes[item.id] = item.scopeKnown ? item.scope : '';
+            nextMembers[item.id] = item.memberIds.toSet();
+          }
+        }
         _scopeDrafts
           ..clear()
-          ..addEntries(list.map((e) => MapEntry(e.id, e.scope)));
+          ..addAll(nextScopes);
         _memberDrafts
           ..clear()
-          ..addEntries(list.map((e) => MapEntry(e.id, e.memberIds.toSet())));
+          ..addAll(nextMembers);
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || seq != _experimentsReqSeq || fp != _accountFingerprint) return;
       setState(() {
         _experimentsLoading = false;
         _experimentsLoaded = true;
-        _experimentsError = _messageOf(e);
+        if (!preserveOtherDrafts) {
+          _experimentsError = _messageOf(e);
+        }
       });
+      if (preserveOtherDrafts) rethrow;
     }
   }
 
   Future<void> _saveExperiment(FeatureExperiment e) async {
     if (_experimentBusy.contains(e.id)) return;
-    final scope = _scopeDrafts[e.id] ?? e.scope;
+    final scope = _scopeDrafts[e.id] ?? (e.scopeKnown ? e.scope : '');
     final memberIds = (_memberDrafts[e.id] ?? <String>{}).toList(growable: false);
+    if (scope.isEmpty) {
+      _snack('请先选择一个生效范围');
+      return;
+    }
     if (scope == 'selected' && memberIds.isEmpty) {
       _snack('选择「指定成员」时至少勾选一名成员');
       return;
     }
+    final fp = _accountFingerprint;
     setState(() => _experimentBusy.add(e.id));
     try {
       final updated = await _ops.updateExperiment(e.id, scope: scope, memberIds: memberIds);
-      if (!mounted) return;
+      if (!mounted || fp != _accountFingerprint) return;
       setState(() {
-        _experimentBusy.remove(e.id);
         _experiments = <FeatureExperiment>[
           for (final x in _experiments)
             if (x.id == e.id)
-              FeatureExperiment(
-                id: x.id,
-                label: x.label,
+              x.copyWith(
                 scope: updated.scope,
                 memberIds: updated.memberIds,
-                updatedAt: updated.updatedAt,
-                description: x.description.isEmpty ? updated.description : x.description,
+                configured: true,
+                scopeKnown: updated.scopeKnown,
+                updatedBy: updated.updatedBy.isNotEmpty ? updated.updatedBy : x.updatedBy,
+                updatedAt: updated.updatedAt.isNotEmpty ? updated.updatedAt : x.updatedAt,
               )
             else
               x,
@@ -320,9 +417,21 @@ class _AdminConsolePageState extends State<AdminConsolePage>
         _scopeDrafts[e.id] = updated.scope;
         _memberDrafts[e.id] = updated.memberIds.toSet();
       });
-      _snack('已保存「${e.displayLabel}」实验范围：${FeatureExperiment.scopeLabel(updated.scope)}');
+      try {
+        await _loadExperiments(preserveOtherDrafts: true, resetDraftForId: e.id);
+        if (!mounted || fp != _accountFingerprint) return;
+        setState(() => _experimentBusy.remove(e.id));
+        _snack('已保存「${e.displayLabel}」实验范围：${FeatureExperiment.scopeLabel(updated.scope)}');
+      } catch (_) {
+        if (!mounted || fp != _accountFingerprint) return;
+        setState(() {
+          _experimentBusy.remove(e.id);
+          _unverifiedExperiments.add(e.id);
+        });
+        _snack('已提交，待核实：回读最新生效状态失败，请稍后刷新');
+      }
     } catch (err) {
-      if (!mounted) return;
+      if (!mounted || fp != _accountFingerprint) return;
       setState(() => _experimentBusy.remove(e.id));
       _snack(_messageOf(err));
     }
@@ -400,7 +509,7 @@ class _AdminConsolePageState extends State<AdminConsolePage>
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              '功能实验接口暂不可用（旧版服务端或未开放）：$_experimentsError',
+              '功能实验接口暂不可用（待核实 · 刷新）：$_experimentsError',
               style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
             ),
             const SizedBox(height: 6),
@@ -408,7 +517,7 @@ class _AdminConsolePageState extends State<AdminConsolePage>
               key: const ValueKey('admin-experiments-retry'),
               onPressed: _loadExperiments,
               style: _compactButtonStyle,
-              child: const Text('重试'),
+              child: const Text('刷新'),
             ),
           ],
         ),
@@ -429,20 +538,85 @@ class _AdminConsolePageState extends State<AdminConsolePage>
         ),
       );
     }
+    final writeItems = _experiments.where((e) => e.isWriteFeature).toList(growable: false);
+    final legacyItems = _experiments.where((e) => !e.isWriteFeature).toList(growable: false);
+    final showLegacyExpanded = writeItems.isEmpty || _legacyExperimentsExpanded;
     return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        for (final e in _experiments) ...[
-          _buildExperimentCard(cs, e),
-          const SizedBox(height: 8),
+        if (writeItems.isNotEmpty) ...[
+          Padding(
+            padding: const EdgeInsets.only(bottom: 6),
+            child: Text(
+              '新增写入能力（未配置默认关闭）',
+              style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: cs.onSurfaceVariant),
+            ),
+          ),
+          for (final e in writeItems) ...[
+            _buildExperimentCard(cs, e),
+            const SizedBox(height: 8),
+          ],
+        ],
+        if (legacyItems.isNotEmpty) ...[
+          if (writeItems.isNotEmpty)
+            InkWell(
+              key: const ValueKey('admin-experiments-legacy-toggle'),
+              borderRadius: BorderRadius.circular(10),
+              onTap: () => setState(() => _legacyExperimentsExpanded = !_legacyExperimentsExpanded),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 2),
+                child: Row(
+                  children: [
+                    Icon(
+                      showLegacyExpanded ? Icons.expand_less_rounded : Icons.expand_more_rounded,
+                      size: 18,
+                      color: cs.onSurfaceVariant,
+                    ),
+                    const SizedBox(width: 4),
+                    Text(
+                      '存量能力（${legacyItems.length} 项，未配置默认开启）',
+                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: cs.onSurfaceVariant),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          if (showLegacyExpanded)
+            for (final e in legacyItems) ...[
+              _buildExperimentCard(cs, e),
+              const SizedBox(height: 8),
+            ],
         ],
       ],
     );
   }
 
   Widget _buildExperimentCard(ColorScheme cs, FeatureExperiment e) {
-    final scope = _scopeDrafts[e.id] ?? e.scope;
-    final members = _memberDrafts[e.id] ?? <String>{};
+    final scope = _scopeDrafts[e.id] ?? (e.scopeKnown ? e.scope : '');
+    final members = _memberDrafts[e.id] ?? e.memberIds.toSet();
     final busy = _experimentBusy.contains(e.id);
+    final expanded = _expandedExperiments.contains(e.id);
+    final dirty = _isExperimentDirty(e);
+    final unverified = _unverifiedExperiments.contains(e.id);
+    final canSave = !busy &&
+        dirty &&
+        scope.isNotEmpty &&
+        (scope != 'selected' || members.isNotEmpty);
+
+    final String statusText;
+    if (unverified) {
+      statusText = '已提交，待核实';
+    } else if (!e.scopeKnown) {
+      statusText = '待核实 · 刷新';
+    } else {
+      statusText = '${e.effectiveScopeLabel}　${e.selfStatusLabel}';
+    }
+
+    String? pendingTag;
+    if (dirty) {
+      pendingTag = scope == 'selected' ? '待保存 · ${members.length} 人' : '待保存';
+    }
+
     return Container(
       key: ValueKey('admin-experiment-${e.id}'),
       padding: const EdgeInsets.all(12),
@@ -454,84 +628,167 @@ class _AdminConsolePageState extends State<AdminConsolePage>
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            e.displayLabel,
-            style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700),
-          ),
-          if (e.id != e.displayLabel)
-            Text(e.id, style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant)),
-          if (e.description.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(top: 2),
-              child: Text(
-                e.description,
-                style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+          InkWell(
+            key: ValueKey('experiment-${e.id}-toggle'),
+            borderRadius: BorderRadius.circular(8),
+            onTap: () => setState(() {
+              if (expanded) {
+                _expandedExperiments.remove(e.id);
+              } else {
+                _expandedExperiments.add(e.id);
+              }
+            }),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 2),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Flexible(
+                              child: Text(
+                                e.displayLabel,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700),
+                              ),
+                            ),
+                            if (pendingTag != null) ...[
+                              const SizedBox(width: 6),
+                              Container(
+                                key: ValueKey('experiment-${e.id}-pending'),
+                                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+                                decoration: BoxDecoration(
+                                  color: cs.secondaryContainer,
+                                  borderRadius: BorderRadius.circular(999),
+                                ),
+                                child: Text(
+                                  pendingTag,
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: cs.onSecondaryContainer,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          statusText,
+                          key: ValueKey('experiment-${e.id}-status'),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: (!e.scopeKnown || unverified)
+                                ? kWarning
+                                : (e.effectiveEnabled == false ? cs.onSurfaceVariant : cs.primary),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (!e.scopeKnown || unverified)
+                    TextButton(
+                      key: ValueKey('experiment-${e.id}-refresh'),
+                      style: _compactButtonStyle,
+                      onPressed: _experimentsLoading ? null : () => _loadExperiments(),
+                      child: const Text('刷新'),
+                    ),
+                  Icon(
+                    expanded ? Icons.expand_less_rounded : Icons.expand_more_rounded,
+                    size: 20,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ],
               ),
             ),
-          const SizedBox(height: 6),
-          Wrap(
-            spacing: 6,
-            runSpacing: 6,
-            children: [
-              for (final sc in const ['off', 'self', 'selected', 'family'])
-                ChoiceChip(
-                  key: ValueKey('experiment-${e.id}-scope-$sc'),
-                  label: Text(FeatureExperiment.scopeLabel(sc)),
-                  selected: scope == sc,
-                  visualDensity: VisualDensity.compact,
-                  onSelected: busy
-                      ? null
-                      : (_) => setState(() => _scopeDrafts[e.id] = sc),
-                ),
-            ],
           ),
-          if (scope == 'selected' && _members.isNotEmpty) ...[
+          if (expanded) ...[
+            const SizedBox(height: 8),
+            Text(
+              '编号：${e.id}${e.updatedBy.isNotEmpty ? ' · 设置者：${e.updatedBy}' : ''}',
+              style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
+            ),
+            if (e.description.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Text(
+                  e.description,
+                  style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                ),
+              ),
             const SizedBox(height: 6),
             Wrap(
               spacing: 6,
               runSpacing: 6,
               children: [
-                for (final m in _members)
-                  FilterChip(
-                    key: ValueKey('experiment-${e.id}-member-${m.id}'),
-                    label: Text(m.name.isEmpty ? m.id : m.name),
-                    selected: members.contains(m.id),
+                for (final sc in const ['off', 'self', 'selected', 'family'])
+                  ChoiceChip(
+                    key: ValueKey('experiment-${e.id}-scope-$sc'),
+                    label: Text(sc == 'self' ? '仅设置者' : FeatureExperiment.scopeLabel(sc)),
+                    selected: scope == sc,
                     visualDensity: VisualDensity.compact,
                     onSelected: busy
                         ? null
-                        : (v) => setState(() {
-                              final next = Set<String>.of(members);
-                              if (v) {
-                                next.add(m.id);
-                              } else {
-                                next.remove(m.id);
-                              }
-                              _memberDrafts[e.id] = next;
-                            }),
+                        : (_) => setState(() => _scopeDrafts[e.id] = sc),
                   ),
               ],
             ),
-          ],
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  '当前生效：${FeatureExperiment.scopeLabel(e.scope)}${e.scope == 'selected' && e.memberIds.isNotEmpty ? '（${e.memberIds.length} 人）' : ''}${e.configured ? '' : '（未配置，默认开启）'}',
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
-                ),
-              ),
-              const SizedBox(width: 8),
-              FilledButton(
-                key: ValueKey('experiment-${e.id}-save'),
-                onPressed: busy ? null : () => _saveExperiment(e),
-                style: _compactButtonStyle,
-                child: Text(busy ? '保存中…' : '保存范围'),
+            if (scope == 'selected' && _members.isNotEmpty) ...[
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  for (final m in _members)
+                    FilterChip(
+                      key: ValueKey('experiment-${e.id}-member-${m.id}'),
+                      label: Text(m.name.isEmpty ? m.id : m.name),
+                      selected: members.contains(m.id),
+                      visualDensity: VisualDensity.compact,
+                      onSelected: busy
+                          ? null
+                          : (v) => setState(() {
+                                final next = Set<String>.of(members);
+                                if (v) {
+                                  next.add(m.id);
+                                } else {
+                                  next.remove(m.id);
+                                }
+                                _memberDrafts[e.id] = next;
+                              }),
+                    ),
+                ],
               ),
             ],
-          ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    '当前生效：${e.effectiveScopeLabel}${e.effectiveEnabled != null ? ' · ${e.selfStatusLabel}' : ''}',
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                FilledButton(
+                  key: ValueKey('experiment-${e.id}-save'),
+                  onPressed: canSave ? () => _saveExperiment(e) : null,
+                  style: _compactButtonStyle,
+                  child: Text(busy ? '保存中…' : '保存范围'),
+                ),
+              ],
+            ),
+          ],
         ],
       ),
     );

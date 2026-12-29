@@ -3477,3 +3477,228 @@ Future<void> showHomePickupSheet(BuildContext context, AppState state) {
     ),
   );
 }
+
+/// 按 [FeatureCatalogItem.key] 打开对应目标页面/动作（供功能地图与全部功能复用）。
+/// 返回 true 表示已触发真实目标；`feature_map` 本身不递归打开，返回 false。
+bool openFeatureCatalogItem(
+  BuildContext context, {
+  required AppState state,
+  required String featureKey,
+  KitchenFeatureFlag? kitchenFlag,
+  VoidCallback? onOpenSettings,
+  VoidCallback? onOpenDrawer,
+}) {
+  void push(Widget page) {
+    Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => page));
+  }
+
+  switch (featureKey) {
+    case 'feature_map':
+      return false;
+    case 'travel_map':
+      push(TravelPage(state: state));
+      return true;
+    case 'quick_expense':
+      push(ActionPage(state: state, initialTab: 1));
+      return true;
+    case 'quick_todo':
+      push(ActionPage(state: state, initialTab: 0));
+      return true;
+    case 'ask_ai':
+      push(AiChatPage(state: state));
+      return true;
+    case 'today_briefing':
+      push(BriefingDetailPage(state: state));
+      return true;
+    case 'todo_goals':
+      push(ActionPage(state: state));
+      return true;
+    case 'wish_package':
+      push(PersonalExtrasPage(state: state, initialTab: 2));
+      return true;
+    case 'trends_budget':
+      push(TrendsPage(state: state));
+      return true;
+    case 'switch_region':
+      showRegionPickerSheet(context, state.region).then((chosen) {
+        if (chosen != null) {
+          state.selectRegion(chosen, refreshBriefing: true);
+        }
+      });
+      return true;
+    case 'oil_price':
+      showOilPriceDetailSheet(context, state);
+      return true;
+    case 'weather_detail':
+      showHomeWeatherSheet(context, state);
+      return true;
+    case 'today_timeline':
+      showHomeTimelineSheet(context, state);
+      return true;
+    case 'add_metric':
+    case 'health_trends':
+      push(HealthPage(state: state));
+      return true;
+    case 'refresh_now':
+      state.syncAll();
+      return true;
+    case 'auto_record_guide':
+      push(const AutoRecordGuidePage());
+      return true;
+    case 'price_tracker':
+      push(const WishlistPage());
+      return true;
+    case 'anniversary':
+      push(const AnniversaryPage());
+      return true;
+    case 'ai_report':
+      push(ReportCenterPage(state: state));
+      return true;
+    case 'txn_rules':
+      push(const TxnRulesPage());
+      return true;
+    case 'asset_depreciation':
+      push(AssetsDepreciationPage(state: state));
+      return true;
+    case 'reconcile':
+      push(ReconcilePage(state: state));
+      return true;
+    case 'fixed_costs':
+      push(FixedCostsPage(state: state));
+      return true;
+    case 'week_view':
+      push(WeekViewPage(state: state));
+      return true;
+    case 'home_preferences':
+      push(HomePreferencesPage(state: state));
+      return true;
+    case 'recycle_bin':
+      push(RecycleBinPage(state: state));
+      return true;
+    case 'calendar_subscribe':
+      push(CalendarSubscribePage(state: state));
+      return true;
+    case 'settings':
+      if (onOpenSettings != null) {
+        onOpenSettings();
+        return true;
+      }
+      push(HomePreferencesPage(state: state));
+      return true;
+    case 'drawer_menu':
+      if (onOpenDrawer != null) {
+        onOpenDrawer();
+        return true;
+      }
+      openFeatureDirectoryPage(context, state: state, kitchenFlag: kitchenFlag);
+      return true;
+    case 'message_center':
+      push(MessageCenterPage(state: state));
+      return true;
+    case 'life_plan':
+      push(LifePlannerPage(state: state));
+      return true;
+    case 'subscriptions':
+      push(SubscriptionsPage(state: state));
+      return true;
+    case 'social_insurance':
+      push(SocialInsurancePage(state: state));
+      return true;
+    case 'budget_period':
+      push(BudgetPeriodPage(state: state));
+      return true;
+    case 'bill_import':
+      push(BillImportPage(state: state));
+      return true;
+    case 'gifts':
+      push(GiftsPage(state: state));
+      return true;
+    case 'grade_gpa':
+      push(PersonalExtrasPage(state: state, initialTab: 1));
+      return true;
+    case 'campus_cards':
+      push(CampusCardsPage(state: state));
+      return true;
+    case 'exam_nodes':
+      push(SchedulePage(state: state, initialTab: 1));
+      return true;
+    case 'rental_contracts':
+      push(RentalContractsPage(state: state));
+      return true;
+    case 'loans':
+      push(LoansPage(state: state));
+      return true;
+    case 'vehicles':
+    case 'vehicle_violations':
+      push(VehiclesPage(state: state));
+      return true;
+    case 'insurance_policies':
+      push(InsurancePoliciesPage(state: state));
+      return true;
+    case 'savings_goals':
+      push(SavingsGoalsPage(state: state));
+      return true;
+    case 'trip_import':
+      push(TripImportPage(state: state));
+      return true;
+    case 'homework_helper':
+      push(HomeworkPage(state: state));
+      return true;
+    case 'schedule_all':
+      push(SchedulePage(state: state));
+      return true;
+    case 'course_materials':
+      push(CourseMaterialsPage(state: state));
+      return true;
+    case 'mistake_book':
+      push(MistakeBookPage(state: state));
+      return true;
+    case 'student_schedule':
+      push(StudentSchedulePage(state: state));
+      return true;
+    case 'handoffs':
+      push(HandoffsPage(state: state));
+      return true;
+    case 'work_reminders':
+      push(WorkRemindersPage(state: state));
+      return true;
+    case 'work_shift':
+      push(ShiftPage(state: state));
+      return true;
+    case 'family_hub':
+      push(FamilyHubPage(state: state));
+      return true;
+    case 'family_kitchen':
+      push(KitchenPage(state: state));
+      return true;
+    case 'family_space':
+      push(FamilyPage(state: state));
+      return true;
+    case 'family_album':
+      push(FamilyAlbumPage(state: state));
+      return true;
+    case 'family_chat':
+      push(FamilyChatPage(state: state));
+      return true;
+    case 'family_medication':
+      push(MedicationPage(state: state));
+      return true;
+    case 'handover_notes':
+      push(HandoverNotesPage(state: state));
+      return true;
+    case 'focus_timer':
+      push(FocusPage(state: state));
+      return true;
+    case 'music_library':
+      push(MusicLibraryPage(state: state));
+      return true;
+    case 'reader_library':
+      push(ReaderLibraryPage(state: state));
+      return true;
+    case 'image_extract':
+      push(const ImageExtractPage());
+      return true;
+    default:
+      return false;
+  }
+}

@@ -277,7 +277,9 @@ class _PurchaseFlowPageState extends State<PurchaseFlowPage> {
         _loadingRun = false;
         _error = f.code == 'run_not_found'
             ? '找不到这份购物清单（$id）。请核对清单号，或从下面的商品重新新建一份。'
-            : '打开购物清单失败：${f.displayMessage}';
+            : (f.statusCode == 403
+                  ? '无权打开此清单的编辑详情（家人分享的清单仅可在家庭视图查看授权摘要）。'
+                  : '打开购物清单失败：${f.displayMessage}');
       });
     }
   }
@@ -1014,7 +1016,7 @@ class _PurchaseFlowPageState extends State<PurchaseFlowPage> {
             ),
             const SizedBox(height: 6),
             Text(
-              '如果这次购物的清单已经建好（例如家人共享了清单号），可以直接输入清单号打开，不需要再新建。',
+              '仅用于打开本人已创建且未完成的采购清单。家人共享的清单编号只能通过家庭视图查看授权摘要，不能打开本人编辑详情。',
               style: theme.textTheme.bodySmall?.copyWith(
                 color: cs.onSurfaceVariant,
               ),

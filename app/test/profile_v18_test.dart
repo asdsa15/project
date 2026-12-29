@@ -13,6 +13,7 @@
 //  - 窄屏 320 / 360 宽度下一级页与全部二级页无溢出。
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:lifeos_app/pages/llm_admin_page.dart';
 import 'package:lifeos_app/pages/profile_page.dart';
 import 'package:lifeos_app/pages/settings/settings_ui.dart';
 import 'package:lifeos_app/services/app_state.dart';
@@ -400,12 +401,10 @@ void main() {
       expect(llmAdmin, findsOneWidget);
       await _reveal(tester, llmAdmin);
       await tester.tap(llmAdmin);
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
-      expect(find.textContaining('管理员 LLM 路由面板即将开放'), findsOneWidget);
       await tester.pumpAndSettle();
-      await tester.pump(const Duration(seconds: 5));
-      await tester.pumpAndSettle();
+      expect(find.byType(LlmAdminPage), findsOneWidget);
+      expect(find.textContaining('管理员 LLM 路由面板即将开放'), findsNothing);
+      await _back(tester);
 
       // 管理员：宿主注入 onOpenLlmAdmin 回调后点击即调用（第二波 ai-app 接线点）。
       await _back(tester);

@@ -10,6 +10,7 @@ import 'package:flutter/material.dart';
 import '../../services/app_state.dart';
 import '../ai_settings_page.dart';
 import '../home_preferences_page.dart' show AppStateRegistry;
+import '../llm_admin_page.dart';
 import '../persona_settings_page.dart';
 import 'settings_ui.dart';
 
@@ -83,13 +84,12 @@ class AiAssistantSettingsPage extends StatelessWidget {
                         open();
                         return;
                       }
-                      ScaffoldMessenger.of(context)
-                        ..hideCurrentSnackBar()
-                        ..showSnackBar(
-                          const SnackBar(
-                            content: Text('管理员 LLM 路由面板即将开放，可先在「AI 助手设置」中配置个人 Key'),
-                          ),
-                        );
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute<void>(
+                          builder: (_) => LlmAdminPage(state: s),
+                        ),
+                      );
                     },
                   ),
                 ],

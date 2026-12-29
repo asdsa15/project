@@ -1752,6 +1752,8 @@ class AppState extends ChangeNotifier {
     _chatSummaryTodoIds.clear();
     _chatQueue = null;
     _chatQueueScope = '';
+    pendingOfflineBillImportCount = 0;
+    offlineBillImportSummary = const OfflineBillImportSummary();
     _disposePermWatcher();
   }
 
@@ -1783,6 +1785,7 @@ class AppState extends ChangeNotifier {
     _loadBatchUnsupported(prefs);
     _loadCache(prefs);
     outbox.attach(prefs, storageKey: scoped.key(kOutboxPrefsKey));
+    await loadOfflineBillImportCount();
     await _loadLocalDbFirst();
     try {
       await _ensureChatQueue();
@@ -2828,12 +2831,20 @@ class AppState extends ChangeNotifier {
         final genBefore = _sessionGen;
         await _syncAllImpl(force: nextForce, op: op);
         nextForce = false;
+        var needRefreshTransactions = false;
         if (genBefore == _sessionGen) {
           await _reconcilePermVersions();
           if (syncErrors.isEmpty && isConfigured) {
-            await _flushPendingOfflineBillImportsSilently();
+            needRefreshTransactions =
+                await _flushPendingOfflineBillImportsSilently();
             await syncDuplicateIgnores();
           }
+        }
+        if (needRefreshTransactions &&
+            genBefore == _sessionGen &&
+            isConfigured) {
+          // 在外层统一执行一次交易刷新，避免上传尾部调用 syncResource 与本轮互等。
+          await _runSyncResourceDirect('transactions');
         }
         // 单资源请求（syncResource）在当前轮结束后执行并完成各自的 Future（不静默丢弃）。
         await _drainQueuedResourceRequests();
@@ -9191,67 +9202,198 @@ class AppState extends ChangeNotifier {
   static const String _kOfflineBillImportQueueKey =
       'offline_bill_import_queue_v1';
 
-  /// 本机离线暂存、等待用户手动上传到服务器的导入账单条数（绝不自动触发上传/拉取）。
+  /// 本机离线暂存、等待上传到服务器的导入账单条数（按已确认账号分区隔离）。
   int pendingOfflineBillImportCount = 0;
 
-  /// 读取本机离线暂存账单条数（仅读本地存储，不发网络请求）。
+  /// 本机离线账单队列分状态统计（已确认 / 待核对 / 待上传 / 失败 / 旧无归属队列）。
+  OfflineBillImportSummary offlineBillImportSummary =
+      const OfflineBillImportSummary();
+
+  Future<Map<String, dynamic>>? _offlineBillUploadFuture;
+
+  bool get _hasConfirmedOfflineBillScope =>
+      confirmedIdentity != null && accountScopeKey.isNotEmpty;
+
+  String? _offlineBillQueueStorageKey() {
+    if (!_hasConfirmedOfflineBillScope) return null;
+    return AccountScope.scopedKey(_kOfflineBillImportQueueKey, accountScopeId);
+  }
+
+  List<Map<String, dynamic>> _decodeOfflineBillQueue(String? raw) {
+    if (raw == null || raw.isEmpty) return <Map<String, dynamic>>[];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        return decoded
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList();
+      }
+    } catch (_) {}
+    return <Map<String, dynamic>>[];
+  }
+
+  /// 把旧形态（整份 csv）或新形态（分批追踪）的队列条目统一规范化为子批列表。
+  List<Map<String, dynamic>> _normalizeOfflineBillBatches(
+    Map<String, dynamic> item,
+  ) {
+    final rawBatches = item['batches'];
+    if (rawBatches is List && rawBatches.isNotEmpty) {
+      return rawBatches
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList();
+    }
+    final csv = (item['csv'] ?? '').toString();
+    if (csv.trim().isEmpty) return <Map<String, dynamic>>[];
+    final split = splitImportCsvBatches(csv, batchSize: 800);
+    final out = <Map<String, dynamic>>[];
+    for (var i = 0; i < split.length; i++) {
+      final b = split[i];
+      out.add(<String, dynamic>{
+        'batch_index': i,
+        'start_row_offset': b.startRowOffset,
+        'row_count': b.dataRowCount,
+        'csv': b.csv,
+        'status': 'pending',
+        'error': null,
+        'imported': 0,
+        'skipped': 0,
+        'dedup_hashes': _extractDedupHashesForCsv(b.csv),
+      });
+    }
+    return out;
+  }
+
+  List<String> _extractDedupHashesForCsv(String csv, {String? ownerId}) {
+    final owner = ownerId ?? (currentMember?['id']?.toString() ?? _accountMemberId);
+    final preview = buildBillImportPreview(csv, previewLimit: 100000);
+    final out = <String>[];
+    for (final r in preview.previewRows) {
+      if (r.neutral) continue;
+      final keyPart = r.serial.isNotEmpty
+          ? r.serial
+          : '${r.occurredAt}|${r.amount.toStringAsFixed(2)}|${r.type}|${r.category}|${r.note}';
+      out.add('offline-import:$owner:$keyPart');
+    }
+    return out;
+  }
+
+  OfflineBillImportSummary _computeOfflineBillSummary(
+    List<Map<String, dynamic>> queue, {
+    required bool hasLegacyUnowned,
+  }) {
+    var confirmed = 0;
+    var needsCheck = 0;
+    var pending = 0;
+    var failed = 0;
+    for (final item in queue) {
+      final batches = _normalizeOfflineBillBatches(item);
+      if (batches.isEmpty) {
+        final n = (item['row_count'] as num?)?.toInt() ?? 0;
+        pending += n;
+        continue;
+      }
+      for (final b in batches) {
+        final rows = (b['row_count'] as num?)?.toInt() ?? 0;
+        final st = (b['status'] ?? 'pending').toString();
+        switch (st) {
+          case 'confirmed':
+            confirmed += rows;
+            break;
+          case 'needs_check':
+            needsCheck += rows;
+            break;
+          case 'failed':
+            failed += rows;
+            break;
+          default:
+            pending += rows;
+            break;
+        }
+      }
+    }
+    return OfflineBillImportSummary(
+      confirmedCount: confirmed,
+      needsCheckCount: needsCheck,
+      pendingCount: pending,
+      failedCount: failed,
+      hasLegacyUnowned: hasLegacyUnowned,
+    );
+  }
+
+  /// 读取本机离线暂存账单条数（按已确认账号分区隔离；身份未知时不读取旧全局队列）。
   Future<int> loadOfflineBillImportCount() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      final raw = prefs.getString(_kOfflineBillImportQueueKey);
-      if (raw == null || raw.isEmpty) {
+      final legacyRaw = prefs.getString(_kOfflineBillImportQueueKey);
+      final hasLegacy = legacyRaw != null &&
+          legacyRaw.trim().isNotEmpty &&
+          legacyRaw.trim() != '[]';
+      final storageKey = _offlineBillQueueStorageKey();
+      if (storageKey == null) {
+        // 身份未知：暂停读取与重放，绝不把旧全局队列划给未确认账号。
+        offlineBillImportSummary = OfflineBillImportSummary(
+          hasLegacyUnowned: hasLegacy,
+        );
         pendingOfflineBillImportCount = 0;
         return 0;
       }
-      final list = jsonDecode(raw);
-      if (list is! List) {
-        pendingOfflineBillImportCount = 0;
-        return 0;
-      }
-      var count = 0;
-      for (final item in list) {
-        if (item is Map) {
-          final n = item['row_count'];
-          if (n is num) count += n.toInt();
-        }
-      }
-      pendingOfflineBillImportCount = count;
-      return count;
+      final list = _decodeOfflineBillQueue(prefs.getString(storageKey));
+      final summary = _computeOfflineBillSummary(
+        list,
+        hasLegacyUnowned: hasLegacy,
+      );
+      offlineBillImportSummary = summary;
+      pendingOfflineBillImportCount = summary.remainingCount;
+      return pendingOfflineBillImportCount;
     } catch (_) {
       return pendingOfflineBillImportCount;
     }
   }
 
   /// 服务器不可达时的本机离线兜底：把已解析账单直接写入本机记账列表并持久化，
-  /// 同时把标准化 CSV 暂存到本地待上传队列；不会在刚连上网时自动拉取，由用户手动触发上传。
+  /// 同时按已确认的账号分区把分批后的标准化 CSV 暂存到本地待上传队列。
   Future<({int addedLocal, int skippedLocal})> saveOfflineBillImport({
     required String importCsv,
     required BillImportPreview preview,
   }) async {
     final prefs = await SharedPreferences.getInstance();
-    final existingQueue = <Map<String, dynamic>>[];
-    try {
-      final raw = prefs.getString(_kOfflineBillImportQueueKey);
-      if (raw != null && raw.isNotEmpty) {
-        final decoded = jsonDecode(raw);
-        if (decoded is List) {
-          for (final item in decoded) {
-            if (item is Map) existingQueue.add(Map<String, dynamic>.from(item));
-          }
-        }
-      }
-    } catch (_) {}
+    final storageKey = _offlineBillQueueStorageKey();
+    if (storageKey == null) {
+      throw StateError('当前账号身份尚未确认，无法保存离线账单队列，请先完成一次联网登录确认身份');
+    }
+    final existingQueue = _decodeOfflineBillQueue(prefs.getString(storageKey));
+    final ownerId = currentMember?['id']?.toString() ?? _accountMemberId;
+    final split = splitImportCsvBatches(importCsv, batchSize: 800);
+    final batches = <Map<String, dynamic>>[
+      for (var i = 0; i < split.length; i++)
+        <String, dynamic>{
+          'batch_index': i,
+          'start_row_offset': split[i].startRowOffset,
+          'row_count': split[i].dataRowCount,
+          'csv': split[i].csv,
+          'status': 'pending',
+          'error': null,
+          'imported': 0,
+          'skipped': 0,
+          'dedup_hashes': _extractDedupHashesForCsv(
+            split[i].csv,
+            ownerId: ownerId,
+          ),
+        },
+    ];
 
     existingQueue.add(<String, dynamic>{
       'id': const Uuid().v4(),
+      'scope_key': accountScopeKey,
+      'owner_id': ownerId,
       'created_at': DateTime.now().toUtc().toIso8601String(),
       'row_count': preview.validRows,
       'csv': importCsv,
+      'batches': batches,
     });
-    await prefs.setString(
-      _kOfflineBillImportQueueKey,
-      jsonEncode(existingQueue),
-    );
+    await prefs.setString(storageKey, jsonEncode(existingQueue));
 
     // 解析全量有效行写入本机 transactions（中性交易不计入收支）
     final fullPreview = buildBillImportPreview(importCsv, previewLimit: 100000);
@@ -9262,7 +9404,6 @@ class AppState extends ChangeNotifier {
       if (d.isNotEmpty) existingDedup.add(d);
     }
 
-    final ownerId = currentMember?['id']?.toString() ?? '';
     final nowIso = DateTime.now().toUtc().toIso8601String();
     var added = 0;
     var skipped = 0;
@@ -9305,75 +9446,320 @@ class AppState extends ChangeNotifier {
     return (addedLocal: added, skippedLocal: skipped);
   }
 
-  /// 用户手动触发：把本机暂存的离线导入队列分批上传到服务器；全部成功后清理本地占位行并同步。
+  /// 从一批 CSV 中仅提取指定 1-based 行号（2 起为数据行）重建失败子批 CSV。
+  static String _rebuildFailedRowsCsv(String batchCsv, Set<int> failedRows) {
+    final lines = const LineSplitter().convert(batchCsv);
+    if (lines.isEmpty) return '';
+    final out = <String>[lines.first];
+    for (var i = 1; i < lines.length; i++) {
+      final rowNo = i + 1;
+      if (failedRows.contains(rowNo)) {
+        out.add(lines[i]);
+      }
+    }
+    return out.length <= 1 ? '' : out.join('\n');
+  }
+
+  static bool _isDefiniteImportRejection(Object e) {
+    if (e is ApiException) {
+      final code = e.statusCode;
+      return code >= 400 && code < 500 && code != 408 && code != 429;
+    }
+    return false;
+  }
+
+  /// 把当前已确认分区的本机离线导入队列分批上传到服务器。
+  ///
+  /// - 手动与自动上传共用同一在途任务（防并发重复提交）；
+  /// - 每批提交前和回写前复核会话代次与账号分区，切号立即中止；
+  /// - 按批次追踪结果：只清已确认行，行级失败保留失败行，结果不明标 `needs_check`；
+  /// - [refreshTransactions] 为 false 时由外层统一刷新交易，避免与 `_runSyncAllRounds` 互等。
   Future<Map<String, dynamic>> uploadPendingOfflineBillImports({
     void Function(int doneBatches, int totalBatches)? onProgress,
+    bool includeFailed = true,
+    bool includeNeedsCheck = true,
+    bool refreshTransactions = true,
+  }) {
+    final inFlight = _offlineBillUploadFuture;
+    if (inFlight != null) return inFlight;
+    late final Future<Map<String, dynamic>> fut;
+    fut = _uploadPendingOfflineBillImportsImpl(
+      onProgress: onProgress,
+      includeFailed: includeFailed,
+      includeNeedsCheck: includeNeedsCheck,
+      refreshTransactions: refreshTransactions,
+    ).whenComplete(() {
+      if (identical(_offlineBillUploadFuture, fut)) {
+        _offlineBillUploadFuture = null;
+      }
+    });
+    _offlineBillUploadFuture = fut;
+    return fut;
+  }
+
+  Future<Map<String, dynamic>> _uploadPendingOfflineBillImportsImpl({
+    void Function(int doneBatches, int totalBatches)? onProgress,
+    required bool includeFailed,
+    required bool includeNeedsCheck,
+    required bool refreshTransactions,
   }) async {
-    final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getString(_kOfflineBillImportQueueKey);
-    if (raw == null || raw.isEmpty) {
-      pendingOfflineBillImportCount = 0;
+    final gen = _sessionGen;
+    final scopeKey = accountScopeKey;
+    final storageKey = _offlineBillQueueStorageKey();
+    if (storageKey == null || !isConfigured) {
+      await loadOfflineBillImportCount();
       notifyListeners();
-      return const <String, dynamic>{
+      return <String, dynamic>{
         'imported': 0,
         'skipped': 0,
         'errors': <dynamic>[],
-      };
-    }
-    final decoded = jsonDecode(raw);
-    if (decoded is! List || decoded.isEmpty) {
-      await prefs.remove(_kOfflineBillImportQueueKey);
-      pendingOfflineBillImportCount = 0;
-      notifyListeners();
-      return const <String, dynamic>{
-        'imported': 0,
-        'skipped': 0,
-        'errors': <dynamic>[],
+        'needs_refresh_transactions': false,
+        'paused_unverified': storageKey == null,
       };
     }
 
-    final allBatches = <CsvImportBatch>[];
-    for (final item in decoded) {
-      if (item is Map && item['csv'] is String) {
-        allBatches.addAll(
-          splitImportCsvBatches(item['csv'] as String, batchSize: 800),
-        );
+    final prefs = await SharedPreferences.getInstance();
+    final queue = _decodeOfflineBillQueue(prefs.getString(storageKey));
+    if (queue.isEmpty) {
+      await loadOfflineBillImportCount();
+      notifyListeners();
+      return const <String, dynamic>{
+        'imported': 0,
+        'skipped': 0,
+        'errors': <dynamic>[],
+        'needs_refresh_transactions': false,
+      };
+    }
+
+    // 规范化每个队列条目的子批
+    var totalTargetBatches = 0;
+    for (final item in queue) {
+      final batches = _normalizeOfflineBillBatches(item);
+      item['batches'] = batches;
+      for (final b in batches) {
+        final st = (b['status'] ?? 'pending').toString();
+        final shouldRun =
+            st == 'pending' ||
+            (includeFailed && st == 'failed') ||
+            (includeNeedsCheck && st == 'needs_check');
+        if (shouldRun) totalTargetBatches++;
       }
     }
 
+    var doneBatches = 0;
     var totalImported = 0;
     var totalSkipped = 0;
     var totalPeCreated = 0;
     var totalPeSkipped = 0;
     var hasPe = false;
+    var needsRefresh = false;
+    var abortedByNetwork = false;
+    Object? lastNetworkError;
     final errors = <dynamic>[];
+    final confirmedDedupHashes = <String>{};
 
-    for (var i = 0; i < allBatches.length; i++) {
-      onProgress?.call(i + 1, allBatches.length);
-      final res = await client.importTransactionsCsv(allBatches[i].csv);
-      totalImported += (res['imported'] as num?)?.toInt() ?? 0;
-      totalSkipped += (res['skipped'] as num?)?.toInt() ?? 0;
-      final pe = res['payment_events'];
-      if (pe is Map) {
-        hasPe = true;
-        totalPeCreated += (pe['created'] as num?)?.toInt() ?? 0;
-        totalPeSkipped += (pe['skipped'] as num?)?.toInt() ?? 0;
+    Future<void> persistProgress() async {
+      if (gen != _sessionGen || scopeKey != accountScopeKey) return;
+      final remainingQueue = <Map<String, dynamic>>[];
+      for (final item in queue) {
+        final batches = (item['batches'] as List).cast<Map<String, dynamic>>();
+        final hasUnconfirmed = batches.any(
+          (b) => (b['status'] ?? 'pending').toString() != 'confirmed',
+        );
+        if (hasUnconfirmed) {
+          remainingQueue.add(item);
+        }
       }
-      final errs = res['errors'];
-      if (errs is List) errors.addAll(errs);
+      if (remainingQueue.isEmpty) {
+        await prefs.remove(storageKey);
+      } else {
+        await prefs.setString(storageKey, jsonEncode(remainingQueue));
+      }
+      if (confirmedDedupHashes.isNotEmpty) {
+        transactions.removeWhere(
+          (tx) =>
+              (tx['source']?.toString() ?? '') == 'import_offline' &&
+              confirmedDedupHashes.contains(
+                (tx['dedup_hash'] ?? '').toString().trim(),
+              ),
+        );
+        confirmedDedupHashes.clear();
+        await _saveCache(resources: const <String>{'transactions'});
+      }
+      await loadOfflineBillImportCount();
+      notifyListeners();
     }
 
-    await prefs.remove(_kOfflineBillImportQueueKey);
-    pendingOfflineBillImportCount = 0;
-    // 清掉本地临时占位行，再从服务端拉取正式入库数据
-    transactions.removeWhere(
-      (tx) => (tx['source']?.toString() ?? '') == 'import_offline',
-    );
-    await syncResource('transactions');
+    for (final item in queue) {
+      if (abortedByNetwork) break;
+      if (gen != _sessionGen || scopeKey != accountScopeKey) break;
+      final itemScope = (item['scope_key'] ?? '').toString().trim();
+      if (itemScope.isNotEmpty && itemScope != scopeKey) continue;
+      final batches = (item['batches'] as List).cast<Map<String, dynamic>>();
+      for (final batch in batches) {
+        if (gen != _sessionGen || scopeKey != accountScopeKey) break;
+        final st = (batch['status'] ?? 'pending').toString();
+        final shouldRun =
+            st == 'pending' ||
+            (includeFailed && st == 'failed') ||
+            (includeNeedsCheck && st == 'needs_check');
+        if (!shouldRun) continue;
+
+        final batchCsv = (batch['csv'] ?? '').toString();
+        if (batchCsv.trim().isEmpty) {
+          batch['status'] = 'confirmed';
+          continue;
+        }
+        doneBatches++;
+        onProgress?.call(doneBatches, totalTargetBatches);
+
+        // 待核对（此前回包丢失/超时）：先走只读预检核对服务端是否已全部落库。
+        if (st == 'needs_check') {
+          try {
+            final previewRes = await client.previewTransactionsCsv(batchCsv);
+            if (gen != _sessionGen || scopeKey != accountScopeKey) break;
+            final summary = previewRes['summary'];
+            final importable = summary is Map
+                ? (summary['importable'] as num?)?.toInt() ?? 0
+                : -1;
+            final events = summary is Map
+                ? (summary['events'] as num?)?.toInt() ?? 0
+                : 0;
+            final confirmCnt = summary is Map
+                ? (summary['needs_confirmation'] as num?)?.toInt() ?? 0
+                : 0;
+            final conflictCnt = summary is Map
+                ? (summary['conflict'] as num?)?.toInt() ?? 0
+                : 0;
+            if (importable == 0 &&
+                events == 0 &&
+                confirmCnt == 0 &&
+                conflictCnt == 0) {
+              batch['status'] = 'confirmed';
+              batch['error'] = null;
+              needsRefresh = true;
+              final hashes = batch['dedup_hashes'];
+              if (hashes is List) {
+                confirmedDedupHashes.addAll(hashes.map((e) => e.toString()));
+              }
+              await persistProgress();
+              continue;
+            }
+          } catch (_) {
+            // 预检不可用或关闭时，回退由后续导入接口幂等去重。
+          }
+        }
+
+        try {
+          final res = await client.importTransactionsCsv(batchCsv);
+          if (gen != _sessionGen || scopeKey != accountScopeKey) break;
+          final imp = (res['imported'] as num?)?.toInt() ?? 0;
+          final skp = (res['skipped'] as num?)?.toInt() ?? 0;
+          totalImported += imp;
+          totalSkipped += skp;
+          if (imp > 0) needsRefresh = true;
+          final pe = res['payment_events'];
+          if (pe is Map) {
+            hasPe = true;
+            final peCreated = (pe['created'] as num?)?.toInt() ?? 0;
+            totalPeCreated += peCreated;
+            totalPeSkipped += (pe['skipped'] as num?)?.toInt() ?? 0;
+            if (peCreated > 0) needsRefresh = true;
+          }
+          final rawErrs = res['errors'];
+          final batchErrors = rawErrs is List ? rawErrs : const <dynamic>[];
+          if (batchErrors.isEmpty) {
+            batch['status'] = 'confirmed';
+            batch['error'] = null;
+            batch['imported'] = ((batch['imported'] as num?)?.toInt() ?? 0) + imp;
+            batch['skipped'] = ((batch['skipped'] as num?)?.toInt() ?? 0) + skp;
+            final hashes = batch['dedup_hashes'];
+            if (hashes is List) {
+              confirmedDedupHashes.addAll(hashes.map((e) => e.toString()));
+            }
+          } else {
+            errors.addAll(batchErrors);
+            final failedRowNums = <int>{};
+            for (final err in batchErrors) {
+              if (err is Map) {
+                final rn = (err['row'] as num?)?.toInt();
+                if (rn != null && rn >= 2) failedRowNums.add(rn);
+              }
+            }
+            final failedCsv = failedRowNums.isEmpty
+                ? batchCsv
+                : _rebuildFailedRowsCsv(batchCsv, failedRowNums);
+            final failedHashes = failedCsv.isEmpty
+                ? const <String>[]
+                : _extractDedupHashesForCsv(failedCsv);
+            final failedHashSet = failedHashes.toSet();
+            final origHashes = batch['dedup_hashes'];
+            if (origHashes is List) {
+              for (final h in origHashes) {
+                final hs = h.toString();
+                if (!failedHashSet.contains(hs)) {
+                  confirmedDedupHashes.add(hs);
+                }
+              }
+            }
+            if (failedCsv.isNotEmpty) {
+              batch['csv'] = failedCsv;
+              batch['row_count'] = failedRowNums.isNotEmpty
+                  ? failedRowNums.length
+                  : batchErrors.length;
+              batch['dedup_hashes'] = failedHashes;
+            }
+            batch['status'] = 'failed';
+            batch['error'] = '有 ${batchErrors.length} 行被服务端拒绝，已保留待处理';
+          }
+          await persistProgress();
+        } catch (e) {
+          if (gen != _sessionGen || scopeKey != accountScopeKey) break;
+          if (_isDefiniteImportRejection(e)) {
+            batch['status'] = 'failed';
+            batch['error'] = e.toString();
+            errors.add(<String, dynamic>{
+              'batch': batch['batch_index'],
+              'message': e.toString(),
+            });
+            await persistProgress();
+          } else {
+            // 网络/超时/5xx：服务端可能已落库，标记待核对并停止后续批次，不误清。
+            batch['status'] = 'needs_check';
+            batch['error'] = '提交结果不明，请先查重核对：$e';
+            abortedByNetwork = true;
+            lastNetworkError = e;
+            await persistProgress();
+            break;
+          }
+        }
+      }
+    }
+
+    if (gen == _sessionGen && scopeKey == accountScopeKey) {
+      await persistProgress();
+      if (refreshTransactions && needsRefresh && _syncAllFuture == null) {
+        try {
+          await syncResource('transactions');
+        } catch (e) {
+          debugPrint('离线账单上传后刷新交易失败：$e');
+        }
+      }
+    }
+
+    if (abortedByNetwork && lastNetworkError != null && includeNeedsCheck) {
+      throw lastNetworkError;
+    }
+
     return <String, dynamic>{
       'imported': totalImported,
       'skipped': totalSkipped,
       'errors': errors,
+      'needs_refresh_transactions': needsRefresh,
+      'confirmed_count': offlineBillImportSummary.confirmedCount,
+      'needs_check_count': offlineBillImportSummary.needsCheckCount,
+      'pending_count': offlineBillImportSummary.pendingCount,
+      'failed_count': offlineBillImportSummary.failedCount,
       if (hasPe)
         'payment_events': <String, dynamic>{
           'created': totalPeCreated,
@@ -9576,26 +9962,46 @@ class AppState extends ChangeNotifier {
 
   bool _flushingOfflineBills = false;
 
-  /// v2.5.15：syncAll 恢复连通后自动静默上传离线暂存账单（沿用服务端 dedup 幂等，失败不打断主同步）。
-  Future<void> _flushPendingOfflineBillImportsSilently() async {
-    if (_flushingOfflineBills || !isConfigured) return;
+  /// v2.5.15：syncAll 恢复连通后自动静默上传离线暂存账单（只上传当前已确认分区的 pending 批次；
+  /// 不直接调 syncResource，返回是否需要外层刷新交易，避免与 _runSyncAllRounds 互等）。
+  Future<bool> _flushPendingOfflineBillImportsSilently() async {
+    if (_flushingOfflineBills || !isConfigured || !_hasConfirmedOfflineBillScope) {
+      return false;
+    }
     _flushingOfflineBills = true;
     try {
-      final pending = await loadOfflineBillImportCount();
-      if (pending <= 0) return;
-      await uploadPendingOfflineBillImports();
+      await loadOfflineBillImportCount();
+      if (offlineBillImportSummary.pendingCount <= 0) return false;
+      final res = await uploadPendingOfflineBillImports(
+        includeFailed: false,
+        includeNeedsCheck: false,
+        refreshTransactions: false,
+      );
+      return res['needs_refresh_transactions'] == true;
     } catch (_) {
       // 网络波动或服务端暂不可用时静默保留队列，下次同步自动重试
+      return false;
     } finally {
       _flushingOfflineBills = false;
     }
   }
 
-  /// 清空本机暂存的离线待上传账单队列（保留或一并移除本地离线占位记录）。
-  Future<void> clearPendingOfflineBillImports() async {
+  /// 停止当前账号的离线账单上传队列；[removeLocalPlaceholders] 为 true 时一并移除本机离线占位记录。
+  Future<void> clearPendingOfflineBillImports({
+    bool removeLocalPlaceholders = false,
+  }) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(_kOfflineBillImportQueueKey);
-    pendingOfflineBillImportCount = 0;
+    final storageKey = _offlineBillQueueStorageKey();
+    if (storageKey != null) {
+      await prefs.remove(storageKey);
+    }
+    if (removeLocalPlaceholders) {
+      transactions.removeWhere(
+        (tx) => (tx['source']?.toString() ?? '') == 'import_offline',
+      );
+      await _saveCache(resources: const <String>{'transactions'});
+    }
+    await loadOfflineBillImportCount();
     notifyListeners();
   }
 
@@ -11058,6 +11464,26 @@ class AppState extends ChangeNotifier {
       dryRun: dryRun,
     );
   }
+}
+
+/// 离线账单导入队列分状态统计（§2.2 T21）。
+class OfflineBillImportSummary {
+  const OfflineBillImportSummary({
+    this.confirmedCount = 0,
+    this.needsCheckCount = 0,
+    this.pendingCount = 0,
+    this.failedCount = 0,
+    this.hasLegacyUnowned = false,
+  });
+
+  final int confirmedCount;
+  final int needsCheckCount;
+  final int pendingCount;
+  final int failedCount;
+  final bool hasLegacyUnowned;
+
+  int get remainingCount => needsCheckCount + pendingCount + failedCount;
+  bool get hasAny => remainingCount > 0 || hasLegacyUnowned;
 }
 
 /// 同行写操作（确认/拒绝邀请、隐藏名字、退出同行）的结果，供界面给出明确提示。

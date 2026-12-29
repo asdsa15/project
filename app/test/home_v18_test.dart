@@ -6,6 +6,7 @@
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:lifeos_app/pages/universal_scan_page.dart';
 import 'package:lifeos_app/services/app_state.dart';
 import 'package:lifeos_app/services/account_scope.dart';
 import 'package:lifeos_app/utils/home_favorite_tools.dart';
@@ -1064,22 +1065,20 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('顶部扫描入口：未注入回调 → SnackBar 兜底；注入回调 → 被调用且不出提示', (tester) async {
+  testWidgets('顶部扫描入口：未注入回调 → 打开 UniversalScanPage；注入回调 → 被调用且不出提示', (tester) async {
     _useViewport(tester);
     var scan = 0;
     final state = _fixture();
-    // 第一段：未注入 onUniversalScan。
+    // 第一段：未注入 onUniversalScan → 复用现有 UniversalScanPage。
     await _pump(tester, _shell(state));
     final scanEntry = find.byKey(const ValueKey('home_scan_entry'));
     expect(scanEntry, findsOneWidget);
     expect(tester.getSize(scanEntry).height, greaterThanOrEqualTo(48));
     await tester.tap(scanEntry);
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 350));
-    expect(find.text('万能拍一拍即将开放'), findsOneWidget, reason: '默认兜底文案');
-    expect(find.byType(SnackBar), findsOneWidget);
-    // 等提示自然消失，避免影响下一段。
-    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    expect(find.byType(UniversalScanPage), findsOneWidget);
+    expect(find.text('万能拍一拍即将开放'), findsNothing);
+    Navigator.of(tester.element(find.byType(UniversalScanPage))).pop();
     await tester.pumpAndSettle();
 
     // 第二段：注入回调。

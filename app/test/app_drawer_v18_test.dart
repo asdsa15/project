@@ -5,7 +5,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lifeos_app/pages/briefing_detail_page.dart';
+import 'package:lifeos_app/pages/global_search_page.dart';
 import 'package:lifeos_app/pages/trends_page.dart';
+import 'package:lifeos_app/pages/universal_scan_page.dart';
 import 'package:lifeos_app/services/app_state.dart';
 import 'package:lifeos_app/services/kitchen_feature_flag.dart';
 import 'package:lifeos_app/theme/app_theme.dart';
@@ -246,13 +248,20 @@ void main() {
     expect(find.byKey(const ValueKey('drawer_v18_item_family_album')), findsOneWidget);
     expect(find.byKey(const ValueKey('drawer_v18_item_kitchen_recipes')), findsOneWidget);
 
-    // 未提供回调：SnackBar「即将开放」。
+    // 未提供回调：复用现有全局搜索与万能拍一拍页（不再弹「即将开放」）。
     await tester.tap(find.byKey(const ValueKey(AppDrawerIds.globalSearch)));
     await tester.pumpAndSettle();
-    expect(find.text('「全局搜索」即将开放'), findsOneWidget);
+    expect(find.byType(GlobalSearchPage), findsOneWidget);
+    Navigator.of(tester.element(find.byType(GlobalSearchPage))).pop();
+    await tester.pumpAndSettle();
+
+    await _openDrawer(tester);
     await tester.tap(find.byKey(const ValueKey(AppDrawerIds.universalScan)));
     await tester.pumpAndSettle();
-    expect(find.text('「万能拍一拍」即将开放'), findsOneWidget);
+    expect(find.byType(UniversalScanPage), findsOneWidget);
+    Navigator.of(tester.element(find.byType(UniversalScanPage))).pop();
+    await tester.pumpAndSettle();
+    await _openDrawer(tester);
 
     // 睡眠趋势受模块开关控制：默认关闭不显示。
     expect(state.enableMetricsTracking, isFalse);

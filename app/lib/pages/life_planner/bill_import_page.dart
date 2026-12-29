@@ -14,6 +14,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../services/admin_ops_service.dart';
+import '../../services/api_client.dart';
 import '../../services/app_state.dart';
 import '../../utils/bill_import_preview.dart';
 import '../../utils/bill_import_server_preview.dart';
@@ -372,6 +374,37 @@ class _BillImportPageState extends State<BillImportPage> {
     );
   }
 
+  String _formatImportError(Object e, {required bool isPreview}) {
+    if (e is ApiException) {
+      if (e.statusCode == 403 && e.code == 'feature_disabled') {
+        final fid = (e.body?['feature_id'] ?? 'import.commit').toString();
+        return formatFeatureDisabledMessage(
+          fid,
+          isAdmin: widget.state.isAdmin,
+          retainedHint: '文件与当前选择已保留',
+          fallbackHint: isPreview
+              ? '若需继续，可不使用关联选择走旧版普通导入（重复项仍由服务端去重）'
+              : '请取消关联选择后另选旧版普通导入，或联系管理员开启',
+        );
+      }
+      if (e.statusCode == 401) {
+        return '登录状态已过期，请在设置中重新验证连接（文件与选择已保留）';
+      }
+      if (e.statusCode == 403) {
+        return '无权执行此操作：${e.message}（文件与选择已保留）';
+      }
+    }
+    if (_isNetworkUnavailableError(e)) {
+      return isPreview
+          ? '网络连接不可用，无法进行服务端预检，文件已保留'
+          : '网络连接不可用，文件与当前选择已保留，请恢复连接后重试';
+    }
+    if (isPreview) {
+      return '${plannerErrorText(e)}（仍可继续导入，重复/事件由服务端在入账时裁决）';
+    }
+    return plannerErrorText(e);
+  }
+
   Future<void> _fetchServerPreview(String csv, int seq) async {
     try {
       final res = await widget.state.previewTransactionsCsv(csv);
@@ -390,7 +423,7 @@ class _BillImportPageState extends State<BillImportPage> {
       setState(() {
         _serverPreviewLoading = false;
         _serverPreview = null;
-        _serverPreviewError = '${plannerErrorText(e)}（仍可继续导入，重复/事件由服务端在入账时裁决）';
+        _serverPreviewError = _formatImportError(e, isPreview: true);
         _serverChoices.clear();
       });
     }
@@ -694,6 +727,7 @@ class _BillImportPageState extends State<BillImportPage> {
       _importError = null;
       _offlineSavedNotice = null;
     });
+    var completedBatchCount = 0;
     try {
       var totalImported = 0;
       var totalSkipped = 0;
@@ -737,6 +771,7 @@ class _BillImportPageState extends State<BillImportPage> {
           batch.csv,
           associations: batchAssociations,
         );
+        completedBatchCount = i + 1;
         totalImported += _resultInt(res['imported']);
         totalSkipped += _resultInt(res['skipped']);
         final rawPe = res['payment_events'];
@@ -823,31 +858,107 @@ class _BillImportPageState extends State<BillImportPage> {
       if (!mounted) return;
       if (_isNetworkUnavailableError(e) &&
           preview.canImport &&
-          !nonNewChoiceSelected) {
-        // 服务器不可达/超时 → 自动走本机离线兜底写入本地记账并暂存，等用户手动上传
-        final saved = await widget.state.saveOfflineBillImport(
-          importCsv: preview.importCsv,
-          preview: preview,
-        );
-        if (!mounted) return;
-        setState(() {
-          _importing = false;
-          _importProgressText = null;
-          _importError = null;
-          _offlineSavedNotice =
-              '服务器当前不可达，已自动走本机离线兜底：本地入账 ${saved.addedLocal} 条'
-              '${saved.skippedLocal > 0 ? '（去重跳过 ${saved.skippedLocal} 条）' : ''}，'
-              '现在即可在记账页查看统计。恢复连接并同步时会自动上传去重，也可回到本页点击「立即上传」手动触发。';
-        });
-        return;
+          !nonNewChoiceSelected &&
+          submittedChoices.isEmpty) {
+        // 只把尚未确认的剩余批次暂存为离线队列，绝不把前批已确认行重新入队。
+        final remainingBatches = batches.sublist(completedBatchCount);
+        final remainingCsv = _mergeRemainingBatchCsvs(remainingBatches);
+        final remainingPreview = buildBillImportPreview(remainingCsv);
+        try {
+          final saved = await widget.state.saveOfflineBillImport(
+            importCsv: remainingCsv,
+            preview: remainingPreview,
+          );
+          if (!mounted) return;
+          setState(() {
+            _importing = false;
+            _importProgressText = null;
+            _importError = null;
+            final prefix = completedBatchCount > 0
+                ? '前 $completedBatchCount 批已提交；后续批次服务器不可达，已暂存剩余 ${remainingPreview.validRows} 条'
+                : '服务器当前不可达，已自动走本机离线兜底';
+            _offlineSavedNotice =
+                '$prefix：本地入账 ${saved.addedLocal} 条'
+                '${saved.skippedLocal > 0 ? '（去重跳过 ${saved.skippedLocal} 条）' : ''}，'
+                '恢复连接并同步时会自动上传去重，也可回到本页点击「手动上传到服务器」。';
+          });
+          return;
+        } catch (saveErr) {
+          if (!mounted) return;
+          setState(() {
+            _importing = false;
+            _importProgressText = null;
+            _importError = '网络不可达且无法保存离线队列（文件已保留）：${plannerErrorText(saveErr)}';
+          });
+          return;
+        }
       }
       setState(() {
         _importing = false;
         _importProgressText = null;
         _importError = _isNetworkUnavailableError(e) && nonNewChoiceSelected
-            ? '服务器当前不可达；你选择的「关联已有流水/跳过」需要联网执行，选择已保留，请恢复连接后重试。'
-            : plannerErrorText(e);
+            ? '服务器当前不可达；你选择的「关联已有流水/跳过」需要联网执行，文件与选择已保留，请恢复连接后重试。'
+            : _formatImportError(e, isPreview: false);
       });
+    }
+  }
+
+  static String _mergeRemainingBatchCsvs(List<CsvImportBatch> remaining) {
+    if (remaining.isEmpty) return '';
+    if (remaining.length == 1) return remaining.first.csv;
+    final out = <String>[];
+    for (var i = 0; i < remaining.length; i++) {
+      final lines = const LineSplitter().convert(remaining[i].csv);
+      if (lines.isEmpty) continue;
+      if (i == 0) {
+        out.addAll(lines);
+      } else if (lines.length > 1) {
+        out.addAll(lines.sublist(1));
+      }
+    }
+    return out.join('\n');
+  }
+
+  Future<void> _confirmStopOfflineUpload() async {
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        key: const ValueKey('bill-import-stop-upload-dialog'),
+        title: const Text('停止上传本机离线账单？'),
+        content: const Text(
+          '停止后将不再自动或手动上传当前账号的待上传/失败离线队列（不影响已确认同步到服务器的账单）。\n\n'
+          '请选择本机已写入的离线占位记录去向：',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('取消'),
+          ),
+          OutlinedButton(
+            key: const ValueKey('bill-import-stop-keep-local'),
+            onPressed: () => Navigator.of(ctx).pop('keep'),
+            child: const Text('仅停止上传（保留本机记录）'),
+          ),
+          FilledButton(
+            key: const ValueKey('bill-import-stop-remove-local'),
+            onPressed: () => Navigator.of(ctx).pop('remove'),
+            child: const Text('停止并移除本机占位'),
+          ),
+        ],
+      ),
+    );
+    if (choice == null || !mounted) return;
+    await widget.state.clearPendingOfflineBillImports(
+      removeLocalPlaceholders: choice == 'remove',
+    );
+    if (mounted) {
+      setState(() {});
+      plannerSnack(
+        context,
+        choice == 'remove'
+            ? '已停止上传并移除本机未确认离线占位记录'
+            : '已停止上传（本机离线记录已保留）',
+      );
     }
   }
 
@@ -913,85 +1024,113 @@ class _BillImportPageState extends State<BillImportPage> {
             '支持直接选择微信/支付宝导出的 Excel（.xlsx）、加密压缩包（.zip）、PDF（含 6 位密码解密）、CSV/TXT（自动兼容 GBK/UTF-8）或直接从 Excel 复制粘贴；金额与方向明确的消费/转账/退款/自动扣款均直接入账，离线暂存恢复连接同步时自动上传。',
             icon: Icons.receipt_long_outlined,
           ),
-          if (widget.state.pendingOfflineBillImportCount > 0) ...[
+          if (widget.state.offlineBillImportSummary.hasAny ||
+              widget.state.pendingOfflineBillImportCount > 0) ...[
             const SizedBox(height: 10),
-            Card(
-              key: const ValueKey('bill-import-offline-queue-card'),
-              color: cs.secondaryContainer.withValues(alpha: 0.55),
-              child: Padding(
-                padding: const EdgeInsets.all(12),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
+            Builder(
+              builder: (context) {
+                final s = widget.state.offlineBillImportSummary;
+                final statusParts = <String>[
+                  if (s.confirmedCount > 0) '已确认 ${s.confirmedCount} 条',
+                  if (s.needsCheckCount > 0) '待核对 ${s.needsCheckCount} 条',
+                  if (s.pendingCount > 0) '待上传 ${s.pendingCount} 条',
+                  if (s.failedCount > 0) '失败 ${s.failedCount} 条',
+                ];
+                return Card(
+                  key: const ValueKey('bill-import-offline-queue-card'),
+                  color: cs.secondaryContainer.withValues(alpha: 0.55),
+                  child: Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Icon(
-                          Icons.cloud_off_rounded,
-                          size: 18,
-                          color: cs.onSecondaryContainer,
+                        Row(
+                          children: [
+                            Icon(
+                              Icons.cloud_off_rounded,
+                              size: 18,
+                              color: cs.onSecondaryContainer,
+                            ),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Text(
+                                s.remainingCount > 0
+                                    ? '本机暂存 ${s.remainingCount} 条离线导入账单'
+                                    : '发现归属待核对的旧离线账单队列',
+                                style: TextStyle(
+                                  fontSize: 13.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: cs.onSecondaryContainer,
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: Text(
-                            '本机暂存 ${widget.state.pendingOfflineBillImportCount} 条离线导入账单',
+                        if (statusParts.isNotEmpty) ...[
+                          const SizedBox(height: 4),
+                          Text(
+                            statusParts.join(' · '),
+                            key: const ValueKey('bill-import-offline-status-breakdown'),
                             style: TextStyle(
-                              fontSize: 13.5,
-                              fontWeight: FontWeight.w700,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
                               color: cs.onSecondaryContainer,
                             ),
                           ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      '离线账单已在本机记账中生效，网络恢复且同步成功时会自动上传去重；也可点下方按钮立即手动上传。',
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: cs.onSecondaryContainer,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 8,
-                      children: [
-                        FilledButton.icon(
-                          onPressed: _uploadingOffline
-                              ? null
-                              : _uploadOfflineQueue,
-                          icon: _uploadingOffline
-                              ? const SizedBox(
-                                  width: 14,
-                                  height: 14,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                  ),
-                                )
-                              : const Icon(
-                                  Icons.cloud_upload_rounded,
-                                  size: 16,
-                                ),
-                          label: Text(
-                            _uploadingOffline
-                                ? (_importProgressText ?? '上传中…')
-                                : '手动上传到服务器',
+                        ],
+                        const SizedBox(height: 4),
+                        Text(
+                          s.hasLegacyUnowned && s.remainingCount == 0
+                              ? '检测到旧版本未分区的离线账单队列，因归属不明已隔离封存，不会自动上传给当前账号。'
+                              : '离线账单按当前账号分区保存；待上传项联网同步时会自动上传去重，待核对与失败项需手动核对或重试。',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: cs.onSecondaryContainer,
                           ),
                         ),
-                        TextButton(
-                          onPressed: _uploadingOffline
-                              ? null
-                              : () async {
-                                  await widget.state
-                                      .clearPendingOfflineBillImports();
-                                  if (mounted) setState(() {});
-                                },
-                          child: const Text('清除待上传标记'),
-                        ),
+                        if (s.remainingCount > 0) ...[
+                          const SizedBox(height: 8),
+                          Wrap(
+                            spacing: 8,
+                            children: [
+                              FilledButton.icon(
+                                key: const ValueKey('bill-import-offline-upload'),
+                                onPressed: _uploadingOffline
+                                    ? null
+                                    : _uploadOfflineQueue,
+                                icon: _uploadingOffline
+                                    ? const SizedBox(
+                                        width: 14,
+                                        height: 14,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2,
+                                        ),
+                                      )
+                                    : const Icon(
+                                        Icons.cloud_upload_rounded,
+                                        size: 16,
+                                      ),
+                                label: Text(
+                                  _uploadingOffline
+                                      ? (_importProgressText ?? '上传中…')
+                                      : '手动上传/核对到服务器',
+                                ),
+                              ),
+                              TextButton(
+                                key: const ValueKey('bill-import-offline-stop'),
+                                onPressed: _uploadingOffline
+                                    ? null
+                                    : _confirmStopOfflineUpload,
+                                child: const Text('停止上传'),
+                              ),
+                            ],
+                          ),
+                        ],
                       ],
                     ),
-                  ],
-                ),
-              ),
+                  ),
+                );
+              },
             ),
           ],
           if (_offlineSavedNotice != null) ...[

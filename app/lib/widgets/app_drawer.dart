@@ -20,6 +20,7 @@ import '../pages/family_album_page.dart';
 import '../pages/family_chat_page.dart';
 import '../pages/feature_map_page.dart';
 import '../pages/fixed_costs_page.dart';
+import '../pages/global_search_page.dart';
 import '../pages/health_page.dart';
 import '../pages/home_preferences_page.dart';
 import '../pages/homework_page.dart';
@@ -37,6 +38,7 @@ import '../pages/shift_page.dart';
 import '../pages/trends_page.dart';
 import '../pages/travel_page.dart';
 import '../pages/txn_rules_page.dart';
+import '../pages/universal_scan_page.dart';
 import '../pages/week_view_page.dart';
 import '../pages/weekly_report_detail_page.dart';
 import '../services/app_state.dart';
@@ -218,12 +220,16 @@ class _AppDrawerState extends State<AppDrawer> {
       );
   }
 
-  void _openShortcut(String label, VoidCallback? onTap) {
-    if (onTap == null) {
-      _showComingSoon(label);
+  void _openShortcut(String label, VoidCallback? onTap, {WidgetBuilder? fallback}) {
+    if (onTap != null) {
+      onTap();
       return;
     }
-    onTap();
+    if (fallback != null) {
+      _pushPage(fallback);
+      return;
+    }
+    _showComingSoon(label);
   }
 
   Future<void> _sync() async {
@@ -843,7 +849,11 @@ class _AppDrawerState extends State<AppDrawer> {
             icon: Icons.search_rounded,
             label: '全局搜索',
             hint: '账目 · 日程 · 笔记',
-            onTap: () => _openShortcut('全局搜索', widget.onGlobalSearch),
+            onTap: () => _openShortcut(
+              '全局搜索',
+              widget.onGlobalSearch,
+              fallback: (_) => GlobalSearchPage(state: state),
+            ),
             onSurface: Theme.of(context).colorScheme.onSurface,
             muted: muted,
           ),
@@ -855,7 +865,11 @@ class _AppDrawerState extends State<AppDrawer> {
             icon: Icons.document_scanner_outlined,
             label: '万能拍一拍',
             hint: state.isConfigured ? '拍票据 / 食物 / 证件' : '快捷记录',
-            onTap: () => _openShortcut('万能拍一拍', widget.onUniversalScan),
+            onTap: () => _openShortcut(
+              '万能拍一拍',
+              widget.onUniversalScan,
+              fallback: (_) => UniversalScanPage(state: state),
+            ),
             onSurface: Theme.of(context).colorScheme.onSurface,
             muted: muted,
           ),

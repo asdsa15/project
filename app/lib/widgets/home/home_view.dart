@@ -59,6 +59,7 @@ import '../../pages/shift_page.dart';
 import '../../pages/travel_page.dart';
 import '../../pages/life_planner/trip_import_page.dart';
 import '../../pages/trends_page.dart';
+import '../../pages/universal_scan_page.dart';
 import '../../pages/week_view_page.dart';
 import '../../pages/wishlist_page.dart';
 import '../../utils/vehicle_restriction.dart';
@@ -943,22 +944,14 @@ class _HomeViewState extends State<HomeView> {
     _openAi();
   }
 
-  /// 万能拍一拍：注入了 onUniversalScan 就调用；否则弹出占位提示。
+  /// 万能拍一拍：注入了 onUniversalScan 就调用；否则直接复用现有 UniversalScanPage。
   void _handleUniversalScan() {
     final injected = widget.onUniversalScan;
     if (injected != null) {
       injected();
       return;
     }
-    final messenger = ScaffoldMessenger.maybeOf(context);
-    messenger?.hideCurrentSnackBar();
-    messenger?.showSnackBar(
-      const SnackBar(
-        content: Text('万能拍一拍即将开放'),
-        behavior: SnackBarBehavior.floating,
-        duration: Duration(seconds: 2),
-      ),
-    );
+    _openPage(UniversalScanPage(state: state));
   }
 
   /// 打开「全部功能」目录面板；返回后重新读取常用（面板里可能已固定 / 取消固定）。

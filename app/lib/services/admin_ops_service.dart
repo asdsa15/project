@@ -1918,6 +1918,65 @@ String weeklyReviewStatusLabel(String raw) => _reviewStatusLabel(raw);
 // §10.6 功能实验范围
 // ---------------------------------------------------------------------------
 
+/// 本轮新增写能力（未配置默认关闭；须管理员显式开启）。
+const Set<String> kWriteFeatureExperimentIds = <String>{
+  'purchase_flow.write',
+  'receipt.write',
+  'import.commit',
+  'payment_events.write',
+  'ai.write',
+};
+
+/// 已知功能实验 ID 的中文名称。
+const Map<String, String> kFeatureExperimentLabels = <String, String>{
+  'purchase_flow.write': '采购共享',
+  'receipt.write': '小票入账',
+  'import.commit': '账单导入',
+  'payment_events.write': '支付核对',
+  'ai.write': 'AI 收件箱',
+  'sources.fetch': '外部数据源抓取',
+  'ai.web': 'AI 联网搜索',
+  'search.external': '外部搜索',
+  'briefing.external': '外部简报',
+  'offsite': '异地访问',
+  'weekly_ai': '每周维护 AI 分析',
+};
+
+/// 写能力被 `403 feature_disabled` 拒绝时的业务动作说明。
+const Map<String, String> kWriteFeatureActionLabels = <String, String>{
+  'purchase_flow.write': '采购共享授权',
+  'receipt.write': '小票关联入账',
+  'import.commit': '账单关联预检/提交',
+  'payment_events.write': '支付事件关联核对',
+  'ai.write': 'AI 收件箱关联记账',
+};
+
+/// 将 `403 feature_disabled` 的 `feature_id` 映射为清晰的中文提示。
+/// 仅用于 `feature_disabled`，不得用于鉴权过期/其他 403/断网。
+String formatFeatureDisabledMessage(
+  String featureId, {
+  required bool isAdmin,
+  String? retainedHint,
+  String? fallbackHint,
+}) {
+  final id = featureId.trim();
+  final action = kWriteFeatureActionLabels[id] ??
+      kFeatureExperimentLabels[id] ??
+      (id.isEmpty ? '该能力' : id);
+  final parts = <String>['$action未对你开放'];
+  if (retainedHint != null && retainedHint.trim().isNotEmpty) {
+    parts.add(retainedHint.trim());
+  }
+  if (isAdmin) {
+    parts.add('管理员可在「运维 → 功能实验范围」开启（$id）');
+  } else if (fallbackHint != null && fallbackHint.trim().isNotEmpty) {
+    parts.add(fallbackHint.trim());
+  } else {
+    parts.add('可继续使用只读查看或常规手工操作');
+  }
+  return parts.join('，');
+}
+
 class FeatureExperiment {
   const FeatureExperiment({
     required this.id,
@@ -1925,24 +1984,85 @@ class FeatureExperiment {
     this.scope = 'family',
     this.memberIds = const <String>[],
     this.updatedAt = '',
+    this.updatedBy = '',
     this.description = '',
     this.configured = true,
+    this.defaultEnabled,
+    this.effectiveEnabled,
+    this.scopeKnown = true,
+    this.hasConfig = true,
   });
 
   final String id;
   final String label;
+
+  /// 已解析的范围：off / self / selected / family；未知或缺字段时为空字符串（不预选全家）。
   final String scope;
   final List<String> memberIds;
   final String updatedAt;
+  final String updatedBy;
   final String description;
 
-  /// 服务端是否有显式实验配置；false = 未配置，默认开启（全家可用）。
+  /// 服务端是否有显式实验配置；false = 未配置（走 default_enabled 策略）。
   final bool configured;
 
-  String get displayLabel => label.isNotEmpty ? label : id;
+  /// 未配置时的服务端默认策略（存量为 true，新增写能力为 false，旧接口可能为 null）。
+  final bool? defaultEnabled;
 
-  /// 归一为服务端实验范围枚举：off / self / selected / family（缺省为默认开启 family）。
-  static String normalizeScope(dynamic raw) {
+  /// 当前请求者实际是否可用（以服务端 effective[id] 为准；缺失时为 null）。
+  final bool? effectiveEnabled;
+
+  /// 是否明确知道生效范围；false 时显示“待核实 · 刷新”，不预选全家。
+  final bool scopeKnown;
+
+  /// 是否收到服务端管理员视角 config；旧接口仅有 effective 时为 false（只展示本人结果）。
+  final bool hasConfig;
+
+  bool get isWriteFeature => kWriteFeatureExperimentIds.contains(id);
+
+  String get displayLabel {
+    if (label.isNotEmpty) return label;
+    return kFeatureExperimentLabels[id] ?? id;
+  }
+
+  /// 已生效范围文案（区分默认关闭/默认开启/仅设置者/指定成员/全家/待核实）。
+  String get effectiveScopeLabel {
+    if (!scopeKnown) return '待核实';
+    if (!hasConfig) {
+      if (effectiveEnabled == true) return '仅知本人可用';
+      if (effectiveEnabled == false) return '仅知本人不可用';
+      return '待核实';
+    }
+    if (!configured) {
+      if (defaultEnabled == false) return '默认关闭';
+      if (defaultEnabled == true) return '默认开启';
+      if (effectiveEnabled == false) return '默认关闭';
+      if (effectiveEnabled == true) return '默认开启';
+      return '待核实';
+    }
+    switch (scope) {
+      case 'off':
+        return '关闭';
+      case 'self':
+        return '仅设置者';
+      case 'selected':
+        return memberIds.isEmpty ? '指定成员' : '指定成员（${memberIds.length} 人）';
+      case 'family':
+        return '全家';
+      default:
+        return '待核实';
+    }
+  }
+
+  /// 当前请求者本人是否可用的文案。
+  String get selfStatusLabel {
+    if (effectiveEnabled == true) return '我可用';
+    if (effectiveEnabled == false) return '我不可用';
+    return '待核实';
+  }
+
+  /// 严格解析范围枚举；空值或未知范围返回 null（不静默归为 family）。
+  static String? normalizeScopeOrNull(dynamic raw) {
     final s = _str(raw).toLowerCase();
     switch (s) {
       case 'off':
@@ -1954,6 +2074,7 @@ class FeatureExperiment {
       case 'me':
       case 'admin':
       case '仅自己':
+      case '仅设置者':
         return 'self';
       case 'selected':
       case 'members':
@@ -1966,20 +2087,27 @@ class FeatureExperiment {
       case 'everyone':
       case '全家':
         return 'family';
+      default:
+        return null;
     }
-    return 'family';
   }
 
+  /// 归一为服务端实验范围枚举：off / self / selected / family（缺省兼容旧调用返回 family）。
+  static String normalizeScope(dynamic raw) =>
+      normalizeScopeOrNull(raw) ?? 'family';
+
   static String scopeLabel(String scope) {
-    switch (normalizeScope(scope)) {
+    switch (normalizeScopeOrNull(scope)) {
       case 'self':
         return '仅自己';
       case 'selected':
         return '指定成员';
       case 'family':
         return '全家';
-      default:
+      case 'off':
         return '关闭';
+      default:
+        return '待核实';
     }
   }
 
@@ -1987,19 +2115,32 @@ class FeatureExperiment {
     String? scope,
     List<String>? memberIds,
     bool? configured,
+    bool? defaultEnabled,
+    bool? effectiveEnabled,
+    bool? scopeKnown,
+    bool? hasConfig,
+    String? updatedBy,
+    String? updatedAt,
   }) => FeatureExperiment(
     id: id,
     label: label,
     scope: scope ?? this.scope,
     memberIds: memberIds ?? this.memberIds,
-    updatedAt: updatedAt,
+    updatedAt: updatedAt ?? this.updatedAt,
+    updatedBy: updatedBy ?? this.updatedBy,
     description: description,
     configured: configured ?? this.configured,
+    defaultEnabled: defaultEnabled ?? this.defaultEnabled,
+    effectiveEnabled: effectiveEnabled ?? this.effectiveEnabled,
+    scopeKnown: scopeKnown ?? this.scopeKnown,
+    hasConfig: hasConfig ?? this.hasConfig,
   );
 
   factory FeatureExperiment.fromJson(
     Map<String, dynamic> json, {
     String fallbackId = '',
+    bool? effectiveEnabled,
+    bool hasConfig = true,
   }) {
     final id = _str(
       json['id'] ?? json['feature_id'] ?? json['key'] ?? json['feature'],
@@ -2007,6 +2148,34 @@ class FeatureExperiment {
     );
     final scopeRaw =
         json['scope'] ?? json['experiment_scope'] ?? json['rollout'];
+    final parsedScope = normalizeScopeOrNull(scopeRaw);
+    final configured = json['configured'] == null
+        ? true
+        : _asBool(json['configured'], true);
+    final defaultEnabled = _asBoolOrNull(
+      json['default_enabled'] ?? json['defaultEnabled'],
+    );
+    final effective =
+        effectiveEnabled ??
+        _asBoolOrNull(json['effective'] ?? json['enabled']);
+
+    String resolvedScope = '';
+    bool scopeKnown = false;
+    if (configured) {
+      if (parsedScope != null) {
+        resolvedScope = parsedScope;
+        scopeKnown = true;
+      }
+    } else {
+      if (defaultEnabled != null) {
+        resolvedScope = defaultEnabled ? 'family' : 'off';
+        scopeKnown = true;
+      } else if (effective != null) {
+        resolvedScope = effective ? 'family' : 'off';
+        scopeKnown = true;
+      }
+    }
+
     final membersRaw =
         json['member_ids'] ?? json['members'] ?? json['target_member_ids'];
     final memberIds = membersRaw is List
@@ -2019,13 +2188,16 @@ class FeatureExperiment {
     return FeatureExperiment(
       id: id,
       label: _str(json['label'] ?? json['name'] ?? json['title']),
-      scope: normalizeScope(scopeRaw),
+      scope: resolvedScope,
       memberIds: memberIds,
       updatedAt: _str(json['updated_at'] ?? json['updatedAt']),
+      updatedBy: _str(json['updated_by'] ?? json['updatedBy']),
       description: _str(json['description'] ?? json['summary']),
-      configured: json['configured'] == null
-          ? true
-          : _asBool(json['configured'], true),
+      configured: configured,
+      defaultEnabled: defaultEnabled,
+      effectiveEnabled: effective,
+      scopeKnown: scopeKnown,
+      hasConfig: hasConfig,
     );
   }
 }
@@ -2974,40 +3146,62 @@ class AdminOpsService {
   // ----- 功能实验范围 -----
 
   /// GET /api/features/experiments → {member_id, role, features:[ids], effective:{id:bool},
-  /// config?:[{feature_id, configured, scope, member_ids, updated_by, updated_at}], note}。
+  /// config?:[{feature_id, configured, default_enabled, scope, member_ids, updated_by, updated_at}], note}。
   Future<List<FeatureExperiment>> listExperiments() async {
     final res = await _json('GET', '/api/features/experiments');
     final out = <FeatureExperiment>[];
+    final effectiveRaw = _mapOf(res['effective']);
+    final effectiveMap = <String, bool?>{
+      for (final entry in effectiveRaw.entries)
+        entry.key: _asBoolOrNull(entry.value),
+    };
     final config = res['config'];
     if (config is List) {
       for (final e in config) {
         if (e is Map) {
-          final exp = FeatureExperiment.fromJson(Map<String, dynamic>.from(e));
+          final m = Map<String, dynamic>.from(e);
+          final id = _str(
+            m['id'] ?? m['feature_id'] ?? m['key'] ?? m['feature'],
+          );
+          final exp = FeatureExperiment.fromJson(
+            m,
+            effectiveEnabled: effectiveMap[id],
+            hasConfig: true,
+          );
           if (exp.id.isNotEmpty) out.add(exp);
         }
       }
     }
     final featuresRaw = res['features'];
-    final effective = _mapOf(res['effective']);
     if (featuresRaw is List) {
       final existing = out.map((e) => e.id).toSet();
       for (final f in featuresRaw) {
         if (f is String && f.trim().isNotEmpty) {
           final id = f.trim();
           if (existing.contains(id)) continue;
-          final enabled = effective.containsKey(id)
-              ? _asBool(effective[id], true)
-              : true;
+          final eff = effectiveMap[id];
           out.add(
             FeatureExperiment(
               id: id,
-              scope: enabled ? 'family' : 'off',
+              scope: eff == null ? '' : (eff ? 'family' : 'off'),
               configured: false,
+              defaultEnabled: null,
+              effectiveEnabled: eff,
+              scopeKnown: eff != null,
+              hasConfig: false,
             ),
           );
           existing.add(id);
         } else if (f is Map) {
-          final exp = FeatureExperiment.fromJson(Map<String, dynamic>.from(f));
+          final m = Map<String, dynamic>.from(f);
+          final id = _str(
+            m['id'] ?? m['feature_id'] ?? m['key'] ?? m['feature'],
+          );
+          final exp = FeatureExperiment.fromJson(
+            m,
+            effectiveEnabled: effectiveMap[id],
+            hasConfig: true,
+          );
           if (exp.id.isNotEmpty && !existing.contains(exp.id)) {
             out.add(exp);
             existing.add(exp.id);
@@ -3016,17 +3210,34 @@ class AdminOpsService {
       }
     }
     if (out.isEmpty) {
-      // 兼容旧服务端：experiments 列表 / 映射
+      // 兼容旧服务端：experiments 列表 / 映射，或仅含 effective 映射
       final container = res['experiments'] ?? res['items'] ?? res['data'];
       if (container is List) {
         for (final e in container) {
           if (e is Map) {
+            final m = Map<String, dynamic>.from(e);
+            final id = _str(
+              m['id'] ?? m['feature_id'] ?? m['key'] ?? m['feature'],
+            );
             final exp = FeatureExperiment.fromJson(
-              Map<String, dynamic>.from(e),
+              m,
+              effectiveEnabled: effectiveMap[id],
+              hasConfig: true,
             );
             if (exp.id.isNotEmpty) out.add(exp);
           } else if (e is String && e.trim().isNotEmpty) {
-            out.add(FeatureExperiment(id: e.trim()));
+            final id = e.trim();
+            final eff = effectiveMap[id];
+            out.add(
+              FeatureExperiment(
+                id: id,
+                scope: eff == null ? '' : (eff ? 'family' : 'off'),
+                configured: false,
+                effectiveEnabled: eff,
+                scopeKnown: eff != null,
+                hasConfig: false,
+              ),
+            );
           }
         }
       } else if (container is Map) {
@@ -3036,16 +3247,35 @@ class AdminOpsService {
               FeatureExperiment.fromJson(
                 Map<String, dynamic>.from(v),
                 fallbackId: id,
+                effectiveEnabled: effectiveMap[id],
+                hasConfig: true,
               ),
             );
           } else if (v is String) {
+            final parsed = FeatureExperiment.normalizeScopeOrNull(v);
             out.add(
               FeatureExperiment(
                 id: id,
-                scope: FeatureExperiment.normalizeScope(v),
+                scope: parsed ?? '',
+                effectiveEnabled: effectiveMap[id],
+                scopeKnown: parsed != null,
+                hasConfig: true,
               ),
             );
           }
+        });
+      } else if (effectiveMap.isNotEmpty) {
+        effectiveMap.forEach((id, eff) {
+          out.add(
+            FeatureExperiment(
+              id: id,
+              scope: eff == null ? '' : (eff ? 'family' : 'off'),
+              configured: false,
+              effectiveEnabled: eff,
+              scopeKnown: eff != null,
+              hasConfig: false,
+            ),
+          );
         });
       }
     }
@@ -3060,7 +3290,10 @@ class AdminOpsService {
     List<String> memberIds = const <String>[],
   }) async {
     if (featureId.trim().isEmpty) throw AdminOpsApiException(400, '缺少功能标识');
-    final normalized = FeatureExperiment.normalizeScope(scope);
+    final normalized = FeatureExperiment.normalizeScopeOrNull(scope);
+    if (normalized == null) {
+      throw AdminOpsApiException(400, '无效的实验范围：$scope');
+    }
     if (normalized == 'selected' && memberIds.isEmpty) {
       throw AdminOpsApiException(400, 'scope=selected 时至少选择一个家庭成员');
     }
@@ -3080,6 +3313,7 @@ class AdminOpsService {
         : res;
     return FeatureExperiment.fromJson({
       ...raw,
+      'configured': true,
       'scope': raw['scope'] ?? normalized,
       if (raw['member_ids'] == null && normalized == 'selected')
         'member_ids': body['member_ids'],

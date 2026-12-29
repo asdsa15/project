@@ -7,6 +7,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lifeos_app/pages/today_page.dart';
+import 'package:lifeos_app/pages/universal_scan_page.dart';
 import 'package:lifeos_app/services/app_state.dart';
 import 'package:lifeos_app/services/weather_service.dart';
 import 'package:lifeos_app/utils/home_dashboard_model.dart';
@@ -345,7 +346,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('TodayPage 旧调用方式（不传 v1.8 可选回调）仍可渲染，扫描走 SnackBar 占位', (tester) async {
+  testWidgets('TodayPage 旧调用方式（不传 v1.8 可选回调）仍可渲染，扫描直接打开 UniversalScanPage', (tester) async {
     _useViewport(tester);
     var drawer = 0;
     await _pump(tester, _todayShell(_fixture(), onOpenDrawer: () => drawer++));
@@ -354,9 +355,9 @@ void main() {
     expect(find.byKey(const ValueKey('home_scan_entry')), findsOneWidget);
 
     await tester.tap(find.byKey(const ValueKey('home_scan_entry')));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
-    expect(find.text('万能拍一拍即将开放'), findsOneWidget);
+    await tester.pumpAndSettle();
+    expect(find.byType(UniversalScanPage), findsOneWidget);
+    expect(find.text('万能拍一拍即将开放'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 

@@ -824,9 +824,20 @@ void main() {
       expect(find.byKey(const ValueKey('admin-experiment-unknown.feature')), findsOneWidget);
       expect(find.textContaining('未知实验'), findsOneWidget);
 
-      // 修改 sources.fetch → 全家（服务端 scope=family）并保存。
+      // 展开 sources.fetch，修改 → 全家（服务端 scope=family）并保存。
+      await tester.tap(find.byKey(const ValueKey('experiment-sources.fetch-toggle')));
+      await tester.pumpAndSettle();
+      // 无变更时保存按钮禁用
+      expect(
+        tester.widget<FilledButton>(find.byKey(const ValueKey('experiment-sources.fetch-save'))).onPressed,
+        isNull,
+      );
       await tester.tap(find.byKey(const ValueKey('experiment-sources.fetch-scope-family')));
       await tester.pumpAndSettle();
+      ops.experiments = <FeatureExperiment>[
+        const FeatureExperiment(id: 'sources.fetch', scope: 'family', effectiveEnabled: true),
+        const FeatureExperiment(id: 'unknown.feature', label: '未知实验', scope: 'family', effectiveEnabled: true),
+      ];
       await tester.tap(find.byKey(const ValueKey('experiment-sources.fetch-save')));
       await tester.pumpAndSettle();
       expect(ops.experimentUpdateCalls.length, 1);
@@ -841,20 +852,120 @@ void main() {
       expect(find.byKey(const ValueKey('experiment-sources.fetch-scope-selected')), findsOneWidget);
       expect(find.byKey(const ValueKey('experiment-sources.fetch-scope-family')), findsOneWidget);
 
-      // unknown.feature：指定成员（selected）但未勾选 → 提示不保存；勾选成员后保存。
+      // 展开 unknown.feature：指定成员（selected）但未勾选 → 保存按钮禁用；勾选成员后保存。
+      await tester.tap(find.byKey(const ValueKey('experiment-unknown.feature-toggle')));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('experiment-unknown.feature-scope-selected')));
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('experiment-unknown.feature-member-m2')), findsOneWidget);
-      await tester.tap(find.byKey(const ValueKey('experiment-unknown.feature-save')));
-      await tester.pumpAndSettle();
-      expect(ops.experimentUpdateCalls.length, 1, reason: '未勾选成员不保存');
+      expect(
+        tester.widget<FilledButton>(find.byKey(const ValueKey('experiment-unknown.feature-save'))).onPressed,
+        isNull,
+        reason: '未勾选成员保存按钮禁用',
+      );
       await tester.tap(find.byKey(const ValueKey('experiment-unknown.feature-member-m2')));
       await tester.pumpAndSettle();
+      expect(find.textContaining('待保存 · 1 人'), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('experiment-unknown.feature-save')));
       await tester.pumpAndSettle();
       expect(ops.experimentUpdateCalls.length, 2);
       expect(ops.experimentUpdateCalls.last['scope'], 'selected');
       expect(ops.experimentUpdateCalls.last['memberIds'], ['m2']);
+    });
+
+    testWidgets('T20 治理 Tab：5 项写入默认关闭优先显示、存量折叠、保存后回读并保留其他草稿', (tester) async {
+      _surface(tester, const Size(560, 3000));
+      final ops = _FakeOps()
+        ..experiments = <FeatureExperiment>[
+          const FeatureExperiment(
+            id: 'import.commit',
+            configured: false,
+            defaultEnabled: false,
+            scope: 'off',
+            effectiveEnabled: false,
+          ),
+          const FeatureExperiment(
+            id: 'purchase_flow.write',
+            configured: false,
+            defaultEnabled: false,
+            scope: 'off',
+            effectiveEnabled: false,
+          ),
+          const FeatureExperiment(
+            id: 'sources.fetch',
+            configured: false,
+            defaultEnabled: true,
+            scope: 'family',
+            effectiveEnabled: true,
+          ),
+        ];
+      final state = _FakeState(admin: true);
+      addTearDown(state.dispose);
+      await tester.pumpWidget(MaterialApp(
+        home: AdminConsolePage(
+          state: state,
+          service: _FakeAdminService(),
+          opsService: ops,
+          elevationStore: AdminElevationStore(),
+          initialTabIndex: 4,
+        ),
+      ));
+      await tester.pumpAndSettle();
+
+      // 5 项写入优先展示，显示“默认关闭　我不可用”；存量折叠
+      expect(find.byKey(const ValueKey('admin-experiment-import.commit')), findsOneWidget);
+      expect(
+        tester.widget<Text>(find.byKey(const ValueKey('experiment-import.commit-status'))).data,
+        '默认关闭　我不可用',
+      );
+      expect(find.byKey(const ValueKey('admin-experiments-legacy-toggle')), findsOneWidget);
+      expect(find.byKey(const ValueKey('admin-experiment-sources.fetch')), findsNothing);
+
+      // 展开存量能力
+      await tester.tap(find.byKey(const ValueKey('admin-experiments-legacy-toggle')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('admin-experiment-sources.fetch')), findsOneWidget);
+
+      // 同时编辑两张卡片：保存第一张时保留第二张未保存草稿
+      await tester.tap(find.byKey(const ValueKey('experiment-import.commit-toggle')));
+      await tester.tap(find.byKey(const ValueKey('experiment-purchase_flow.write-toggle')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('experiment-purchase_flow.write-scope-self')));
+      await tester.tap(find.byKey(const ValueKey('experiment-import.commit-scope-self')));
+      await tester.pumpAndSettle();
+
+      ops.experiments = <FeatureExperiment>[
+        const FeatureExperiment(
+          id: 'import.commit',
+          configured: true,
+          defaultEnabled: false,
+          scope: 'self',
+          updatedBy: 'm-admin',
+          effectiveEnabled: true,
+        ),
+        const FeatureExperiment(
+          id: 'purchase_flow.write',
+          configured: false,
+          defaultEnabled: false,
+          scope: 'off',
+          effectiveEnabled: false,
+        ),
+        const FeatureExperiment(
+          id: 'sources.fetch',
+          configured: false,
+          defaultEnabled: true,
+          scope: 'family',
+          effectiveEnabled: true,
+        ),
+      ];
+      await tester.tap(find.byKey(const ValueKey('experiment-import.commit-save')));
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<Text>(find.byKey(const ValueKey('experiment-import.commit-status'))).data,
+        '仅设置者　我可用',
+      );
+      // 第二张卡片的草稿仍保留“待保存”
+      expect(find.byKey(const ValueKey('experiment-purchase_flow.write-pending')), findsOneWidget);
     });
 
     testWidgets('治理 Tab：诊断接口旧版 404 时回退本机已知摘要；实验接口失败提示', (tester) async {
@@ -895,21 +1006,30 @@ void main() {
       expect(find.byKey(const ValueKey('inbox-error')), findsOneWidget);
     });
 
-    test('设置搜索追加治理条目（连续三项）并可按关键词命中', () {
-      final state = AppState();
-      addTearDown(state.dispose);
-      final entries = buildSettingsSearchEntries(state);
-      expect(entries.length, greaterThanOrEqualTo(35));
+    test('设置搜索按角色区分治理条目：普通成员仅见家庭意见箱，管理员可见提权/周报/功能实验', () {
+      final memberState = _FakeState(admin: false);
+      addTearDown(memberState.dispose);
+      final memberTitles = buildSettingsSearchEntries(memberState).map((e) => e.title).toList();
+      expect(memberTitles, contains('家庭意见箱'));
+      expect(memberTitles, isNot(contains('管理员提权与审计')));
+      expect(memberTitles, isNot(contains('每周维护报告')));
+      expect(memberTitles, isNot(contains('功能实验范围')));
+
+      final adminState = _FakeState(admin: true);
+      addTearDown(adminState.dispose);
+      final entries = buildSettingsSearchEntries(adminState);
+      expect(entries.length, greaterThanOrEqualTo(36));
       final titles = entries.map((e) => e.title).toList();
       final first = titles.indexOf('管理员提权与审计');
       expect(first, greaterThanOrEqualTo(0));
       expect(titles.indexOf('家庭意见箱'), first + 1);
       expect(titles.indexOf('每周维护报告'), first + 2);
+      expect(titles.indexOf('功能实验范围'), first + 3);
       expect(entries.where((e) => e.matches('提权')).map((e) => e.title), contains('管理员提权与审计'));
       expect(entries.where((e) => e.matches('审计')).map((e) => e.title), contains('管理员提权与审计'));
       expect(entries.where((e) => e.matches('意见箱')).map((e) => e.title), contains('家庭意见箱'));
       expect(entries.where((e) => e.matches('周报')).map((e) => e.title), contains('每周维护报告'));
-      expect(entries.where((e) => e.matches('每周')).map((e) => e.title), containsAll(<String>['每周维护报告']));
+      expect(entries.where((e) => e.matches('功能实验')).map((e) => e.title), contains('功能实验范围'));
     });
   });
 }

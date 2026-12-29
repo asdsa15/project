@@ -12,7 +12,9 @@
 // ignore_for_file: deprecated_member_use
 import 'package:flutter/material.dart';
 
+import '../../pages/action_page.dart';
 import '../../services/app_state.dart';
+import '../../widgets/home/home_focus_handoff_page.dart';
 import '../pickup_cards/pickup_card_detail_sheet.dart';
 import '../pickup_cards/pickup_cards_models.dart';
 
@@ -544,12 +546,20 @@ class FamilyResponsibilitySection extends StatelessWidget {
     super.key,
     required this.state,
     this.onOpenPickupCard,
+    this.onOpenTodo,
+    this.onOpenHandoff,
   });
 
   final AppState state;
 
   /// 测试/宿主可注入的代取卡打开回调；默认打开对应代取卡详情底部弹层。
   final void Function(String cardId, PickupCard? initialCard)? onOpenPickupCard;
+
+  /// 测试/宿主可注入的共享待办打开回调；默认直达 ActionPage 并定位该待办。
+  final void Function(String todoId)? onOpenTodo;
+
+  /// 测试/宿主可注入的交接记录打开回调；默认直达 HomeFocusHandoffPage。
+  final void Function(String handoffId)? onOpenHandoff;
 
   @override
   Widget build(BuildContext context) {
@@ -560,6 +570,8 @@ class FamilyResponsibilitySection extends StatelessWidget {
           projection: familyResponsibilityFromState(state),
           state: state,
           onOpenPickupCard: onOpenPickupCard,
+          onOpenTodo: onOpenTodo,
+          onOpenHandoff: onOpenHandoff,
         );
       },
     );
@@ -571,11 +583,15 @@ class _ResponsibilityCard extends StatelessWidget {
     required this.projection,
     required this.state,
     this.onOpenPickupCard,
+    this.onOpenTodo,
+    this.onOpenHandoff,
   });
 
   final FamilyResponsibilityProjection projection;
   final AppState state;
   final void Function(String cardId, PickupCard? initialCard)? onOpenPickupCard;
+  final void Function(String todoId)? onOpenTodo;
+  final void Function(String handoffId)? onOpenHandoff;
 
   @override
   Widget build(BuildContext context) {
@@ -776,7 +792,44 @@ class _ResponsibilityCard extends StatelessWidget {
       case ResponsibilityKind.pickup:
         icon = Icons.inventory_2_outlined;
     }
-    final isPickup = item.kind == ResponsibilityKind.pickup;
+    final canOpen = item.sourceId.trim().isNotEmpty;
+    final VoidCallback? onTap = !canOpen
+        ? null
+        : () {
+            switch (item.kind) {
+              case ResponsibilityKind.pickup:
+                _openPickupCard(context, item);
+              case ResponsibilityKind.familyTask:
+                final ext = onOpenTodo;
+                if (ext != null) {
+                  ext(item.sourceId);
+                } else {
+                  Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => ActionPage(
+                        state: state,
+                        initialTab: 0,
+                        highlightId: item.sourceId,
+                      ),
+                    ),
+                  );
+                }
+              case ResponsibilityKind.handoff:
+                final ext = onOpenHandoff;
+                if (ext != null) {
+                  ext(item.sourceId);
+                } else {
+                  Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => HomeFocusHandoffPage(
+                        state: state,
+                        handoffId: item.sourceId,
+                      ),
+                    ),
+                  );
+                }
+            }
+          };
     final row = Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
@@ -827,7 +880,7 @@ class _ResponsibilityCard extends StatelessWidget {
             ],
           ),
         ),
-        if (isPickup)
+        if (onTap != null)
           Padding(
             padding: const EdgeInsets.only(left: 4, top: 1),
             child: Icon(
@@ -841,10 +894,10 @@ class _ResponsibilityCard extends StatelessWidget {
     return Padding(
       key: ValueKey('responsibility_item_${item.id}'),
       padding: const EdgeInsets.only(bottom: 6),
-      child: isPickup
+      child: onTap != null
           ? InkWell(
               borderRadius: BorderRadius.circular(8),
-              onTap: () => _openPickupCard(context, item),
+              onTap: onTap,
               child: Padding(
                 padding: const EdgeInsets.symmetric(vertical: 2),
                 child: row,

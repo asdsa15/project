@@ -237,7 +237,8 @@ class AccountScope {
               k.startsWith('insight_') ||
               k == 'last_sync_time' ||
               k == 'outbox_v1' ||
-              k == 'sync_cursor_v1',
+              k == 'sync_cursor_v1' ||
+              k == 'offline_bill_import_queue_v1',
         )
         .toList()
       ..sort();

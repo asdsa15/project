@@ -9,7 +9,11 @@ import 'package:flutter/material.dart';
 import '../../services/app_state.dart';
 import '../../services/life_planner_service.dart';
 import '../../services/population_store.dart';
+import '../../utils/proactive_hints.dart';
+import '../assets_depreciation_page.dart';
+import '../medication_page.dart';
 import '../personal_extras_page.dart';
+import '../reconcile_page.dart';
 import '../schedule_page.dart';
 import 'bill_import_page.dart';
 import 'budget_period_page.dart';
@@ -76,6 +80,8 @@ class _LifePlannerPageState extends State<LifePlannerPage> {
   late PopulationStore _pop;
   bool _ownsPop = false;
   bool _refreshing = false;
+  bool _hintsExpanded = false;
+  final Set<String> _collapsedSections = <String>{'出行'};
 
   @override
   void initState() {
@@ -114,6 +120,40 @@ class _LifePlannerPageState extends State<LifePlannerPage> {
 
   void _open(Widget page) {
     Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => page));
+  }
+
+  /// 为「需要留意」提醒映射真实目标页；无可靠目标返回 null（只读说明，不画假按钮）。
+  VoidCallback? _hintAction(ProactiveHint h) {
+    final s = widget.state;
+    switch (h.kind) {
+      case 'pending':
+        return () => _open(ReconcilePage(state: s));
+      case 'package':
+        return () => _open(PersonalExtrasPage(state: s, initialTab: 2));
+      case 'subscription':
+        return () => _open(SubscriptionsPage(state: s, store: _pop));
+      case 'budget':
+        return () => _open(BudgetPeriodPage(state: s));
+      case 'rental':
+        return () => _open(RentalContractsPage(state: s, service: _svc, store: _pop));
+      case 'policy':
+        return () => _open(InsurancePoliciesPage(state: s, service: _svc, store: _pop));
+      case 'mistake':
+        return () => _open(MistakeBookPage(state: s, store: _pop));
+      case 'work':
+        return () => _open(WorkRemindersPage(state: s, store: _pop));
+      case 'handover':
+        return () => _open(HandoverNotesPage(state: s, store: _pop));
+      case 'violation':
+      case 'vehicle_restriction':
+        return () => _open(VehiclesPage(state: s, service: _svc, store: _pop));
+      case 'medication':
+        return () => _open(MedicationPage(state: s));
+      case 'certificate':
+        return () => _open(AssetsDepreciationPage(state: s));
+      default:
+        return null;
+    }
   }
 
   List<_PlannerSection> _sections() {
@@ -319,6 +359,8 @@ class _LifePlannerPageState extends State<LifePlannerPage> {
           );
           final hasLoadError = LifePlannerService.kLifePlannerResources
               .any((p) => _svc.lastErrorOf(p) != null);
+          final visibleHints = _hintsExpanded ? hints : hints.take(3).toList(growable: false);
+          final hiddenHintCount = hints.length - visibleHints.length;
           return ListView(
             padding: const EdgeInsets.fromLTRB(12, 10, 12, 32),
             children: [
@@ -350,51 +392,120 @@ class _LifePlannerPageState extends State<LifePlannerPage> {
                         ],
                       ),
                       const SizedBox(height: 4),
-                      if (hints.isEmpty)
+                      if (hints.isEmpty && hasLoadError)
+                        Row(
+                          key: const ValueKey('life-planner-hints-load-error'),
+                          children: [
+                            Expanded(
+                              child: Text(
+                                '部分数据未更新，暂无法确认提醒',
+                                style: TextStyle(fontSize: 12.5, color: cs.error),
+                              ),
+                            ),
+                            TextButton(
+                              onPressed: _refreshing ? null : _refresh,
+                              child: const Text('重试'),
+                            ),
+                          ],
+                        )
+                      else if (hints.isEmpty)
                         Text(
                           '暂无需要留意的事项',
                           key: const ValueKey('life-planner-hints-empty'),
                           style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
                         )
-                      else
-                        for (final h in hints)
+                      else ...[
+                        for (final h in visibleHints)
                           PlannerAlertRow(
                             key: ValueKey('life-planner-hint-${h.id}'),
                             icon: _hintIcon(h.kind),
                             color: h.priority >= 90 ? cs.error : cs.primary,
                             text: h.text,
+                            onTap: _hintAction(h),
                           ),
+                        if (hints.length > 3)
+                          Align(
+                            alignment: Alignment.centerLeft,
+                            child: TextButton(
+                              key: const ValueKey('life-planner-hints-toggle'),
+                              style: TextButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(horizontal: 4),
+                              ),
+                              onPressed: () => setState(() => _hintsExpanded = !_hintsExpanded),
+                              child: Text(_hintsExpanded ? '收起多余提醒' : '展开其余 $hiddenHintCount 条'),
+                            ),
+                          ),
+                      ],
                     ],
                   ),
                 ),
               ),
-              if (hasLoadError)
+              if (hasLoadError && hints.isNotEmpty)
                 Padding(
                   padding: const EdgeInsets.only(top: 6),
                   child: PlannerNote(
-                    '部分生活规划数据加载失败（已展示本地缓存，稍后可点右上角刷新）',
+                    '部分生活规划数据未更新（已展示本地缓存，稍后可点右上角刷新）',
                     icon: Icons.wifi_off_rounded,
                   ),
                 ),
               const SizedBox(height: 6),
               for (final section in _sections()) ...[
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(4, 10, 4, 6),
-                  child: Text(
-                    section.title,
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w700,
-                      color: cs.onSurfaceVariant,
+                InkWell(
+                  key: ValueKey('life-planner-section-toggle-${section.title}'),
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: () => setState(() {
+                    if (_collapsedSections.contains(section.title)) {
+                      _collapsedSections.remove(section.title);
+                    } else {
+                      _collapsedSections.add(section.title);
+                    }
+                  }),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(4, 10, 4, 6),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            section.title,
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w700,
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                        Icon(
+                          _collapsedSections.contains(section.title)
+                              ? Icons.expand_more_rounded
+                              : Icons.expand_less_rounded,
+                          size: 18,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ],
                     ),
                   ),
                 ),
-                LayoutBuilder(builder:(ctx,c){
-                  final columns=MediaQuery.textScalerOf(context).scale(12)>15?2:c.maxWidth>=420?4:3;
-                  return Card(child:Wrap(runSpacing:4,children:[
-                    for(final entry in section.entries)SizedBox(width:(c.maxWidth-10)/columns,child:_buildEntryTile(cs,entry))
-                  ]));
-                }),
+                if (!_collapsedSections.contains(section.title))
+                  LayoutBuilder(builder: (ctx, c) {
+                    final columns = MediaQuery.textScalerOf(context).scale(12) > 15
+                        ? 2
+                        : c.maxWidth >= 420
+                            ? 4
+                            : 3;
+                    return Card(
+                      child: Wrap(
+                        runSpacing: 4,
+                        children: [
+                          for (final entry in section.entries)
+                            SizedBox(
+                              width: (c.maxWidth - 10) / columns,
+                              child: _buildEntryTile(cs, entry),
+                            ),
+                        ],
+                      ),
+                    );
+                  }),
               ],
               const SizedBox(height: 8),
               const PlannerNote('生活规划的新功能不占首页卡片，统一收在这里；需要提醒的事项会汇总到顶部「需要留意」一行式提示。'),

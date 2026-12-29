@@ -38,8 +38,10 @@ import '../../pages/life_planner/vehicles_page.dart';
 import '../../pages/personal_extras_page.dart';
 import '../../pages/schedule_page.dart';
 import '../../pages/txn_rules_page.dart';
+import '../../pages/admin_console_page.dart';
 import '../../pages/admin/admin_elevation_page.dart';
 import '../../pages/admin/admin_weekly_report_page.dart';
+import '../../pages/persona_settings_page.dart';
 import 'family_feedback_inbox_page.dart';
 
 class SettingsSearchEntry {
@@ -108,7 +110,7 @@ List<SettingsSearchEntry> buildSettingsSearchEntries(
       title: 'AI 人设与记忆',
       summary: '语气、称呼、习惯与长期记忆管理',
       keywords: 'ai 人设 记忆 人格 persona',
-      builder: nav(() => AiAssistantSettingsPage(state: state)),
+      builder: nav(() => PersonaSettingsPage(client: state.client)),
     ),
     SettingsSearchEntry(
       group: '提醒与记账',
@@ -337,15 +339,16 @@ List<SettingsSearchEntry> buildSettingsSearchEntries(
           '来源管理 信息源 rss rsshub searxng 搜索来源 订阅 folo miniflux freshrss 热榜 优惠 授权导入 核验 垂类 天气 油价 汇率 快递 学术 政策 药品',
       builder: nav(() => SourcesManagementPage(state: state)),
     ),
-    // v1.6 §13.3 / §13.5：追加在列表末尾（不改变既有条目的位置）。
-    SettingsSearchEntry(
-      group: '治理与维护',
-      icon: Icons.verified_user_outlined,
-      title: '管理员提权与审计',
-      summary: '临时提权 · 二次校验 · 审计日志与导出',
-      keywords: '管理员 提权 审计 elevation audit 临时 二次校验 会话 留痕 导出 诊断 续期 撤销',
-      builder: nav(() => AdminElevationPage()),
-    ),
+    // v1.6 §13.3 / §13.5 / §5.4：仅管理员可见管理条目；普通成员保留家庭意见箱。
+    if (state.isAdmin)
+      SettingsSearchEntry(
+        group: '治理与维护',
+        icon: Icons.verified_user_outlined,
+        title: '管理员提权与审计',
+        summary: '临时提权 · 二次校验 · 审计日志与导出',
+        keywords: '管理员 提权 审计 elevation audit 临时 二次校验 会话 留痕 导出 诊断 续期 撤销',
+        builder: nav(() => AdminElevationPage()),
+      ),
     SettingsSearchEntry(
       group: '治理与维护',
       icon: Icons.inbox_outlined,
@@ -354,14 +357,24 @@ List<SettingsSearchEntry> buildSettingsSearchEntries(
       keywords: '家庭意见箱 意见 反馈 故障 想法 好用 希望更方便 建议 审阅 状态 inbox feedback',
       builder: nav(() => FamilyFeedbackInboxPage(state: state)),
     ),
-    SettingsSearchEntry(
-      group: '治理与维护',
-      icon: Icons.event_note_outlined,
-      title: '每周维护报告',
-      summary: '确定性统计 · AI 建议 · 人工审阅 · 导出 · 暂停自动生成',
-      keywords: '每周 维护报告 周报 weekly 统计 异常 最慢 积压 容量 费用 重复反馈 审阅 ai 导出 暂停',
-      builder: nav(() => AdminWeeklyReportPage()),
-    ),
+    if (state.isAdmin)
+      SettingsSearchEntry(
+        group: '治理与维护',
+        icon: Icons.event_note_outlined,
+        title: '每周维护报告',
+        summary: '确定性统计 · AI 建议 · 人工审阅 · 导出 · 暂停自动生成',
+        keywords: '每周 维护报告 周报 weekly 统计 异常 最慢 积压 容量 费用 重复反馈 审阅 ai 导出 暂停',
+        builder: nav(() => AdminWeeklyReportPage()),
+      ),
+    if (state.isAdmin)
+      SettingsSearchEntry(
+        group: '治理与维护',
+        icon: Icons.science_outlined,
+        title: '功能实验范围',
+        summary: '查看与调整新增写能力及存量功能的生效范围',
+        keywords: '功能实验 实验范围 门禁 开关 运维 feature experiment write',
+        builder: nav(() => AdminConsolePage(state: state, initialTabIndex: 4)),
+      ),
     SettingsSearchEntry(
       group: '人群与提醒',
       icon: Icons.library_books_outlined,
@@ -431,81 +444,86 @@ class _SettingsSearchPageState extends State<SettingsSearchPage> {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final all = buildSettingsSearchEntries(widget.state);
-    final hits = all.where((e) => e.matches(_query)).toList(growable: false);
-    final grouped = <String, List<SettingsSearchEntry>>{};
-    for (final e in hits) {
-      grouped.putIfAbsent(e.group, () => <SettingsSearchEntry>[]).add(e);
-    }
+    return AnimatedBuilder(
+      animation: widget.state,
+      builder: (context, _) {
+        final all = buildSettingsSearchEntries(widget.state);
+        final hits = all.where((e) => e.matches(_query)).toList(growable: false);
+        final grouped = <String, List<SettingsSearchEntry>>{};
+        for (final e in hits) {
+          grouped.putIfAbsent(e.group, () => <SettingsSearchEntry>[]).add(e);
+        }
 
-    return Scaffold(
-      appBar: AppBar(title: const Text('全部设置')),
-      body: SafeArea(
-        top: false,
-        child: Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-              child: TextField(
-                key: const ValueKey('settings_search_input'),
-                controller: _ctrl,
-                autofocus: false,
-                onChanged: (v) => setState(() => _query = v),
-                decoration: InputDecoration(
-                  isDense: true,
-                  prefixIcon: const Icon(Icons.search_rounded, size: 20),
-                  hintText: '搜索设置，例如：主题 / 备份 / 提醒 / 分类规则',
-                  suffixIcon: _query.isEmpty
-                      ? null
-                      : IconButton(
-                          key: const ValueKey('settings_search_clear'),
-                          tooltip: '清空搜索',
-                          icon: const Icon(Icons.close_rounded, size: 18),
-                          onPressed: () {
-                            _ctrl.clear();
-                            setState(() => _query = '');
-                          },
-                        ),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(14),
+        return Scaffold(
+          appBar: AppBar(title: const Text('全部设置')),
+          body: SafeArea(
+            top: false,
+            child: Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+                  child: TextField(
+                    key: const ValueKey('settings_search_input'),
+                    controller: _ctrl,
+                    autofocus: false,
+                    onChanged: (v) => setState(() => _query = v),
+                    decoration: InputDecoration(
+                      isDense: true,
+                      prefixIcon: const Icon(Icons.search_rounded, size: 20),
+                      hintText: '搜索设置，例如：主题 / 备份 / 提醒 / 分类规则',
+                      suffixIcon: _query.isEmpty
+                          ? null
+                          : IconButton(
+                              key: const ValueKey('settings_search_clear'),
+                              tooltip: '清空搜索',
+                              icon: const Icon(Icons.close_rounded, size: 18),
+                              onPressed: () {
+                                _ctrl.clear();
+                                setState(() => _query = '');
+                              },
+                            ),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                    ),
                   ),
                 ),
-              ),
-            ),
-            Expanded(
-              child: hits.isEmpty
-                  ? Center(
-                      key: const ValueKey('settings_search_empty'),
-                      child: Text(
-                        '没有匹配的设置项',
-                        style: TextStyle(color: cs.onSurfaceVariant),
-                      ),
-                    )
-                  : ListView(
-                      key: const ValueKey('settings_search_list'),
-                      padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
-                      children: [
-                        for (final g in grouped.entries) ...[
-                          SettingsSectionLabel(g.key),
-                          SettingsCard(
-                            children: [
-                              for (final e in g.value)
-                                SettingsRow(
-                                  key: ValueKey('settings_search_item_${e.title}'),
-                                  icon: e.icon,
-                                  title: e.title,
-                                  summary: e.summary,
-                                  onTap: () => _open(e),
-                                ),
-                            ],
+                Expanded(
+                  child: hits.isEmpty
+                      ? Center(
+                          key: const ValueKey('settings_search_empty'),
+                          child: Text(
+                            '没有匹配的设置项',
+                            style: TextStyle(color: cs.onSurfaceVariant),
                           ),
-                        ],
-                      ],
-                    ),
+                        )
+                      : ListView(
+                          key: const ValueKey('settings_search_list'),
+                          padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
+                          children: [
+                            for (final g in grouped.entries) ...[
+                              SettingsSectionLabel(g.key),
+                              SettingsCard(
+                                children: [
+                                  for (final e in g.value)
+                                    SettingsRow(
+                                      key: ValueKey('settings_search_item_${e.title}'),
+                                      icon: e.icon,
+                                      title: e.title,
+                                      summary: e.summary,
+                                      onTap: () => _open(e),
+                                    ),
+                                ],
+                              ),
+                            ],
+                          ],
+                        ),
+                ),
+              ],
             ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 }

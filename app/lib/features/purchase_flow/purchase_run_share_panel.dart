@@ -8,6 +8,8 @@
 
 import 'package:flutter/material.dart';
 
+import '../../services/admin_ops_service.dart'
+    show formatFeatureDisabledMessage;
 import '../../services/app_state.dart';
 import 'purchase_flow_repository.dart' show PurchaseFlowFailure;
 import 'purchase_run_share_api.dart';
@@ -35,26 +37,67 @@ class _PurchaseRunSharePanelState extends State<PurchaseRunSharePanel> {
   List<PurchaseRunShare> _shares = const <PurchaseRunShare>[];
   bool _loading = true;
   bool _busy = false;
+  bool _hasConfirmedSnapshot = false;
+  DateTime? _lastConfirmedAt;
   String? _error;
   String? _notice;
+  int _reqSeq = 0;
+  String _accountFp = '';
 
   String get _runId => widget.runId.trim();
+
+  String _currentAccountFp() {
+    final mid = (widget.state.currentMember?['id'] ?? '').toString().trim();
+    return '${widget.state.serverUrl.trim()}|${widget.state.accountScopeKey}|$mid';
+  }
 
   @override
   void initState() {
     super.initState();
     _api = widget.api ?? PurchaseRunShareApi(widget.state);
+    _accountFp = _currentAccountFp();
+    widget.state.addListener(_onStateChanged);
+    _loadShares();
+  }
+
+  @override
+  void dispose() {
+    widget.state.removeListener(_onStateChanged);
+    super.dispose();
+  }
+
+  void _onStateChanged() {
+    final nextFp = _currentAccountFp();
+    if (nextFp == _accountFp) return;
+    _accountFp = nextFp;
+    _reqSeq++;
+    if (!mounted) return;
+    setState(() {
+      _shares = const <PurchaseRunShare>[];
+      _hasConfirmedSnapshot = false;
+      _lastConfirmedAt = null;
+      _error = null;
+      _notice = null;
+    });
     _loadShares();
   }
 
   @override
   void didUpdateWidget(covariant PurchaseRunSharePanel oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.state != widget.state) {
+      oldWidget.state.removeListener(_onStateChanged);
+      widget.state.addListener(_onStateChanged);
+      _accountFp = _currentAccountFp();
+    }
     if (oldWidget.api != widget.api) {
       _api = widget.api ?? PurchaseRunShareApi(widget.state);
     }
     if (oldWidget.runId != widget.runId) {
+      _reqSeq++;
       _shares = const <PurchaseRunShare>[];
+      _hasConfirmedSnapshot = false;
+      _lastConfirmedAt = null;
       _error = null;
       _notice = null;
       _loadShares();
@@ -62,7 +105,17 @@ class _PurchaseRunSharePanelState extends State<PurchaseRunSharePanel> {
   }
 
   String _failureText(Object e) {
-    if (e is PurchaseFlowFailure) return e.message;
+    if (e is PurchaseFlowFailure) {
+      if (e.statusCode == 403 && e.code == 'feature_disabled') {
+        return formatFeatureDisabledMessage(
+          'purchase_flow.write',
+          isAdmin: widget.state.isAdmin,
+          retainedHint: '已有共享仍可查看或撤销',
+          fallbackHint: '可继续查看或撤销已有共享，如需新增共享请联系管理员开启',
+        );
+      }
+      return e.message;
+    }
     return '共享操作没有完成：$e';
   }
 
@@ -71,19 +124,28 @@ class _PurchaseRunSharePanelState extends State<PurchaseRunSharePanel> {
       setState(() => _loading = false);
       return;
     }
+    final seq = ++_reqSeq;
+    final runId = _runId;
+    final fp = _accountFp;
     setState(() {
       _loading = true;
       _error = null;
     });
     try {
-      final result = await _api.listShares(_runId);
-      if (!mounted) return;
+      final result = await _api.listShares(runId);
+      if (!mounted || seq != _reqSeq || runId != _runId || fp != _accountFp) {
+        return;
+      }
       setState(() {
         _shares = result.shares;
+        _hasConfirmedSnapshot = true;
+        _lastConfirmedAt = DateTime.now();
         _loading = false;
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || seq != _reqSeq || runId != _runId || fp != _accountFp) {
+        return;
+      }
       setState(() {
         _loading = false;
         _error = _failureText(e);
@@ -96,6 +158,9 @@ class _PurchaseRunSharePanelState extends State<PurchaseRunSharePanel> {
     required String Function(PurchaseRunShareResult result) notice,
   }) async {
     if (_busy || _runId.isEmpty) return;
+    final seq = ++_reqSeq;
+    final runId = _runId;
+    final fp = _accountFp;
     setState(() {
       _busy = true;
       _error = null;
@@ -103,14 +168,20 @@ class _PurchaseRunSharePanelState extends State<PurchaseRunSharePanel> {
     });
     try {
       final result = await action();
-      if (!mounted) return;
+      if (!mounted || seq != _reqSeq || runId != _runId || fp != _accountFp) {
+        return;
+      }
       setState(() {
         _busy = false;
         _shares = result.shares;
+        _hasConfirmedSnapshot = true;
+        _lastConfirmedAt = DateTime.now();
         _notice = notice(result);
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || seq != _reqSeq || runId != _runId || fp != _accountFp) {
+        return;
+      }
       setState(() {
         _busy = false;
         _error = _failureText(e);
@@ -185,9 +256,25 @@ class _PurchaseRunSharePanelState extends State<PurchaseRunSharePanel> {
     return share.scope;
   }
 
+  String _formatConfirmTime(DateTime t) {
+    final l = t.toLocal();
+    final hh = l.hour.toString().padLeft(2, '0');
+    final mm = l.minute.toString().padLeft(2, '0');
+    final ss = l.second.toString().padLeft(2, '0');
+    return '$hh:$mm:$ss';
+  }
+
   String _activeSummary(List<PurchaseRunShare> active) {
-    if (active.isEmpty) return '尚未共享给其他成员';
-    return '已共享：${active.map(_shareLabel).join('、')}';
+    if (!_hasConfirmedSnapshot) {
+      return '未能确认共享范围 · 请点重试';
+    }
+    final base = active.isEmpty
+        ? '尚未共享给其他成员'
+        : '已共享：${active.map(_shareLabel).join('、')}';
+    if ((_error ?? '').trim().isNotEmpty && _lastConfirmedAt != null) {
+      return '$base（上次确认 ${_formatConfirmTime(_lastConfirmedAt!)}）';
+    }
+    return base;
   }
 
   @override

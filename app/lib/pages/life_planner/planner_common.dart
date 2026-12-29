@@ -126,29 +126,34 @@ class PlannerNote extends StatelessWidget {
   }
 }
 
-/// 需要留意的提醒行（一行式）。
+/// 需要留意的提醒行（一行式；提供 [onTap] 时可直达目标页并展示右箭头，否则为纯只读说明）。
 class PlannerAlertRow extends StatelessWidget {
   const PlannerAlertRow({
     super.key,
     required this.text,
     this.icon = Icons.notifications_active_outlined,
     this.color,
+    this.onTap,
   });
 
   final String text;
   final IconData icon;
   final Color? color;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final c = color ?? cs.primary;
-    return Padding(
+    final row = Padding(
       padding: const EdgeInsets.symmetric(vertical: 4),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Icon(icon, size: 16, color: c),
+          Padding(
+            padding: const EdgeInsets.only(top: 1),
+            child: Icon(icon, size: 16, color: c),
+          ),
           const SizedBox(width: 8),
           Expanded(
             child: Text(
@@ -161,8 +166,23 @@ class PlannerAlertRow extends StatelessWidget {
               ),
             ),
           ),
+          if (onTap != null)
+            Padding(
+              padding: const EdgeInsets.only(left: 4),
+              child: Icon(
+                Icons.chevron_right_rounded,
+                size: 18,
+                color: cs.onSurfaceVariant,
+              ),
+            ),
         ],
       ),
+    );
+    if (onTap == null) return row;
+    return InkWell(
+      borderRadius: BorderRadius.circular(8),
+      onTap: onTap,
+      child: row,
     );
   }
 }

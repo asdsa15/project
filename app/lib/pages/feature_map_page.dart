@@ -11,6 +11,7 @@ import 'package:flutter/material.dart';
 import '../services/app_state.dart';
 import '../services/kitchen_feature_flag.dart';
 import '../utils/feature_catalog.dart';
+import '../widgets/home/home_sheets.dart' show openFeatureCatalogItem;
 
 class FeatureMapPage extends StatefulWidget {
   const FeatureMapPage({
@@ -68,6 +69,29 @@ class _FeatureMapPageState extends State<FeatureMapPage> {
   }
 
   Future<void> _switchScene(String target) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        key: const ValueKey('feature_map_switch_confirm'),
+        title: Text('切换到${featureRoleModeLabel(target)}？'),
+        content: const Text(
+          '切换场景模式只会调整界面常用展示与功能推荐，不会改变账号权限或删除数据。',
+        ),
+        actions: [
+          TextButton(
+            key: const ValueKey('feature_map_switch_cancel'),
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const ValueKey('feature_map_switch_ok'),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('确认切换'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
     try {
       await widget.state.saveMemberSettings(nextSceneMode: target);
     } catch (_) {
@@ -374,14 +398,40 @@ class _FeatureMapPageState extends State<FeatureMapPage> {
         child: const Text('开启厨房显示'),
       );
     }
-    return Row(
-      key: ValueKey('feature_map_ready_${item.key}'),
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Icon(Icons.check_circle_outline_rounded, size: 15, color: cs.primary),
-        const SizedBox(width: 3),
-        Text('可用', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: cs.primary)),
-      ],
+    if (item.key == 'feature_map') {
+      return Container(
+        key: ValueKey('feature_map_current_${item.key}'),
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+        decoration: BoxDecoration(
+          color: cs.surfaceContainerHighest,
+          borderRadius: BorderRadius.circular(999),
+        ),
+        child: Text(
+          '当前页',
+          style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+        ),
+      );
+    }
+    return FilledButton.tonal(
+      key: ValueKey('feature_map_open_${item.key}'),
+      style: FilledButton.styleFrom(
+        visualDensity: VisualDensity.compact,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        minimumSize: const Size(0, 34),
+        textStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+      ),
+      onPressed: () {
+        final opened = openFeatureCatalogItem(
+          context,
+          state: widget.state,
+          featureKey: item.key,
+          kitchenFlag: _kitchenFlag,
+        );
+        if (!opened) {
+          _snack('当前页暂无法打开「${item.label}」');
+        }
+      },
+      child: const Text('打开'),
     );
   }
 }

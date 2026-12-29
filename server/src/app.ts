@@ -76,7 +76,7 @@ import { getTelemetry } from './lib/telemetry.js';
 import { scrubText, scrubUrl } from './lib/redact.js';
 
 /** 服务端与客户端对齐版本（不在此处改版本号；版本升级另行走版本流程） */
-const APP_VERSION = '2.5.18';
+const APP_VERSION = '2.5.19';
 
 /** 请求起始时间（performance.now）——用于 x-processing-ms */
 const REQUEST_START = Symbol('lifeosRequestStart');
@@ -318,8 +318,8 @@ export async function buildApp(
   // 客户端自托管版本检查（免鉴权，方便家人检查更新）
 app.get('/api/app/version', async () => ({
   version: APP_VERSION,
-  build_date: '2026-12-27',
-  changelog: '2.5.18 账单关联确认与撤销、导入预览、自动记账状态、采购拍照与照上次买、代取入口、周决策分流、售后与改期影响预览、首页提醒与快捷录入偏好。',
+  build_date: '2026-12-29',
+  changelog: '修复功能实验默认关闭误显与403提示、离线账单按账号隔离与同步互等、课程资料取消黑屏，清理功能地图/设置搜索/生活规划/扫描/共享空架子入口。',
     download_hint: '请联系管理员获取最新安装包，或在正式服启用自托管下载',
   }));
 

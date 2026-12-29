@@ -30,20 +30,47 @@ class _CourseMaterialsPageState extends State<CourseMaterialsPage> {
   String _kind = 'all';
   String _courseId = '';
   String _query = '';
+  String _activeStorageKey = '';
+  bool _formOpen = false;
 
   @override
   void initState() {
     super.initState();
     _store = widget.store ?? PopulationStore(widget.state);
     _ownsStore = widget.store == null;
+    _activeStorageKey = _store.storageKey;
+    _store.addListener(_onStoreChanged);
     _store.ensureLoaded();
   }
 
   @override
   void dispose() {
+    _store.removeListener(_onStoreChanged);
     _searchCtrl.dispose();
     if (_ownsStore) _store.dispose();
     super.dispose();
+  }
+
+  void _onStoreChanged() {
+    final nextKey = _store.storageKey;
+    if (nextKey == _activeStorageKey) return;
+    _activeStorageKey = nextKey;
+    if (!mounted) return;
+    _searchCtrl.clear();
+    setState(() {
+      _kind = 'all';
+      _courseId = '';
+      _query = '';
+    });
+  }
+
+  void _clearFilters() {
+    _searchCtrl.clear();
+    setState(() {
+      _kind = 'all';
+      _courseId = '';
+      _query = '';
+    });
   }
 
   Map<String, String> _courseNames() {
@@ -57,14 +84,26 @@ class _CourseMaterialsPageState extends State<CourseMaterialsPage> {
   }
 
   Future<void> _openForm({Map<String, dynamic>? existing}) async {
-    final draft = await showDialog<Map<String, dynamic>>(
-      context: context,
-      builder: (_) => _CourseMaterialFormDialog(
-        state: widget.state,
-        existing: existing,
-      ),
-    );
+    if (_formOpen) return;
+    _formOpen = true;
+    final openedStorageKey = _store.storageKey;
+    Map<String, dynamic>? draft;
+    try {
+      draft = await showDialog<Map<String, dynamic>>(
+        context: context,
+        builder: (_) => _CourseMaterialFormDialog(
+          state: widget.state,
+          store: _store,
+          expectedStorageKey: openedStorageKey,
+          existing: existing,
+        ),
+      );
+    } finally {
+      _formOpen = false;
+    }
     if (draft == null || !mounted) return;
+    // 切号或切换账号分区后，不能把旧成员草稿写入新成员。
+    if (_store.storageKey != openedStorageKey) return;
     if (existing == null) {
       await _store.add(PopulationStore.collectionCourseMaterials, draft);
       if (mounted) plannerSnack(context, '已添加课程资料');
@@ -123,124 +162,175 @@ class _CourseMaterialsPageState extends State<CourseMaterialsPage> {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    return Scaffold(
-      key: const ValueKey('course-materials-page'),
-      appBar: AppBar(title: const Text('课程资料库')),
-      floatingActionButton: FloatingActionButton.extended(
-        key: const ValueKey('course-materials-add'),
-        onPressed: () => _openForm(),
-        icon: const Icon(Icons.add),
-        label: const Text('添加资料'),
-      ),
-      body: AnimatedBuilder(
-        animation: Listenable.merge(<Listenable>[widget.state, _store]),
-        builder: (context, _) {
-          final courseNames = _courseNames();
-          final all = _store
-              .items(PopulationStore.collectionCourseMaterials)
-              .map((r) {
-            final copy = Map<String, dynamic>.from(r);
-            final cid = (copy['course_id'] ?? '').toString();
-            if ((copy['course_name'] ?? '').toString().trim().isEmpty &&
-                courseNames[cid] != null) {
-              copy['course_name'] = courseNames[cid];
-            }
-            return copy;
-          }).toList();
-          final filtered = filterCourseMaterials(
-            all,
-            kind: _kind,
-            courseId: _courseId,
-            query: _query,
-          );
-          final courseOptions = <AppDropdownOption<String>>[
-            const AppDropdownOption<String>(value: '', label: '全部课程'),
-            for (final e in courseNames.entries)
-              AppDropdownOption<String>(
-                value: e.key,
-                label: e.value.isEmpty ? '未命名课程' : e.value,
-                icon: Icons.menu_book_outlined,
-              ),
-          ];
-          return ListView(
-            padding: const EdgeInsets.fromLTRB(12, 10, 12, 96),
-            children: [
-              TextField(
-                key: const ValueKey('course-materials-search'),
-                controller: _searchCtrl,
-                onChanged: (v) => setState(() => _query = v),
-                decoration: const InputDecoration(
-                  hintText: '搜索标题 / 内容 / 笔记 / 课程',
-                  prefixIcon: Icon(Icons.search_rounded, size: 20),
-                  isDense: true,
+    return AnimatedBuilder(
+      animation: Listenable.merge(<Listenable>[widget.state, _store]),
+      builder: (context, _) {
+        final courseNames = _courseNames();
+        final all = _store
+            .items(PopulationStore.collectionCourseMaterials)
+            .map((r) {
+          final copy = Map<String, dynamic>.from(r);
+          final cid = (copy['course_id'] ?? '').toString();
+          if ((copy['course_name'] ?? '').toString().trim().isEmpty &&
+              courseNames[cid] != null) {
+            copy['course_name'] = courseNames[cid];
+          }
+          return copy;
+        }).toList();
+        final filtered = filterCourseMaterials(
+          all,
+          kind: _kind,
+          courseId: _courseId,
+          query: _query,
+        );
+        final hasCourses = courseNames.isNotEmpty;
+        final courseOptions = <AppDropdownOption<String>>[
+          const AppDropdownOption<String>(value: '', label: '全部课程'),
+          for (final e in courseNames.entries)
+            AppDropdownOption<String>(
+              value: e.key,
+              label: e.value.isEmpty ? '未命名课程' : e.value,
+              icon: Icons.menu_book_outlined,
+            ),
+        ];
+        return Scaffold(
+          key: const ValueKey('course-materials-page'),
+          appBar: AppBar(title: const Text('课程资料库')),
+          floatingActionButton: all.isEmpty
+              ? null
+              : FloatingActionButton.extended(
+                  key: const ValueKey('course-materials-add'),
+                  onPressed: () => _openForm(),
+                  icon: const Icon(Icons.add),
+                  label: const Text('添加资料'),
                 ),
-              ),
-              const SizedBox(height: 8),
-              Row(
-                children: [
-                  Expanded(
-                    child: SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      child: Row(
+          body: all.isEmpty
+              ? ListView(
+                  padding: const EdgeInsets.fromLTRB(16, 48, 16, 32),
+                  children: [
+                    Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
                         children: [
-                          _kindChip(cs, 'all', '全部'),
-                          _kindChip(cs, 'link', '链接'),
-                          _kindChip(cs, 'note', '笔记'),
-                          _kindChip(cs, 'file', '资料文本'),
+                          Icon(
+                            Icons.folder_copy_outlined,
+                            size: 44,
+                            color: cs.onSurfaceVariant,
+                          ),
+                          const SizedBox(height: 12),
+                          Text(
+                            '还没有课程资料',
+                            style: TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w700,
+                              color: cs.onSurface,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            '仅保存在本人这台设备，切换成员或账号不会显示别人的资料。',
+                            key: const ValueKey('course-materials-empty-note'),
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                          const SizedBox(height: 16),
+                          FilledButton.icon(
+                            key: const ValueKey('course-materials-add-first'),
+                            onPressed: () => _openForm(),
+                            icon: const Icon(Icons.add),
+                            label: const Text('添加第一份资料'),
+                          ),
                         ],
                       ),
                     ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              AppDropdownField<String>(
-                key: const ValueKey('course-materials-course-filter'),
-                label: '按课程筛选',
-                value: _courseId,
-                hint: '全部课程',
-                items: courseOptions,
-                clearable: _courseId.isNotEmpty,
-                prefixIcon: Icons.menu_book_outlined,
-                onChanged: (v) => setState(() => _courseId = v ?? ''),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                '共 ${all.length} 条 · 当前显示 ${filtered.length} 条（仅本人本机）',
-                style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
-              ),
-              const SizedBox(height: 6),
-              if (all.isEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(top: 36),
-                  child: Center(
-                    child: Text(
-                      '还没有课程资料，点右下角添加链接、笔记或资料文本',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(color: cs.onSurfaceVariant),
-                    ),
-                  ),
+                  ],
                 )
-              else if (filtered.isEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(top: 36),
-                  child: Center(
-                    child: Text(
-                      '没有符合条件的资料',
-                      style: TextStyle(color: cs.onSurfaceVariant),
+              : ListView(
+                  padding: const EdgeInsets.fromLTRB(12, 10, 12, 96),
+                  children: [
+                    TextField(
+                      key: const ValueKey('course-materials-search'),
+                      controller: _searchCtrl,
+                      onChanged: (v) => setState(() => _query = v),
+                      decoration: const InputDecoration(
+                        hintText: '搜索标题 / 内容 / 笔记 / 课程',
+                        prefixIcon: Icon(Icons.search_rounded, size: 20),
+                        isDense: true,
+                      ),
                     ),
-                  ),
-                )
-              else
-                for (final row in filtered) _buildCard(cs, row),
-              const SizedBox(height: 8),
-              const PlannerNote(
-                '课程资料库按当前成员保存在本机；切换成员或账号后不会显示别人的资料，也不会上传服务器。',
-              ),
-            ],
-          );
-        },
-      ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: Row(
+                              children: [
+                                _kindChip(cs, 'all', '全部'),
+                                _kindChip(cs, 'link', '链接'),
+                                _kindChip(cs, 'note', '笔记'),
+                                _kindChip(cs, 'file', '资料文本'),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (hasCourses) ...[
+                      const SizedBox(height: 8),
+                      AppDropdownField<String>(
+                        key: const ValueKey('course-materials-course-filter'),
+                        label: '按课程筛选',
+                        value: _courseId,
+                        hint: '全部课程',
+                        items: courseOptions,
+                        clearable: _courseId.isNotEmpty,
+                        prefixIcon: Icons.menu_book_outlined,
+                        onChanged: (v) => setState(() => _courseId = v ?? ''),
+                      ),
+                    ],
+                    const SizedBox(height: 8),
+                    Text(
+                      '共 ${all.length} 条 · 当前显示 ${filtered.length} 条（仅保存在本人这台设备）',
+                      style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                    ),
+                    const SizedBox(height: 6),
+                    if (filtered.isEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 32),
+                        child: Center(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                '没有符合条件的资料',
+                                style: TextStyle(color: cs.onSurfaceVariant),
+                              ),
+                              const SizedBox(height: 10),
+                              OutlinedButton(
+                                key: const ValueKey(
+                                  'course-materials-clear-filters',
+                                ),
+                                onPressed: _clearFilters,
+                                child: const Text('清空筛选'),
+                              ),
+                            ],
+                          ),
+                        ),
+                      )
+                    else
+                      for (final row in filtered) _buildCard(cs, row),
+                    const SizedBox(height: 8),
+                    const PlannerNote(
+                      '仅保存在本人这台设备；切换成员或账号后不会显示别人的资料，也不会上传服务器。',
+                    ),
+                  ],
+                ),
+        );
+      },
     );
   }
 
@@ -386,9 +476,16 @@ class _CourseMaterialsPageState extends State<CourseMaterialsPage> {
 }
 
 class _CourseMaterialFormDialog extends StatefulWidget {
-  const _CourseMaterialFormDialog({required this.state, this.existing});
+  const _CourseMaterialFormDialog({
+    required this.state,
+    required this.store,
+    required this.expectedStorageKey,
+    this.existing,
+  });
 
   final AppState state;
+  final PopulationStore store;
+  final String expectedStorageKey;
   final Map<String, dynamic>? existing;
 
   @override
@@ -403,6 +500,7 @@ class _CourseMaterialFormDialogState extends State<_CourseMaterialFormDialog> {
   String _kind = 'link';
   String _courseId = '';
   String _error = '';
+  bool _closing = false;
 
   @override
   void initState() {
@@ -415,14 +513,29 @@ class _CourseMaterialFormDialogState extends State<_CourseMaterialFormDialog> {
     final k = (e?['kind'] ?? 'link').toString();
     _kind = kCourseMaterialKindLabels.containsKey(k) ? k : 'link';
     _courseId = (e?['course_id'] ?? '').toString();
+    widget.store.addListener(_onIdentityChanged);
   }
 
   @override
   void dispose() {
+    widget.store.removeListener(_onIdentityChanged);
     _titleCtrl.dispose();
     _contentCtrl.dispose();
     _noteCtrl.dispose();
     super.dispose();
+  }
+
+  void _onIdentityChanged() {
+    if (_closing || !mounted) return;
+    if (widget.store.storageKey != widget.expectedStorageKey) {
+      _cancel();
+    }
+  }
+
+  void _cancel() {
+    if (_closing) return;
+    _closing = true;
+    Navigator.of(context).pop();
   }
 
   String? _courseNameOf(String id) {
@@ -435,6 +548,11 @@ class _CourseMaterialFormDialogState extends State<_CourseMaterialFormDialog> {
   }
 
   void _submit() {
+    if (_closing) return;
+    if (widget.store.storageKey != widget.expectedStorageKey) {
+      _cancel();
+      return;
+    }
     final title = _titleCtrl.text.trim();
     final content = _contentCtrl.text.trim();
     if (title.isEmpty) {
@@ -460,6 +578,7 @@ class _CourseMaterialFormDialogState extends State<_CourseMaterialFormDialog> {
         ? ''
         : (_courseNameOf(_courseId) ??
             (_courseId == oldCourseId ? oldCourseName : ''));
+    _closing = true;
     Navigator.of(context).pop(<String, dynamic>{
       if (widget.existing?['id'] != null) 'id': widget.existing!['id'],
       'title': title,
@@ -497,28 +616,30 @@ class _CourseMaterialFormDialogState extends State<_CourseMaterialFormDialog> {
       ));
     }
     return AlertDialog(
+      scrollable: true,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
       title: Text(widget.existing == null ? '添加课程资料' : '编辑课程资料'),
-      content: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            TextField(
-              key: const ValueKey('course-material-form-title'),
-              controller: _titleCtrl,
-              decoration: const InputDecoration(labelText: '标题 *'),
-            ),
-            const SizedBox(height: 10),
-            AppDropdownField<String>(
-              key: const ValueKey('course-material-form-kind'),
-              label: '类型',
-              value: _kind,
-              items: [
-                for (final e in kCourseMaterialKindLabels.entries)
-                  AppDropdownOption<String>(value: e.key, label: e.value),
-              ],
-              onChanged: (v) => setState(() => _kind = v ?? 'link'),
-            ),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          TextField(
+            key: const ValueKey('course-material-form-title'),
+            controller: _titleCtrl,
+            decoration: const InputDecoration(labelText: '标题 *'),
+          ),
+          const SizedBox(height: 10),
+          AppDropdownField<String>(
+            key: const ValueKey('course-material-form-kind'),
+            label: '类型',
+            value: _kind,
+            items: [
+              for (final e in kCourseMaterialKindLabels.entries)
+                AppDropdownOption<String>(value: e.key, label: e.value),
+            ],
+            onChanged: (v) => setState(() => _kind = v ?? 'link'),
+          ),
+          if (options.length > 1) ...[
             const SizedBox(height: 10),
             AppDropdownField<String>(
               key: const ValueKey('course-material-form-course'),
@@ -530,47 +651,48 @@ class _CourseMaterialFormDialogState extends State<_CourseMaterialFormDialog> {
               prefixIcon: Icons.menu_book_outlined,
               onChanged: (v) => setState(() => _courseId = v ?? ''),
             ),
-            const SizedBox(height: 10),
-            TextField(
-              key: const ValueKey('course-material-form-content'),
-              controller: _contentCtrl,
-              maxLines: _kind == 'link' ? 1 : 5,
-              minLines: 1,
-              keyboardType:
-                  _kind == 'link' ? TextInputType.url : TextInputType.multiline,
-              decoration: InputDecoration(
-                labelText: _kind == 'link'
-                    ? '链接地址（http/https）*'
-                    : (_kind == 'note' ? '笔记内容 *' : '资料文本 / 摘录 *'),
-                hintText: _kind == 'link' ? 'https://' : null,
-              ),
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              key: const ValueKey('course-material-form-note'),
-              controller: _noteCtrl,
-              maxLines: 2,
-              decoration: const InputDecoration(labelText: '备注（选填）'),
-            ),
-            if (_error.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.only(top: 8),
-                child: Text(
-                  _error,
-                  style: TextStyle(color: cs.error, fontSize: 12.5),
-                ),
-              ),
           ],
-        ),
+          const SizedBox(height: 10),
+          TextField(
+            key: const ValueKey('course-material-form-content'),
+            controller: _contentCtrl,
+            maxLines: _kind == 'link' ? 1 : 5,
+            minLines: 1,
+            keyboardType:
+                _kind == 'link' ? TextInputType.url : TextInputType.multiline,
+            decoration: InputDecoration(
+              labelText: _kind == 'link'
+                  ? '链接地址（http/https）*'
+                  : (_kind == 'note' ? '笔记内容 *' : '资料文本 / 摘录 *'),
+              hintText: _kind == 'link' ? 'https://' : null,
+            ),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            key: const ValueKey('course-material-form-note'),
+            controller: _noteCtrl,
+            maxLines: 2,
+            decoration: const InputDecoration(labelText: '备注（选填）'),
+          ),
+          if (_error.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(
+                _error,
+                style: TextStyle(color: cs.error, fontSize: 12.5),
+              ),
+            ),
+        ],
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.of(context).pop(false),
+          key: const ValueKey('course-material-form-cancel'),
+          onPressed: _closing ? null : _cancel,
           child: const Text('取消'),
         ),
         FilledButton(
           key: const ValueKey('course-material-form-save'),
-          onPressed: _submit,
+          onPressed: _closing ? null : _submit,
           child: const Text('保存'),
         ),
       ],

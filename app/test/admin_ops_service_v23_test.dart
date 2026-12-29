@@ -1367,6 +1367,117 @@ void main() {
       expect(unknown.memberIds, ['m1', 'm2']);
       expect(unknown.displayLabel, '未知实验');
     });
+
+    test('T20：空配置 6 开 5 关区分 default_enabled / effective / 缺字段与未知范围不预选全家', () async {
+      final client = MockClient((req) async => _jsonResp({
+            'member_id': 'm-admin-2',
+            'role': 'admin',
+            'features': [
+              'sources.fetch',
+              'purchase_flow.write',
+              'import.commit',
+              'receipt.write',
+              'missing.fields',
+              'unknown.scope',
+            ],
+            'effective': {
+              'sources.fetch': true,
+              'purchase_flow.write': false,
+              'import.commit': false,
+              'receipt.write': false,
+              'unknown.scope': false,
+            },
+            'config': [
+              {
+                'feature_id': 'sources.fetch',
+                'configured': false,
+                'default_enabled': true,
+                'scope': null,
+                'member_ids': <String>[],
+                'updated_by': null,
+                'updated_at': null,
+              },
+              {
+                'feature_id': 'purchase_flow.write',
+                'configured': false,
+                'default_enabled': false,
+                'scope': null,
+                'member_ids': <String>[],
+                'updated_by': null,
+                'updated_at': null,
+              },
+              {
+                'feature_id': 'import.commit',
+                'configured': true,
+                'default_enabled': false,
+                'scope': 'self',
+                'member_ids': <String>[],
+                'updated_by': 'm-admin-1',
+                'updated_at': '2026-12-29T01:00:00Z',
+              },
+              {
+                'feature_id': 'unknown.scope',
+                'configured': true,
+                'default_enabled': false,
+                'scope': 'canary_unknown',
+                'member_ids': <String>[],
+                'updated_by': 'm-admin-1',
+                'updated_at': '2026-12-29T01:00:00Z',
+              },
+            ],
+          }));
+      final ops = AdminOpsService(client: client, baseUrl: 'http://fake.local', apiKey: 'k');
+      final list = await ops.listExperiments();
+
+      final sources = list.firstWhere((e) => e.id == 'sources.fetch');
+      expect(sources.configured, isFalse);
+      expect(sources.defaultEnabled, isTrue);
+      expect(sources.effectiveEnabled, isTrue);
+      expect(sources.effectiveScopeLabel, '默认开启');
+      expect(sources.selfStatusLabel, '我可用');
+
+      final pf = list.firstWhere((e) => e.id == 'purchase_flow.write');
+      expect(pf.isWriteFeature, isTrue);
+      expect(pf.configured, isFalse);
+      expect(pf.defaultEnabled, isFalse);
+      expect(pf.scope, 'off');
+      expect(pf.effectiveEnabled, isFalse);
+      expect(pf.effectiveScopeLabel, '默认关闭');
+      expect(pf.selfStatusLabel, '我不可用');
+
+      final imp = list.firstWhere((e) => e.id == 'import.commit');
+      expect(imp.configured, isTrue);
+      expect(imp.scope, 'self');
+      expect(imp.updatedBy, 'm-admin-1');
+      expect(imp.effectiveScopeLabel, '仅设置者');
+      expect(imp.selfStatusLabel, '我不可用');
+
+      // 仅在 features+effective 中出现（旧接口无 config）
+      final receipt = list.firstWhere((e) => e.id == 'receipt.write');
+      expect(receipt.hasConfig, isFalse);
+      expect(receipt.effectiveEnabled, isFalse);
+      expect(receipt.effectiveScopeLabel, '仅知本人不可用');
+
+      // 缺字段 & 未知 scope：绝不预选全家
+      final missing = list.firstWhere((e) => e.id == 'missing.fields');
+      expect(missing.scopeKnown, isFalse);
+      expect(missing.scope, isEmpty);
+      expect(missing.effectiveScopeLabel, '待核实');
+
+      final unk = list.firstWhere((e) => e.id == 'unknown.scope');
+      expect(unk.scopeKnown, isFalse);
+      expect(unk.scope, isEmpty);
+      expect(unk.effectiveScopeLabel, '待核实');
+
+      expect(
+        formatFeatureDisabledMessage('import.commit', isAdmin: false, retainedHint: '文件已保留'),
+        contains('账单关联预检/提交未对你开放，文件已保留'),
+      );
+      expect(
+        formatFeatureDisabledMessage('purchase_flow.write', isAdmin: true),
+        contains('运维 → 功能实验范围'),
+      );
+    });
   });
 
   group('服务端备份状态 API', () {

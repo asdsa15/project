@@ -451,6 +451,93 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
+    testWidgets('T22 课程资料库：空态、新增/编辑取消 3 次无黑屏无异常再保存、筛选清空与切号隔离', (tester) async {
+      _tallViewport(tester);
+      final s = _StudentFakeState(memberId: 'stuA');
+      addTearDown(s.dispose);
+      final store = PopulationStore(s);
+      addTearDown(store.dispose);
+      await store.ensureLoaded();
+
+      await tester.pumpWidget(
+        MaterialApp(home: CourseMaterialsPage(state: s, store: store)),
+      );
+      await tester.pumpAndSettle();
+
+      // 空态只显示主按钮和本机说明，隐藏同义 FAB 和搜索栏
+      expect(find.byKey(const ValueKey('course-materials-add-first')), findsOneWidget);
+      expect(find.byKey(const ValueKey('course-materials-add')), findsNothing);
+      expect(find.byKey(const ValueKey('course-materials-search')), findsNothing);
+      expect(find.textContaining('仅保存在本人这台设备'), findsOneWidget);
+
+      // 连续 3 次新增→填标题→点取消：无类型异常、无写入、仍在资料库页
+      for (var i = 0; i < 3; i++) {
+        await tester.tap(find.byKey(const ValueKey('course-materials-add-first')));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const ValueKey('course-material-form-title')),
+          '未保存标题$i',
+        );
+        await tester.tap(find.byKey(const ValueKey('course-material-form-cancel')));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(find.byKey(const ValueKey('course-materials-page')), findsOneWidget);
+        expect(store.items(PopulationStore.collectionCourseMaterials), isEmpty);
+      }
+
+      // 正式新增保存一次
+      await tester.tap(find.byKey(const ValueKey('course-materials-add-first')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('course-material-form-title')),
+        '高数复习链接',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('course-material-form-content')),
+        'https://example.com/math',
+      );
+      await tester.tap(find.byKey(const ValueKey('course-material-form-save')));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(store.items(PopulationStore.collectionCourseMaterials), hasLength(1));
+      expect(find.text('高数复习链接'), findsOneWidget);
+      // 无课程时不显示课程筛选下拉框
+      expect(find.byKey(const ValueKey('course-materials-course-filter')), findsNothing);
+
+      // 编辑后点取消：原资料不变，无异常
+      final id = store.items(PopulationStore.collectionCourseMaterials).single['id'].toString();
+      await tester.tap(find.byKey(ValueKey('course-material-edit-$id')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('course-material-form-title')),
+        '改坏的标题',
+      );
+      await tester.tap(find.byKey(const ValueKey('course-material-form-cancel')));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text('高数复习链接'), findsOneWidget);
+
+      // 筛选无结果 → 显示清空筛选按钮
+      await tester.enterText(
+        find.byKey(const ValueKey('course-materials-search')),
+        '不存在的关键词',
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('course-materials-clear-filters')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('course-materials-clear-filters')));
+      await tester.pumpAndSettle();
+      expect(find.text('高数复习链接'), findsOneWidget);
+
+      // 打开表单期间切换成员：自动关闭旧表单且不能写入新成员
+      await tester.tap(find.byKey(const ValueKey('course-materials-add')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('course-material-form-title')), findsOneWidget);
+      s.switchMember('stuB');
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('course-material-form-title')), findsNothing);
+      expect(store.items(PopulationStore.collectionCourseMaterials), isEmpty);
+    });
+
     testWidgets('错题本：到期显示、完成一次复习、标记已掌握', (tester) async {
       _tallViewport(tester);
       final s = _StudentFakeState();

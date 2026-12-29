@@ -24,6 +24,7 @@ import '../services/app_state.dart';
 import '../services/vision_preprocess_service.dart';
 import '../widgets/vision/scan_receipt_models.dart';
 import '../features/purchase_flow/purchase_flow_page.dart';
+import '../features/purchase_flow/purchase_flow_repository.dart';
 import '../features/purchase_flow/purchase_scan_draft.dart';
 import 'family_hub_page.dart';
 import 'kitchen_page.dart';
@@ -997,43 +998,110 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
     BuildContext context,
     String? initialRunId,
   ) async {
+    // 优先列出当前已确认账号本机可继续的采购清单（仅取有 runId 的未完成待确认项）。
+    final localRunIds = <String, String>{};
+    if ((initialRunId ?? '').trim().isNotEmpty) {
+      localRunIds[initialRunId!.trim()] = '当前选中的清单';
+    }
+    try {
+      final pending = await PurchaseFlowRepository(widget.state).listPending();
+      for (final p in pending) {
+        final rid = (p.runId ?? '').trim();
+        if (rid.isEmpty) continue;
+        final label = (p.merchantLabels ?? '').trim().isEmpty
+            ? '未完成采购（${p.phaseLabel}）'
+            : '${p.merchantLabels!.trim()} · ${p.phaseLabel}';
+        localRunIds.putIfAbsent(rid, () => label);
+      }
+    } catch (_) {}
+    if (!context.mounted) return null;
+
     final ctrl = TextEditingController(text: initialRunId ?? '');
+    var showManual = localRunIds.isEmpty && (initialRunId ?? '').isNotEmpty;
     final picked = await showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('带入已有采购'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            const Text(
-              '输入已有的采购清单号。只会把可编辑的商品行与实付带回那份清单的核对页，'
-              '不会在这里直接提交；后台没有清单列表接口，清单号请从采购首页复制。',
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              key: const ValueKey('scan_purchase_run_input'),
-              controller: ctrl,
-              autofocus: true,
-              decoration: const InputDecoration(
-                labelText: '采购清单号',
-                hintText: '如：pr_…',
-                border: OutlineInputBorder(),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          scrollable: true,
+          title: const Text('带入本人采购清单'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              if (localRunIds.isNotEmpty) ...<Widget>[
+                const Text('本机可继续的本人采购清单：'),
+                const SizedBox(height: 6),
+                for (final entry in localRunIds.entries)
+                  ListTile(
+                    key: ValueKey('scan_purchase_local_run_${entry.key}'),
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.shopping_bag_outlined, size: 18),
+                    title: Text(entry.value),
+                    subtitle: Text(entry.key),
+                    trailing: const Icon(Icons.chevron_right_rounded),
+                    onTap: () => Navigator.of(ctx).pop(entry.key),
+                  ),
+                const SizedBox(height: 6),
+              ] else ...<Widget>[
+                const Text(
+                  '本机暂无可继续的未完成采购清单。你可以直接「单独记账」，或先回家庭购物选商品再拍小票（当前识别内容会保留）。',
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: <Widget>[
+                    FilledButton.tonal(
+                      key: const ValueKey('scan_purchase_dialog_standalone'),
+                      onPressed: () => Navigator.of(ctx).pop('__standalone__'),
+                      child: const Text('单独记账'),
+                    ),
+                    OutlinedButton(
+                      key: const ValueKey('scan_purchase_dialog_shopping'),
+                      onPressed: () => Navigator.of(ctx).pop('__shopping__'),
+                      child: const Text('去家庭购物选商品'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+              ],
+              TextButton.icon(
+                key: const ValueKey('scan_purchase_manual_toggle'),
+                onPressed: () => setDlg(() => showManual = !showManual),
+                icon: Icon(
+                  showManual ? Icons.expand_less : Icons.expand_more,
+                  size: 18,
+                ),
+                label: const Text('备用：手动输入本人清单号'),
               ),
+              if (showManual) ...<Widget>[
+                const SizedBox(height: 6),
+                TextField(
+                  key: const ValueKey('scan_purchase_run_input'),
+                  controller: ctrl,
+                  decoration: const InputDecoration(
+                    labelText: '本人采购清单号',
+                    hintText: '如：pr_…（仅支持本人未完成清单）',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ],
+            ],
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('取消'),
             ),
+            if (showManual)
+              FilledButton(
+                key: const ValueKey('scan_purchase_run_confirm'),
+                onPressed: () => Navigator.of(ctx).pop(ctrl.text.trim()),
+                child: const Text('带入'),
+              ),
           ],
         ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            key: const ValueKey('scan_purchase_run_confirm'),
-            onPressed: () => Navigator.of(ctx).pop(ctrl.text.trim()),
-            child: const Text('带入'),
-          ),
-        ],
       ),
     );
     ctrl.dispose();
@@ -1057,9 +1125,21 @@ class _UniversalScanPageState extends State<UniversalScanPage> {
       return;
     }
     if (!mounted || picked == null) return;
+    if (picked == '__standalone__') {
+      await _onStandaloneBookkeeping();
+      return;
+    }
+    if (picked == '__shopping__') {
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => FamilyHubPage(state: widget.state, initialTab: 0),
+        ),
+      );
+      return;
+    }
     final id = picked.trim();
     if (id.isEmpty) {
-      setState(() => _purchaseError = '请输入采购清单号；不想带入已有清单，可以点「单独记账」。');
+      setState(() => _purchaseError = '请输入本人采购清单号；或直接点「单独记账」。');
       return;
     }
     await _openPurchaseRun(id, draft);

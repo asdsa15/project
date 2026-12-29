@@ -323,7 +323,7 @@ void main() {
     expect(find.byKey(const ValueKey('feature_map_current_role')), findsOneWidget);
     expect(find.text('当前模式：工作模式'), findsOneWidget);
 
-    // 工作模式下「作业助手」不适用 → 显示一键切换。
+    // 工作模式下「作业助手」不适用 → 显示切换按钮，点按确认后切换为学生模式并显示「打开」。
     final enableHomework = find.byKey(const ValueKey('feature_map_enable_homework_helper'));
     await tester.ensureVisible(enableHomework);
     await tester.pumpAndSettle();
@@ -331,9 +331,12 @@ void main() {
     expect(find.descendant(of: enableHomework, matching: find.text('切换到学生模式')), findsOneWidget);
     await tester.tap(enableHomework);
     await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('feature_map_switch_confirm')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('feature_map_switch_ok')));
+    await tester.pumpAndSettle();
     expect(state.sceneMode, 'student');
     expect(find.text('当前模式：学生模式'), findsOneWidget);
-    expect(find.byKey(const ValueKey('feature_map_ready_homework_helper')), findsOneWidget);
+    expect(find.byKey(const ValueKey('feature_map_open_homework_helper')), findsOneWidget);
 
     // 角色筛选：只看适用学生的条目（轮班专属的「我的排班」不出现）。
     await tester.ensureVisible(find.byKey(const ValueKey('feature_map_filter_student')));
@@ -390,7 +393,7 @@ void main() {
     await tester.tap(enableMetrics);
     await tester.pumpAndSettle();
     expect(state.enableMetricsTracking, isTrue);
-    expect(find.byKey(const ValueKey('feature_map_ready_add_metric')), findsOneWidget);
+    expect(find.byKey(const ValueKey('feature_map_open_add_metric')), findsOneWidget);
 
     // 搜索「厨房」→ 家庭厨房需要厨房显示 → 一键开启。
     await tester.enterText(find.byKey(const ValueKey('feature_map_search')), '厨房');
@@ -402,7 +405,7 @@ void main() {
     await tester.tap(enableKitchen);
     await tester.pumpAndSettle();
     expect(flag.enabled, isTrue);
-    expect(find.byKey(const ValueKey('feature_map_ready_family_kitchen')), findsOneWidget);
+    expect(find.byKey(const ValueKey('feature_map_open_family_kitchen')), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 }
