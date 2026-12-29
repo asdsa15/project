@@ -16,6 +16,8 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <!-- 按需听歌识曲：仅用户点击识曲按钮且服务端已配置 ACRCloud 时录制 6 秒片段，绝不后台常驻 -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <application
         android:label="LifeOS"
@@ -73,6 +75,20 @@
                 <action android:name="es.antonborri.home_widget.action.LAUNCH"/>
                 <category android:name="android.intent.category.DEFAULT"/>
                 <data android:scheme="lifeos"/>
+            </intent-filter>
+        </activity>
+        <!-- 分享文本到 LifeOS 音乐：独立入口名称显示在系统分享面板，直达站内音乐搜索 -->
+        <activity
+            android:name=".MusicShareActivity"
+            android:label="LifeOS 音乐"
+            android:icon="@mipmap/ic_launcher"
+            android:exported="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
         <!-- LifeOS v2.0 桌面小组件 4×2「LifeOS 今日」：数据由 Flutter 侧 WidgetService 写入

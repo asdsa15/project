@@ -82,6 +82,7 @@ CREATE TABLE IF NOT EXISTS transactions (
 CREATE UNIQUE INDEX IF NOT EXISTS ux_transactions_dedup
   ON transactions(dedup_hash) WHERE dedup_hash IS NOT NULL AND deleted_at IS NULL;
 
+
 -- v1.6 A 记账准确性：支付事件收件箱（私有，按 owner_id 隔离）
 -- 红包/自动扣款/转账/退款/内部划转等先落事件；红包与缺金额项 needs_amount=1，补金额后才生成 transactions
 -- status: pending(待补金额/待处理) / recorded(已记录但不计收支，如内部划转) / resolved(已补金额并关联交易或无需记账) / ignored(已忽略)

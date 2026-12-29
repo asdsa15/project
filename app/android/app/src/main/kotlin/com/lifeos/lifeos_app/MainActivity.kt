@@ -74,6 +74,9 @@ class MainActivity : AudioServiceActivity() {
     private var pendingPickResult: MethodChannel.Result? = null
     /** 读取账单文件的单线程执行器（≤2MB 同步 I/O 不占主线程）。 */
     private val fileReadExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    /** 按需听歌识曲 6 秒 PCM 采样线程（不在主线程阻塞）。 */
+    private val audioRecordExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private var pendingAudioSampleResult: MethodChannel.Result? = null
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
@@ -245,6 +248,116 @@ class MainActivity : AudioServiceActivity() {
         }
     }
 
+    /** 一次性读取「分享到 LifeOS 音乐」的歌名文本并清除（不混入收集箱队列）。 */
+    private fun consumeMusicShareText(): String? {
+        val prefs = getSharedPreferences(MusicShareActivity.MUSIC_SHARE_PREFS, Context.MODE_PRIVATE)
+        val text = prefs.getString(MusicShareActivity.MUSIC_SHARE_TEXT_KEY, null)
+        if (!text.isNullOrBlank()) {
+            prefs.edit().remove(MusicShareActivity.MUSIC_SHARE_TEXT_KEY).commit()
+            return text.trim()
+        }
+        return null
+    }
+
+    private var audioSampleDurationMs: Int = 6000
+
+    private fun requestAudioSample(result: MethodChannel.Result, durationMs: Int) {
+        if (pendingAudioSampleResult != null) {
+            result.error("BUSY", "上一段识曲录音尚未结束", null)
+            return
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            pendingAudioSampleResult = result
+            audioSampleDurationMs = durationMs
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_RECORD_AUDIO_PERMISSION)
+            return
+        }
+        startAudioSampleRecording(result, durationMs)
+    }
+
+    private fun startAudioSampleRecording(result: MethodChannel.Result, durationMs: Int) {
+        pendingAudioSampleResult = result
+        audioRecordExecutor.execute {
+            var recorder: android.media.AudioRecord? = null
+            try {
+                val sampleRate = 16000
+                val channelConfig = android.media.AudioFormat.CHANNEL_IN_MONO
+                val audioFormat = android.media.AudioFormat.ENCODING_PCM_16BIT
+                val minBuf = android.media.AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat)
+                val bufSize = if (minBuf > 0) maxOf(minBuf, 4096) else 4096
+                val ar = android.media.AudioRecord(
+                    android.media.MediaRecorder.AudioSource.MIC,
+                    sampleRate,
+                    channelConfig,
+                    audioFormat,
+                    bufSize,
+                )
+                recorder = ar
+                val pcm = ByteArrayOutputStream()
+                val buf = ByteArray(bufSize)
+                ar.startRecording()
+                val deadline = System.currentTimeMillis() + durationMs
+                while (System.currentTimeMillis() < deadline) {
+                    val n = ar.read(buf, 0, buf.size)
+                    if (n > 0) pcm.write(buf, 0, n)
+                    if (pcm.size() > 1024 * 1024) break
+                }
+                try {
+                    ar.stop()
+                } catch (_: Exception) {
+                }
+                val raw = pcm.toByteArray()
+                if (raw.isEmpty()) {
+                    mainHandler.post {
+                        if (pendingAudioSampleResult === result) pendingAudioSampleResult = null
+                        result.error("EMPTY_AUDIO", "未采集到声音片段，请靠近声源重试", null)
+                    }
+                    return@execute
+                }
+                val wav = buildPcm16Wav(raw, sampleRate)
+                val b64 = android.util.Base64.encodeToString(wav, android.util.Base64.NO_WRAP)
+                mainHandler.post {
+                    if (pendingAudioSampleResult === result) pendingAudioSampleResult = null
+                    result.success(b64)
+                }
+            } catch (e: Exception) {
+                mainHandler.post {
+                    if (pendingAudioSampleResult === result) pendingAudioSampleResult = null
+                    result.error("RECORD_FAILED", e.message ?: "录音失败", null)
+                }
+            } finally {
+                try {
+                    recorder?.release()
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    private fun buildPcm16Wav(pcm: ByteArray, sampleRate: Int): ByteArray {
+        val totalDataLen = pcm.size + 36
+        val byteRate = sampleRate * 2
+        val header = ByteBuffer.allocate(44)
+            .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            .apply {
+                put(byteArrayOf('R'.code.toByte(), 'I'.code.toByte(), 'F'.code.toByte(), 'F'.code.toByte()))
+                putInt(totalDataLen)
+                put(byteArrayOf('W'.code.toByte(), 'A'.code.toByte(), 'V'.code.toByte(), 'E'.code.toByte()))
+                put(byteArrayOf('f'.code.toByte(), 'm'.code.toByte(), 't'.code.toByte(), ' '.code.toByte()))
+                putInt(16)
+                putShort(1) // PCM
+                putShort(1) // mono
+                putInt(sampleRate)
+                putInt(byteRate)
+                putShort(2) // block align
+                putShort(16) // bits per sample
+                put(byteArrayOf('d'.code.toByte(), 'a'.code.toByte(), 't'.code.toByte(), 'a'.code.toByte()))
+                putInt(pcm.size)
+            }
+            .array()
+        return header + pcm
+    }
+
     private fun loadShareDrafts(): JSONArray {
         val cleaned = JSONArray()
         try {
@@ -394,6 +507,12 @@ class MainActivity : AudioServiceActivity() {
                     "ackSharedText" -> result.success(ackSharedDraft(call.arguments as? String))
                     // 旧接口保留：返回文本并删除，旧 Dart 客户端仍可工作。
                     "consumeSharedText" -> result.success(consumeSharedDraftLegacy())
+                    "consumeMusicShareText" -> result.success(consumeMusicShareText())
+                    "recordAudioSample" -> {
+                        val args = call.arguments as? Map<*, *>
+                        val durationMs = ((args?.get("durationMs") as? Number)?.toInt() ?: 6000).coerceIn(3000, 10000)
+                        requestAudioSample(result, durationMs)
+                    }
                     "pickTextFile" -> startPickTextFile(result)
                     "scheduleFocusAlarm" -> {
                         val args = call.arguments as? Map<*, *>
@@ -454,6 +573,17 @@ class MainActivity : AudioServiceActivity() {
         grantResults: IntArray,
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_RECORD_AUDIO_PERMISSION) {
+            val cb = pendingAudioSampleResult
+            val durationMs = audioSampleDurationMs
+            if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+                if (cb != null) startAudioSampleRecording(cb, durationMs)
+            } else {
+                pendingAudioSampleResult = null
+                cb?.error("PERMISSION_DENIED", "未授予麦克风权限，无法听歌识曲", null)
+            }
+            return
+        }
         if (requestCode == REQ_MEDIA_LOCATION_PERMISSIONS) {
             val cb = pendingMediaLocationResult
             pendingMediaLocationResult = null
@@ -487,6 +617,14 @@ class MainActivity : AudioServiceActivity() {
             }
         }
         fileReadExecutor.shutdownNow()
+        audioRecordExecutor.shutdownNow()
+        pendingAudioSampleResult?.let { pending ->
+            pendingAudioSampleResult = null
+            try {
+                pending.error("CANCELLED", "Activity 销毁，录音取消", null)
+            } catch (_: Exception) {
+            }
+        }
         mainHandler.removeCallbacksAndMessages(null)
         geocodeExecutor.shutdownNow()
         super.onDestroy()
@@ -1109,6 +1247,7 @@ class MainActivity : AudioServiceActivity() {
         private const val REQ_PICK_TEXT_FILE = 416
         /** 相册 EXIF 回填申请 ACCESS_MEDIA_LOCATION 的 requestCode。 */
         private const val REQ_MEDIA_LOCATION_PERMISSIONS = 418
+        private const val REQ_RECORD_AUDIO_PERMISSION = 419
         /** 单个账单文本文件的大小上限（2MB），超过直接报错不读入内存。 */
         private const val MAX_IMPORT_BYTES = 2 * 1024 * 1024
         /** 单个定位源的最长等待时间；超时后回退下一个定位源。 */

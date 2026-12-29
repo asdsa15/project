@@ -202,6 +202,24 @@ class NativeBridge {
       return false;
     }
   }
+
+  /// 读取「分享到 LifeOS 音乐」的歌名文本并清除（原生独立存储，不进收集箱）。
+  static Future<String?> consumeMusicShareText() async {
+    try {
+      final s = await _channel.invokeMethod<String>('consumeMusicShareText');
+      final t = s?.trim() ?? '';
+      return t.isEmpty ? null : t;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 按需录制指定时长（默认 6 秒）16kHz 单声道 WAV，返回 base64（仅识曲按钮触发，含原生权限申请）。
+  static Future<String?> recordAudioSample({int durationMs = 6000}) {
+    return _channel.invokeMethod<String>('recordAudioSample', <String, dynamic>{
+      'durationMs': durationMs,
+    });
+  }
 }
 
 /// 原生持久化的分享草稿（两阶段 peek/ack）。

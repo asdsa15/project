@@ -40,6 +40,7 @@ import '../widgets/travel_share_card.dart';
 import '../widgets/trip_memories_sheet.dart';
 import '../widgets/travel_album_backfill_sheet.dart';
 import '../widgets/travel_sphere_view.dart';
+import '../widgets/travel_map_morph.dart';
 import '../widgets/travel_visual_palette.dart';
 import '../widgets/travel_interactive_map.dart';
 import '../widgets/trip_editor_sheet.dart';
@@ -678,45 +679,34 @@ IconButton(tooltip:'家庭相册',icon:const Icon(Icons.photo_library_outlined,s
         fit: StackFit.expand,
         children: [
           Positioned.fill(
-            child: AnimatedSwitcher(
-              duration: widget.disableMapAnimations
-                  ? Duration.zero
-                  : const Duration(milliseconds: 460),
-              switchInCurve: Curves.easeInOutCubic,
-              switchOutCurve: Curves.easeInOutCubic,
-              transitionBuilder: (child, animation) {
-                // 球摊平 / 缩回球：只动缩放与透明度，不重绘纹理，保证过渡流畅。
-                final scale = Tween<double>(begin: 0.96, end: 1.0).animate(animation);
-                return FadeTransition(
-                  opacity: animation,
-                  child: ScaleTransition(scale: scale, child: child),
-                );
-              },
-              child: sphereActive
-                  ? TravelSphereView(
-                      key: const ValueKey('travel-sphere-card'),
-                      marks: marks,
-                      litProvinces: summary.litProvinces,
-                      selectedCityKey: _selectedCityKey,
-                      onCityTap: _onMapCityTap,
-                      onExpand: () => _setSphereMode(false),
-                      disableAnimations: widget.disableMapAnimations,
-                      memberId: state.currentMember?['id']?.toString(),
-                    )
-                  : TravelInteractiveMap(
-                      key: const ValueKey('travel-map-card'),
-                      state: state,
-                      trips: occurred,
-                      knownProvinceShortNames: kTravelKnownProvinceShortNames,
-                      onCityTap: _onMapCityTap,
-                      onAddTrip: () => _openEditor(),
-                      initialStyle: widget.initialStyle,
-                      onStyleChanged: _handleStyleChanged,
-                      enableTileLayer: widget.enableTileLayer,
-                      disableAnimations: widget.disableMapAnimations,
-                      selectedCityKey: _selectedCityKey,
-                      year: selectedYear,
-                    ),
+            child: TravelMapMorph(
+              sphereActive: sphereActive,
+              disableAnimations: widget.disableMapAnimations,
+              sphereBuilder: (context, morph) => TravelSphereView(
+                key: const ValueKey('travel-sphere-card'),
+                marks: marks,
+                litProvinces: summary.litProvinces,
+                selectedCityKey: _selectedCityKey,
+                onCityTap: _onMapCityTap,
+                onExpand: () => _setSphereMode(false),
+                disableAnimations: widget.disableMapAnimations,
+                memberId: state.currentMember?['id']?.toString(),
+                morphProgress: morph,
+              ),
+              flatBuilder: (context) => TravelInteractiveMap(
+                key: const ValueKey('travel-map-card'),
+                state: state,
+                trips: occurred,
+                knownProvinceShortNames: kTravelKnownProvinceShortNames,
+                onCityTap: _onMapCityTap,
+                onAddTrip: () => _openEditor(),
+                initialStyle: widget.initialStyle,
+                onStyleChanged: _handleStyleChanged,
+                enableTileLayer: widget.enableTileLayer,
+                disableAnimations: widget.disableMapAnimations,
+                selectedCityKey: _selectedCityKey,
+                year: selectedYear,
+              ),
             ),
           ),
           Positioned(

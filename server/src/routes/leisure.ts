@@ -12,7 +12,20 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { env } from '../config.js';
 import { getDb, nowIso } from '../db/index.js';
-import { chatCompletion, extractJsonObject, isLlmConfigured } from '../lib/llm.js';
+import { isLlmConfigured } from '../lib/llm.js';
+import {
+  createPlaylistImportJob,
+  executePlaylistImport,
+  extractVisionPlaylistTracks,
+  getMusicCharts,
+  getMusicRecommendations,
+  getPlaylistImportJob,
+  isAcrCloudConfigured,
+  recognizeMusicWithAcrCloud,
+  recordMusicPlayEvent,
+  runPlaylistImportJobNow,
+  serializePlaylistImportJob,
+} from '../lib/music-hub.js';
 import {
   clearKugouSession,
   fetchMusicLyrics,
@@ -94,11 +107,35 @@ export async function registerLeisureRoutes(app: FastifyInstance): Promise<void>
     return kugouResolvePlayUrl(hash, req.member.id);
   });
 
-  // ===== v2.5.3 成员私有自建歌单（按 owner_id 严格隔离，家人互不可见） =====
+  // ===== v2.5.3 成员自建歌单（默认 owner_id 私有；可选 is_shared=1 共享为家庭歌单） =====
+  let playlistShareColEnsured = false;
+  const ensurePlaylistShareCol = (): void => {
+    if (playlistShareColEnsured) return;
+    try {
+      const cols = getDb().prepare(`PRAGMA table_info(member_playlists)`).all() as Array<{ name?: string }>;
+      if (cols.length > 0 && !cols.some((c) => c.name === 'is_shared')) {
+        getDb().exec(`ALTER TABLE member_playlists ADD COLUMN is_shared INTEGER NOT NULL DEFAULT 0`);
+      }
+    } catch {
+      // 最小测试库无 member_playlists 表时忽略
+    }
+    playlistShareColEnsured = true;
+  };
+
   app.get('/api/leisure/playlists', async (req) => {
-    const rows = getDb()
-      .prepare(`SELECT id, name, tracks_json, created_at, updated_at FROM member_playlists WHERE owner_id = ? ORDER BY updated_at DESC`)
-      .all(req.member.id) as Array<{ id: string; name: string; tracks_json: string; created_at: string; updated_at: string }>;
+    ensurePlaylistShareCol();
+    const scope = String((req.query as { scope?: string }).scope ?? 'mine').trim();
+    const rows = (
+      scope === 'family'
+        ? getDb()
+            .prepare(`SELECT p.id, p.name, p.tracks_json, p.is_shared, p.owner_id, p.created_at, p.updated_at, m.name AS owner_name
+                      FROM member_playlists p LEFT JOIN members m ON m.id = p.owner_id
+                      WHERE p.is_shared = 1 ORDER BY p.updated_at DESC LIMIT 100`)
+            .all()
+        : getDb()
+            .prepare(`SELECT id, name, tracks_json, is_shared, owner_id, created_at, updated_at FROM member_playlists WHERE owner_id = ? ORDER BY updated_at DESC`)
+            .all(req.member.id)
+    ) as Array<{ id: string; name: string; tracks_json: string; is_shared?: number; owner_id?: string; owner_name?: string; created_at: string; updated_at: string }>;
     return {
       items: rows.map((r) => ({
         id: r.id,
@@ -110,6 +147,9 @@ export async function registerLeisureRoutes(app: FastifyInstance): Promise<void>
             return [];
           }
         })(),
+        is_shared: Number(r.is_shared ?? 0) === 1,
+        owner_id: r.owner_id ?? '',
+        owner_name: r.owner_name ?? '',
         created_at: r.created_at,
         updated_at: r.updated_at,
       })),
@@ -121,25 +161,29 @@ export async function registerLeisureRoutes(app: FastifyInstance): Promise<void>
       .object({
         id: z.string().trim().max(64).optional(),
         name: z.string().trim().min(1, '歌单名不能为空').max(60),
-        tracks: z.array(z.record(z.string(), z.unknown())).max(500).optional(),
+        tracks: z.array(z.record(z.string(), z.unknown())).max(2000).optional(),
+        is_shared: z.boolean().optional(),
       })
       .safeParse(req.body ?? {});
     if (!body.success) throw new HttpError(400, 'invalid_body', body.error.issues[0]?.message ?? body.error.message);
+    ensurePlaylistShareCol();
     const id = body.data.id || randomUUID();
     const ts = nowIso();
     const tracksJson = JSON.stringify(body.data.tracks ?? []);
+    const sharedFlag = body.data.is_shared == null ? null : (body.data.is_shared ? 1 : 0);
     getDb()
       .prepare(
-        `INSERT INTO member_playlists (id, owner_id, name, tracks_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?)
+        `INSERT INTO member_playlists (id, owner_id, name, tracks_json, is_shared, created_at, updated_at)
+         VALUES (?, ?, ?, ?, COALESCE(?, 0), ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            name = excluded.name,
            tracks_json = excluded.tracks_json,
+           is_shared = COALESCE(?, member_playlists.is_shared),
            updated_at = excluded.updated_at
          WHERE member_playlists.owner_id = ?`,
       )
-      .run(id, req.member.id, body.data.name, tracksJson, ts, ts, req.member.id);
-    return { ok: true, id, name: body.data.name };
+      .run(id, req.member.id, body.data.name, tracksJson, sharedFlag, ts, ts, sharedFlag, req.member.id);
+    return { ok: true, id, name: body.data.name, is_shared: sharedFlag === 1 };
   });
 
   app.delete('/api/leisure/playlists/:id', async (req) => {
@@ -187,23 +231,22 @@ export async function registerLeisureRoutes(app: FastifyInstance): Promise<void>
     }
   });
 
-  // v2.5.2：歌单导入（粘贴歌单文本/链接）或 AI 识图批量识别歌单截图，并自动尝试匹配在线音源
+  // v2.5.2 / v2.5.20：歌单导入（文本/多平台链接/AI 识图），支持最多 1000 首去重与限流并发匹配
+  const importBodySchema = z.object({
+    text: z.string().max(200_000).optional(),
+    image_base64: z.string().max(4_000_000).optional(),
+    image_mime: z.string().max(40).optional(),
+    /** 端侧 OCR 预提取文本（仅作为不可信提示参与发送前边界检查，不进入提示词） */
+    ocr_hint: z.string().max(20000).optional(),
+    match_limit: z.coerce.number().int().min(1).max(1000).optional(),
+  });
+
   app.post('/api/leisure/music/import-playlist', async (req) => {
-    const body = z
-      .object({
-        text: z.string().max(40_000).optional(),
-        image_base64: z.string().max(4_000_000).optional(),
-        image_mime: z.string().max(40).optional(),
-        /** 端侧 OCR 预提取文本（仅作为不可信提示参与发送前边界检查，不进入提示词） */
-        ocr_hint: z.string().max(20000).optional(),
-      })
-      .safeParse(req.body ?? {});
+    const body = importBodySchema.safeParse(req.body ?? {});
     if (!body.success) {
       throw new HttpError(400, 'invalid_body', body.error.issues[0]?.message ?? body.error.message);
     }
     const { text, image_base64: imageB64, image_mime: imageMime, ocr_hint: ocrHint } = body.data;
-    // §2 发送前数据边界：歌单截图为允许型固定 kind=playlist，仅对可选 OCR 提示做敏感文本拦截，
-    // 命中时在调用视觉模型前直接 403（服务端无法独立 OCR 验证图片像素内容）。
     const boundary = checkRecognizeBoundary('playlist', ocrHint);
     if (boundary.blocked) {
       throw new HttpError(403, boundary.reasonCode ?? 'boundary_blocked', boundary.reason ?? '受限内容禁止上传云端识别');
@@ -212,107 +255,101 @@ export async function registerLeisureRoutes(app: FastifyInstance): Promise<void>
       throw new HttpError(400, 'missing_input', '请提供歌单文本/链接或歌单截图');
     }
 
-    type ExtractedTrack = { title: string; artist: string };
-    const extracted: ExtractedTrack[] = [];
-
     if (imageB64 && imageB64.trim()) {
-      if (!isLlmConfigured()) {
-        throw new HttpError(503, 'llm_not_configured', '服务端尚未配置 AI 视觉模型，无法识图提取歌单');
-      }
-      const cleaned = imageB64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '').trim();
-      const mime = (imageMime ?? 'image/jpeg').trim() || 'image/jpeg';
-      const dataUrl = `data:${mime};base64,${cleaned}`;
-      const llmRes = await chatCompletion(
-        [
-          {
-            role: 'system',
-            content:
-              '你是音乐歌单识别助手。请从用户上传的音乐 App 歌单/我喜欢截图中提取所有歌曲名称和歌手名。' +
-              '严格只输出 JSON：{"tracks":[{"title":"歌名","artist":"歌手"}]}，忽略电量/时间/按钮/音质标签(SQ/VIP/Hi-Res)等无关文字。',
-          },
-          {
-            role: 'user',
-            content: [
-              { type: 'text', text: '请识别这张截图中的所有歌曲名和歌手，返回 JSON。' },
-              { type: 'image_url', image_url: { url: dataUrl } },
-            ] as unknown as string,
-          },
-        ],
-        { feature: 'vision', temperature: 0.1, maxTokens: 2048 },
+      const visionTracks = await extractVisionPlaylistTracks(imageB64, imageMime);
+      return executePlaylistImport(
+        { ...(body.data.match_limit !== undefined ? { match_limit: body.data.match_limit } : {}) },
+        {
+          preExtracted: visionTracks,
+          memberId: req.member.id,
+          ...(body.data.match_limit !== undefined ? { matchLimit: body.data.match_limit } : {}),
+        },
       );
-      const parsed = extractJsonObject(llmRes.content) as { tracks?: Array<{ title?: unknown; artist?: unknown }> } | null;
-      const list = Array.isArray(parsed?.tracks) ? parsed!.tracks : [];
-      for (const item of list) {
-        const title = String(item?.title ?? '').trim();
-        const artist = String(item?.artist ?? '').trim();
-        if (title) extracted.push({ title, artist });
-      }
-    } else if (text && text.trim()) {
-      // 解析粘贴的歌单文本（支持「1. 晴天 - 周杰伦」「晴天 — 周杰伦」「《晴天》周杰伦」等格式）
-      const lines = text
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .filter((l) => l.length > 0 && !/^https?:\/\//i.test(l));
-      for (const raw of lines) {
-        const cleaned = raw.replace(/^\d+[\.\)、\s]+/, '').trim();
-        if (!cleaned) continue;
-        const m = cleaned.match(/^(.+?)\s*[-—–·\/]\s*(.+)$/);
-        if (m) {
-          const title = m[1]!.replace(/^[《「"']+|[》」"']+$/g, '').trim();
-          const artist = m[2]!.trim();
-          if (title) extracted.push({ title, artist });
-        } else {
-          extracted.push({ title: cleaned.replace(/^[《「"']+|[》」"']+$/g, '').trim(), artist: '' });
-        }
-      }
     }
 
-    // 去重并限制单次最多 40 首
-    const seen = new Set<string>();
-    const unique: ExtractedTrack[] = [];
-    for (const t of extracted) {
-      const k = `${t.title.toLowerCase()}|${t.artist.toLowerCase()}`;
-      if (seen.has(k)) continue;
-      seen.add(k);
-      unique.push(t);
-      if (unique.length >= 40) break;
-    }
-
-    // 若服务端已配置在线音源（含酷狗），尝试为前 20 首匹配真实可播流
-    const useKugou = isKugouConfigured();
-    const status = useKugou
-      ? {
-          provider: 'kugou',
-          configured: true,
-          label: '酷狗音乐（直连优先）',
-          hint: '自动匹配酷狗音源',
-        }
-      : getMusicSourceStatus();
-    const canMatch = useKugou || status.provider === 'subsonic' || status.provider === 'custom_api';
-    const results = await Promise.all(
-      unique.map(async (t, idx) => {
-        if (!canMatch || idx >= 20) {
-          return { ...t, matched: null };
-        }
-        try {
-          const q = t.artist ? `${t.title} ${t.artist}` : t.title;
-          if (useKugou) {
-            const found = await kugouSearch(q, req.member.id, 1, 1);
-            return { ...t, matched: found.items[0] ?? null };
-          }
-          const found = await searchMusic(q, { limit: 1 });
-          return { ...t, matched: found.items[0] ?? null };
-        } catch {
-          return { ...t, matched: null };
-        }
-      }),
+    return executePlaylistImport(
+      { text: text ?? '', ...(body.data.match_limit !== undefined ? { match_limit: body.data.match_limit } : {}) },
+      { memberId: req.member.id },
     );
+  });
 
-    return {
-      tracks: results,
-      source: imageB64 ? 'vision' : 'text',
-      music_status: status,
-    };
+  // v2.5.20：大歌单异步导入任务（立即返回 job_id，成员间严格隔离）
+  app.post('/api/leisure/music/import-playlist/jobs', async (req) => {
+    const body = importBodySchema.safeParse(req.body ?? {});
+    if (!body.success) {
+      throw new HttpError(400, 'invalid_body', body.error.issues[0]?.message ?? body.error.message);
+    }
+    const boundary = checkRecognizeBoundary('playlist', body.data.ocr_hint);
+    if (boundary.blocked) {
+      throw new HttpError(403, boundary.reasonCode ?? 'boundary_blocked', boundary.reason ?? '受限内容禁止上传云端识别');
+    }
+    if (!body.data.text?.trim() && !body.data.image_base64?.trim()) {
+      throw new HttpError(400, 'missing_input', '请提供歌单文本/链接或歌单截图');
+    }
+    if (body.data.image_base64?.trim() && !isLlmConfigured()) {
+      throw new HttpError(503, 'llm_not_configured', '服务端尚未配置 AI 视觉模型，无法识图提取歌单');
+    }
+    const job = createPlaylistImportJob(req.member.id, body.data);
+    void runPlaylistImportJobNow(job.job_id, req.member.id).catch(() => {});
+    return { job_id: job.job_id };
+  });
+
+  app.get('/api/leisure/music/import-playlist/jobs/:id', async (req) => {
+    const { id } = req.params as { id: string };
+    const job = getPlaylistImportJob(id, req.member.id);
+    if (!job) throw new HttpError(404, 'job_not_found', '歌单导入任务不存在');
+    return serializePlaylistImportJob(job);
+  });
+
+  // v2.5.20：电台榜单与热搜关键词
+  app.get('/api/leisure/music/charts', async (req) => {
+    const q = req.query as { refresh?: string };
+    return getMusicCharts({ memberId: req.member.id, refresh: q.refresh === '1' });
+  });
+
+  // v2.5.20：播放行为上报与轻量场景推荐
+  app.post('/api/leisure/music/scrobble', async (req) => {
+    const body = z
+      .object({
+        track_id: z.string().min(1).max(300),
+        title: z.string().min(1).max(200),
+        artist: z.string().max(200).default(''),
+        event: z.enum(['play', 'complete', 'skip', 'favorite']),
+        hour: z.number().int().min(0).max(23).optional(),
+      })
+      .safeParse(req.body ?? {});
+    if (!body.success) {
+      throw new HttpError(400, 'invalid_body', body.error.issues[0]?.message ?? body.error.message);
+    }
+    recordMusicPlayEvent(getDb(), {
+      ownerId: req.member.id,
+      trackId: body.data.track_id,
+      title: body.data.title,
+      artist: body.data.artist,
+      event: body.data.event,
+      ...(body.data.hour !== undefined ? { hour: body.data.hour } : {}),
+    });
+    return { ok: true };
+  });
+
+  app.get('/api/leisure/music/recommendations', async (req) => {
+    const q = req.query as { refresh?: string };
+    return getMusicRecommendations(getDb(), req.member.id, { refresh: q.refresh === '1' });
+  });
+
+  // v2.5.20：可选 ACRCloud 听歌识曲
+  app.get('/api/leisure/music/recognition/status', async () => ({
+    enabled: isAcrCloudConfigured(),
+  }));
+
+  app.post('/api/leisure/music/recognition', async (req) => {
+    const body = z
+      .object({ audio_base64: z.string().min(1).max(3_000_000) })
+      .safeParse(req.body ?? {});
+    if (!body.success) {
+      throw new HttpError(400, 'invalid_body', body.error.issues[0]?.message ?? body.error.message);
+    }
+    return recognizeMusicWithAcrCloud(body.data.audio_base64);
   });
 
   // v2.5.5：歌词自动匹配（酷狗优先 + LRCLIB 同步歌词库兜底，本地音频同样可匹配歌词）

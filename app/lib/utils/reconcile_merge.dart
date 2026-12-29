@@ -348,6 +348,7 @@ ReconcileMergeResult mergeReconcile({
   List<dynamic>? serverItems,
   Map<String, dynamic>? serverResponse,
   DateTime? now,
+  String? currentMemberId,
 }) {
   final needs = <String, ReconcileItem>{};
   final retry = <String, ReconcileItem>{};
@@ -404,6 +405,15 @@ ReconcileMergeResult mergeReconcile({
   }
   final clock = now ?? DateTime.now();
   for (final entry in outboxEntries ?? const <dynamic>[]) {
+    // Phase 2 账号严格隔离：发件箱条目若带明确归属人且不是当前成员，绝不混入当前账号待核对。
+    if (currentMemberId != null && currentMemberId.trim().isNotEmpty) {
+      final map = _outboxToMap(entry);
+      final payload = _asMap(map['payload']);
+      final owner = _str(
+        map['owner_id'] ?? map['user_id'] ?? payload['owner_id'] ?? payload['user_id'],
+      );
+      if (owner.isNotEmpty && owner != currentMemberId) continue;
+    }
     final item = _outboxItem(entry, now: clock);
     if (item == null) continue;
     if (item.isNeedsMe) {

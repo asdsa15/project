@@ -115,6 +115,10 @@ const EnvSchema = z.object({
   READER_OPDS_PASS: z.string().optional(),
   /** 外部音源/书源请求超时（毫秒） */
   LEISURE_SOURCE_TIMEOUT_MS: z.coerce.number().int().positive().default(8000),
+  /** 可选 ACRCloud 听歌识曲（三项均非空时启用） */
+  ACR_CLOUD_HOST: z.string().optional(),
+  ACR_CLOUD_ACCESS_KEY: z.string().optional(),
+  ACR_CLOUD_ACCESS_SECRET: z.string().optional(),
 });
 
 const parsed = EnvSchema.safeParse(process.env);

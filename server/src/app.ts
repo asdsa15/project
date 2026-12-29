@@ -30,6 +30,7 @@ import { registerHealthRoutes } from './routes/health.js';
 import { registerKitchenRoutes } from './routes/kitchen.js';
 import { registerPurchaseFlowRoutes } from './routes/purchase-flow.js';
 import { registerImportRoutes } from './routes/import.js';
+import { registerLedgerRoutes } from './routes/ledger.js';
 import { registerPaymentEventRoutes } from './routes/payment-events.js';
 import { registerRecurringRoutes } from './routes/recurring.js';
 import { registerAssetInsightsRoutes } from './routes/asset-insights.js';
@@ -76,7 +77,7 @@ import { getTelemetry } from './lib/telemetry.js';
 import { scrubText, scrubUrl } from './lib/redact.js';
 
 /** 服务端与客户端对齐版本（不在此处改版本号；版本升级另行走版本流程） */
-const APP_VERSION = '2.5.19';
+const APP_VERSION = '2.5.20';
 
 /** 请求起始时间（performance.now）——用于 x-processing-ms */
 const REQUEST_START = Symbol('lifeosRequestStart');
@@ -319,7 +320,7 @@ export async function buildApp(
 app.get('/api/app/version', async () => ({
   version: APP_VERSION,
   build_date: '2026-12-29',
-  changelog: '修复功能实验默认关闭误显与403提示、离线账单按账号隔离与同步互等、课程资料取消黑屏，清理功能地图/设置搜索/生活规划/扫描/共享空架子入口。',
+  changelog: '记账两行顶栏与周期/搜索/详情跳转页、服务端预聚合与30条游标分页、撞单三选一与账号隔离；音乐封面模糊氛围背景与3张兜底图、ValueNotifier局部刷新与切歌防断流、全平台歌单导入限流队列、站内榜单推荐与分享直搜/可选识曲。',
     download_hint: '请联系管理员获取最新安装包，或在正式服启用自托管下载',
   }));
 
@@ -1343,6 +1344,7 @@ app.get('/api/app/version', async () => ({
   await registerBriefingRoutes(app);
   await registerMediaRoutes(app);
   registerImportRoutes(app);
+  registerLedgerRoutes(app);
   registerPaymentEventRoutes(app);
   registerRecurringRoutes(app);
   registerAssetInsightsRoutes(app);

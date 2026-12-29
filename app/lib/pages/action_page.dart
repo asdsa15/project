@@ -41,6 +41,10 @@ import '../widgets/action_links.dart';
 import 'life_planner/trip_import_page.dart';
 import 'health_page.dart';
 import 'reconcile_page.dart';
+import 'ledger_date_page.dart';
+import 'ledger_search_page.dart';
+import 'txn_detail_page.dart';
+import '../utils/ledger_search_query.dart';
 import 'reimbursements_page.dart';
 import 'wishlist_page.dart';
 import 'life_planner/bill_import_page.dart';
@@ -228,6 +232,14 @@ class _ActionPageState extends State<ActionPage> {
   _LedgerPeriodMode _ledgerPeriod = _LedgerPeriodMode.month;
   DateTime _ledgerAnchor = DateTime.now();
   // v2.5.7：自定义日期范围（默认最近 7 天，可快捷选近 7/15/30/90 天或任意起止日历范围）。
+  // 账本优化 Phase 1：归属分段（all/family/personal）、30 条游标窗口续拉与服务端预聚合汇总缓存。
+  String _ledgerScope = 'all';
+  int _ledgerPageLimit = 30;
+  int _lastLedgerVisibleCount = 0;
+  Map<String, dynamic>? _serverLedgerSummary;
+  String _serverLedgerSummaryKey = '';
+  int _ledgerSummarySeq = 0;
+
   DateTimeRange _customRange = DateTimeRange(
     start: DateTime(
       DateTime.now().year,
@@ -458,6 +470,318 @@ class _ActionPageState extends State<ActionPage> {
     if (widget.addTransactionSignal > 0) _scheduleAddTransactionDialog();
     widget.state.addListener(_onStateChanged);
     unawaited(widget.state.syncDuplicateIgnores());
+    _ledgerScrollCtrl.addListener(_onLedgerScroll);
+  }
+
+  void _onLedgerScroll() {
+    if (!mounted || _tab != 1 || !_ledgerScrollCtrl.hasClients) return;
+    final pos = _ledgerScrollCtrl.position;
+    if (pos.extentAfter < 280 && _ledgerPageLimit < _lastLedgerVisibleCount) {
+      setState(() => _ledgerPageLimit += 30);
+    }
+  }
+
+  String get _ledgerSummaryWindowKey {
+    final w = _ledgerPeriodWindow(DateTime(DateTime.now().year, DateTime.now().month, DateTime.now().day));
+    return '${_ledgerPeriod.name}|${w.start?.toIso8601String() ?? ''}|${w.end?.toIso8601String() ?? ''}|$_ledgerScope';
+  }
+
+  Future<void> _refreshServerLedgerSummary() async {
+    final s = widget.state;
+    if (!s.isConfigured) return;
+    final key = _ledgerSummaryWindowKey;
+    if (key == _serverLedgerSummaryKey && _serverLedgerSummary != null) return;
+    final seq = ++_ledgerSummarySeq;
+    final w = _ledgerPeriodWindow(DateTime(DateTime.now().year, DateTime.now().month, DateTime.now().day));
+    try {
+      final res = await s.client.getLedgerSummary(
+        from: w.start?.toUtc().toIso8601String(),
+        to: w.end?.toUtc().toIso8601String(),
+        scope: _ledgerScope,
+      );
+      if (!mounted || seq != _ledgerSummarySeq) return;
+      setState(() {
+        _serverLedgerSummary = res;
+        _serverLedgerSummaryKey = key;
+      });
+    } catch (_) {
+      // 服务端汇总不可用时保持本地统计，主列表不受阻断
+    }
+  }
+
+  String _ledgerCapsuleLabel() {
+    String two(int v) => v.toString().padLeft(2, '0');
+    switch (_ledgerPeriod) {
+      case _LedgerPeriodMode.month:
+        return '${_ledgerAnchor.month}月 ▾';
+      case _LedgerPeriodMode.day:
+        return '${two(_ledgerAnchor.month)}/${two(_ledgerAnchor.day)} ▾';
+      case _LedgerPeriodMode.week:
+        final mon = _ledgerAnchor.subtract(Duration(days: _ledgerAnchor.weekday - 1));
+        final sun = mon.add(const Duration(days: 6));
+        return '${two(mon.month)}/${two(mon.day)}–${two(sun.month)}/${two(sun.day)} ▾';
+      case _LedgerPeriodMode.custom:
+        return '${two(_customRange.start.month)}/${two(_customRange.start.day)}–${two(_customRange.end.month)}/${two(_customRange.end.day)} ▾';
+      case _LedgerPeriodMode.all:
+        return '全部历史 ▾';
+    }
+  }
+
+  void _applyLedgerDateSelection(LedgerDateSelection sel) {
+    setState(() {
+      _selectedSevenDay = null;
+      _ledgerPageLimit = 30;
+      switch (sel.mode) {
+        case 'month':
+          _ledgerPeriod = _LedgerPeriodMode.month;
+          _ledgerAnchor = DateTime(sel.anchor.year, sel.anchor.month, 1);
+        case 'day':
+          _ledgerPeriod = _LedgerPeriodMode.day;
+          _ledgerAnchor = DateTime(sel.anchor.year, sel.anchor.month, sel.anchor.day);
+        case 'custom':
+          _ledgerPeriod = _LedgerPeriodMode.custom;
+          if (sel.range != null) {
+            _customRange = DateTimeRange(start: sel.range!.start, end: sel.range!.end);
+          }
+        case 'all':
+          _ledgerPeriod = _LedgerPeriodMode.all;
+      }
+    });
+    unawaited(_refreshServerLedgerSummary());
+  }
+
+  Future<void> _openLedgerDatePage(AppState s) async {
+    final sel = await Navigator.push<LedgerDateSelection>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => LedgerDatePage(
+          state: s,
+          initialAnchor: _ledgerAnchor,
+          initialMode: _ledgerPeriod.name,
+          initialRange: _customRange,
+        ),
+      ),
+    );
+    if (sel != null && mounted) _applyLedgerDateSelection(sel);
+  }
+
+  void _openLedgerSearchPage(AppState s) {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => LedgerSearchPage(
+          state: s,
+          initialScope: _ledgerScope,
+          onEditTransaction: (tx) => _addTransactionDialog(editing: tx),
+          onDeleteTransaction: (tx) => _deleteTransaction(s, tx),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openTxnDetail(AppState s, Map<String, dynamic> tx) async {
+    await Navigator.push<Map<String, dynamic>>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => TxnDetailPage(
+          transaction: tx,
+          state: s,
+          onEdit: (t) async {
+            await _addTransactionDialog(editing: t);
+          },
+          onDelete: (t) async {
+            await _deleteTransaction(s, t);
+          },
+        ),
+      ),
+    );
+    if (!mounted) return;
+    setState(() {});
+  }
+
+  Widget _buildLedgerTwoRowHeader(AppState s) {
+    final cs = Theme.of(context).colorScheme;
+    final isLight = Theme.of(context).brightness == Brightness.light;
+    final fg = isLight ? const Color(0xFF171A22) : cs.onSurface;
+    final pendingTotal = s.pendingReviewCount;
+    return Container(
+      decoration: BoxDecoration(
+        color: isLight ? Colors.white : cs.surface,
+        border: Border(bottom: BorderSide(color: const Color(0xFFEBEDF2).withValues(alpha: isLight ? 1 : 0.25))),
+      ),
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 2, 12, 4),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    '账本',
+                    maxLines: 1,
+                    softWrap: false,
+                    style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700, color: fg),
+                  ),
+                ),
+                _ledgerHeaderIcon(
+                  key: const ValueKey('ledger-header-search'),
+                  tooltip: '搜索账单',
+                  icon: Icons.search_rounded,
+                  onTap: () => _openLedgerSearchPage(s),
+                  fg: fg,
+                ),
+                const SizedBox(width: 8),
+                Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    _ledgerHeaderIcon(
+                      key: const ValueKey('ledger-header-reconcile'),
+                      tooltip: '核对与导入',
+                      icon: Icons.check_circle_outline_rounded,
+                      onTap: () => Navigator.push(
+                        context,
+                        MaterialPageRoute<void>(builder: (_) => ReconcilePage(state: s)),
+                      ),
+                      fg: fg,
+                    ),
+                    if (pendingTotal > 0)
+                      Positioned(
+                        top: -3,
+                        right: -4,
+                        child: IgnorePointer(
+                          child: Container(
+                            constraints: const BoxConstraints(minWidth: 15, minHeight: 15),
+                            padding: const EdgeInsets.symmetric(horizontal: 3),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFE11D48),
+                              borderRadius: BorderRadius.circular(99),
+                            ),
+                            alignment: Alignment.center,
+                            child: Text(
+                              pendingTotal > 99 ? '99+' : '$pendingTotal',
+                              maxLines: 1,
+                              style: const TextStyle(fontSize: 9, color: Colors.white, fontWeight: FontWeight.w700),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 0, 14, 10),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: InkWell(
+                      key: const ValueKey('ledger-period-capsule'),
+                      borderRadius: BorderRadius.circular(999),
+                      onTap: () => unawaited(_openLedgerDatePage(s)),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: isLight ? const Color(0xFFE8EEFC) : cs.primaryContainer,
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(
+                          _ledgerCapsuleLabel(),
+                          maxLines: 1,
+                          softWrap: false,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            color: isLight ? const Color(0xFF1D4ED8) : cs.onPrimaryContainer,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                SizedBox(
+                  width: 150,
+                  child: Container(
+                    height: 32,
+                    padding: const EdgeInsets.all(2),
+                    decoration: BoxDecoration(
+                      color: isLight ? const Color(0xFFE9ECF3) : cs.surfaceContainerHighest,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Row(
+                      children: [
+                        for (final entry in const [('all', '全部'), ('family', '家庭'), ('personal', '个人')])
+                          Expanded(
+                            child: InkWell(
+                              key: ValueKey('ledger-scope-${entry.$1}'),
+                              borderRadius: BorderRadius.circular(999),
+                              onTap: () {
+                                setState(() {
+                                  _ledgerScope = entry.$1;
+                                  _ledgerPageLimit = 30;
+                                });
+                                unawaited(_refreshServerLedgerSummary());
+                              },
+                              child: Container(
+                                alignment: Alignment.center,
+                                decoration: BoxDecoration(
+                                  color: _ledgerScope == entry.$1 ? Colors.white : Colors.transparent,
+                                  borderRadius: BorderRadius.circular(999),
+                                ),
+                                child: Text(
+                                  entry.$2,
+                                  maxLines: 1,
+                                  softWrap: false,
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: _ledgerScope == entry.$1
+                                        ? (isLight ? const Color(0xFF1D4ED8) : cs.primary)
+                                        : (isLight ? const Color(0xFF6B7280) : cs.onSurfaceVariant),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _ledgerHeaderIcon({
+    required Key key,
+    required String tooltip,
+    required IconData icon,
+    required VoidCallback onTap,
+    required Color fg,
+  }) {
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        key: key,
+        customBorder: const CircleBorder(),
+        onTap: onTap,
+        child: Tooltip(
+          message: tooltip,
+          child: SizedBox(
+            width: 33,
+            height: 33,
+            child: Icon(icon, size: 21, color: fg),
+          ),
+        ),
+      ),
+    );
   }
 
   @override
@@ -2511,9 +2835,15 @@ class _ActionPageState extends State<ActionPage> {
                 ButtonSegment(value: 3, label: Text('收集箱')),
               ],
               selected: {_tab},
-              onSelectionChanged: (v) => setState(() => _tab = v.first),
+              onSelectionChanged: (v) => setState(() {
+                _tab = v.first;
+                if (_tab == 1) {
+                  unawaited(_refreshServerLedgerSummary());
+                }
+              }),
             ),
           ),
+          if (_tab == 1) _buildLedgerTwoRowHeader(s),
           Expanded(
             child: RefreshIndicator(
               onRefresh: s.syncAll,
@@ -3424,9 +3754,12 @@ class _ActionPageState extends State<ActionPage> {
     final window = _ledgerPeriodWindow(todayStart);
 
     // v2.5.5：按所选周期（按日 / 按周 / 按月 / 全部）过滤，保证汇总、图表与明细列表同源联动。
-    final periodScoped = window.start == null || window.end == null
+    final scopeConfirmed = _ledgerScope == 'all'
         ? confirmed
-        : confirmed.where((tx) {
+        : confirmed.where((tx) => ledgerTxMatchesScope(tx, _ledgerScope)).toList();
+    final periodScoped = window.start == null || window.end == null
+        ? scopeConfirmed
+        : scopeConfirmed.where((tx) {
             final at = parseLedgerTimestamp(tx['occurred_at'])?.toLocal();
             if (at == null) return false;
             return !at.isBefore(window.start!) && at.isBefore(window.end!);
@@ -3565,10 +3898,35 @@ class _ActionPageState extends State<ActionPage> {
       budgetSpentTotal = monthExpense;
     }
 
-    // 按本地日期分组（不设条数上限）：默认仅展开今天，其他日期点击展开/收起
+    // 30 条窗口分页：默认仅构建前 30 条流水，滚动到底或点「加载更多」续拉，避免 500+ 条全量建树卡顿。
+    final pagedVisible = visible.length > _ledgerPageLimit
+        ? visible.sublist(0, _ledgerPageLimit)
+        : visible;
+    _lastLedgerVisibleCount = visible.length;
+    double familyExpSum = 0;
+    double personalExpSum = 0;
+    for (final tx in periodScoped) {
+      if (_isPositiveTx(tx)) continue;
+      final a = ((tx['amount'] as num?) ?? 0).toDouble();
+      if (isTxSharedWithFamily(tx)) {
+        familyExpSum += a;
+      } else {
+        personalExpSum += a;
+      }
+    }
+    final summaryMatchesWindow =
+        _serverLedgerSummary != null && _serverLedgerSummaryKey == _ledgerSummaryWindowKey;
+    final displayFamilyExp = summaryMatchesWindow
+        ? ((_serverLedgerSummary!['family_expense'] as num?)?.toDouble() ?? familyExpSum)
+        : familyExpSum;
+    final displayPersonalExp = summaryMatchesWindow
+        ? ((_serverLedgerSummary!['personal_expense'] as num?)?.toDouble() ?? personalExpSum)
+        : personalExpSum;
+
+    // 按本地日期分组（分页窗口内分组）：默认仅展开今天，其他日期点击展开/收起
     final dateGroups = <String, List<Map<String, dynamic>>>{};
     final groupOrder = <String>[];
-    for (final tx in visible) {
+    for (final tx in pagedVisible) {
       final occurred = (tx['occurred_at'] ?? '').toString();
       final parsedAt = parseLedgerTimestamp(occurred)?.toLocal();
       final key = parsedAt != null
@@ -4078,6 +4436,59 @@ class _ActionPageState extends State<ActionPage> {
             ],
           ),
         ),
+        Padding(
+          padding: const EdgeInsets.only(bottom: 8, left: 2, right: 2),
+          child: Row(
+            children: [
+              Expanded(
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFE0F2FE),
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        '家庭公账 ¥${formatMoney(_hideTotals ? 0 : displayFamilyExp)}',
+                        maxLines: 1,
+                        style: const TextStyle(fontSize: 11.5, color: Color(0xFF0369A1), fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFF3E8FF),
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        '个人支出 ¥${formatMoney(_hideTotals ? 0 : displayPersonalExp)}',
+                        maxLines: 1,
+                        style: const TextStyle(fontSize: 11.5, color: Color(0xFF6D28D9), fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                    if (!_ledgerQuery.trim().isNotEmpty)
+                      InkWell(
+                        key: const ValueKey('ledger-summary-search-entry'),
+                        borderRadius: BorderRadius.circular(999),
+                        onTap: () => _openLedgerSearchPage(s),
+                        child: const Padding(
+                          padding: EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                          child: Text(
+                            '搜索账单 ›',
+                            maxLines: 1,
+                            style: TextStyle(fontSize: 12, color: Color(0xFF1D4ED8), fontWeight: FontWeight.w600),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
         _buildLedgerShortcuts(s),
         // v1.9 O7 / P1：待核对横幅置顶，点击滚动到待确认分区。
         if (pendingTotal > 0) _buildPendingBanner(pendingTotal),
@@ -4448,8 +4859,7 @@ class _ActionPageState extends State<ActionPage> {
                                 txId,
                                 InkWell(
                                   key: ValueKey('ledger-tx-$txId'),
-                                  onTap: () =>
-                                      _addTransactionDialog(editing: tx),
+                                  onTap: () => _openTxnDetail(s, tx),
                                   child: Padding(
                                     padding: const EdgeInsets.fromLTRB(
                                       12,
@@ -4525,16 +4935,35 @@ class _ActionPageState extends State<ActionPage> {
                                               Row(
                                                 children: [
                                                   Expanded(
-                                                    child: Text(
-                                                      '$cat · $timeLabel${srcLabel.isNotEmpty ? ' · $srcLabel' : ''}',
-                                                      maxLines: 1,
-                                                      overflow:
-                                                          TextOverflow.ellipsis,
-                                                      style: TextStyle(
-                                                        fontSize: 11.5,
-                                                        color:
-                                                            cs.onSurfaceVariant,
-                                                      ),
+                                                    child: Row(
+                                                      children: [
+                                                        Container(
+                                                          margin: const EdgeInsets.only(right: 5),
+                                                          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+                                                          decoration: BoxDecoration(
+                                                            color: isTxSharedWithFamily(tx) ? const Color(0xFFE0F2FE) : const Color(0xFFF3E8FF),
+                                                            borderRadius: BorderRadius.circular(4),
+                                                          ),
+                                                          child: Text(
+                                                            isTxSharedWithFamily(tx) ? '家庭' : '个人',
+                                                            style: TextStyle(
+                                                              fontSize: 9.5,
+                                                              color: isTxSharedWithFamily(tx) ? const Color(0xFF0369A1) : const Color(0xFF6D28D9),
+                                                            ),
+                                                          ),
+                                                        ),
+                                                        Expanded(
+                                                          child: Text(
+                                                            '$cat · $timeLabel${srcLabel.isNotEmpty ? ' · $srcLabel' : ''}',
+                                                            maxLines: 1,
+                                                            overflow: TextOverflow.ellipsis,
+                                                            style: TextStyle(
+                                                              fontSize: 11.5,
+                                                              color: cs.onSurfaceVariant,
+                                                            ),
+                                                          ),
+                                                        ),
+                                                      ],
                                                     ),
                                                   ),
                                                   TextButton(
@@ -4589,6 +5018,17 @@ class _ActionPageState extends State<ActionPage> {
               );
             }(),
         ],
+        if (visible.length > pagedVisible.length)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            child: Center(
+              child: OutlinedButton(
+                key: const ValueKey('ledger-load-more'),
+                onPressed: () => setState(() => _ledgerPageLimit += 30),
+                child: Text('加载更多（已显示 ${pagedVisible.length} / ${visible.length} 笔）'),
+              ),
+            ),
+          ),
         // 自动记账健康与保活入口收至页尾，正常时不占用首屏视觉焦点
         const SizedBox(height: 6),
         AutoRecordGuideEntry(service: widget.healthBannerService),

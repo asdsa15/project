@@ -44,6 +44,47 @@ class LeisureRemoteTrack {
   }
 }
 
+/// 歌单导入匹配预览的详细结果（含「已匹配 / 待手动替换 / 重复跳过」统计）。
+class PlaylistImportDetail {
+  const PlaylistImportDetail({
+    required this.tracks,
+    required this.total,
+    required this.matchedCount,
+    required this.unmatchedCount,
+    required this.duplicateCount,
+    required this.source,
+    required this.platform,
+    this.duplicates = const <({String title, String artist})>[],
+    this.playlistName = '',
+    this.warnings = const <String>[],
+  });
+
+  final List<({String title, String artist, LeisureRemoteTrack? matched})> tracks;
+  final int total;
+  final int matchedCount;
+  final int unmatchedCount;
+  final int duplicateCount;
+  final String source;
+  final String platform;
+  final List<({String title, String artist})> duplicates;
+  final String playlistName;
+  final List<String> warnings;
+}
+
+class MusicChartGroup {
+  const MusicChartGroup({
+    required this.id,
+    required this.title,
+    required this.subtitle,
+    required this.items,
+  });
+
+  final String id;
+  final String title;
+  final String subtitle;
+  final List<LeisureRemoteTrack> items;
+}
+
 class LeisureRemoteBook {
   const LeisureRemoteBook({
     required this.id,
@@ -236,17 +277,13 @@ class LeisureRemoteService {
     );
   }
 
-  /// v2.5.2：通过歌单文本/链接或 AI 识图批量识别歌曲，返回候选曲目列表（可含在线音源匹配结果）。
-  Future<List<({String title, String artist, LeisureRemoteTrack? matched})>>
-  importPlaylist({String? text, String? imageBase64, String? imageMime}) async {
-    final origin = serverOrigin;
-    if (origin.isEmpty) {
-      throw Exception('尚未配置服务器地址');
-    }
+  Future<({String? b64, String? mime})> _preparePlaylistImage(
+    String? imageBase64,
+    String? imageMime,
+  ) async {
     var outboundImageB64 = imageBase64?.trim();
     var outboundImageMime = imageMime?.trim();
     if (outboundImageB64 != null && outboundImageB64.isNotEmpty) {
-      // 歌单识图会送云端视觉模型：上传前必须在本机 OCR 判定内容并满足隐私门禁。
       final plain = outboundImageB64.replaceFirst(
         RegExp(r'^data:image/[a-zA-Z0-9+.-]+;base64,'),
         '',
@@ -273,31 +310,14 @@ class LeisureRemoteService {
       outboundImageB64 = base64Encode(upload.bytes);
       outboundImageMime = upload.mimeType;
     }
-    final uri = Uri.parse('$origin/api/leisure/music/import-playlist');
-    final res = await _http
-        .post(
-          uri,
-          headers: {...authHeaders, 'Content-Type': 'application/json'},
-          body: jsonEncode({
-            if (text != null && text.trim().isNotEmpty) 'text': text.trim(),
-            if (outboundImageB64 != null && outboundImageB64.isNotEmpty)
-              'image_base64': outboundImageB64,
-            if (outboundImageMime != null && outboundImageMime.isNotEmpty)
-              'image_mime': outboundImageMime,
-          }),
-        )
-        .timeout(const Duration(seconds: 60));
-    final decoded = jsonDecode(utf8.decode(res.bodyBytes));
-    if (res.statusCode < 200 || res.statusCode >= 300) {
-      final msg = decoded is Map
-          ? (decoded['message'] ?? decoded['error'] ?? '导入失败').toString()
-          : 'HTTP ${res.statusCode}';
-      throw Exception(msg);
-    }
-    final tracks = (decoded is Map && decoded['tracks'] is List)
+    return (b64: outboundImageB64, mime: outboundImageMime);
+  }
+
+  PlaylistImportDetail _parseImportDetail(Map<String, dynamic> decoded) {
+    final tracks = (decoded['tracks'] is List)
         ? decoded['tracks'] as List
         : const [];
-    return tracks
+    final list = tracks
         .whereType<Map>()
         .map((raw) {
           final m = Map<String, dynamic>.from(raw);
@@ -315,6 +335,240 @@ class LeisureRemoteService {
         })
         .where((e) => e.title.isNotEmpty)
         .toList();
+    final summary = decoded['summary'] is Map
+        ? Map<String, dynamic>.from(decoded['summary'] as Map)
+        : const <String, dynamic>{};
+    final matchedCount = (summary['matched_count'] as num?)?.toInt() ??
+        list.where((e) => e.matched != null).length;
+    return PlaylistImportDetail(
+      tracks: list,
+      total: (summary['total'] as num?)?.toInt() ?? list.length,
+      matchedCount: matchedCount,
+      unmatchedCount: (summary['unmatched_count'] as num?)?.toInt() ?? (list.length - matchedCount),
+      duplicateCount: (summary['duplicate_count'] as num?)?.toInt() ?? 0,
+      source: (decoded['source'] ?? 'text').toString(),
+      platform: (decoded['platform'] ?? summary['platform'] ?? '').toString(),
+      playlistName: (summary['playlist_name'] ?? '').toString(),
+      warnings: (decoded['warnings'] is List ? decoded['warnings'] as List : const [])
+          .map((e) => e.toString())
+          .where((e) => e.trim().isNotEmpty)
+          .toList(growable: false),
+    );
+  }
+
+  Map<String, dynamic> _importBody({
+    String? text,
+    String? imageBase64,
+    String? imageMime,
+    int? matchLimit,
+  }) {
+    return {
+      if (text != null && text.trim().isNotEmpty) 'text': text.trim(),
+      if (imageBase64 != null && imageBase64.isNotEmpty) 'image_base64': imageBase64,
+      if (imageMime != null && imageMime.isNotEmpty) 'image_mime': imageMime,
+      if (matchLimit != null) 'match_limit': matchLimit,
+    };
+  }
+
+  /// 完整导入预览（链接直导 / 纯文本 / 截图识别）：无 20/40 截断，带重复跳过与匹配汇总。
+  Future<PlaylistImportDetail> importPlaylistDetail({
+    String? text,
+    String? imageBase64,
+    String? imageMime,
+    int matchLimit = 500,
+  }) async {
+    final origin = serverOrigin;
+    if (origin.isEmpty) throw Exception('尚未配置服务器地址');
+    final prepared = await _preparePlaylistImage(imageBase64, imageMime);
+    final uri = Uri.parse('$origin/api/leisure/music/import-playlist');
+    final res = await _http
+        .post(
+          uri,
+          headers: {...authHeaders, 'Content-Type': 'application/json'},
+          body: jsonEncode(_importBody(
+            text: text,
+            imageBase64: prepared.b64,
+            imageMime: prepared.mime,
+            matchLimit: matchLimit,
+          )),
+        )
+        .timeout(const Duration(seconds: 180));
+    final decoded = jsonDecode(utf8.decode(res.bodyBytes));
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      final msg = decoded is Map
+          ? (decoded['message'] ?? decoded['error'] ?? '导入失败').toString()
+          : 'HTTP ${res.statusCode}';
+      throw Exception(msg);
+    }
+    return _parseImportDetail(Map<String, dynamic>.from(decoded as Map));
+  }
+
+  /// v2.5.2 兼容旧签名接口。
+  Future<List<({String title, String artist, LeisureRemoteTrack? matched})>>
+  importPlaylist({String? text, String? imageBase64, String? imageMime}) async {
+    final detail = await importPlaylistDetail(
+      text: text,
+      imageBase64: imageBase64,
+      imageMime: imageMime,
+    );
+    return detail.tracks;
+  }
+
+  /// 限流队列异步导入 + 进度轮询（服务端旧版不支持任务接口时自动回退同步接口）。
+  Future<PlaylistImportDetail> importPlaylistWithProgress({
+    String? text,
+    String? imageBase64,
+    String? imageMime,
+    void Function(int processed, int total)? onProgress,
+  }) async {
+    if (originOrEmpty.isEmpty) throw Exception('尚未配置服务器地址');
+    final prepared = await _preparePlaylistImage(imageBase64, imageMime);
+    try {
+      final created = await _sendJson(
+        'POST',
+        '/api/leisure/music/import-playlist/jobs',
+        body: _importBody(text: text, imageBase64: prepared.b64, imageMime: prepared.mime, matchLimit: 500),
+      );
+      final jobId = (created['job_id'] ?? '').toString();
+      if (jobId.isEmpty) throw StateError('missing job_id');
+      final deadline = DateTime.now().add(const Duration(minutes: 6));
+      while (DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 800));
+        final st = await _getJson('/api/leisure/music/import-playlist/jobs/${Uri.encodeComponent(jobId)}');
+        final status = (st['status'] ?? '').toString();
+        onProgress?.call(
+          (st['processed'] as num?)?.toInt() ?? 0,
+          (st['total'] as num?)?.toInt() ?? 0,
+        );
+        if (status == 'done') {
+          final result = st['result'];
+          if (result is Map) return _parseImportDetail(Map<String, dynamic>.from(result));
+          throw Exception('导入任务完成但返回为空');
+        }
+        if (status == 'error') {
+          throw Exception((st['error'] ?? '歌单导入失败').toString());
+        }
+      }
+      throw Exception('歌单匹配超时，请稍后重试或减少单次曲目数量');
+    } on Exception catch (e) {
+      final msg = e.toString();
+      // 服务端尚未提供任务接口（404）或网络不支持长轮询时回退同步接口；业务解析错误不盲目重试
+      if (msg.contains('404') || msg.contains('Not Found') || msg.contains('not found')) {
+        return importPlaylistDetail(text: text, imageBase64: prepared.b64, imageMime: prepared.mime);
+      }
+      rethrow;
+    }
+  }
+
+  String get originOrEmpty => serverOrigin;
+
+  /// 站内热歌榜 / 飙升榜 / 怀旧 / 粤语 / 家庭精选 + 热门搜索词。
+  Future<({List<MusicChartGroup> charts, List<String> hotKeywords})> fetchMusicCharts({
+    bool refresh = false,
+  }) async {
+    final data = await _getJson('/api/leisure/music/charts${refresh ? '?refresh=1' : ''}');
+    final rawCharts = data['charts'] is List ? data['charts'] as List : const [];
+    final charts = <MusicChartGroup>[];
+    for (final raw in rawCharts) {
+      if (raw is! Map) continue;
+      final m = Map<String, dynamic>.from(raw);
+      final rawItems = m['items'] is List ? m['items'] as List : const [];
+      charts.add(MusicChartGroup(
+        id: (m['id'] ?? '').toString(),
+        title: (m['title'] ?? '榜单').toString(),
+        subtitle: (m['subtitle'] ?? '').toString(),
+        items: rawItems
+            .whereType<Map>()
+            .map((e) => LeisureRemoteTrack.fromJson(Map<String, dynamic>.from(e)))
+            .toList(growable: false),
+      ));
+    }
+    final hot = (data['hot_keywords'] is List ? data['hot_keywords'] as List : const [])
+        .map((e) => e.toString())
+        .where((e) => e.trim().isNotEmpty)
+        .toList(growable: false);
+    return (charts: charts, hotKeywords: hot);
+  }
+
+  Future<void> scrobble({
+    required String trackId,
+    required String title,
+    String artist = '',
+    required String event,
+  }) async {
+    try {
+      await _sendJson('POST', '/api/leisure/music/scrobble', body: {
+        'track_id': trackId,
+        'title': title,
+        'artist': artist,
+        'event': event,
+      });
+    } catch (_) {
+      // 播放统计非关键链路：离线或网络抖动静默忽略
+    }
+  }
+
+  Future<({String scene, String title, String subtitle, List<LeisureRemoteTrack> items})>
+  fetchRecommendations({bool refresh = false}) async {
+    final data = await _getJson(
+      '/api/leisure/music/recommendations${refresh ? '?refresh=1' : ''}',
+    );
+    final rawItems = data['items'] is List ? data['items'] as List : const [];
+    return (
+      scene: (data['scene'] ?? '').toString(),
+      title: (data['title'] ?? '场景推荐').toString(),
+      subtitle: (data['subtitle'] ?? '').toString(),
+      items: rawItems
+          .whereType<Map>()
+          .map((e) => LeisureRemoteTrack.fromJson(Map<String, dynamic>.from(e)))
+          .toList(growable: false),
+    );
+  }
+
+  Future<bool> isRecognitionEnabled() async {
+    try {
+      final data = await _getJson('/api/leisure/music/recognition/status');
+      return data['enabled'] == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<({bool matched, String title, String artist, String album})> recognizeAudio(
+    String audioBase64,
+  ) async {
+    final data = await _sendJson('POST', '/api/leisure/music/recognition', body: {
+      'audio_base64': audioBase64,
+    });
+    return (
+      matched: data['matched'] == true,
+      title: (data['title'] ?? '').toString(),
+      artist: (data['artist'] ?? '').toString(),
+      album: (data['album'] ?? '').toString(),
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> listMemberPlaylists({String scope = 'mine'}) async {
+    final data = await _getJson('/api/leisure/playlists?scope=$scope');
+    final raw = data['items'] is List ? data['items'] as List : const [];
+    return raw
+        .whereType<Map>()
+        .map((e) => Map<String, dynamic>.from(e))
+        .toList(growable: false);
+  }
+
+  Future<void> saveMemberPlaylist({
+    String? id,
+    required String name,
+    required List<Map<String, dynamic>> tracks,
+    bool? isShared,
+  }) async {
+    await _sendJson('POST', '/api/leisure/playlists', body: {
+      if (id != null && id.isNotEmpty) 'id': id,
+      'name': name,
+      'tracks': tracks,
+      if (isShared != null) 'is_shared': isShared,
+    });
   }
 
   // ===== v2.5.3 酷狗扫码登录、本人歌单同步、直连播放链接 =====

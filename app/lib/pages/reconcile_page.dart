@@ -60,6 +60,7 @@ class _ReconcilePageState extends State<ReconcilePage> {
 
   /// 正在处理中的条目（防重复点击）。
   final Set<String> _busy = <String>{};
+  String? _loadedMemberId;
 
   /// 正在「取消忽略」中的疑似重复指纹（防重复点击）。
   final Set<String> _unignoring = <String>{};
@@ -112,6 +113,7 @@ class _ReconcilePageState extends State<ReconcilePage> {
       if (!mounted || seq != _requestSeq) return;
       setState(() {
         _data = res;
+        _loadedMemberId = _state?.currentMember?['id']?.toString() ?? 'anon';
         _loading = false;
         _error = null;
         _handled.clear();
@@ -137,6 +139,7 @@ class _ReconcilePageState extends State<ReconcilePage> {
     return mergeReconcile(
       serverResponse: _data,
       outboxEntries: state?.outbox.entries ?? const [],
+      currentMemberId: state?.currentMember?['id']?.toString(),
     );
   }
 
@@ -193,6 +196,18 @@ class _ReconcilePageState extends State<ReconcilePage> {
 
   @override
   Widget build(BuildContext context) {
+    // Phase 2 切号隔离：成员变化立即清空旧成员的核对数据与暂存状态并重新拉取，绝不串账。
+    final curMemberId = _state?.currentMember?['id']?.toString() ?? 'anon';
+    if (_loadedMemberId != null && _loadedMemberId != curMemberId) {
+      _loadedMemberId = null;
+      _data = null;
+      _snoozed.clear();
+      _handled.clear();
+      _snoozed.clear();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _fetch();
+      });
+    }
     final listenable = _listenable;
     if (listenable == null) {
       return _buildScaffold(context, _merged(_state));
@@ -727,7 +742,7 @@ class _ReconcilePageState extends State<ReconcilePage> {
       case kReasonNeedsAmount:
         return '补全金额即可按当前方向入账，也可忽略不记账';
       case kReasonDuplicateSuspect:
-        return '确认是否为重复记账：删除后到的那一笔，或保留两笔';
+        return '左右对比两笔来源，仅手动三选一：同一笔合并 / 另记一笔 / 忽略（绝不自动合并）';
       case kReasonNeedsCategory:
         return '需要选分类：请到收支页为这笔账选择分类';
       case kReasonRecognitionFailed:
@@ -825,16 +840,28 @@ class _ReconcilePageState extends State<ReconcilePage> {
       btns.add(btn('snooze', '稍后处理', () => _snooze(item)));
     } else if (isTxn) {
       if (item.reason == kReasonDuplicateSuspect) {
+        // 三个明确动作：同一笔，合并（保留早笔，晚笔入回收站）/ 另记一笔（两笔均留并静音）/ 忽略（忽略本次提醒）。
         btns.add(
-          btn(
-            'delete',
-            '删除这笔（去重）',
-            () => _onDeleteDuplicate(context, item),
-            danger: true,
+          FilledButton.tonal(
+            key: Key('reconcile_act_delete_$id'),
+            onPressed: disabled ? null : () => _onDeleteDuplicate(context, item),
+            child: const Text('同一笔，合并', maxLines: 1),
           ),
         );
-        btns.add(btn('keep', '保留两笔', () => _onKeepBoth(context, item)));
-        btns.add(btn('snooze', '稍后处理', () => _snooze(item)));
+        btns.add(
+          OutlinedButton(
+            key: Key('reconcile_act_keep_$id'),
+            onPressed: disabled ? null : () => _onKeepBoth(context, item),
+            child: const Text('另记一笔', maxLines: 1),
+          ),
+        );
+        btns.add(
+          btn(
+            'ignore_dup',
+            '忽略',
+            () => _onIgnoreDuplicateNotice(item),
+          ),
+        );
       } else if (item.reason == 'bill_pending') {
         btns.add(
           btn(
@@ -1022,6 +1049,10 @@ class _ReconcilePageState extends State<ReconcilePage> {
                 ),
               ],
             ),
+            if (item.reason == kReasonDuplicateSuspect) ...[
+              const SizedBox(height: 4),
+              _buildDuplicateComparePanel(context, item),
+            ],
             if (buttons.isNotEmpty) ...[
               const SizedBox(height: 4),
               Wrap(
@@ -1058,6 +1089,121 @@ class _ReconcilePageState extends State<ReconcilePage> {
         ),
       ),
     );
+  }
+
+  /// 撞单左右双源对比（如支付通知 vs 微信账单 / 账本已有流水），只展示事实与三个明确动作。
+  Widget _buildDuplicateComparePanel(BuildContext context, ReconcileItem item) {
+    final cs = Theme.of(context).colorScheme;
+    final sid = _sidOf(item, 'transaction:');
+    Map<String, dynamic>? currentTx;
+    Map<String, dynamic>? peerTx;
+    final st = _state;
+    if (st != null) {
+      final curAmt = item.amount;
+      for (final tx in st.transactions) {
+        final id = tx['id']?.toString();
+        if (id == sid) {
+          currentTx = tx;
+          continue;
+        }
+      }
+      if (curAmt != null) {
+        for (final tx in st.transactions) {
+          if (tx['id']?.toString() == sid) continue;
+          if (curAmt is double) {
+            final a = (tx['amount'] as num?)?.toDouble() ?? -1;
+            if ((a - curAmt).abs() > 0.005) continue;
+          }
+          peerTx = tx;
+          break;
+        }
+      }
+    }
+
+    Widget sideBox({
+      required Key key,
+      required String sourceLabel,
+      required String title,
+      required double? amount,
+      required String? date,
+      required String extra,
+    }) {
+      return Expanded(
+        child: Container(
+          key: key,
+          padding: const EdgeInsets.all(10),
+          decoration: BoxDecoration(
+            color: cs.surfaceContainerLow,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: cs.outlineVariant.withValues(alpha: 0.4)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(sourceLabel, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: cs.primary)),
+              const SizedBox(height: 6),
+              Text(title.isEmpty ? '$sourceLabel：未命名' : '$sourceLabel：$title', maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+              const SizedBox(height: 4),
+              Text(amount != null ? '$sourceLabel 金额 ¥${formatYuan(amount)}' : '$sourceLabel 金额待确认', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w800, fontFeatures: [FontFeature.tabularFigures()])),
+              if (date != null && date.isNotEmpty) ...[
+                const SizedBox(height: 3),
+                Text('时间 $date', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant)),
+              ],
+              if (extra.isNotEmpty) ...[
+                const SizedBox(height: 3),
+                Text('说明 $extra', maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant)),
+              ],
+            ],
+          ),
+        ),
+      );
+    }
+
+    final leftTitle = currentTx != null
+        ? ((currentTx['note'] ?? currentTx['category'] ?? item.title).toString())
+        : item.title;
+    final leftDate = currentTx != null
+        ? (currentTx['occurred_at'] ?? item.date ?? '').toString()
+        : (item.date ?? '');
+    final rightTitle = peerTx != null
+        ? ((peerTx['note'] ?? peerTx['counterparty'] ?? peerTx['category'] ?? '账本已有流水').toString())
+        : '账本已有早一笔（更早入账）';
+    final rightExtra = peerTx != null
+        ? '分类 ${peerTx['category'] ?? '-'}'
+        : (item.detail?.trim() ?? '');
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            sideBox(
+              key: Key('reconcile_dup_left_${item.id}'),
+              sourceLabel: '当前流水 / 通知',
+              title: leftTitle,
+              amount: item.hasAmount ? item.amount : ((currentTx?['amount'] as num?)?.toDouble()),
+              date: leftDate,
+              extra: '原因：${item.reasonLabel}',
+            ),
+            const SizedBox(width: 8),
+            sideBox(
+              key: Key('reconcile_dup_right_${item.id}'),
+              sourceLabel: '对照来源',
+              title: rightTitle,
+              amount: ((peerTx?['amount'] as num?)?.toDouble() ?? item.amount),
+              date: (peerTx?['occurred_at'] ?? '').toString().isNotEmpty ? peerTx!['occurred_at'].toString() : null,
+              extra: rightExtra,
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  void _onIgnoreDuplicateNotice(ReconcileItem item) {
+    setState(() => _snoozed.add(item.id));
+    _snack('已忽略本次撞单提醒：未合并、未删除也未新增任何账单');
   }
 
   // ---------------------------------------------------------------------------

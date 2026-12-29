@@ -70,7 +70,11 @@ class SyncedLyricsView extends StatefulWidget {
     this.onRetryMatch,
     this.controller,
     this.autoResumeDelay = const Duration(seconds: 8),
+    this.activeFontSize = 17.5,
   });
+
+  /// 当前行高亮字号（沉浸播放页传 20，默认 17.5 保持既有调用一致）。
+  final double activeFontSize;
 
   final List<LrcLine> lines;
   final Duration position;
@@ -354,7 +358,7 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
                           duration: const Duration(milliseconds: 220),
                           curve: Curves.easeOut,
                           style: TextStyle(
-                            fontSize: i == activeIdx ? 17.5 : 14.5,
+                            fontSize: i == activeIdx ? widget.activeFontSize : 14.5,
                             fontWeight:
                                 i == activeIdx ? FontWeight.w700 : FontWeight.w400,
                             color: i == activeIdx ? primaryText : secondaryText,

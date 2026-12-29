@@ -1,0 +1,10 @@
+{
+  "geographicSource": "assets/china_provinces.json",
+  "minLng": -180,
+  "minLat": -90,
+  "projection": "equirectangular",
+  "nightLights": "decorative-not-observed-data",
+  "style": "stylized-preview-from-lifeos-province-geometry",
+  "maxLat": 90,
+  "maxLng": 180
+}

@@ -1693,4 +1693,54 @@ class LifeOsApiClient {
     '/api/transactions',
     body: <String, dynamic>{'id': id, 'confirm_status': 'confirmed'},
   );
+
+  /// 账本周期预聚合汇总（服务端 SQL 聚合，不返回原始流水明细）。
+  Future<Map<String, dynamic>> getLedgerSummary({
+    String? from,
+    String? to,
+    int? year,
+    String scope = 'all',
+  }) {
+    final qp = <String, String>{
+      'scope': scope,
+      if (from != null && from.isNotEmpty) 'from': from,
+      if (to != null && to.isNotEmpty) 'to': to,
+      if (year != null) 'year': '$year',
+    };
+    final qs = qp.entries
+        .map((e) => '${e.key}=${Uri.encodeQueryComponent(e.value)}')
+        .join('&');
+    return _request('GET', '/api/ledger/summary?$qs');
+  }
+
+  /// 账本流水游标分页 + 名称/精确金额/金额区间检索（按 owner_id 隔离，每次默认 30 条）。
+  Future<Map<String, dynamic>> getLedgerTransactions({
+    String? from,
+    String? to,
+    String scope = 'all',
+    String type = 'all',
+    String? q,
+    double? amount,
+    double? minAmount,
+    double? maxAmount,
+    int limit = 30,
+    String? cursor,
+  }) {
+    final qp = <String, String>{
+      'scope': scope,
+      'limit': '$limit',
+      if (type != 'all') 'type': type,
+      if (from != null && from.isNotEmpty) 'from': from,
+      if (to != null && to.isNotEmpty) 'to': to,
+      if (q != null && q.isNotEmpty) 'q': q,
+      if (amount != null) 'amount': '$amount',
+      if (minAmount != null) 'min_amount': '$minAmount',
+      if (maxAmount != null) 'max_amount': '$maxAmount',
+      if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
+    };
+    final qs = qp.entries
+        .map((e) => '${e.key}=${Uri.encodeQueryComponent(e.value)}')
+        .join('&');
+    return _request('GET', '/api/ledger/transactions?$qs');
+  }
 }

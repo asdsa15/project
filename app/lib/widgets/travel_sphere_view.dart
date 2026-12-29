@@ -12,9 +12,13 @@ import 'package:flutter/foundation.dart' show listEquals, setEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart' show Ticker;
 
+import '../theme/template_style.dart';
 import '../utils/china_geo.dart';
+import '../utils/home_template_prefs.dart';
 import '../utils/sphere_projection.dart';
+import '../utils/travel_lru_cache.dart';
 import 'travel_city_marks.dart';
+import 'travel_sphere_shader.dart';
 import 'travel_visual_palette.dart';
 
 /// 默认球心朝向：中国中部。投影放大倍数见 [_kProjectionZoom]。
@@ -52,6 +56,35 @@ const double _kExpandScale = 1.35;
     center: center,
     radius: radius,
     projectionRadius: radius * _kProjectionZoom,
+  );
+}
+
+TravelProjectionFrame _projectionFrame({
+  required Size size,
+  required bool detailed,
+  required double centerLat,
+  required double centerLng,
+  required double morph,
+  required double flatBandTop,
+}) {
+  final metrics = _sphereMetrics(size, detailed: detailed);
+  final bandHeight = math.max(180.0, size.height * 0.84 - flatBandTop);
+  final flatRect = chinaMapContentRect(Size(size.width, bandHeight), pad: 2);
+  final flatScale =
+      flatRect.width / ((kChinaMapMaxLon - kChinaMapMinLon) * kChinaMapLonK);
+  return TravelProjectionFrame(
+    morph: morph,
+    centerLat: centerLat,
+    centerLng: centerLng,
+    sphereCenterX: metrics.center.dx,
+    sphereCenterY: metrics.center.dy,
+    projectionRadius: metrics.projectionRadius,
+    flatLeft: flatRect.left,
+    flatTop: flatRect.top + flatBandTop,
+    flatScale: flatScale,
+    flatLonK: kChinaMapLonK,
+    flatMinLon: kChinaMapMinLon,
+    flatMaxLat: kChinaMapMaxLat,
   );
 }
 
@@ -109,8 +142,8 @@ class _SphereGeometry {
   final Path nineDash;
 
   static const double _bucketDeg = 0.25;
-  static final Map<String, _SphereGeometry> _cache =
-      <String, _SphereGeometry>{};
+  static final TravelLruCache<String, _SphereGeometry> _cache =
+      TravelLruCache<String, _SphereGeometry>(capacity: 48);
 
   static double bucket(double deg) => (deg / _bucketDeg).round() * _bucketDeg;
 
@@ -123,10 +156,12 @@ class _SphereGeometry {
     required Offset center,
     required double projectionRadius,
     required bool detailed,
+    TravelProjectionFrame? projection,
   }) {
     final lat = bucket(centerLat);
     final lng = bucket(centerLng);
     final litSorted = litProvinces.toList()..sort();
+    final morph = projection?.morph ?? 0.0;
     final key = <Object?>[
       identityHashCode(geo),
       geo?.provinces.length ?? 0,
@@ -141,10 +176,11 @@ class _SphereGeometry {
       center.dy.round(),
       projectionRadius.round(),
       detailed,
+      morph,
     ].join('|');
-    final cached = _cache[key];
+    // 过渡帧只使用一次，不污染拖动缓存；端点仍可复用。
+    final cached = morph == 0 || morph == 1 ? _cache[key] : null;
     if (cached != null) return cached;
-    if (_cache.length >= 48) _cache.clear();
     final built = _build(
       geo: geo,
       marks: marks,
@@ -154,8 +190,9 @@ class _SphereGeometry {
       center: center,
       projectionRadius: projectionRadius,
       detailed: detailed,
+      projection: projection,
     );
-    _cache[key] = built;
+    if (morph == 0 || morph == 1) _cache.put(key, built);
     return built;
   }
 
@@ -168,8 +205,14 @@ class _SphereGeometry {
     required Offset center,
     required double projectionRadius,
     required bool detailed,
+    TravelProjectionFrame? projection,
   }) {
     (Offset, double) project(double lat, double lng) {
+      final frame = projection;
+      if (frame != null && frame.morph > 0) {
+        final p = projectTravelPoint(lat, lng, frame);
+        return (Offset(p.x, p.y), p.visible ? math.max(0.01, p.z) : p.z);
+      }
       final p = projectOrthographic(
         lat: lat,
         lng: lng,
@@ -303,7 +346,9 @@ class _SphereGeometry {
             continue;
           }
           final t = s / (points.length - 1);
-          final scale = 1 + lift * math.sin(math.pi * t);
+          final scale =
+              1 +
+              lift * math.sin(math.pi * t) * (1 - (projection?.morph ?? 0.0));
           final lifted = center + (offset - center) * scale;
           if (!penDown) {
             arcs.moveTo(lifted.dx, lifted.dy);
@@ -379,6 +424,9 @@ class _SpherePainter extends CustomPainter {
     required this.palette,
     required this.labels,
     required this.detailed,
+    required this.projection,
+    this.sphereAssets,
+    this.flatPalette,
   });
 
   final ChinaGeoData? geo;
@@ -392,6 +440,9 @@ class _SpherePainter extends CustomPainter {
 
   /// true 为足迹页大球（气泡/引线/细经纬线），false 为首页静态小球。
   final bool detailed;
+  final TravelProjectionFrame projection;
+  final TravelSphereAssets? sphereAssets;
+  final TravelFlatPalette? flatPalette;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -399,6 +450,8 @@ class _SpherePainter extends CustomPainter {
     final center = metrics.center;
     final radius = metrics.radius;
     if (radius <= 0) return;
+    final morph = projection.morph.clamp(0.0, 1.0).toDouble();
+    final sphereOpacity = (1.0 - morph).clamp(0.0, 1.0).toDouble();
     final sphereRect = Rect.fromCircle(center: center, radius: radius);
     final geometry = _SphereGeometry.obtain(
       geo: geo,
@@ -409,26 +462,73 @@ class _SpherePainter extends CustomPainter {
       center: center,
       projectionRadius: metrics.projectionRadius,
       detailed: detailed,
+      projection: projection,
     );
 
-    // 夜空背景（仅大球）：深蓝渐变 + 确定性星点，球不再悬在白板上。
+    // 夜空/平面背景同源插值；星空图只解码一次，失败时保留旧星点。
     if (detailed) {
+      final flat = flatPalette;
       canvas.drawRect(
         Offset.zero & size,
         Paint()
           ..shader = LinearGradient(
             begin: Alignment.topCenter,
             end: Alignment.bottomCenter,
-            colors: const <Color>[
+            colors: <Color>[
+              Color.lerp(
               TravelNightPalette.backdropTop,
+                flat?.backdropTop,
+                morph,
+              )!,
+              Color.lerp(
               TravelNightPalette.backdropBottom,
+                flat?.backdropBottom,
+                morph,
+              )!,
             ],
           ).createShader(Offset.zero & size),
       );
-      _paintStars(canvas, size, center, radius);
+      final star = sphereAssets?.star;
+      if (star != null) {
+        canvas.drawImageRect(
+          star,
+          Rect.fromLTWH(0, 0, star.width.toDouble(), star.height.toDouble()),
+          Offset.zero & size,
+          Paint()
+            ..filterQuality = FilterQuality.medium
+            ..color = Colors.white.withValues(alpha: sphereOpacity),
+        );
+      } else {
+        _paintStars(canvas, size, center, radius, opacity: sphereOpacity);
+      }
     }
 
-    // 大气边缘辉光：克制的外圈光晕（不用高斯模糊）。
+    final assets = sphereAssets;
+    if (assets != null && assets.canUseShader && sphereOpacity > 0) {
+      // 单个 shader pass 同时完成纹理、晨昏线、云层、菲涅尔与大气。
+      final shaderRect = Rect.fromCircle(center: center, radius: radius * 1.20);
+      final shader = assets.createShader(
+        center: Offset(radius * 1.20, radius * 1.20),
+        radius: radius,
+        projectionZoom: _kProjectionZoom,
+        centerLat: centerLat,
+        centerLng: centerLng,
+        opacity: sphereOpacity,
+        detailed: detailed,
+      );
+      try {
+        canvas.save();
+        canvas.translate(shaderRect.left, shaderRect.top);
+        canvas.drawRect(
+          Offset.zero & shaderRect.size,
+          Paint()..shader = shader,
+        );
+      } finally {
+        shader.dispose();
+        canvas.restore();
+      }
+    } else if (sphereOpacity > 0) {
+      // 无纹理或 shader 编译失败：完整回退到既有平涂球面。
     final glowRect = Rect.fromCircle(center: center, radius: radius * 1.16);
     canvas.drawCircle(
       center,
@@ -438,15 +538,13 @@ class _SpherePainter extends CustomPainter {
           colors: <Color>[
             Colors.transparent,
             Colors.transparent,
-            palette.glow.withValues(alpha: 0.20),
-            palette.glow.withValues(alpha: 0.06),
+              palette.glow.withValues(alpha: 0.20 * sphereOpacity),
+              palette.glow.withValues(alpha: 0.06 * sphereOpacity),
             Colors.transparent,
           ],
           stops: const <double>[0.0, 0.80, 0.875, 0.94, 1.0],
         ).createShader(glowRect),
     );
-
-    // 海洋底色：光源偏左上的径向明暗渐变。
     canvas.drawCircle(
       center,
       radius,
@@ -454,23 +552,37 @@ class _SpherePainter extends CustomPainter {
         ..shader = RadialGradient(
           center: const Alignment(-0.38, -0.42),
           radius: 1.18,
-          colors: <Color>[palette.oceanLight, palette.ocean, palette.oceanDeep],
+            colors: <Color>[
+              palette.oceanLight.withValues(alpha: sphereOpacity),
+              palette.ocean.withValues(alpha: sphereOpacity),
+              palette.oceanDeep.withValues(alpha: sphereOpacity),
+            ],
           stops: const <double>[0.0, 0.52, 1.0],
         ).createShader(sphereRect),
     );
+    }
 
     canvas.save();
-    canvas.clipPath(Path()..addOval(sphereRect));
+    // 球冠裁剪在展开时连续扩大，最终覆盖整张平面图，不在末端突然取消。
+    final clipRadius = radius + math.max(size.width, size.height) * morph * 1.6;
+    canvas.clipPath(
+      Path()..addOval(Rect.fromCircle(center: center, radius: clipRadius)),
+    );
 
-    // 经纬曲面线（国外只有海洋 + 经纬线作暗背景）。
+    // 经纬曲面线在展开时淡出，平面端由既有平面层接续。
     canvas.drawPath(
       geometry.graticule,
       Paint()
         ..style = PaintingStyle.stroke
         ..strokeWidth = detailed ? 0.7 : 0.5
-        ..color = palette.graticule.withValues(alpha: 0.20),
+        ..color = palette.graticule.withValues(alpha: 0.20 * sphereOpacity),
     );
-    // 陆地：未点亮蓝青两档分层（带纵向明暗），已点亮暖色渐变 + 外发光。
+    final flat = flatPalette;
+    final textured = assets?.canUseShader ?? false;
+    final landAlpha = textured ? morph : 1.0;
+    Color nightToFlat(Color night, Color? flatColor) =>
+        Color.lerp(night, flatColor, morph)!;
+    if (!textured || morph > 0) {
     canvas.drawPath(
       geometry.unlitLandA,
       Paint()
@@ -478,9 +590,18 @@ class _SpherePainter extends CustomPainter {
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
           colors: <Color>[
+              nightToFlat(
             Color.lerp(palette.landUnlitA, palette.highlight, 0.14)!,
+                flat?.landA,
+              ).withValues(alpha: landAlpha),
+              nightToFlat(
             palette.landUnlitA,
+                flat?.landA,
+              ).withValues(alpha: landAlpha),
+              nightToFlat(
             Color.lerp(palette.landUnlitA, palette.shadow, 0.30)!,
+                flat?.landB,
+              ).withValues(alpha: landAlpha),
           ],
           stops: const <double>[0.0, 0.55, 1.0],
         ).createShader(sphereRect),
@@ -492,13 +613,31 @@ class _SpherePainter extends CustomPainter {
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
           colors: <Color>[
+              nightToFlat(
             Color.lerp(palette.landUnlitB, palette.highlight, 0.10)!,
+                flat?.landA,
+              ).withValues(alpha: landAlpha),
+              nightToFlat(
             palette.landUnlitB,
+                flat?.landB,
+              ).withValues(alpha: landAlpha),
+              nightToFlat(
             Color.lerp(palette.landUnlitB, palette.shadow, 0.34)!,
+                flat?.landB,
+              ).withValues(alpha: landAlpha),
           ],
           stops: const <double>[0.0, 0.55, 1.0],
         ).createShader(sphereRect),
     );
+    }
+    if (textured && morph == 0) {
+      // 纹理模式下点亮只是叠加，不用不透明暖色盖掉夜灯。
+      canvas.drawPath(
+        geometry.litLand,
+        Paint()..color = palette.landLit.withValues(alpha: 0.18),
+      );
+    } else {
+      final litAlpha = textured ? math.max(0.18, morph) : 1.0;
     canvas.drawPath(
       geometry.litLand,
       Paint()
@@ -506,13 +645,23 @@ class _SpherePainter extends CustomPainter {
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
           colors: <Color>[
+              nightToFlat(
             palette.landLitLight,
+                flat?.landLitLight,
+              ).withValues(alpha: litAlpha),
+              nightToFlat(
             palette.landLit,
+                flat?.landLit,
+              ).withValues(alpha: litAlpha),
+              nightToFlat(
             palette.landLitDeep,
+                flat?.landLitDeep,
+              ).withValues(alpha: litAlpha),
           ],
           stops: const <double>[0.0, 0.55, 1.0],
         ).createShader(sphereRect),
     );
+    }
     canvas.drawPath(
       geometry.litLand,
       Paint()
@@ -562,7 +711,8 @@ class _SpherePainter extends CustomPainter {
         ..color = palette.arc.withValues(alpha: 0.85),
     );
 
-    // 晨昏交界：背光侧（右下）线性渐变压暗。
+    if (!textured && sphereOpacity > 0) {
+      // 旧平涂降级才需要这些渐变；纹理模式由 fragment shader 完成光照。
     canvas.drawRect(
       sphereRect,
       Paint()
@@ -572,12 +722,11 @@ class _SpherePainter extends CustomPainter {
           colors: <Color>[
             Colors.transparent,
             Colors.transparent,
-            palette.shadow.withValues(alpha: 0.48),
+              palette.shadow.withValues(alpha: 0.48 * sphereOpacity),
           ],
           stops: const <double>[0.0, 0.46, 1.0],
         ).createShader(sphereRect),
     );
-    // 左上镜面高光。
     final highlightCenter = center + Offset(-radius * 0.36, -radius * 0.42);
     final highlightRect = Rect.fromCircle(
       center: highlightCenter,
@@ -589,12 +738,11 @@ class _SpherePainter extends CustomPainter {
       Paint()
         ..shader = RadialGradient(
           colors: <Color>[
-            palette.highlight.withValues(alpha: 0.13),
+              palette.highlight.withValues(alpha: 0.13 * sphereOpacity),
             Colors.transparent,
           ],
         ).createShader(highlightRect),
     );
-    // 边缘暗角：径向渐变向轮廓压暗，强化球面体积。
     canvas.drawCircle(
       center,
       radius,
@@ -603,13 +751,14 @@ class _SpherePainter extends CustomPainter {
           colors: <Color>[
             Colors.transparent,
             Colors.transparent,
-            palette.shadow.withValues(alpha: 0.42),
+              palette.shadow.withValues(alpha: 0.42 * sphereOpacity),
           ],
           stops: const <double>[0.0, 0.68, 1.0],
         ).createShader(sphereRect),
     );
+    }
 
-    _paintCityDots(canvas, center, metrics.projectionRadius);
+    _paintCityDots(canvas);
     canvas.restore();
 
     // 球外轮廓细环 + 左上受光弧。
@@ -619,7 +768,7 @@ class _SpherePainter extends CustomPainter {
       Paint()
         ..style = PaintingStyle.stroke
         ..strokeWidth = detailed ? 1.1 : 0.8
-        ..color = palette.rim.withValues(alpha: 0.55),
+        ..color = palette.rim.withValues(alpha: 0.55 * sphereOpacity),
     );
     canvas.drawArc(
       sphereRect.deflate(1.2),
@@ -630,7 +779,7 @@ class _SpherePainter extends CustomPainter {
         ..style = PaintingStyle.stroke
         ..strokeWidth = detailed ? 1.4 : 0.9
         ..strokeCap = StrokeCap.round
-        ..color = palette.highlight.withValues(alpha: 0.45),
+        ..color = palette.highlight.withValues(alpha: 0.45 * sphereOpacity),
     );
 
     // 气泡引线：光点 → 气泡底边（气泡本体是 overlay widget，画在其下）。
@@ -659,7 +808,13 @@ class _SpherePainter extends CustomPainter {
   }
 
   /// 确定性星点（种子 LCG，静止不闪烁、不每帧随机）。
-  void _paintStars(Canvas canvas, Size size, Offset center, double radius) {
+  void _paintStars(
+    Canvas canvas,
+    Size size,
+    Offset center,
+    double radius, {
+    double opacity = 1.0,
+  }) {
     var seed = 0x2F6E2B1;
     double next() {
       seed = (seed * 1103515245 + 12345) & 0x7fffffff;
@@ -674,24 +829,21 @@ class _SpherePainter extends CustomPainter {
       final alpha = 0.10 + next() * 0.38;
       final pos = Offset(x, y);
       if ((pos - center).distance < radius * 1.04) continue;
-      canvas.drawCircle(pos, r, paint..color = TravelNightPalette.star.withValues(alpha: alpha));
+      canvas.drawCircle(
+        pos,
+        r,
+        paint
+          ..color = TravelNightPalette.star.withValues(alpha: alpha * opacity),
+      );
     }
   }
 
-  void _paintCityDots(Canvas canvas, Offset center, double projectionRadius) {
+  void _paintCityDots(Canvas canvas) {
     final dotScale = detailed ? 1.0 : 0.55;
     for (final city in marks.pins) {
-      final p = projectOrthographic(
-        lat: city.lat,
-        lng: city.lng,
-        centerLat: centerLat,
-        centerLng: centerLng,
-      );
+      final p = projectTravelPoint(city.lat, city.lng, projection);
       if (!p.visible) continue; // 背面城市不画
-      final offset = Offset(
-        center.dx + p.x * projectionRadius,
-        center.dy + p.y * projectionRadius,
-      );
+      final offset = Offset(p.x, p.y);
       final core = (2.6 + math.min(city.visitCount, 5) * 0.35) * dotScale;
       // 光晕用同心低透明圆叠加，不用每帧高斯模糊。
       canvas.drawCircle(
@@ -741,7 +893,12 @@ class _SpherePainter extends CustomPainter {
       oldDelegate.selectedCityKey != selectedCityKey ||
       oldDelegate.palette != palette ||
       !listEquals(oldDelegate.labels, labels) ||
-      oldDelegate.detailed != detailed;
+      oldDelegate.detailed != detailed ||
+      oldDelegate.projection.morph != projection.morph ||
+      oldDelegate.projection.centerLat != projection.centerLat ||
+      oldDelegate.projection.centerLng != projection.centerLng ||
+      oldDelegate.sphereAssets != sphereAssets ||
+      oldDelegate.flatPalette != flatPalette;
 }
 
 /// 足迹页球面层：伪 3D 球正对中国，城市光点 + 悬浮气泡（错层排布），
@@ -756,6 +913,7 @@ class TravelSphereView extends StatefulWidget {
     this.onExpand,
     this.disableAnimations = false,
     this.memberId,
+    this.morphProgress = 0,
   });
 
   final TravelCityMarks marks;
@@ -770,6 +928,9 @@ class TravelSphereView extends StatefulWidget {
   final bool disableAnimations;
   final String? memberId;
 
+  /// 0 = 球面，1 = 自绘平面；由 TravelMapMorph 驱动，普通调用保持 0。
+  final double morphProgress;
+
   @override
   State<TravelSphereView> createState() => _TravelSphereViewState();
 }
@@ -779,6 +940,7 @@ class _TravelSphereViewState extends State<TravelSphereView>
   double _centerLat = _kDefaultCenterLat;
   double _centerLng = _kDefaultCenterLng;
   ChinaGeoData? _geo;
+  TravelSphereAssets? _sphereAssets;
 
   late final Ticker _ticker = createTicker(_onInertiaTick);
   Duration _lastTick = Duration.zero;
@@ -800,6 +962,9 @@ class _TravelSphereViewState extends State<TravelSphereView>
     loadChinaGeoData().then((data) {
       if (mounted) setState(() => _geo = data);
     });
+    _sphereAssetsFuture.then((assets) {
+      if (mounted) setState(() => _sphereAssets = assets);
+    });
   }
 
   @override
@@ -815,6 +980,7 @@ class _TravelSphereViewState extends State<TravelSphereView>
   }
 
   void _onScaleStart(ScaleStartDetails details) {
+    if (widget.morphProgress > 0) return;
     if (_ticker.isActive) _ticker.stop();
     _velocityLat = 0;
     _velocityLng = 0;
@@ -823,6 +989,7 @@ class _TravelSphereViewState extends State<TravelSphereView>
   }
 
   void _onScaleUpdate(ScaleUpdateDetails details, double projectionRadius) {
+    if (widget.morphProgress > 0) return;
     if (!_expandFired && details.scale > _kExpandScale) {
       _expandFired = true;
       widget.onExpand?.call();
@@ -941,6 +1108,23 @@ class _TravelSphereViewState extends State<TravelSphereView>
             // 与路径缓存同一分桶，气泡锚点和省界不相对漂移。
             final centerLat = _SphereGeometry.bucket(_centerLat);
             final centerLng = _SphereGeometry.bucket(_centerLng);
+        final morph = widget.morphProgress.clamp(0.0, 1.0).toDouble();
+        final flatBandTop =
+            MediaQuery.paddingOf(context).top + kToolbarHeight + 58;
+        final projection = _projectionFrame(
+          size: size,
+          detailed: true,
+          centerLat: centerLat,
+          centerLng: centerLng,
+          morph: morph,
+          flatBandTop: flatBandTop,
+        );
+        final cs = Theme.of(context).colorScheme;
+        final style = HomeTemplateStyle.of(
+          HomeTemplateStore.instance.effectiveFor(widget.memberId),
+          dark: cs.brightness == Brightness.dark,
+        );
+        final flatPalette = TravelFlatPalette.of(cs, style);
 
             final anchors = <(TravelCityMark, Offset)>[];
             final labelInputs = <SphereLabelInput>[];
@@ -948,28 +1132,20 @@ class _TravelSphereViewState extends State<TravelSphereView>
             final anchorById = <String, Offset>{};
             final visibleCities = <TravelCityMark>[];
             for (final city in widget.marks.pins) {
-              final p = projectOrthographic(
-                lat: city.lat,
-                lng: city.lng,
-                centerLat: centerLat,
-                centerLng: centerLng,
-              );
+          final p = projectTravelPoint(city.lat, city.lng, projection);
               if (!p.visible) continue; // 背面城市不画、不出气泡
-              final anchor = Offset(
-                metrics.center.dx + p.x * metrics.projectionRadius,
-                metrics.center.dy + p.y * metrics.projectionRadius,
-              );
-              if ((anchor - metrics.center).distance > metrics.radius) {
+          final anchor = Offset(p.x, p.y);
+          if (morph == 0 &&
+              (anchor - metrics.center).distance > metrics.radius) {
                 continue; // 球冠之外（国外远点）不进球面层
               }
               anchors.add((city, anchor));
               visibleCities.add(city);
             }
             _anchors = anchors;
-            visibleCities.sort(
-              (a, b) => _priorityOf(b).compareTo(_priorityOf(a)),
-            );
+        visibleCities.sort((a, b) => _priorityOf(b).compareTo(_priorityOf(a)));
             const bubbleHeight = 24.0;
+        if (morph < 0.35) {
             for (final city in visibleCities.take(_kMaxBubbles)) {
               final anchor = anchors.firstWhere((e) => e.$1.key == city.key).$2;
               cityById[city.key] = city;
@@ -985,6 +1161,7 @@ class _TravelSphereViewState extends State<TravelSphereView>
                 ),
               );
             }
+        }
             final placements = layoutSphereLabels(
               labelInputs,
               canvasWidth: size.width,
@@ -1010,11 +1187,12 @@ class _TravelSphereViewState extends State<TravelSphereView>
                   '足迹球面图，已点亮 ${widget.litProvinces.length} 省、${widget.marks.pins.length} 城',
               child: GestureDetector(
                 behavior: HitTestBehavior.opaque,
-                onScaleStart: _onScaleStart,
-                onScaleUpdate: (details) =>
-                    _onScaleUpdate(details, metrics.projectionRadius),
-                onScaleEnd: _onScaleEnd,
-                onTapUp: _onTapUp,
+            onScaleStart: morph == 0 ? _onScaleStart : null,
+            onScaleUpdate: morph == 0
+                ? (details) => _onScaleUpdate(details, metrics.projectionRadius)
+                : null,
+            onScaleEnd: morph == 0 ? _onScaleEnd : null,
+            onTapUp: morph == 0 ? _onTapUp : null,
                 child: Stack(
                   children: <Widget>[
                     RepaintBoundary(
@@ -1030,6 +1208,9 @@ class _TravelSphereViewState extends State<TravelSphereView>
                           palette: palette,
                           labels: labelDraws,
                           detailed: true,
+                      projection: projection,
+                      sphereAssets: _sphereAssets,
+                      flatPalette: flatPalette,
                         ),
                       ),
                     ),
@@ -1039,11 +1220,13 @@ class _TravelSphereViewState extends State<TravelSphereView>
                         top: placement.y,
                         width: inputById[placement.id]!.width,
                         height: bubbleHeight,
+                    child: Opacity(
+                      opacity: (1 - morph / 0.35).clamp(0.0, 1.0).toDouble(),
                         child: _CityBubble(
                           city: cityById[placement.id]!,
                           selected: placement.id == widget.selectedCityKey,
-                          onTap: () =>
-                              widget.onCityTap(cityById[placement.id]!),
+                        onTap: () => widget.onCityTap(cityById[placement.id]!),
+                      ),
                         ),
                       ),
                   ],
@@ -1111,8 +1294,11 @@ class _CityBubble extends StatelessWidget {
                       width: 16,
                       height: 16,
                       color: TravelNightPalette.ocean,
-                      child: const Icon(Icons.place,
-                          size: 11, color: TravelNightPalette.dot),
+                      child: const Icon(
+                        Icons.place,
+                        size: 11,
+                        color: TravelNightPalette.dot,
+                      ),
                     ),
                   ),
                 ),
@@ -1159,10 +1345,14 @@ class TravelSphereMini extends StatelessWidget {
     // 与球面同固定夜灯配色（memberId 保留兼容旧调用，不再影响颜色）。
     return IgnorePointer(
       child: RepaintBoundary(
-        child: FutureBuilder<ChinaGeoData>(
+        child: FutureBuilder<TravelSphereAssets>(
+          future: _miniSphereAssetsFuture,
+          builder: (context, assetSnapshot) => FutureBuilder<ChinaGeoData>(
           future: _miniGeoFuture,
-          builder: (context, snapshot) => CustomPaint(
-            size: Size.square(size),
+            builder: (context, snapshot) {
+              final canvasSize = Size.square(size);
+              return CustomPaint(
+                size: canvasSize,
             painter: _SpherePainter(
               geo: snapshot.data,
               marks: marks,
@@ -1173,7 +1363,18 @@ class TravelSphereMini extends StatelessWidget {
               palette: const _SpherePalette(),
               labels: const <_LabelDraw>[],
               detailed: false,
+                  sphereAssets: assetSnapshot.data,
+                  projection: _projectionFrame(
+                    size: canvasSize,
+                    detailed: false,
+                    centerLat: _kDefaultCenterLat,
+                    centerLng: _kDefaultCenterLng,
+                    morph: 0,
+                    flatBandTop: 0,
+                  ),
             ),
+              );
+            },
           ),
         ),
       ),
@@ -1184,3 +1385,6 @@ class TravelSphereMini extends StatelessWidget {
 /// 小球共用的 geo 加载 future（loadChinaGeoData 内部已有缓存且不抛异常，
 /// 加载完成前 geo 为 null，只画球体底色）。
 final Future<ChinaGeoData> _miniGeoFuture = loadChinaGeoData();
+final Future<TravelSphereAssets> _sphereAssetsFuture = loadTravelSphereAssets();
+final Future<TravelSphereAssets> _miniSphereAssetsFuture =
+    loadTravelSphereAssets(mini: true);

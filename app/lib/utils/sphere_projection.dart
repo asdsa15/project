@@ -5,6 +5,83 @@
 
 import 'dart:math' as math;
 
+/// 球面 → 平面的统一投影帧。所有坐标均为逻辑像素，经纬度单位为度。
+/// 平面端点使用与 china_geo.projectLonLat(pad: 2) 相同的仿射参数。
+class TravelProjectionFrame {
+  const TravelProjectionFrame({
+    required this.morph,
+    required this.centerLat,
+    required this.centerLng,
+    required this.sphereCenterX,
+    required this.sphereCenterY,
+    required this.projectionRadius,
+    required this.flatLeft,
+    required this.flatTop,
+    required this.flatScale,
+    this.flatLonK = 0.82,
+    this.flatMinLon = 73.2,
+    this.flatMaxLat = 53.9,
+  });
+
+  final double morph;
+  final double centerLat;
+  final double centerLng;
+  final double sphereCenterX;
+  final double sphereCenterY;
+  final double projectionRadius;
+  final double flatLeft;
+  final double flatTop;
+  final double flatScale;
+  final double flatLonK;
+  final double flatMinLon;
+  final double flatMaxLat;
+}
+
+class TravelProjectedPoint {
+  const TravelProjectedPoint(this.x, this.y, this.z, this.visible);
+
+  final double x;
+  final double y;
+  final double z;
+  final bool visible;
+}
+
+/// 同一批经纬点连续从正射球冠过渡到平面，不在两套 Widget 几何间跳变。
+/// [frame.morph] 已由调用方做缓动；0 与 1 分别严格落在两个既有端点。
+TravelProjectedPoint projectTravelPoint(
+  double lat,
+  double lng,
+  TravelProjectionFrame frame,
+) {
+  final sphere = projectOrthographic(
+    lat: lat,
+    lng: lng,
+    centerLat: frame.centerLat,
+    centerLng: frame.centerLng,
+  );
+  final sx = frame.sphereCenterX + sphere.x * frame.projectionRadius;
+  final sy = frame.sphereCenterY + sphere.y * frame.projectionRadius;
+  final t = frame.morph.clamp(0.0, 1.0).toDouble();
+  if (t == 0) {
+    return TravelProjectedPoint(sx, sy, sphere.z, sphere.visible);
+  }
+  final fx =
+      frame.flatLeft +
+      (lng - frame.flatMinLon) * frame.flatLonK * frame.flatScale;
+  final fy = frame.flatTop + (frame.flatMaxLat - lat) * frame.flatScale;
+  if (t == 1) {
+    return TravelProjectedPoint(fx, fy, 1, true);
+  }
+  // 中国全在可见半球；对国外背面点随展开逐步解禁，避免突然整块出现。
+  final visible = sphere.visible || t >= 0.72;
+  return TravelProjectedPoint(
+    sx + (fx - sx) * t,
+    sy + (fy - sy) * t,
+    sphere.z + (1 - sphere.z) * t,
+    visible,
+  );
+}
+
 const double _deg2rad = math.pi / 180.0;
 const double _rad2deg = 180.0 / math.pi;
 

@@ -483,6 +483,9 @@ export function getDb(): Database.Database {
   migrateExtraColumns(db);
   migrateTransactions(db);
   migrateSharing(db);
+  // Phase 1 账本复合索引须在 is_shared 等列补齐迁移后创建（schema.sql 阶段旧库可能尚无 is_shared 列）
+  db.exec(`CREATE INDEX IF NOT EXISTS ix_transactions_owner_shared_occurred ON transactions(owner_id, is_shared, occurred_at DESC)`);
+  db.exec(`CREATE INDEX IF NOT EXISTS ix_transactions_owner_amount_occurred ON transactions(owner_id, amount, occurred_at DESC)`);
   migrateDailyMetrics(db);
   migrateReportSnapshots(db);
   migrateV17(db);
