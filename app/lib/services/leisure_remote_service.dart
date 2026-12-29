@@ -59,7 +59,8 @@ class PlaylistImportDetail {
     this.warnings = const <String>[],
   });
 
-  final List<({String title, String artist, LeisureRemoteTrack? matched})> tracks;
+  final List<({String title, String artist, LeisureRemoteTrack? matched})>
+  tracks;
   final int total;
   final int matchedCount;
   final int unmatchedCount;
@@ -338,21 +339,25 @@ class LeisureRemoteService {
     final summary = decoded['summary'] is Map
         ? Map<String, dynamic>.from(decoded['summary'] as Map)
         : const <String, dynamic>{};
-    final matchedCount = (summary['matched_count'] as num?)?.toInt() ??
+    final matchedCount =
+        (summary['matched_count'] as num?)?.toInt() ??
         list.where((e) => e.matched != null).length;
     return PlaylistImportDetail(
       tracks: list,
       total: (summary['total'] as num?)?.toInt() ?? list.length,
       matchedCount: matchedCount,
-      unmatchedCount: (summary['unmatched_count'] as num?)?.toInt() ?? (list.length - matchedCount),
+      unmatchedCount:
+          (summary['unmatched_count'] as num?)?.toInt() ??
+          (list.length - matchedCount),
       duplicateCount: (summary['duplicate_count'] as num?)?.toInt() ?? 0,
       source: (decoded['source'] ?? 'text').toString(),
       platform: (decoded['platform'] ?? summary['platform'] ?? '').toString(),
       playlistName: (summary['playlist_name'] ?? '').toString(),
-      warnings: (decoded['warnings'] is List ? decoded['warnings'] as List : const [])
-          .map((e) => e.toString())
-          .where((e) => e.trim().isNotEmpty)
-          .toList(growable: false),
+      warnings:
+          (decoded['warnings'] is List ? decoded['warnings'] as List : const [])
+              .map((e) => e.toString())
+              .where((e) => e.trim().isNotEmpty)
+              .toList(growable: false),
     );
   }
 
@@ -364,7 +369,8 @@ class LeisureRemoteService {
   }) {
     return {
       if (text != null && text.trim().isNotEmpty) 'text': text.trim(),
-      if (imageBase64 != null && imageBase64.isNotEmpty) 'image_base64': imageBase64,
+      if (imageBase64 != null && imageBase64.isNotEmpty)
+        'image_base64': imageBase64,
       if (imageMime != null && imageMime.isNotEmpty) 'image_mime': imageMime,
       if (matchLimit != null) 'match_limit': matchLimit,
     };
@@ -385,12 +391,14 @@ class LeisureRemoteService {
         .post(
           uri,
           headers: {...authHeaders, 'Content-Type': 'application/json'},
-          body: jsonEncode(_importBody(
-            text: text,
-            imageBase64: prepared.b64,
-            imageMime: prepared.mime,
-            matchLimit: matchLimit,
-          )),
+          body: jsonEncode(
+            _importBody(
+              text: text,
+              imageBase64: prepared.b64,
+              imageMime: prepared.mime,
+              matchLimit: matchLimit,
+            ),
+          ),
         )
         .timeout(const Duration(seconds: 180));
     final decoded = jsonDecode(utf8.decode(res.bodyBytes));
@@ -427,14 +435,21 @@ class LeisureRemoteService {
       final created = await _sendJson(
         'POST',
         '/api/leisure/music/import-playlist/jobs',
-        body: _importBody(text: text, imageBase64: prepared.b64, imageMime: prepared.mime, matchLimit: 500),
+        body: _importBody(
+          text: text,
+          imageBase64: prepared.b64,
+          imageMime: prepared.mime,
+          matchLimit: 500,
+        ),
       );
       final jobId = (created['job_id'] ?? '').toString();
       if (jobId.isEmpty) throw StateError('missing job_id');
       final deadline = DateTime.now().add(const Duration(minutes: 6));
       while (DateTime.now().isBefore(deadline)) {
         await Future<void>.delayed(const Duration(milliseconds: 800));
-        final st = await _getJson('/api/leisure/music/import-playlist/jobs/${Uri.encodeComponent(jobId)}');
+        final st = await _getJson(
+          '/api/leisure/music/import-playlist/jobs/${Uri.encodeComponent(jobId)}',
+        );
         final status = (st['status'] ?? '').toString();
         onProgress?.call(
           (st['processed'] as num?)?.toInt() ?? 0,
@@ -442,7 +457,8 @@ class LeisureRemoteService {
         );
         if (status == 'done') {
           final result = st['result'];
-          if (result is Map) return _parseImportDetail(Map<String, dynamic>.from(result));
+          if (result is Map)
+            return _parseImportDetail(Map<String, dynamic>.from(result));
           throw Exception('导入任务完成但返回为空');
         }
         if (status == 'error') {
@@ -453,8 +469,14 @@ class LeisureRemoteService {
     } on Exception catch (e) {
       final msg = e.toString();
       // 服务端尚未提供任务接口（404）或网络不支持长轮询时回退同步接口；业务解析错误不盲目重试
-      if (msg.contains('404') || msg.contains('Not Found') || msg.contains('not found')) {
-        return importPlaylistDetail(text: text, imageBase64: prepared.b64, imageMime: prepared.mime);
+      if (msg.contains('404') ||
+          msg.contains('Not Found') ||
+          msg.contains('not found')) {
+        return importPlaylistDetail(
+          text: text,
+          imageBase64: prepared.b64,
+          imageMime: prepared.mime,
+        );
       }
       rethrow;
     }
@@ -463,30 +485,39 @@ class LeisureRemoteService {
   String get originOrEmpty => serverOrigin;
 
   /// 站内热歌榜 / 飙升榜 / 怀旧 / 粤语 / 家庭精选 + 热门搜索词。
-  Future<({List<MusicChartGroup> charts, List<String> hotKeywords})> fetchMusicCharts({
-    bool refresh = false,
-  }) async {
-    final data = await _getJson('/api/leisure/music/charts${refresh ? '?refresh=1' : ''}');
-    final rawCharts = data['charts'] is List ? data['charts'] as List : const [];
+  Future<({List<MusicChartGroup> charts, List<String> hotKeywords})>
+  fetchMusicCharts({bool refresh = false}) async {
+    final data = await _getJson(
+      '/api/leisure/music/charts${refresh ? '?refresh=1' : ''}',
+    );
+    final rawCharts = data['charts'] is List
+        ? data['charts'] as List
+        : const [];
     final charts = <MusicChartGroup>[];
     for (final raw in rawCharts) {
       if (raw is! Map) continue;
       final m = Map<String, dynamic>.from(raw);
       final rawItems = m['items'] is List ? m['items'] as List : const [];
-      charts.add(MusicChartGroup(
-        id: (m['id'] ?? '').toString(),
-        title: (m['title'] ?? '榜单').toString(),
-        subtitle: (m['subtitle'] ?? '').toString(),
-        items: rawItems
-            .whereType<Map>()
-            .map((e) => LeisureRemoteTrack.fromJson(Map<String, dynamic>.from(e)))
-            .toList(growable: false),
-      ));
+      charts.add(
+        MusicChartGroup(
+          id: (m['id'] ?? '').toString(),
+          title: (m['title'] ?? '榜单').toString(),
+          subtitle: (m['subtitle'] ?? '').toString(),
+          items: rawItems
+              .whereType<Map>()
+              .map(
+                (e) =>
+                    LeisureRemoteTrack.fromJson(Map<String, dynamic>.from(e)),
+              )
+              .toList(growable: false),
+        ),
+      );
     }
-    final hot = (data['hot_keywords'] is List ? data['hot_keywords'] as List : const [])
-        .map((e) => e.toString())
-        .where((e) => e.trim().isNotEmpty)
-        .toList(growable: false);
+    final hot =
+        (data['hot_keywords'] is List ? data['hot_keywords'] as List : const [])
+            .map((e) => e.toString())
+            .where((e) => e.trim().isNotEmpty)
+            .toList(growable: false);
     return (charts: charts, hotKeywords: hot);
   }
 
@@ -497,18 +528,29 @@ class LeisureRemoteService {
     required String event,
   }) async {
     try {
-      await _sendJson('POST', '/api/leisure/music/scrobble', body: {
-        'track_id': trackId,
-        'title': title,
-        'artist': artist,
-        'event': event,
-      });
+      await _sendJson(
+        'POST',
+        '/api/leisure/music/scrobble',
+        body: {
+          'track_id': trackId,
+          'title': title,
+          'artist': artist,
+          'event': event,
+        },
+      );
     } catch (_) {
       // 播放统计非关键链路：离线或网络抖动静默忽略
     }
   }
 
-  Future<({String scene, String title, String subtitle, List<LeisureRemoteTrack> items})>
+  Future<
+    ({
+      String scene,
+      String title,
+      String subtitle,
+      List<LeisureRemoteTrack> items,
+    })
+  >
   fetchRecommendations({bool refresh = false}) async {
     final data = await _getJson(
       '/api/leisure/music/recommendations${refresh ? '?refresh=1' : ''}',
@@ -534,12 +576,13 @@ class LeisureRemoteService {
     }
   }
 
-  Future<({bool matched, String title, String artist, String album})> recognizeAudio(
-    String audioBase64,
-  ) async {
-    final data = await _sendJson('POST', '/api/leisure/music/recognition', body: {
-      'audio_base64': audioBase64,
-    });
+  Future<({bool matched, String title, String artist, String album})>
+  recognizeAudio(String audioBase64) async {
+    final data = await _sendJson(
+      'POST',
+      '/api/leisure/music/recognition',
+      body: {'audio_base64': audioBase64},
+    );
     return (
       matched: data['matched'] == true,
       title: (data['title'] ?? '').toString(),
@@ -548,7 +591,9 @@ class LeisureRemoteService {
     );
   }
 
-  Future<List<Map<String, dynamic>>> listMemberPlaylists({String scope = 'mine'}) async {
+  Future<List<Map<String, dynamic>>> listMemberPlaylists({
+    String scope = 'mine',
+  }) async {
     final data = await _getJson('/api/leisure/playlists?scope=$scope');
     final raw = data['items'] is List ? data['items'] as List : const [];
     return raw
@@ -557,18 +602,29 @@ class LeisureRemoteService {
         .toList(growable: false);
   }
 
+  Future<void> deleteMemberPlaylist(String id) async {
+    await _sendJson(
+      'DELETE',
+      '/api/leisure/playlists/${Uri.encodeComponent(id)}',
+    );
+  }
+
   Future<void> saveMemberPlaylist({
     String? id,
     required String name,
     required List<Map<String, dynamic>> tracks,
     bool? isShared,
   }) async {
-    await _sendJson('POST', '/api/leisure/playlists', body: {
-      if (id != null && id.isNotEmpty) 'id': id,
-      'name': name,
-      'tracks': tracks,
-      if (isShared != null) 'is_shared': isShared,
-    });
+    await _sendJson(
+      'POST',
+      '/api/leisure/playlists',
+      body: {
+        if (id != null && id.isNotEmpty) 'id': id,
+        'name': name,
+        'tracks': tracks,
+        if (isShared != null) 'is_shared': isShared,
+      },
+    );
   }
 
   // ===== v2.5.3 酷狗扫码登录、本人歌单同步、直连播放链接 =====
@@ -593,6 +649,10 @@ class LeisureRemoteService {
             headers: headers,
             body: body != null ? jsonEncode(body) : null,
           )
+          .timeout(const Duration(seconds: 20));
+    } else if (method == 'DELETE') {
+      res = await _http
+          .delete(uri, headers: headers)
           .timeout(const Duration(seconds: 20));
     } else if (method == 'PATCH') {
       res = await _http

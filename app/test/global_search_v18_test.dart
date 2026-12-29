@@ -356,7 +356,7 @@ void main() {
     final actionPage = tester.widget<ActionPage>(find.byType(ActionPage));
     expect(actionPage.initialTab, 1);
     expect(actionPage.highlightId, 'tx-2');
-    expect(find.text('行动与私人记账'), findsOneWidget);
+    expect(find.text('账本'), findsOneWidget);
     expect(find.byType(SnackBar), findsNothing);
     expect(harness.requests.length, 2);
     expect(tester.takeException(), isNull);

@@ -40,10 +40,13 @@ class _TxnDetailPageState extends State<TxnDetailPage> {
   @override
   void initState() {
     super.initState();
-    _receiptUrl = (_tx['receipt_url'] ?? _tx['image_url'] ?? '').toString().trim();
+    _receiptUrl = (_tx['receipt_url'] ?? _tx['image_url'] ?? '')
+        .toString()
+        .trim();
     final inlineRaw = (_tx['raw_text'] ?? '').toString().trim();
     if (inlineRaw.isNotEmpty) _rawNotification = inlineRaw;
-    if (widget.state?.isConfigured == true && (_rawNotification == null || _receiptUrl?.isNotEmpty != true)) {
+    if (widget.state?.isConfigured == true &&
+        (_rawNotification == null || _receiptUrl?.isNotEmpty != true)) {
       _loadExtra();
     }
   }
@@ -79,9 +82,10 @@ class _TxnDetailPageState extends State<TxnDetailPage> {
       setState(() {
         final raw = (matchedRow['raw_text'] ?? '').toString().trim();
         if (raw.isNotEmpty) _rawNotification = raw;
-        final evImg = (matchedRow['image_url'] ?? matchedRow['receipt_url'] ?? '')
-            .toString()
-            .trim();
+        final evImg =
+            (matchedRow['image_url'] ?? matchedRow['receipt_url'] ?? '')
+                .toString()
+                .trim();
         if (evImg.isNotEmpty) _receiptUrl = evImg;
       });
     } catch (_) {
@@ -93,7 +97,8 @@ class _TxnDetailPageState extends State<TxnDetailPage> {
 
   String _resolveImageUrl(String raw) {
     if (raw.startsWith('http://') || raw.startsWith('https://')) return raw;
-    final base = widget.state?.serverUrl.trim().replaceAll(RegExp(r'/+$'), '') ?? '';
+    final base =
+        widget.state?.serverUrl.trim().replaceAll(RegExp(r'/+$'), '') ?? '';
     if (base.isEmpty) return raw;
     return raw.startsWith('/') ? '$base$raw' : '$base/$raw';
   }
@@ -113,9 +118,8 @@ class _TxnDetailPageState extends State<TxnDetailPage> {
       );
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('转换失败：$e')),
-        );
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('转换失败：$e')));
       }
     } finally {
       if (mounted) setState(() => _scopeBusy = false);
@@ -153,7 +157,11 @@ class _TxnDetailPageState extends State<TxnDetailPage> {
         children: [
           Text(
             title,
-            style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: Color(0xFF6B7280)),
+            style: const TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w700,
+              color: Color(0xFF6B7280),
+            ),
           ),
           const SizedBox(height: 10),
           ...children,
@@ -171,10 +179,20 @@ class _TxnDetailPageState extends State<TxnDetailPage> {
         children: [
           SizedBox(
             width: 84,
-            child: Text(label, style: const TextStyle(fontSize: 13, color: Color(0xFF6B7280))),
+            child: Text(
+              label,
+              style: const TextStyle(fontSize: 13, color: Color(0xFF6B7280)),
+            ),
           ),
           Expanded(
-            child: Text(value, style: const TextStyle(fontSize: 13.5, color: Color(0xFF171A22), height: 1.4)),
+            child: Text(
+              value,
+              style: const TextStyle(
+                fontSize: 13.5,
+                color: Color(0xFF171A22),
+                height: 1.4,
+              ),
+            ),
           ),
         ],
       ),
@@ -185,7 +203,8 @@ class _TxnDetailPageState extends State<TxnDetailPage> {
   Widget build(BuildContext context) {
     final txId = _tx['id']?.toString() ?? '';
     final amt = (_tx['amount'] as num?)?.toDouble() ?? 0;
-    final isRefund = _tx['kind'] == 'refund' || _tx['category']?.toString() == '退款';
+    final isRefund =
+        _tx['kind'] == 'refund' || _tx['category']?.toString() == '退款';
     final isShared = isTxSharedWithFamily(_tx);
     final note = (_tx['note'] ?? '').toString().trim();
     final counterparty = (_tx['counterparty'] ?? '').toString().trim();
@@ -195,7 +214,7 @@ class _TxnDetailPageState extends State<TxnDetailPage> {
     final atText = at == null
         ? (_tx['occurred_at'] ?? '').toString()
         : '${at.year}-${at.month.toString().padLeft(2, '0')}-${at.day.toString().padLeft(2, '0')} '
-            '${at.hour.toString().padLeft(2, '0')}:${at.minute.toString().padLeft(2, '0')}';
+              '${at.hour.toString().padLeft(2, '0')}:${at.minute.toString().padLeft(2, '0')}';
     final status = _tx['confirm_status'] == 'pending' ? '待确认入账' : '已入账';
     final split = decodeAaSplit(_tx['split_json']);
 
@@ -222,13 +241,17 @@ class _TxnDetailPageState extends State<TxnDetailPage> {
         foregroundColor: const Color(0xFF171A22),
         elevation: 0,
         scrolledUnderElevation: 0,
-        title: const Text('账目详情', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 17)),
+        title: const Text(
+          '账目详情',
+          style: TextStyle(fontWeight: FontWeight.w700, fontSize: 17),
+        ),
         actions: [
           IconButton(
             tooltip: '复制金额',
             onPressed: () {
               Clipboard.setData(ClipboardData(text: amt.toStringAsFixed(2)));
-              ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('金额已复制')));
+              ScaffoldMessenger.of(context)
+                  .showSnackBar(const SnackBar(content: Text('金额已复制')));
             },
             icon: const Icon(Icons.copy_rounded, size: 19),
           ),
@@ -244,7 +267,11 @@ class _TxnDetailPageState extends State<TxnDetailPage> {
               gradient: const LinearGradient(
                 begin: Alignment.topLeft,
                 end: Alignment.bottomRight,
-                colors: [Color(0xFF1D4ED8), Color(0xFF2563EB), Color(0xFF0EA5E9)],
+                colors: [
+                  Color(0xFF1D4ED8),
+                  Color(0xFF2563EB),
+                  Color(0xFF0EA5E9),
+                ],
               ),
               borderRadius: BorderRadius.circular(20),
             ),
@@ -255,9 +282,14 @@ class _TxnDetailPageState extends State<TxnDetailPage> {
                   spacing: 8,
                   children: [
                     Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 9,
+                        vertical: 3,
+                      ),
                       decoration: BoxDecoration(
-                        color: isShared ? const Color(0xFFE0F2FE) : const Color(0xFFF3E8FF),
+                        color: isShared
+                            ? const Color(0xFFE0F2FE)
+                            : const Color(0xFFF3E8FF),
                         borderRadius: BorderRadius.circular(999),
                       ),
                       child: Text(
@@ -265,19 +297,27 @@ class _TxnDetailPageState extends State<TxnDetailPage> {
                         style: TextStyle(
                           fontSize: 11,
                           fontWeight: FontWeight.w600,
-                          color: isShared ? const Color(0xFF0369A1) : const Color(0xFF6D28D9),
+                          color: isShared
+                              ? const Color(0xFF0369A1)
+                              : const Color(0xFF6D28D9),
                         ),
                       ),
                     ),
                     Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 9,
+                        vertical: 3,
+                      ),
                       decoration: BoxDecoration(
                         color: Colors.white.withValues(alpha: 0.2),
                         borderRadius: BorderRadius.circular(999),
                       ),
                       child: Text(
                         status,
-                        style: const TextStyle(fontSize: 11, color: Colors.white),
+                        style: const TextStyle(
+                          fontSize: 11,
+                          color: Colors.white,
+                        ),
                       ),
                     ),
                   ],
@@ -295,9 +335,15 @@ class _TxnDetailPageState extends State<TxnDetailPage> {
                 ),
                 const SizedBox(height: 6),
                 Text(
-                  note.isNotEmpty ? note : (counterparty.isNotEmpty ? counterparty : cat),
+                  note.isNotEmpty
+                      ? note
+                      : (counterparty.isNotEmpty ? counterparty : cat),
                   maxLines: 2,
-                  style: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w600),
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ],
             ),
@@ -316,7 +362,12 @@ class _TxnDetailPageState extends State<TxnDetailPage> {
           _sectionCard('分类规则与同步', [
             _kvRow('分类来源', srcLabel.isNotEmpty ? srcLabel : '默认分类 / 未命中自动规则'),
             _kvRow('规则标识', (_tx['category_source'] ?? '').toString()),
-            _kvRow('同步状态', _tx['change_seq'] != null ? '已同步（序号 ${_tx['change_seq']}）' : '本机记录 · 随同步上送'),
+            _kvRow(
+              '同步状态',
+              _tx['change_seq'] != null
+                  ? '已同步（序号 ${_tx['change_seq']}）'
+                  : '本机记录 · 随同步上送',
+            ),
           ]),
           if (_receiptUrl != null && _receiptUrl!.isNotEmpty)
             _sectionCard('购物小票 / 凭证', [
@@ -330,7 +381,10 @@ class _TxnDetailPageState extends State<TxnDetailPage> {
                       children: [
                         Positioned.fill(
                           child: InteractiveViewer(
-                            child: Image.network(_resolveImageUrl(_receiptUrl!), fit: BoxFit.contain),
+                            child: Image.network(
+                              _resolveImageUrl(_receiptUrl!),
+                              fit: BoxFit.contain,
+                            ),
                           ),
                         ),
                         Positioned(
@@ -364,7 +418,15 @@ class _TxnDetailPageState extends State<TxnDetailPage> {
                       ),
                     ),
                     const SizedBox(width: 12),
-                    const Expanded(child: Text('点击放大查看原图', style: TextStyle(fontSize: 12.5, color: Color(0xFF6B7280)))),
+                    const Expanded(
+                      child: Text(
+                        '点击放大查看原图',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: Color(0xFF6B7280),
+                        ),
+                      ),
+                    ),
                   ],
                 ),
               ),
@@ -373,9 +435,19 @@ class _TxnDetailPageState extends State<TxnDetailPage> {
             if (_loadingExtra)
               const LinearProgressIndicator(minHeight: 2)
             else if (_rawNotification != null && _rawNotification!.isNotEmpty)
-              SelectableText(_rawNotification!, style: const TextStyle(fontSize: 12.5, height: 1.55, color: Color(0xFF374151)))
+              SelectableText(
+                _rawNotification!,
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  height: 1.55,
+                  color: Color(0xFF374151),
+                ),
+              )
             else
-              const Text('无关联原始通知文本（手动记账或文件导入流水无通知原文）', style: TextStyle(fontSize: 12.5, color: Color(0xFF9CA3AF))),
+              const Text(
+                '无关联原始通知文本（手动记账或文件导入流水无通知原文）',
+                style: TextStyle(fontSize: 12.5, color: Color(0xFF9CA3AF)),
+              ),
           ]),
           if (split != null && split.isNotEmpty)
             _sectionCard('AA 拆分', [
@@ -387,7 +459,10 @@ class _TxnDetailPageState extends State<TxnDetailPage> {
                       Expanded(child: Text(p['name'].toString())),
                       Text(
                         '¥${(p['amount'] as num).toStringAsFixed(2)}',
-                        style: const TextStyle(fontWeight: FontWeight.w700, fontFeatures: [FontFeature.tabularFigures()]),
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w700,
+                          fontFeatures: [FontFeature.tabularFigures()],
+                        ),
                       ),
                     ],
                   ),
@@ -401,7 +476,9 @@ class _TxnDetailPageState extends State<TxnDetailPage> {
                   contentPadding: EdgeInsets.zero,
                   title: Text((r['note'] ?? r['category'] ?? '').toString()),
                   subtitle: Text(r['kind'] == 'refund' ? '退款冲抵' : '关联交易'),
-                  trailing: Text('¥${((r['amount'] as num?) ?? 0).toStringAsFixed(2)}'),
+                  trailing: Text(
+                    '¥${((r['amount'] as num?) ?? 0).toStringAsFixed(2)}',
+                  ),
                 ),
             ]),
           Row(
@@ -409,7 +486,9 @@ class _TxnDetailPageState extends State<TxnDetailPage> {
               Expanded(
                 child: FilledButton.tonalIcon(
                   key: const ValueKey('txn_detail_toggle_scope'),
-                  onPressed: widget.state != null && !_scopeBusy ? _toggleShared : null,
+                  onPressed: widget.state != null && !_scopeBusy
+                      ? _toggleShared
+                      : null,
                   icon: const Icon(Icons.swap_horiz_rounded, size: 18),
                   label: Text(isShared ? '转为个人账' : '转为家庭账', maxLines: 1),
                 ),
@@ -421,6 +500,14 @@ class _TxnDetailPageState extends State<TxnDetailPage> {
                     key: const ValueKey('txn_detail_edit'),
                     onPressed: () async {
                       await widget.onEdit!(_tx);
+                      if (!mounted) return;
+                      final updated = widget.state?.transactions
+                          .where((tx) => tx['id'] == txId)
+                          .firstOrNull;
+                      if (updated != null) {
+                        setState(() => _tx = Map.of(updated));
+                        await _loadExtra();
+                      }
                     },
                     icon: const Icon(Icons.edit_outlined, size: 18),
                     label: const Text('编辑'),
@@ -433,17 +520,53 @@ class _TxnDetailPageState extends State<TxnDetailPage> {
             const SizedBox(height: 8),
             OutlinedButton.icon(
               key: const ValueKey('txn_detail_delete'),
-              style: OutlinedButton.styleFrom(foregroundColor: const Color(0xFFE11D48)),
+              style: OutlinedButton.styleFrom(
+                foregroundColor: const Color(0xFFE11D48),
+              ),
               onPressed: () async {
-                await widget.onDelete!(_tx);
-                if (context.mounted) Navigator.of(context).pop(<String, dynamic>{'deleted': true, 'id': txId});
+                final confirmed = await showDialog<bool>(
+                  context: context,
+                  builder: (ctx) => AlertDialog(
+                    title: const Text('删除此笔账单？'),
+                    actions: [
+                      TextButton(
+                        onPressed: () => Navigator.pop(ctx, false),
+                        child: const Text('取消'),
+                      ),
+                      FilledButton(
+                        onPressed: () => Navigator.pop(ctx, true),
+                        child: const Text('删除'),
+                      ),
+                    ],
+                  ),
+                );
+                if (confirmed != true || !context.mounted) return;
+                try {
+                  await widget.onDelete!(_tx);
+                  if (context.mounted)
+                    Navigator.of(context).pop(<String, dynamic>{
+                      'deleted': true,
+                      'id': txId,
+                      'queued': (widget.state?.pendingOutboxCount ?? 0) > 0,
+                    });
+                } catch (_) {
+                  if (context.mounted)
+                    ScaffoldMessenger.of(
+                      context,
+                    ).showSnackBar(const SnackBar(content: Text('删除失败，请重试')));
+                }
               },
               icon: const Icon(Icons.delete_outline_rounded, size: 18),
               label: const Text('删除此笔账单'),
             ),
           ],
           const SizedBox(height: 6),
-          Center(child: Text(formatMoney(amt), style: const TextStyle(fontSize: 10, color: Color(0xFF9CA3AF)))),
+          Center(
+            child: Text(
+              formatMoney(amt),
+              style: const TextStyle(fontSize: 10, color: Color(0xFF9CA3AF)),
+            ),
+          ),
         ],
       ),
     );

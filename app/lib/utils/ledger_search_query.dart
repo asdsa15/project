@@ -124,3 +124,12 @@ Map<String, String> ledgerQuerySpecToParams(
   if (spec.text.trim().isNotEmpty) out['q'] = spec.text.trim();
   return out;
 }
+
+bool ledgerRefund(Map<String,dynamic> tx) => tx['kind']=='refund' || tx['type']=='refund' || (tx['type']=='income' && tx['category']=='退款');
+
+int ledgerNetCents(Map<String,dynamic> tx) {
+  final cents = (((tx['amount'] as num?) ?? 0).abs()*100).round();
+  if (ledgerRefund(tx)) return -cents;
+  if (tx['type']!='expense' || tx['kind']=='transfer' || const ['信用卡还款','还款','转账'].contains(tx['category'])) return 0;
+  return cents;
+}

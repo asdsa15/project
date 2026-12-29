@@ -836,3 +836,22 @@ test('听歌识曲：注入 fetch 验证 ACRCloud HMAC-SHA1 签名、multipart s
     else env.ACR_CLOUD_ACCESS_SECRET = prev.secret;
   }
 });
+
+test('歌单重复提交只保存一份，家庭成员只读，撤销后不可见', async () => {
+  const {app} = await setupEnv(true);
+  const url = '/api/leisure/playlists';
+  const payload = {id:'retry-import',name:'测试歌单',tracks:[{id:'remote-kugou-kugou:demo',display_name:'测试曲目',uri:'file:///private/track.mp3',token:'private'}],is_shared:true};
+  const save = (key:string, shared:boolean) => app.inject({method:'POST',url,headers:{'x-api-key':key},payload:{...payload,is_shared:shared}});
+  const family = async () => (await app.inject({method:'GET',url:url+'?scope=family',headers:{'x-api-key':MEMBER_B_KEY}})).json().items;
+  assert.equal((await save(ADMIN_KEY,true)).statusCode,200);
+  assert.equal((await save(ADMIN_KEY,true)).statusCode,200);
+  assert.equal((await save(MEMBER_B_KEY,false)).statusCode,403);
+  assert.equal((await app.inject({method:'DELETE',url:url+'/retry-import',headers:{'x-api-key':MEMBER_B_KEY}})).statusCode,403);
+  const rows = await family();
+  assert.equal(rows.length,1);
+  assert.equal(rows[0].tracks[0].display_name,'测试曲目');
+  assert.equal(rows[0].tracks[0].uri,undefined);
+  assert.equal(rows[0].tracks[0].token,undefined);
+  assert.equal((await save(ADMIN_KEY,false)).statusCode,200);
+  assert.equal((await family()).length,0);
+});

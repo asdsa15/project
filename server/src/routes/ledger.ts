@@ -182,6 +182,13 @@ export function registerLedgerRoutes(app: FastifyInstance): void {
   // 幂等 DDL：确保检索/汇总索引存在（旧库重建 transactions 表后由这里补齐）；失败不阻塞服务启动
   try {
     const db = getDb();
+    db.exec(`CREATE INDEX IF NOT EXISTS ix_transactions_owner_confirmed_page
+      ON transactions(owner_id, occurred_at DESC, id DESC)
+      WHERE deleted_at IS NULL AND confirm_status='confirmed'`);
+    db.exec(`CREATE TABLE IF NOT EXISTS ledger_merges(
+      owner_id TEXT NOT NULL, removed_id TEXT NOT NULL, kept_id TEXT NOT NULL, removed_source TEXT, kept_source TEXT,
+      merged_at TEXT NOT NULL, restored_at TEXT, PRIMARY KEY(owner_id,removed_id,merged_at)
+    )`);
     db.exec(
       `CREATE INDEX IF NOT EXISTS ix_transactions_owner_shared_occurred ON transactions(owner_id, is_shared, occurred_at DESC)`,
     );
@@ -191,6 +198,60 @@ export function registerLedgerRoutes(app: FastifyInstance): void {
   } catch (err) {
     app.log.warn({ err: err instanceof Error ? err.message : String(err) }, 'ledger index DDL skipped');
   }
+
+
+  app.get('/api/ledger/merges', async (req) => {
+    const rows = getDb().prepare(`SELECT removed_id, kept_id, removed_source, kept_source, merged_at
+      FROM ledger_merges WHERE owner_id=? AND restored_at IS NULL ORDER BY merged_at DESC`).all(req.member.id);
+    return { items: rows };
+  });
+
+  app.post('/api/ledger/merges', async (req) => {
+    const body = req.body as { keep?: string; remove?: string[] } | undefined;
+    const keep = body?.keep;
+    const remove = body?.remove;
+    if (typeof keep !== 'string' || !keep || !Array.isArray(remove) || !remove.length || remove.length > 50 ||
+        remove.some(id => typeof id !== 'string' || !id || id === keep) || new Set(remove).size !== remove.length) {
+      throw new HttpError(400, 'invalid_merge', '请选择要保留和合并的账单');
+    }
+    const db = getDb();
+    const owner = req.member.id;
+    const now = new Date().toISOString();
+    const getRow = db.prepare(`SELECT id,amount,type,source,occurred_at,is_shared FROM transactions
+      WHERE owner_id=? AND id=? AND deleted_at IS NULL AND confirm_status='confirmed'`);
+    db.transaction(() => {
+      const winner = getRow.get(owner, keep) as TxnRow | undefined;
+      if (!winner) throw new HttpError(409, 'merge_conflict', '保留项已变化');
+      for (const id of remove) {
+        const row = getRow.get(owner, id) as TxnRow | undefined;
+        if (!row || row.type !== winner.type || row.amount !== winner.amount || row.is_shared !== winner.is_shared ||
+            Math.abs(Date.parse(row.occurred_at)-Date.parse(winner.occurred_at)) > 300000) {
+          throw new HttpError(409, 'merge_conflict', '账单已变化，请重新核对');
+        }
+        db.prepare(`INSERT INTO ledger_merges(owner_id, removed_id, kept_id, removed_source, kept_source, merged_at)
+          VALUES(?,?,?,?,?,?)`).run(owner,id,keep,row.source,winner.source,now);
+        db.prepare('UPDATE transactions SET deleted_at=?,updated_at=? WHERE owner_id=? AND id=?').run(now,now,owner,id);
+      }
+    })();
+    return { ok:true };
+  });
+
+  app.post('/api/ledger/merges/:id/restore', async (req) => {
+    const {id} = req.params as {id:string};
+    const db = getDb();
+    const owner = req.member.id;
+    const now = new Date().toISOString();
+    db.transaction(() => {
+      const row = db.prepare('SELECT merged_at FROM ledger_merges WHERE owner_id=? AND removed_id=? AND restored_at IS NULL')
+        .get(owner,id) as { merged_at:string } | undefined;
+      if (!row) throw new HttpError(404,'merge_missing','未找到可恢复的账单');
+      const result = db.prepare('UPDATE transactions SET deleted_at=NULL,updated_at=? WHERE owner_id=? AND id=? AND deleted_at=?')
+        .run(now,owner,id,row.merged_at);
+      if (result.changes !== 1) throw new HttpError(409,'merge_conflict','账单已变化，请刷新');
+      db.prepare('UPDATE ledger_merges SET restored_at=? WHERE owner_id=? AND removed_id=? AND restored_at IS NULL').run(now,owner,id);
+    })();
+    return {ok:true};
+  });
 
   app.get('/api/ledger/summary', async (req) => {
     const q = (req.query ?? {}) as Record<string, unknown>;
@@ -321,6 +382,8 @@ export function registerLedgerRoutes(app: FastifyInstance): void {
 
     const conds = ['owner_id = ?', 'deleted_at IS NULL'];
     const params: Array<string | number> = [req.member.id];
+    const confirmed = firstStr(q['confirmed']) === '1';
+    if (confirmed) conds.push("confirm_status = 'confirmed'");
 
     appendDateWindow(conds, params, from, to);
 
@@ -380,6 +443,33 @@ export function registerLedgerRoutes(app: FastifyInstance): void {
       .get(...params) as { n: number } | undefined;
     const totalCount = Number(countRow?.n ?? 0);
 
+    let statistics = {};
+    if (confirmed) {
+      const offset = Number(firstStr(q['offset_minutes']) ?? 0);
+      if (!Number.isInteger(offset) || Math.abs(offset) > 840) {
+        throw new HttpError(400, 'invalid_timezone', '时区偏移无效');
+      }
+      const amount = 'CAST(ROUND(ABS(amount) * 100) AS INTEGER)';
+      const refund = `(kind = 'refund' OR type = 'refund' OR (type = 'income' AND category = '退款'))`;
+      const net = `CASE WHEN ${refund} THEN -${amount}
+        WHEN type = 'expense' AND COALESCE(kind,'payment') <> 'transfer'
+          AND COALESCE(category,'') NOT IN ('信用卡还款','还款','转账') THEN ${amount}
+        ELSE 0 END`;
+      const totals = db.prepare(`SELECT
+        COALESCE(SUM(${net}),0) AS net_cents,
+        COALESCE(SUM(CASE WHEN ${refund} THEN ${amount} ELSE 0 END),0) AS refund_cents,
+        COALESCE(SUM(CASE WHEN type = 'income' AND COALESCE(kind,'') NOT IN ('refund','transfer') AND COALESCE(category,'') <> '退款' THEN ${amount} ELSE 0 END),0) AS income_cents
+        FROM transactions WHERE ${whereSql}`).get(...params) as Record<string,number>;
+      const split = db.prepare(`SELECT
+        COALESCE(SUM(CASE WHEN is_shared=1 THEN ${net} ELSE 0 END),0) AS family_net_cents,
+        COALESCE(SUM(CASE WHEN COALESCE(is_shared,0)=0 THEN ${net} ELSE 0 END),0) AS personal_net_cents
+        FROM transactions WHERE ${conds.filter(c=>c!==scopeCond).join(' AND ')}`).get(...params) as Record<string,number>;
+      const days = db.prepare(`SELECT date(occurred_at, ?) AS day, COUNT(*) AS count,
+        SUM(${net}) AS net_cents FROM transactions WHERE ${whereSql} GROUP BY day`)
+        .all(offset + ' minutes', ...params) as Array<{day:string;count:number;net_cents:number}>;
+      statistics = { ...totals, ...split, days: Object.fromEntries(days.map(({day,count,net_cents}) => [day,{count,net_cents}])) };
+    }
+
     const pageConds = [...conds];
     const pageParams: Array<string | number> = [...params];
     if (cursor) {
@@ -403,6 +493,7 @@ export function registerLedgerRoutes(app: FastifyInstance): void {
       next_cursor: nextCursor,
       has_more: hasMore,
       total_count: totalCount,
+      ...statistics,
     };
   });
 }

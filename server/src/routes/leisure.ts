@@ -140,9 +140,17 @@ export async function registerLeisureRoutes(app: FastifyInstance): Promise<void>
       items: rows.map((r) => ({
         id: r.id,
         name: r.name,
+        source: r.id.startsWith('import-') ? 'import' : 'member',
         tracks: (() => {
           try {
-            return JSON.parse(r.tracks_json);
+            const tracks = JSON.parse(r.tracks_json);
+            if (!Array.isArray(tracks)) return [];
+            if (r.owner_id === req.member.id) return tracks;
+            return tracks.filter((track) => track && typeof track.id === 'string').map((track) => ({
+              id: track.id,
+              display_name: String(track.display_name ?? track.title ?? ''),
+              duration_ms: Number(track.duration_ms ?? 0),
+            }));
           } catch {
             return [];
           }
@@ -171,7 +179,7 @@ export async function registerLeisureRoutes(app: FastifyInstance): Promise<void>
     const ts = nowIso();
     const tracksJson = JSON.stringify(body.data.tracks ?? []);
     const sharedFlag = body.data.is_shared == null ? null : (body.data.is_shared ? 1 : 0);
-    getDb()
+    const result = getDb()
       .prepare(
         `INSERT INTO member_playlists (id, owner_id, name, tracks_json, is_shared, created_at, updated_at)
          VALUES (?, ?, ?, ?, COALESCE(?, 0), ?, ?)
@@ -183,12 +191,16 @@ export async function registerLeisureRoutes(app: FastifyInstance): Promise<void>
          WHERE member_playlists.owner_id = ?`,
       )
       .run(id, req.member.id, body.data.name, tracksJson, sharedFlag, ts, ts, sharedFlag, req.member.id);
-    return { ok: true, id, name: body.data.name, is_shared: sharedFlag === 1 };
+    if (result.changes !== 1) throw new HttpError(403, 'playlist_owner_required', '仅歌单所有者可修改');
+    const stored = getDb().prepare('SELECT is_shared FROM member_playlists WHERE id = ? AND owner_id = ?')
+      .get(id, req.member.id) as { is_shared: number };
+    return { ok: true, id, name: body.data.name, is_shared: stored.is_shared === 1 };
   });
 
   app.delete('/api/leisure/playlists/:id', async (req) => {
     const id = String((req.params as { id?: string }).id ?? '').trim();
-    getDb().prepare(`DELETE FROM member_playlists WHERE id = ? AND owner_id = ?`).run(id, req.member.id);
+    const result = getDb().prepare(`DELETE FROM member_playlists WHERE id = ? AND owner_id = ?`).run(id, req.member.id);
+    if (result.changes !== 1) throw new HttpError(403, 'playlist_owner_required', '仅歌单所有者可删除');
     return { ok: true };
   });
 

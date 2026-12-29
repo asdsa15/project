@@ -623,6 +623,7 @@ export async function getMusicCharts(opts?: {
   const charts: MusicChartGroup[] = await Promise.all(
     CHART_DEFS.map(async (def): Promise<MusicChartGroup> => {
       let items: RemoteMusicTrack[] = [];
+      let isRanking = false;
       try {
         if (useKugou && rankList.length > 0 && def.rankPattern) {
           const matchedRank = rankList.find((r) => def.rankPattern!.test(r.name));
@@ -649,13 +650,14 @@ export async function getMusicCharts(opts?: {
             }
           }
         }
-        if (items.length === 0) {
+        isRanking = items.length > 0;
+        if (!isRanking) {
           items = await seedSearch(def.seed);
         }
       } catch {
         items = [];
       }
-      return { id: def.id, title: def.title, subtitle: def.subtitle, items };
+      return { id: def.id, title: isRanking ? def.title : def.seed + '精选', subtitle: isRanking ? def.subtitle : '关键词精选', items };
     }),
   );
 

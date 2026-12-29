@@ -35,7 +35,6 @@ import 'family_hub_page.dart';
 import 'handoffs_page.dart';
 import 'payment_inbox_page.dart';
 import 'personal_extras_page.dart';
-import 'cash_calendar_page.dart';
 import '../widgets/attention_strip.dart';
 import '../widgets/action_links.dart';
 import 'life_planner/trip_import_page.dart';
@@ -212,20 +211,16 @@ class _ActionPageState extends State<ActionPage> {
   bool _showCompleted = false;
   final Set<String> _todoBusy = <String>{};
   String _ledgerFilter = 'all'; // all / expense / income
-  // v2.2 P1：记账页常驻搜索（备注 / 分类 / 对方 / 金额），与筛选同源作用于列表与汇总。
-  final TextEditingController _ledgerSearchCtrl = TextEditingController();
-  String _ledgerQuery = '';
+
   final Set<String> _inboxBusy = <String>{};
 
   /// 收集箱整理筛选；null 表示按「待整理优先」的默认规则自动选择。
   InboxOrganizeStatus? _inboxFilter;
-  // v1.9 O7：记账页「待核对」横幅点击后滚动到待确认分区。
-  final GlobalKey _pendingAnchorKey = GlobalKey();
+
   final ScrollController _ledgerScrollCtrl = ScrollController();
   // v2.0：待核对批量确认防重复。
   bool _confirmAllBusy = false;
-  // v2.5.4：近7日柱状图内联选中日期（替代底部黑框 SnackBar）与按日期折叠展开状态。
-  DailyExpensePoint? _selectedSevenDay;
+
   final Set<String> _expandedLedgerDays = <String>{};
   bool _todayCollapsed = false;
   // v2.5.5：记账周期切换（按日 / 按周 / 按月 / 自定义 / 全部）与锚点日期翻页。
@@ -236,8 +231,11 @@ class _ActionPageState extends State<ActionPage> {
   String _ledgerScope = 'all';
   int _ledgerPageLimit = 30;
   int _lastLedgerVisibleCount = 0;
-  Map<String, dynamic>? _serverLedgerSummary;
-  String _serverLedgerSummaryKey = '';
+  Map<String, dynamic>? _remotePage;
+  bool _requestingLedger = false;
+  String? _ledgerError;
+  String? _ledgerMember;
+  List<Map<String, dynamic>> _remoteRows = [];
   int _ledgerSummarySeq = 0;
 
   DateTimeRange _customRange = DateTimeRange(
@@ -252,121 +250,6 @@ class _ActionPageState extends State<ActionPage> {
       DateTime.now().day,
     ),
   );
-
-  Future<void> _showCustomRangeSheet() async {
-    final now = DateTime.now();
-    final todayStart = DateTime(now.year, now.month, now.day);
-    final cs = Theme.of(context).colorScheme;
-    await showModalBottomSheet<void>(
-      context: context,
-      showDragHandle: true,
-      builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                '选择自定义统计天数 / 日期范围',
-                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
-              ),
-              const SizedBox(height: 12),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  for (final days in const [3, 7, 15, 30, 60, 90])
-                    ActionChip(
-                      label: Text('近 $days 天'),
-                      onPressed: () {
-                        setState(() {
-                          _customRange = DateTimeRange(
-                            start: todayStart.subtract(
-                              Duration(days: days - 1),
-                            ),
-                            end: todayStart,
-                          );
-                          _ledgerPeriod = _LedgerPeriodMode.custom;
-                          _selectedSevenDay = null;
-                        });
-                        Navigator.pop(ctx);
-                      },
-                    ),
-                ],
-              ),
-              const SizedBox(height: 14),
-              SizedBox(
-                width: double.infinity,
-                child: FilledButton.icon(
-                  icon: const Icon(Icons.date_range_rounded, size: 18),
-                  label: const Text('自选起止日期（日历选择）'),
-                  onPressed: () async {
-                    Navigator.pop(ctx);
-                    final picked = await showDateRangePicker(
-                      context: context,
-                      firstDate: DateTime(2018, 1, 1),
-                      lastDate: DateTime(now.year + 2, 12, 31),
-                      initialDateRange: _customRange,
-                      helpText: '选择记账统计起止日期',
-                      saveText: '确定',
-                    );
-                    if (picked != null && mounted) {
-                      setState(() {
-                        _customRange = DateTimeRange(
-                          start: DateTime(
-                            picked.start.year,
-                            picked.start.month,
-                            picked.start.day,
-                          ),
-                          end: DateTime(
-                            picked.end.year,
-                            picked.end.month,
-                            picked.end.day,
-                          ),
-                        );
-                        _ledgerPeriod = _LedgerPeriodMode.custom;
-                        _selectedSevenDay = null;
-                      });
-                    }
-                  },
-                ),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                '当前范围：${appFormatYmd(_customRange.start)} 至 ${appFormatYmd(_customRange.end)}（共 ${_customRange.end.difference(_customRange.start).inDays + 1} 天）',
-                style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  void _shiftLedgerAnchor(int delta) {
-    setState(() {
-      _selectedSevenDay = null;
-      final a = _ledgerAnchor;
-      switch (_ledgerPeriod) {
-        case _LedgerPeriodMode.day:
-          _ledgerAnchor = DateTime(a.year, a.month, a.day + delta);
-        case _LedgerPeriodMode.week:
-          _ledgerAnchor = DateTime(a.year, a.month, a.day + delta * 7);
-        case _LedgerPeriodMode.month:
-          _ledgerAnchor = DateTime(a.year, a.month + delta, 1);
-        case _LedgerPeriodMode.custom:
-          final span =
-              _customRange.end.difference(_customRange.start).inDays + 1;
-          _customRange = DateTimeRange(
-            start: _customRange.start.add(Duration(days: delta * span)),
-            end: _customRange.end.add(Duration(days: delta * span)),
-          );
-        case _LedgerPeriodMode.all:
-          break;
-      }
-    });
-  }
 
   ({
     DateTime? start,
@@ -425,7 +308,7 @@ class _ActionPageState extends State<ActionPage> {
           end: end,
           title:
               '${anchorDay.year}年${anchorDay.month}月${isThisMonth ? ' · 本月' : ''}',
-          metricLabel: isThisMonth ? '本月支出' : '${anchorDay.month}月支出',
+          metricLabel: isThisMonth ? '支出' : '${anchorDay.month}月支出',
           isCurrent: isThisMonth,
         );
       case _LedgerPeriodMode.custom:
@@ -471,41 +354,75 @@ class _ActionPageState extends State<ActionPage> {
     widget.state.addListener(_onStateChanged);
     unawaited(widget.state.syncDuplicateIgnores());
     _ledgerScrollCtrl.addListener(_onLedgerScroll);
+    if (_tab == 1) unawaited(_refreshServerLedgerSummary());
   }
 
   void _onLedgerScroll() {
     if (!mounted || _tab != 1 || !_ledgerScrollCtrl.hasClients) return;
     final pos = _ledgerScrollCtrl.position;
-    if (pos.extentAfter < 280 && _ledgerPageLimit < _lastLedgerVisibleCount) {
+    if (pos.extentAfter < 280 &&
+        (_remotePage != null || _ledgerPageLimit < _lastLedgerVisibleCount))
+      _loadLedgerMore();
+  }
+
+  void _loadLedgerMore() {
+    if (_requestingLedger) return;
+    if (_remotePage == null) {
       setState(() => _ledgerPageLimit += 30);
+    } else if (_remotePage!['has_more'] == true) {
+      unawaited(_refreshServerLedgerSummary(more: true));
     }
   }
 
-  String get _ledgerSummaryWindowKey {
-    final w = _ledgerPeriodWindow(DateTime(DateTime.now().year, DateTime.now().month, DateTime.now().day));
-    return '${_ledgerPeriod.name}|${w.start?.toIso8601String() ?? ''}|${w.end?.toIso8601String() ?? ''}|$_ledgerScope';
-  }
-
-  Future<void> _refreshServerLedgerSummary() async {
+  Future<void> _refreshServerLedgerSummary({bool more = false}) async {
     final s = widget.state;
-    if (!s.isConfigured) return;
-    final key = _ledgerSummaryWindowKey;
-    if (key == _serverLedgerSummaryKey && _serverLedgerSummary != null) return;
+    final member = s.currentMember?['id']?.toString();
     final seq = ++_ledgerSummarySeq;
-    final w = _ledgerPeriodWindow(DateTime(DateTime.now().year, DateTime.now().month, DateTime.now().day));
+    final cursor = more ? (_remotePage?['next_cursor']?.toString()) : null;
+    setState(() {
+      _ledgerMember = member;
+      _ledgerError = null;
+      if (!more) {
+        _remoteRows = [];
+        _remotePage = null;
+        _ledgerPageLimit = 30;
+      }
+      _requestingLedger = s.isConfigured && s.pendingOutboxCount == 0;
+    });
+    if (!_requestingLedger) return;
+    final w = _ledgerPeriodWindow(DateTime.now());
     try {
-      final res = await s.client.getLedgerSummary(
+      final result = await s.client.getLedgerTransactions(
+        confirmed: true,
+        scope: _ledgerScope,
+        type: _ledgerFilter,
+        cursor: cursor,
         from: w.start?.toUtc().toIso8601String(),
         to: w.end?.toUtc().toIso8601String(),
-        scope: _ledgerScope,
       );
-      if (!mounted || seq != _ledgerSummarySeq) return;
+      if (!mounted ||
+          seq != _ledgerSummarySeq ||
+          member != s.currentMember?['id']?.toString())
+        return;
+      if (result['net_cents'] is! num || result['days'] is! Map)
+        throw StateError('缺少完整统计');
+      final rows = (result['items'] as List)
+          .map((r) => Map<String, dynamic>.from(r as Map))
+          .toList();
+      final seen = _remoteRows.map((row) => row['id']).toSet();
       setState(() {
-        _serverLedgerSummary = res;
-        _serverLedgerSummaryKey = key;
+        _remoteRows.addAll(rows.where((row) => seen.add(row['id'])));
+        _remotePage = result;
+        _requestingLedger = false;
       });
     } catch (_) {
-      // 服务端汇总不可用时保持本地统计，主列表不受阻断
+      if (!mounted || seq != _ledgerSummarySeq) return;
+      setState(() {
+        _requestingLedger = false;
+        _remotePage = null;
+        _remoteRows = [];
+        _ledgerError = '服务端账本不可用，点此重试';
+      });
     }
   }
 
@@ -517,7 +434,9 @@ class _ActionPageState extends State<ActionPage> {
       case _LedgerPeriodMode.day:
         return '${two(_ledgerAnchor.month)}/${two(_ledgerAnchor.day)} ▾';
       case _LedgerPeriodMode.week:
-        final mon = _ledgerAnchor.subtract(Duration(days: _ledgerAnchor.weekday - 1));
+        final mon = _ledgerAnchor.subtract(
+          Duration(days: _ledgerAnchor.weekday - 1),
+        );
         final sun = mon.add(const Duration(days: 6));
         return '${two(mon.month)}/${two(mon.day)}–${two(sun.month)}/${two(sun.day)} ▾';
       case _LedgerPeriodMode.custom:
@@ -529,7 +448,6 @@ class _ActionPageState extends State<ActionPage> {
 
   void _applyLedgerDateSelection(LedgerDateSelection sel) {
     setState(() {
-      _selectedSevenDay = null;
       _ledgerPageLimit = 30;
       switch (sel.mode) {
         case 'month':
@@ -537,11 +455,21 @@ class _ActionPageState extends State<ActionPage> {
           _ledgerAnchor = DateTime(sel.anchor.year, sel.anchor.month, 1);
         case 'day':
           _ledgerPeriod = _LedgerPeriodMode.day;
-          _ledgerAnchor = DateTime(sel.anchor.year, sel.anchor.month, sel.anchor.day);
+          _ledgerAnchor = DateTime(
+            sel.anchor.year,
+            sel.anchor.month,
+            sel.anchor.day,
+          );
+        case 'week':
+          _ledgerPeriod = _LedgerPeriodMode.week;
+          _ledgerAnchor = sel.anchor;
         case 'custom':
           _ledgerPeriod = _LedgerPeriodMode.custom;
           if (sel.range != null) {
-            _customRange = DateTimeRange(start: sel.range!.start, end: sel.range!.end);
+            _customRange = DateTimeRange(
+              start: sel.range!.start,
+              end: sel.range!.end,
+            );
           }
         case 'all':
           _ledgerPeriod = _LedgerPeriodMode.all;
@@ -556,6 +484,7 @@ class _ActionPageState extends State<ActionPage> {
       MaterialPageRoute(
         builder: (_) => LedgerDatePage(
           state: s,
+          scope: _ledgerScope,
           initialAnchor: _ledgerAnchor,
           initialMode: _ledgerPeriod.name,
           initialRange: _customRange,
@@ -572,6 +501,7 @@ class _ActionPageState extends State<ActionPage> {
         builder: (_) => LedgerSearchPage(
           state: s,
           initialScope: _ledgerScope,
+          initialWindow: _ledgerPeriodWindow(DateTime.now()),
           onEditTransaction: (tx) => _addTransactionDialog(editing: tx),
           onDeleteTransaction: (tx) => _deleteTransaction(s, tx),
         ),
@@ -589,9 +519,7 @@ class _ActionPageState extends State<ActionPage> {
           onEdit: (t) async {
             await _addTransactionDialog(editing: t);
           },
-          onDelete: (t) async {
-            await _deleteTransaction(s, t);
-          },
+          onDelete: (t) => _deleteTransaction(s, t),
         ),
       ),
     );
@@ -602,74 +530,19 @@ class _ActionPageState extends State<ActionPage> {
   Widget _buildLedgerTwoRowHeader(AppState s) {
     final cs = Theme.of(context).colorScheme;
     final isLight = Theme.of(context).brightness == Brightness.light;
-    final fg = isLight ? const Color(0xFF171A22) : cs.onSurface;
-    final pendingTotal = s.pendingReviewCount;
+
     return Container(
       decoration: BoxDecoration(
         color: isLight ? Colors.white : cs.surface,
-        border: Border(bottom: BorderSide(color: const Color(0xFFEBEDF2).withValues(alpha: isLight ? 1 : 0.25))),
+        border: Border(
+          bottom: BorderSide(
+            color: const Color(0xFFEBEDF2)
+                .withValues(alpha: isLight ? 1 : 0.25),
+          ),
+        ),
       ),
       child: Column(
         children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(14, 2, 12, 4),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    '账本',
-                    maxLines: 1,
-                    softWrap: false,
-                    style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700, color: fg),
-                  ),
-                ),
-                _ledgerHeaderIcon(
-                  key: const ValueKey('ledger-header-search'),
-                  tooltip: '搜索账单',
-                  icon: Icons.search_rounded,
-                  onTap: () => _openLedgerSearchPage(s),
-                  fg: fg,
-                ),
-                const SizedBox(width: 8),
-                Stack(
-                  clipBehavior: Clip.none,
-                  children: [
-                    _ledgerHeaderIcon(
-                      key: const ValueKey('ledger-header-reconcile'),
-                      tooltip: '核对与导入',
-                      icon: Icons.check_circle_outline_rounded,
-                      onTap: () => Navigator.push(
-                        context,
-                        MaterialPageRoute<void>(builder: (_) => ReconcilePage(state: s)),
-                      ),
-                      fg: fg,
-                    ),
-                    if (pendingTotal > 0)
-                      Positioned(
-                        top: -3,
-                        right: -4,
-                        child: IgnorePointer(
-                          child: Container(
-                            constraints: const BoxConstraints(minWidth: 15, minHeight: 15),
-                            padding: const EdgeInsets.symmetric(horizontal: 3),
-                            decoration: BoxDecoration(
-                              color: const Color(0xFFE11D48),
-                              borderRadius: BorderRadius.circular(99),
-                            ),
-                            alignment: Alignment.center,
-                            child: Text(
-                              pendingTotal > 99 ? '99+' : '$pendingTotal',
-                              maxLines: 1,
-                              style: const TextStyle(fontSize: 9, color: Colors.white, fontWeight: FontWeight.w700),
-                            ),
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
-              ],
-            ),
-          ),
           Padding(
             padding: const EdgeInsets.fromLTRB(14, 0, 14, 10),
             child: Row(
@@ -682,9 +555,14 @@ class _ActionPageState extends State<ActionPage> {
                       borderRadius: BorderRadius.circular(999),
                       onTap: () => unawaited(_openLedgerDatePage(s)),
                       child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 11,
+                          vertical: 6,
+                        ),
                         decoration: BoxDecoration(
-                          color: isLight ? const Color(0xFFE8EEFC) : cs.primaryContainer,
+                          color: isLight
+                              ? const Color(0xFFE8EEFC)
+                              : cs.primaryContainer,
                           borderRadius: BorderRadius.circular(999),
                         ),
                         child: Text(
@@ -695,7 +573,9 @@ class _ActionPageState extends State<ActionPage> {
                           style: TextStyle(
                             fontSize: 12,
                             fontWeight: FontWeight.w700,
-                            color: isLight ? const Color(0xFF1D4ED8) : cs.onPrimaryContainer,
+                            color: isLight
+                                ? const Color(0xFF1D4ED8)
+                                : cs.onPrimaryContainer,
                           ),
                         ),
                       ),
@@ -709,12 +589,18 @@ class _ActionPageState extends State<ActionPage> {
                     height: 32,
                     padding: const EdgeInsets.all(2),
                     decoration: BoxDecoration(
-                      color: isLight ? const Color(0xFFE9ECF3) : cs.surfaceContainerHighest,
+                      color: isLight
+                          ? const Color(0xFFE9ECF3)
+                          : cs.surfaceContainerHighest,
                       borderRadius: BorderRadius.circular(999),
                     ),
                     child: Row(
                       children: [
-                        for (final entry in const [('all', '全部'), ('family', '家庭'), ('personal', '个人')])
+                        for (final entry in const [
+                          ('all', '全部'),
+                          ('family', '家庭'),
+                          ('personal', '个人'),
+                        ])
                           Expanded(
                             child: InkWell(
                               key: ValueKey('ledger-scope-${entry.$1}'),
@@ -729,7 +615,9 @@ class _ActionPageState extends State<ActionPage> {
                               child: Container(
                                 alignment: Alignment.center,
                                 decoration: BoxDecoration(
-                                  color: _ledgerScope == entry.$1 ? Colors.white : Colors.transparent,
+                                  color: _ledgerScope == entry.$1
+                                      ? Colors.white
+                                      : Colors.transparent,
                                   borderRadius: BorderRadius.circular(999),
                                 ),
                                 child: Text(
@@ -740,8 +628,12 @@ class _ActionPageState extends State<ActionPage> {
                                     fontSize: 11.5,
                                     fontWeight: FontWeight.w600,
                                     color: _ledgerScope == entry.$1
-                                        ? (isLight ? const Color(0xFF1D4ED8) : cs.primary)
-                                        : (isLight ? const Color(0xFF6B7280) : cs.onSurfaceVariant),
+                                        ? (isLight
+                                              ? const Color(0xFF1D4ED8)
+                                              : cs.primary)
+                                        : (isLight
+                                              ? const Color(0xFF6B7280)
+                                              : cs.onSurfaceVariant),
                                   ),
                                 ),
                               ),
@@ -775,8 +667,8 @@ class _ActionPageState extends State<ActionPage> {
         child: Tooltip(
           message: tooltip,
           child: SizedBox(
-            width: 33,
-            height: 33,
+            width: 48,
+            height: 48,
             child: Icon(icon, size: 21, color: fg),
           ),
         ),
@@ -789,7 +681,7 @@ class _ActionPageState extends State<ActionPage> {
     widget.state.removeListener(_onStateChanged);
     _highlightToken++;
     _ledgerScrollCtrl.dispose();
-    _ledgerSearchCtrl.dispose();
+
     _inboxScrollCtrl.dispose();
     super.dispose();
   }
@@ -797,7 +689,11 @@ class _ActionPageState extends State<ActionPage> {
   /// v2.1 P1-B §8 D：根部不再监听 AppState，本页自行订阅（待办/记账/目标/收集箱数据刷新）。
   void _onStateChanged() {
     if (!mounted) return;
-    setState(() {});
+    if (_tab == 1) {
+      unawaited(_refreshServerLedgerSummary());
+    } else {
+      setState(() {});
+    }
     _checkInboxHighlightStillExists();
   }
 
@@ -1031,14 +927,12 @@ class _ActionPageState extends State<ActionPage> {
     try {
       await s.deleteItem('transactions', tx['id'].toString());
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('账单已删除')));
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(s.pendingOutboxCount > 0 ? '删除已排队' : '账单已删除')),
+        );
       }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('删除失败：$e')));
-      }
+    } catch (_) {
+      rethrow;
     }
   }
 
@@ -1592,8 +1486,17 @@ class _ActionPageState extends State<ActionPage> {
         });
       }
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text(isEdit ? '账单已更新' : '已入账')));
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              widget.state.pendingOutboxCount > 0
+                  ? '已排队，等待同步'
+                  : isEdit
+                  ? '账单已更新'
+                  : '已入账',
+            ),
+          ),
+        );
         if (learnRuleNow) {
           // 另选「以后同类也这样分」：先预览命中范围，确认后才保存本人规则。
           await previewAndSaveTxnRule(
@@ -1727,7 +1630,11 @@ class _ActionPageState extends State<ActionPage> {
   }
 
   Widget _monthStat(String label, double value, Color color, Key key) {
-    final prefix = value < 0 ? '-' : '';
+    final prefix = value < 0
+        ? '-'
+        : key == const ValueKey('ledger-month-balance') && value > 0
+        ? '+'
+        : '';
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -1767,7 +1674,7 @@ class _ActionPageState extends State<ActionPage> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              '$monthKey 本月总览',
+              '$monthKey 收支总览',
               style: Theme.of(context).textTheme.labelMedium
                   ?.copyWith(color: cs.onPrimaryContainer),
             ),
@@ -1776,7 +1683,7 @@ class _ActionPageState extends State<ActionPage> {
               children: [
                 Expanded(
                   child: _monthStat(
-                    '本月收入',
+                    '收入',
                     income,
                     const Color(0xFF10B981),
                     const ValueKey('ledger-month-income'),
@@ -1784,7 +1691,7 @@ class _ActionPageState extends State<ActionPage> {
                 ),
                 Expanded(
                   child: _monthStat(
-                    '本月支出',
+                    '支出',
                     expense,
                     const Color(0xFFE11D48),
                     const ValueKey('ledger-month-expense'),
@@ -1792,7 +1699,7 @@ class _ActionPageState extends State<ActionPage> {
                 ),
                 Expanded(
                   child: _monthStat(
-                    '本月结余',
+                    '结余',
                     balance,
                     cs.primary,
                     const ValueKey('ledger-month-balance'),
@@ -1829,144 +1736,18 @@ class _ActionPageState extends State<ActionPage> {
                     label: Text('${f.$2} ${f.$3}'),
                     selected: _ledgerFilter == f.$1,
                     visualDensity: VisualDensity.compact,
-                    onSelected: (_) => setState(() => _ledgerFilter = f.$1),
+                    onSelected: (_) {
+                      Navigator.pop(context);
+                      setState(() => _ledgerFilter = f.$1);
+                      _refreshServerLedgerSummary();
+                    },
                   ),
                   const SizedBox(width: 6),
                 ],
               ],
             ),
           ),
-          const SizedBox(height: 6),
-          TextField(
-            key: const ValueKey('ledger-search-field'),
-            controller: _ledgerSearchCtrl,
-            onChanged: (v) => setState(() => _ledgerQuery = v),
-            textInputAction: TextInputAction.search,
-            style: const TextStyle(fontSize: 13),
-            decoration: InputDecoration(
-              hintText: '搜索备注 / 分类 / 金额',
-              hintStyle: const TextStyle(fontSize: 13),
-              prefixIcon: const Icon(Icons.search, size: 18),
-              prefixIconConstraints: const BoxConstraints(
-                minWidth: 36,
-                minHeight: 36,
-              ),
-              suffixIcon: _ledgerQuery.isEmpty
-                  ? null
-                  : IconButton(
-                      key: const ValueKey('ledger-search-clear'),
-                      tooltip: '清空搜索',
-                      padding: EdgeInsets.zero,
-                      visualDensity: VisualDensity.compact,
-                      icon: const Icon(Icons.close, size: 18),
-                      onPressed: () {
-                        _ledgerSearchCtrl.clear();
-                        setState(() => _ledgerQuery = '');
-                      },
-                    ),
-              isDense: true,
-              contentPadding: const EdgeInsets.symmetric(
-                horizontal: 8,
-                vertical: 8,
-              ),
-              border: const OutlineInputBorder(),
-            ),
-          ),
         ],
-      ),
-    );
-  }
-
-  /// v2.2 P1：记账常驻区 —— 记一笔 / 待核对 / 工具；低频操作收进「工具」面板。
-  Widget _buildLedgerShortcuts(AppState s) {
-    // v2.3 B1：统一数据源计数（本机通知 + 待确认流水 + 入站事件，按明确关联去重）。
-    final pendingTotal = s.pendingReviewCount;
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
-      child: Row(
-        children: [
-          Expanded(
-            child: FilledButton.tonalIcon(
-              key: const ValueKey('ledger-quick-add'),
-              style: FilledButton.styleFrom(
-                padding: const EdgeInsets.symmetric(horizontal: 4),
-                visualDensity: VisualDensity.compact,
-              ),
-              onPressed: s.isConfigured ? () => _addTransactionDialog() : null,
-              icon: const Icon(Icons.edit_note, size: 17),
-              label: const Text('记一笔', style: TextStyle(fontSize: 12)),
-            ),
-          ),
-          const SizedBox(width: 6),
-          Expanded(
-            child: OutlinedButton.icon(
-              key: const ValueKey('ledger-reconcile-entry'),
-              style: OutlinedButton.styleFrom(
-                padding: const EdgeInsets.symmetric(horizontal: 4),
-                visualDensity: VisualDensity.compact,
-              ),
-              onPressed: () => Navigator.push(
-                context,
-                MaterialPageRoute<void>(
-                  builder: (_) => ReconcilePage(state: s),
-                ),
-              ),
-              icon: const Icon(Icons.fact_check_outlined, size: 17),
-              label: FittedBox(
-                fit: BoxFit.scaleDown,
-                child: Text(
-                  pendingTotal > 0 ? '待核对 $pendingTotal' : '待核对',
-                  maxLines: 1,
-                  style: const TextStyle(fontSize: 12),
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(width: 6),
-          IconButton.filledTonal(
-            tooltip: '资金日历',
-            onPressed: () => Navigator.push(
-              context,
-              MaterialPageRoute<void>(
-                builder: (_) => CashCalendarPage(state: s),
-              ),
-            ),
-            icon: const Icon(Icons.calendar_month_outlined, size: 19),
-          ),
-          Expanded(
-            child: OutlinedButton.icon(
-              key: const ValueKey('ledger-tools-button'),
-              style: OutlinedButton.styleFrom(
-                padding: const EdgeInsets.symmetric(horizontal: 4),
-                visualDensity: VisualDensity.compact,
-              ),
-              onPressed: () => _showLedgerToolsSheet(s),
-              icon: const Icon(Icons.apps_outlined, size: 17),
-              label: const Text('工具', style: TextStyle(fontSize: 12)),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildDuplicateBanner(List<List<Map<String, dynamic>>> groups) {
-    return Card(
-      margin: const EdgeInsets.only(bottom: 10),
-      color: kWarning.withValues(alpha: 0.12),
-      child: ListTile(
-        key: const ValueKey('ledger-duplicate-banner'),
-        leading: const Icon(Icons.warning_amber_rounded, color: kWarning),
-        title: Text(
-          '发现 ${groups.length} 组疑似重复',
-          style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
-        ),
-        subtitle: const Text(
-          '金额、方向、成员相同且时间相差不超过 5 分钟，点开逐组确认',
-          style: TextStyle(fontSize: 12),
-        ),
-        trailing: const Icon(Icons.chevron_right),
-        onTap: () => _showDuplicateSheet(groups),
       ),
     );
   }
@@ -1996,13 +1777,18 @@ class _ActionPageState extends State<ActionPage> {
                   ),
                   const SizedBox(height: 4),
                   const Text(
-                    '金额、方向、成员相同，且时间相差不超过 5 分钟；合并时保留最早的一条。',
+                    '请核对商户、来源与时间，合并前选择保留项。',
                     style: TextStyle(fontSize: 12, color: Colors.grey),
                   ),
                   const SizedBox(height: 8),
+                  TextButton(
+                    onPressed: _showLedgerMergeHistory,
+                    child: const Text('合并记录与恢复'),
+                  ),
                   if (remaining.isEmpty)
                     const Padding(
                       padding: EdgeInsets.symmetric(vertical: 24),
+
                       child: Center(child: Text('已处理完所有疑似重复')),
                     ),
                   ...remaining.map(
@@ -2112,6 +1898,10 @@ class _ActionPageState extends State<ActionPage> {
                   child: const Text('保留两条', style: TextStyle(fontSize: 12)),
                 ),
               ),
+              TextButton(
+                onPressed: () => setSheet(() => remaining.remove(group)),
+                child: const Text('忽略'),
+              ),
               const SizedBox(width: 8),
               Expanded(
                 flex: 2,
@@ -2123,10 +1913,7 @@ class _ActionPageState extends State<ActionPage> {
                   ),
                   onPressed: () =>
                       _mergeDuplicateGroup(group, remaining, setSheet),
-                  child: const Text(
-                    '合并为一条（保留最早）',
-                    style: TextStyle(fontSize: 12),
-                  ),
+                  child: const Text('合并', style: TextStyle(fontSize: 12)),
                 ),
               ),
             ],
@@ -2136,32 +1923,120 @@ class _ActionPageState extends State<ActionPage> {
     );
   }
 
-  /// 组内已按时间升序 → 保留第一条，删除其余；group 从底部弹层的待处理列表移除。
+  Future<void> _showLedgerMergeHistory() async {
+    final state = widget.state;
+    final member = state.currentMember?['id'];
+    try {
+      final result = await state.client.getLedgerMerges();
+      if (!mounted || member != state.currentMember?['id']) return;
+      final rows = (result['items'] as List).whereType<Map>().toList();
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('合并记录与恢复'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (rows.isEmpty) const Text('暂无合并记录'),
+                for (final row in rows)
+                  ListTile(
+                    title: Text('${row['kept_source']} · ${row['kept_id']}'),
+                    subtitle: Text(
+                      '${row['removed_source']} · ${row['removed_id']}',
+                    ),
+                    trailing: TextButton(
+                      onPressed: () async {
+                        if (member != state.currentMember?['id']) return;
+                        try {
+                          await state.client.restoreLedgerRow(
+                            row['removed_id'].toString(),
+                          );
+                          if (ctx.mounted) Navigator.pop(ctx);
+                          await state.syncAll();
+                        } catch (_) {
+                          if (ctx.mounted)
+                            ScaffoldMessenger.of(ctx).showSnackBar(
+                              const SnackBar(content: Text('恢复失败，请刷新后重试')),
+                            );
+                        }
+                      },
+                      child: const Text('恢复'),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('关闭'),
+            ),
+          ],
+        ),
+      );
+    } catch (_) {
+      if (mounted)
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('合并记录暂不可用，请联网重试')));
+    }
+  }
+
   Future<void> _mergeDuplicateGroup(
     List<Map<String, dynamic>> group,
     List<List<Map<String, dynamic>>> remaining,
     StateSetter setSheet,
   ) async {
+    final state = widget.state;
+    final member = state.currentMember?['id'];
+    final keep = await showDialog<String>(
+      context: context,
+      builder: (ctx) => SimpleDialog(
+        title: const Text('选择保留的账单'),
+        children: [
+          for (final row in group)
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(ctx, row['id'].toString()),
+              child: Text(
+                '${row['note'] ?? row['category']} · ${row['source']} · ${row['occurred_at']}',
+              ),
+            ),
+        ],
+      ),
+    );
+    if (keep == null || !mounted || member != state.currentMember?['id'])
+      return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('确认合并这组账单？'),
+        content: const Text('可在合并记录中查看来源和恢复原单。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('合并'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted || member != state.currentMember?['id'])
+      return;
     try {
-      for (final tx in group.skip(1)) {
-        final id = tx['id']?.toString() ?? '';
-        if (id.isEmpty) continue;
-        await widget.state.deleteItem('transactions', id);
-      }
-      remaining.remove(group);
-      setSheet(() {});
-      if (mounted) {
-        setState(() {});
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('已合并 ${group.length} 条为 1 条，保留最早一条')),
-        );
-      }
-    } catch (e) {
-      if (mounted) {
-        setSheet(() {});
+      await state.client.mergeLedgerRows(
+        keep,
+        group.map((r) => r['id'].toString()).where((id) => id != keep).toList(),
+      );
+      if (!mounted || member != state.currentMember?['id']) return;
+      setSheet(() => remaining.remove(group));
+      await state.syncAll();
+    } catch (_) {
+      if (mounted)
         ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('合并失败：$e')));
-      }
+            .showSnackBar(const SnackBar(content: Text('合并未确认，请刷新后核对记录')));
     }
   }
 
@@ -2644,107 +2519,134 @@ class _ActionPageState extends State<ActionPage> {
       builder: (ctx) => SafeArea(
         child: Padding(
           padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('记账工具', style: Theme.of(ctx).textTheme.titleMedium),
-              const SizedBox(height: 12),
-              GridView.count(
-                crossAxisCount: 2,
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                mainAxisSpacing: 10,
-                crossAxisSpacing: 10,
-                childAspectRatio: 2.5,
-                children: [
-                  _sheetAction(
-                    ctx,
-                    cs,
-                    Icons.file_upload_outlined,
-                    '导入账单',
-                    () => nav.push(
-                      MaterialPageRoute<void>(
-                        builder: (_) => BillImportPage(state: s),
-                      ),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('记账工具', style: Theme.of(ctx).textTheme.titleMedium),
+                AutoRecordHealthBanner(
+                  service: widget.healthBannerService,
+                  onManualAdd: s.isConfigured ? _addTransactionDialog : null,
+                  onImportBills: () => nav.push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => BillImportPage(state: s),
                     ),
-                    key: const ValueKey('ledger-import'),
                   ),
-                  _sheetAction(
-                    ctx,
-                    cs,
-                    Icons.event_repeat,
-                    '周期账',
-                    () => nav.push(
-                      MaterialPageRoute<void>(
-                        builder: (_) => RecurringPage(state: s),
-                      ),
+                ),
+                const SizedBox(height: 12),
+                GridView.count(
+                  crossAxisCount: 2,
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  mainAxisSpacing: 10,
+                  crossAxisSpacing: 10,
+                  childAspectRatio: 2.5,
+                  children: [
+                    _sheetAction(
+                      ctx,
+                      cs,
+                      Icons.document_scanner_outlined,
+                      '识图记账',
+                      () => _recognizing
+                          ? null
+                          : _recognizeFromImage(ImageSource.gallery),
                     ),
-                    key: const ValueKey('ledger-recurring'),
-                  ),
-                  _sheetAction(
-                    ctx,
-                    cs,
-                    Icons.group_outlined,
-                    'AA 结算',
-                    () => nav.push(
-                      MaterialPageRoute<void>(
-                        builder: (_) => AaSettlementPage(state: s),
-                      ),
+                    _sheetAction(
+                      ctx,
+                      cs,
+                      Icons.upload_file,
+                      'CSV 导入',
+                      _importTransactionsCsv,
                     ),
-                    key: const ValueKey('ledger-aa'),
-                  ),
-                  _sheetAction(
-                    ctx,
-                    cs,
-                    Icons.inbox_outlined,
-                    '支付收件箱',
-                    () => nav.push(
-                      MaterialPageRoute<void>(
-                        builder: (_) => const PaymentInboxPage(),
+                    _sheetAction(
+                      ctx,
+                      cs,
+                      Icons.file_upload_outlined,
+                      '导入账单',
+                      () => nav.push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => BillImportPage(state: s),
+                        ),
                       ),
+                      key: const ValueKey('ledger-import'),
                     ),
-                    key: const ValueKey('ledger-payment-inbox-entry'),
-                  ),
-                  _sheetAction(
-                    ctx,
-                    cs,
-                    Icons.calendar_view_week_outlined,
-                    '预算周期',
-                    () => nav.push(
-                      MaterialPageRoute<void>(
-                        builder: (_) => BudgetPeriodPage(state: s),
+                    _sheetAction(
+                      ctx,
+                      cs,
+                      Icons.event_repeat,
+                      '周期账',
+                      () => nav.push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => RecurringPage(state: s),
+                        ),
                       ),
+                      key: const ValueKey('ledger-recurring'),
                     ),
-                    key: const ValueKey('ledger-budget-period'),
-                  ),
-                  _sheetAction(
-                    ctx,
-                    cs,
-                    Icons.explore_outlined,
-                    '生活规划',
-                    () => nav.push(
-                      MaterialPageRoute<void>(
-                        builder: (_) => LifePlannerPage(state: s),
+                    _sheetAction(
+                      ctx,
+                      cs,
+                      Icons.group_outlined,
+                      'AA 结算',
+                      () => nav.push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => AaSettlementPage(state: s),
+                        ),
                       ),
+                      key: const ValueKey('ledger-aa'),
                     ),
-                    key: const ValueKey('ledger-life-planner'),
-                  ),
-                  _sheetAction(
-                    ctx,
-                    cs,
-                    Icons.receipt_long_outlined,
-                    '报销 / 垫付',
-                    () => nav.push(
-                      MaterialPageRoute<void>(
-                        builder: (_) => ReimbursementsPage(state: s),
+                    _sheetAction(
+                      ctx,
+                      cs,
+                      Icons.inbox_outlined,
+                      '支付收件箱',
+                      () => nav.push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => const PaymentInboxPage(),
+                        ),
                       ),
+                      key: const ValueKey('ledger-payment-inbox-entry'),
                     ),
-                    key: const ValueKey('reimburse_entry'),
-                  ),
-                ],
-              ),
-            ],
+                    _sheetAction(
+                      ctx,
+                      cs,
+                      Icons.calendar_view_week_outlined,
+                      '预算周期',
+                      () => nav.push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => BudgetPeriodPage(state: s),
+                        ),
+                      ),
+                      key: const ValueKey('ledger-budget-period'),
+                    ),
+                    _sheetAction(
+                      ctx,
+                      cs,
+                      Icons.explore_outlined,
+                      '生活规划',
+                      () => nav.push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => LifePlannerPage(state: s),
+                        ),
+                      ),
+                      key: const ValueKey('ledger-life-planner'),
+                    ),
+                    _sheetAction(
+                      ctx,
+                      cs,
+                      Icons.receipt_long_outlined,
+                      '报销 / 垫付',
+                      () => nav.push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => ReimbursementsPage(state: s),
+                        ),
+                      ),
+                      key: const ValueKey('reimburse_entry'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -2763,52 +2665,85 @@ class _ActionPageState extends State<ActionPage> {
                 onPressed: widget.onOpenDrawer,
               )
             : null,
-        title: const Text('行动与私人记账'),
+
+        title: Text(
+          _tab == 1 ? '账本' : '行动与私人记账',
+          style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+        ),
         actions: [
           // 1.5.0：outbox 待同步胶囊（为 0 时不占空间）；点开查看队列并重试失败项。
           _OutboxBadge(state: s),
-          if (_tab == 1 && s.isConfigured) ...[
-            IconButton(
-              tooltip: 'AI 识图记账（相册/小票）',
-              icon: _recognizing
-                  ? const SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.document_scanner_outlined),
-              onPressed: _recognizing
-                  ? null
-                  : () => _recognizeFromImage(ImageSource.gallery),
+          if (_tab == 1) ...[
+            _ledgerHeaderIcon(
+              key: const ValueKey('ledger-header-search'),
+              tooltip: '搜索账单',
+              icon: Icons.search_rounded,
+              onTap: () => _openLedgerSearchPage(s),
+              fg: Theme.of(context).colorScheme.onSurface,
             ),
-            IconButton(
-              tooltip: '拉取本机支付通知',
-              icon: const Icon(Icons.notifications_active_outlined),
-              onPressed: () async {
-                final count = await s.syncPendingPaymentNotifications();
-                if (context.mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                      content: Text(
-                        count < 0
-                            ? '部分通知导入失败，已保留，请重试'
-                            : count > 0
-                            ? '已导入 $count 条待确认自动记账'
-                            : '暂无新的支付通知',
+
+            Stack(
+              clipBehavior: Clip.none,
+              children: [
+                _ledgerHeaderIcon(
+                  key: const ValueKey('ledger-header-reconcile'),
+                  tooltip: '核对与导入',
+                  icon: Icons.check_circle_outline_rounded,
+                  onTap: () => _openLedgerReview(s),
+                  fg: Theme.of(context).colorScheme.onSurface,
+                ),
+                if (s.pendingReviewCount > 0)
+                  Positioned(
+                    top: -3,
+                    right: -4,
+                    child: IgnorePointer(
+                      child: Container(
+                        constraints: const BoxConstraints(
+                          minWidth: 15,
+                          minHeight: 15,
+                        ),
+                        padding: const EdgeInsets.symmetric(horizontal: 3),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFE11D48),
+                          borderRadius: BorderRadius.circular(99),
+                        ),
+                        alignment: Alignment.center,
+                        child: Text(
+                          s.pendingReviewCount > 99
+                              ? '99+'
+                              : '${s.pendingReviewCount}',
+                          maxLines: 1,
+                          style: const TextStyle(
+                            fontSize: 9,
+                            color: Colors.white,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
                       ),
                     ),
-                  );
-                }
-              },
+                  ),
+              ],
             ),
           ],
         ],
       ),
-      // v1.9 O1：待办为空时只保留空态大按钮，隐藏 FAB，避免两个主按钮重复。
-      // v2.4 R4：记账页常驻区已提供「记一笔」主按钮，隐藏重复的浮动按钮。
-      // v2.2 P1：其余分页 FAB 点击绑定当前分页主操作，长按弹出其他快捷新增方式。
-      floatingActionButton:
-          s.isConfigured && _tab != 1 && !(_tab == 0 && s.todos.isEmpty)
+      backgroundColor:
+          _tab == 1 && Theme.of(context).brightness == Brightness.light
+          ? const Color(0xfff5f6fa)
+          : null,
+      floatingActionButton: _tab == 1
+          ? GestureDetector(
+              onLongPress: () => _showQuickAddSheet(context),
+              child: FloatingActionButton.extended(
+                key: const ValueKey('ledger-quick-add'),
+                backgroundColor: const Color(0xff2563eb),
+                foregroundColor: Colors.white,
+                onPressed: s.isConfigured ? _addTransactionDialog : null,
+                icon: const Icon(Icons.add),
+                label: const Text('记一笔'),
+              ),
+            )
+          : s.isConfigured && !(_tab == 0 && s.todos.isEmpty)
           ? Semantics(
               button: true,
               label: '${_fabPrimaryLabel()}（长按更多新增方式）',
@@ -2832,7 +2767,13 @@ class _ActionPageState extends State<ActionPage> {
                 ButtonSegment(value: 0, label: Text('待办')),
                 ButtonSegment(value: 1, label: Text('记账')),
                 ButtonSegment(value: 2, label: Text('目标')),
-                ButtonSegment(value: 3, label: Text('收集箱')),
+                ButtonSegment(
+                  value: 3,
+                  label: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text('收集箱', maxLines: 1),
+                  ),
+                ),
               ],
               selected: {_tab},
               onSelectionChanged: (v) => setState(() {
@@ -2846,7 +2787,10 @@ class _ActionPageState extends State<ActionPage> {
           if (_tab == 1) _buildLedgerTwoRowHeader(s),
           Expanded(
             child: RefreshIndicator(
-              onRefresh: s.syncAll,
+              onRefresh: () async {
+                await s.syncAll();
+                if (mounted && _tab == 1) await _refreshServerLedgerSummary();
+              },
               child: _tab == 0
                   ? _buildTodos(s)
                   : _tab == 1
@@ -3505,76 +3449,6 @@ class _ActionPageState extends State<ActionPage> {
     );
   }
 
-  /// v1.9 O7：待核对横幅（有本机待确认流水则滚动定位；否则进入统一核对页）。
-  Widget _buildPendingBanner(int count) {
-    final cs = Theme.of(context).colorScheme;
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
-      child: Material(
-        key: const ValueKey('ledger-pending-banner'),
-        color: cs.tertiaryContainer,
-        borderRadius: BorderRadius.circular(12),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(12),
-          onTap: () async {
-            if (widget.state.pendingTransactions.length == count &&
-                _pendingAnchorKey.currentContext != null) {
-              _scrollToPending();
-              return;
-            }
-            await Navigator.push<void>(
-              context,
-              MaterialPageRoute<void>(
-                builder: (_) => ReconcilePage(state: widget.state),
-              ),
-            );
-            if (!mounted) return;
-            unawaited(widget.state.syncPendingPaymentReviews());
-            unawaited(widget.state.refreshReconcileLight());
-            unawaited(widget.state.syncAll());
-          },
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            child: Row(
-              children: [
-                Icon(
-                  Icons.pending_actions_outlined,
-                  size: 20,
-                  color: cs.onTertiaryContainer,
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    '$count 笔待核对',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w600,
-                      color: cs.onTertiaryContainer,
-                    ),
-                  ),
-                ),
-                Text(
-                  '去确认',
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: cs.onTertiaryContainer.withValues(alpha: 0.85),
-                  ),
-                ),
-                Icon(
-                  Icons.chevron_right_rounded,
-                  size: 18,
-                  color: cs.onTertiaryContainer,
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
   /// v2.0：待核对交易卡片元信息（来源渠道解析 / 规则版本 / 置信度 / 候选分类；字段缺失容错）。
   String _pendingMetaLine(Map<String, dynamic> tx) {
     final src = categorySourceLabel(tx['category_source']);
@@ -3646,6 +3520,216 @@ class _ActionPageState extends State<ActionPage> {
     );
   }
 
+  Future<void> _rejectTransactionAsBill(
+    AppState s,
+    Map<String, dynamic> tx,
+  ) async {
+    try {
+      await s.rejectTransactionAsBill(tx);
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('已删除并拉黑该来源，后续同类通知不再入账')));
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('操作失败：$e')));
+      }
+    }
+  }
+
+  void _openLedgerReview(AppState s) {
+    Navigator.push(
+      context,
+      MaterialPageRoute<void>(
+        builder: (_) => Scaffold(
+          appBar: AppBar(title: const Text('核对与导入')),
+          body: AnimatedBuilder(
+            animation: s,
+            builder: (context, _) {
+              final pendingMine = s.pendingTransactions;
+              final groups = findDuplicateGroups(s.transactions)
+                  .where(
+                    (group) => !isDuplicateGroupIgnored(
+                      group,
+                      s.ignoredDuplicateFingerprints,
+                      fallbackOwnerId: s.currentMember?['id']?.toString() ?? '',
+                    ),
+                  )
+                  .toList();
+              return ListView(
+                padding: const EdgeInsets.all(14),
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextButton(
+                          onPressed: () => Navigator.push(
+                            context,
+                            MaterialPageRoute<void>(
+                              builder: (_) => ReconcilePage(state: s),
+                            ),
+                          ),
+                          child: const Text('支付核对'),
+                        ),
+                      ),
+                      Expanded(
+                        child: TextButton(
+                          onPressed: () => _showDuplicateSheet(groups),
+                          child: const Text('疑似重复'),
+                        ),
+                      ),
+                      Expanded(
+                        child: TextButton(
+                          onPressed: () => Navigator.push(
+                            context,
+                            MaterialPageRoute<void>(
+                              builder: (_) => BillImportPage(state: s),
+                            ),
+                          ),
+                          child: const Text('导入账单'),
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (pendingMine.isEmpty) const Text('暂无待确认流水'),
+                  if (pendingMine.isNotEmpty) ...[
+                    KeyedSubtree(
+                      key: const ValueKey('ledger-pending-section'),
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(4, 8, 4, 4),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                '待确认自动记账',
+                                style: Theme.of(context).textTheme.titleSmall,
+                              ),
+                            ),
+                            TextButton(
+                              key: const ValueKey('ledger-confirm-all-pending'),
+                              onPressed: _confirmAllBusy
+                                  ? null
+                                  : () => _confirmAllPending(s, pendingMine),
+                              child: const Text('全部确认'),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    ...pendingMine.map((tx) {
+                      final amt = (tx['amount'] as num?)?.toDouble() ?? 0;
+                      final isRefund = _isRefundTx(tx);
+                      final isPositive = _isPositiveTx(tx);
+                      final catRaw = (tx['category'] ?? '').toString().trim();
+                      final catLabel = isRefund
+                          ? '退款'
+                          : (catRaw.isEmpty ? '待分类' : catRaw);
+                      final txId = tx['id'].toString();
+                      final meta = _pendingMetaLine(tx);
+                      final noteText = (tx['note'] ?? '').toString();
+                      return Card(
+                        key: ValueKey('ledger-pending-$txId'),
+                        color: Theme.of(context).colorScheme.secondaryContainer,
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(12, 8, 8, 4),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      '$catLabel ${isPositive ? '+' : '-'}¥${formatMoney(amt)}',
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: isRefund
+                                          ? const TextStyle(
+                                              color: Color(0xFF10B981),
+                                              fontWeight: FontWeight.w600,
+                                            )
+                                          : const TextStyle(
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              if (noteText.isNotEmpty)
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 2),
+                                  child: Text(
+                                    noteText,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(fontSize: 12.5),
+                                  ),
+                                ),
+                              if (meta.isNotEmpty)
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 2),
+                                  child: Text(
+                                    meta,
+                                    key: ValueKey('ledger-pending-meta-$txId'),
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      color: Theme.of(context)
+                                          .colorScheme
+                                          .onSecondaryContainer
+                                          .withValues(alpha: 0.8),
+                                    ),
+                                  ),
+                                ),
+                              Wrap(
+                                alignment: WrapAlignment.end,
+                                spacing: 4,
+                                children: [
+                                  TextButton(
+                                    onPressed: () =>
+                                        _addTransactionDialog(editing: tx),
+                                    child: const Text('补录与分类'),
+                                  ),
+                                  TextButton(
+                                    key: ValueKey('ledger-not-bill-$txId'),
+                                    onPressed: () =>
+                                        _rejectTransactionAsBill(s, tx),
+                                    child: const Text('这不是账单'),
+                                  ),
+                                  TextButton(
+                                    key: ValueKey(
+                                      'ledger-ignore-pending-$txId',
+                                    ),
+                                    onPressed: () => _openTxnDetail(s, tx),
+                                    child: const Text('详情'),
+                                  ),
+                                  FilledButton(
+                                    key: ValueKey(
+                                      'ledger-confirm-pending-$txId',
+                                    ),
+                                    onPressed: () =>
+                                        _confirmPendingTransaction(s, tx),
+                                    child: const Text('确认'),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    }),
+                  ],
+                ],
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+
   Future<void> _confirmAllPending(
     AppState s,
     List<Map<String, dynamic>> pending,
@@ -3697,74 +3781,38 @@ class _ActionPageState extends State<ActionPage> {
     );
   }
 
-  Future<void> _rejectTransactionAsBill(
-    AppState s,
-    Map<String, dynamic> tx,
-  ) async {
-    try {
-      await s.rejectTransactionAsBill(tx);
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('已删除并拉黑该来源，后续同类通知不再入账')));
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('操作失败：$e')));
-      }
-    }
-  }
-
-  void _scrollToPending() {
-    final ctx = _pendingAnchorKey.currentContext;
-    if (ctx != null) {
-      Scrollable.ensureVisible(
-        ctx,
-        alignment: 0.12,
-        duration: const Duration(milliseconds: 240),
-        curve: Curves.easeOutCubic,
-      );
-      return;
-    }
-    if (!_ledgerScrollCtrl.hasClients) return;
-    final pos = _ledgerScrollCtrl.position;
-    final target = 220.0
-        .clamp(pos.minScrollExtent, pos.maxScrollExtent)
-        .toDouble();
-    _ledgerScrollCtrl.animateTo(
-      target,
-      duration: const Duration(milliseconds: 240),
-      curve: Curves.easeOutCubic,
-    );
-  }
-
   Widget _buildLedger(AppState s) {
     final cs = Theme.of(context).colorScheme;
-    final pendingMine = List<Map<String, dynamic>>.of(s.pendingTransactions)
-      ..sort(_compareTxDesc);
-    // v2.3 B1：待核对总数统一由 reconcileBoard 计算（本机通知优先、按明确关联去重，
-    // 纯同步重试/已删/已结/他人不计），与核对页、待办卡、首页摘要共用同一数据源。
+
     final pendingTotal = s.pendingReviewCount;
+    final ownerId = s.currentMember?['id']?.toString();
+    final remote = ownerId == _ledgerMember ? _remotePage : null;
     final confirmed =
-        s.transactions.where((tx) => tx['confirm_status'] != 'pending').toList()
+        s.transactions
+            .where(
+              (tx) =>
+                  tx['confirm_status'] != 'pending' &&
+                  tx['deleted_at'] == null &&
+                  (tx['owner_id'] == null ||
+                      tx['owner_id'].toString() == ownerId),
+            )
+            .toList()
           ..sort(_compareTxDesc);
     final today = DateTime.now();
     final todayStart = DateTime(today.year, today.month, today.day);
+    final todayKey = appFormatYmd(todayStart);
     final window = _ledgerPeriodWindow(todayStart);
 
-    // v2.5.5：按所选周期（按日 / 按周 / 按月 / 全部）过滤，保证汇总、图表与明细列表同源联动。
-    final scopeConfirmed = _ledgerScope == 'all'
-        ? confirmed
-        : confirmed.where((tx) => ledgerTxMatchesScope(tx, _ledgerScope)).toList();
-    final periodScoped = window.start == null || window.end == null
-        ? scopeConfirmed
-        : scopeConfirmed.where((tx) {
-            final at = parseLedgerTimestamp(tx['occurred_at'])?.toLocal();
-            if (at == null) return false;
-            return !at.isBefore(window.start!) && at.isBefore(window.end!);
-          }).toList();
-
+    final allPeriod = confirmed.where((tx) {
+      if (window.start == null || window.end == null) return true;
+      final at = parseLedgerTimestamp(tx['occurred_at'])?.toLocal();
+      return at != null &&
+          !at.isBefore(window.start!) &&
+          at.isBefore(window.end!);
+    }).toList();
+    final periodScoped = allPeriod
+        .where((tx) => ledgerTxMatchesScope(tx, _ledgerScope))
+        .toList();
     final filtered = periodScoped.where((tx) {
       switch (_ledgerFilter) {
         case 'expense':
@@ -3775,52 +3823,32 @@ class _ActionPageState extends State<ActionPage> {
           return true;
       }
     }).toList();
-    final visible = _ledgerQuery.trim().isEmpty
-        ? filtered
-        : filtered
-              .where((tx) => ledgerTransactionMatchesQuery(tx, _ledgerQuery))
-              .toList();
+    final visible = filtered;
 
     double totalExpense = 0;
     double totalIncome = 0;
     for (final tx in visible) {
       final amt = (tx['amount'] as num?)?.toDouble() ?? 0;
+      if (ledgerRefund(tx) || tx['kind'] == 'transfer') continue;
       if (_isPositiveTx(tx)) {
         totalIncome += amt;
       } else {
-        totalExpense += amt;
+        totalExpense += ledgerNetCents(tx) / 100;
       }
     }
-    final balance = totalIncome - totalExpense;
-
-    // 选中月份预算（按月模式匹配所选月份，其余模式匹配当前自然月）
-    final activeMonthKey = _ledgerPeriod == _LedgerPeriodMode.month
-        ? '${_ledgerAnchor.year.toString().padLeft(4, '0')}-${_ledgerAnchor.month.toString().padLeft(2, '0')}'
-        : monthKeyLocal(today);
-    double monthExpense = 0;
-    for (final tx in confirmed) {
-      if (_isPositiveTx(tx)) continue;
-      final at = parseLedgerTimestamp(tx['occurred_at'])?.toLocal();
-      if (at == null || monthKeyLocal(at) != activeMonthKey) continue;
-      monthExpense += (tx['amount'] as num?)?.toDouble() ?? 0;
+    if (remote != null) {
+      totalIncome = (remote['income_cents'] as num) / 100;
+      totalExpense =
+          ((remote['net_cents'] as num) + (remote['refund_cents'] as num)) /
+          100;
     }
-
-    // 7日柱状图：按周模式显示该周周一~周日；其余模式显示截至锚点日（不超过今天）的近7日
-    final DateTime chartStartDay =
-        _ledgerPeriod == _LedgerPeriodMode.week && window.start != null
-        ? window.start!
-        : (() {
-            final endRef = _ledgerPeriod == _LedgerPeriodMode.day
-                ? DateTime(
-                    _ledgerAnchor.year,
-                    _ledgerAnchor.month,
-                    _ledgerAnchor.day,
-                  )
-                : todayStart;
-            return endRef.subtract(const Duration(days: 6));
-          })();
+    final balance = totalIncome - totalExpense;
+    final chartStartDay =
+        (window.end ?? todayStart.add(const Duration(days: 1))).subtract(
+          const Duration(days: 7),
+        );
     final sevenDayTotals = List<double>.filled(7, 0);
-    for (final tx in confirmed) {
+    for (final tx in periodScoped) {
       if (_isPositiveTx(tx)) continue;
       final at = parseLedgerTimestamp(tx['occurred_at'])?.toLocal();
       if (at == null) continue;
@@ -3854,74 +3882,20 @@ class _ActionPageState extends State<ActionPage> {
         )
         .toList();
 
-    // 金融风总览数据：今日支出 + 选中7日柱 + 预算汇总
-    final todayKey = appFormatYmd(todayStart);
-    double todayExpense = 0;
-    for (final tx in confirmed) {
-      if (_isPositiveTx(tx)) continue;
-      final at = parseLedgerTimestamp(tx['occurred_at'])?.toLocal();
-      if (at != null && appFormatYmd(at) == todayKey) {
-        todayExpense += (tx['amount'] as num?)?.toDouble() ?? 0;
-      }
-    }
-    final activeSevenDay =
-        _selectedSevenDay ??
-        sevenDayPoints.firstWhere(
-          (p) => p.isToday,
-          orElse: () => sevenDayPoints.last,
-        );
-    final monthBudgets = s.budgets
-        .where((b) => b['month'] == activeMonthKey)
-        .toList();
-    final expenseMap = s.currentMonthExpenseByCategory;
-    double budgetLimitTotal = 0;
-    double budgetSpentTotal = 0;
-    for (final b in monthBudgets) {
-      final cat = (b['category'] ?? '总预算').toString();
-      budgetLimitTotal += (b['amount'] as num?)?.toDouble() ?? 0;
-      budgetSpentTotal += activeMonthKey == s.currentMonthKey
-          ? (expenseMap[cat] ?? 0)
-          : 0;
-    }
-    if (monthBudgets.any(
-          (b) =>
-              (b['category'] ?? '') == '总预算' || (b['category'] ?? '') == '全部',
-        ) ||
-        activeMonthKey != s.currentMonthKey) {
-      final totalB = monthBudgets.where(
-        (b) => (b['category'] ?? '') == '总预算' || (b['category'] ?? '') == '全部',
-      );
-      if (totalB.isNotEmpty) {
-        budgetLimitTotal =
-            (totalB.first['amount'] as num?)?.toDouble() ?? budgetLimitTotal;
-      }
-      budgetSpentTotal = monthExpense;
-    }
-
-    // 30 条窗口分页：默认仅构建前 30 条流水，滚动到底或点「加载更多」续拉，避免 500+ 条全量建树卡顿。
-    final pagedVisible = visible.length > _ledgerPageLimit
-        ? visible.sublist(0, _ledgerPageLimit)
-        : visible;
-    _lastLedgerVisibleCount = visible.length;
+    final pagedVisible = remote != null
+        ? _remoteRows
+        : visible.take(_ledgerPageLimit).toList();
+    _lastLedgerVisibleCount =
+        (remote?['total_count'] as num?)?.toInt() ?? visible.length;
     double familyExpSum = 0;
     double personalExpSum = 0;
-    for (final tx in periodScoped) {
-      if (_isPositiveTx(tx)) continue;
-      final a = ((tx['amount'] as num?) ?? 0).toDouble();
-      if (isTxSharedWithFamily(tx)) {
+    for (final tx in allPeriod) {
+      final a = ledgerNetCents(tx) / 100;
+      if (isTxSharedWithFamily(tx))
         familyExpSum += a;
-      } else {
+      else
         personalExpSum += a;
-      }
     }
-    final summaryMatchesWindow =
-        _serverLedgerSummary != null && _serverLedgerSummaryKey == _ledgerSummaryWindowKey;
-    final displayFamilyExp = summaryMatchesWindow
-        ? ((_serverLedgerSummary!['family_expense'] as num?)?.toDouble() ?? familyExpSum)
-        : familyExpSum;
-    final displayPersonalExp = summaryMatchesWindow
-        ? ((_serverLedgerSummary!['personal_expense'] as num?)?.toDouble() ?? personalExpSum)
-        : personalExpSum;
 
     // 按本地日期分组（分页窗口内分组）：默认仅展开今天，其他日期点击展开/收起
     final dateGroups = <String, List<Map<String, dynamic>>>{};
@@ -3952,1087 +3926,529 @@ class _ActionPageState extends State<ActionPage> {
       return '$prefix${dt.month}月${dt.day}日 周$wd';
     }
 
-    return ListView(
-      key: const Key('ledger-list'),
-      controller: _ledgerScrollCtrl,
-      padding: EdgeInsets.fromLTRB(12, 4, 12, _listBottomPadding()),
-      children: [
-        // 金融风财务总览主卡（本月/今日/累计金额 + 内联7日图 + 预算进度条）
-        Container(
-          margin: const EdgeInsets.only(bottom: 8),
-          padding: const EdgeInsets.fromLTRB(16, 12, 14, 12),
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              colors: [
-                Color.alphaBlend(
-                  Colors.black.withValues(alpha: 0.28),
-                  cs.primary,
+    final net =
+        ((remote?['net_cents'] as num?)?.toInt() ??
+            visible.fold<int>(0, (sum, tx) => sum + ledgerNetCents(tx))) /
+        100;
+    final refunds =
+        ((remote?['refund_cents'] as num?)?.toInt() ??
+            visible
+                .where(ledgerRefund)
+                .fold<int>(0, (sum, tx) => sum - ledgerNetCents(tx))) /
+        100;
+    familyExpSum =
+        (remote?['family_net_cents'] as num?)?.toDouble() ?? familyExpSum * 100;
+    personalExpSum =
+        (remote?['personal_net_cents'] as num?)?.toDouble() ??
+        personalExpSum * 100;
+    familyExpSum /= 100;
+    personalExpSum /= 100;
+    final scopeName = const {
+      'all': '全部',
+      'family': '家庭',
+      'personal': '个人',
+    }[_ledgerScope];
+    Widget amount(double value, double size) => FittedBox(
+      fit: BoxFit.scaleDown,
+      alignment: Alignment.centerLeft,
+      child: Text(
+        _hideTotals ? '••••' : '¥${formatMoney(value.abs())}',
+        style: TextStyle(
+          color: Colors.white,
+          fontSize: size,
+          fontWeight: FontWeight.bold,
+          fontFeatures: const [FontFeature.tabularFigures()],
+        ),
+      ),
+    );
+    final items = <Widget Function()>[
+      () => Container(
+        padding: const EdgeInsets.fromLTRB(16, 6, 16, 14),
+        decoration: BoxDecoration(
+          gradient: const LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [Color(0xff1d4ed8), Color(0xff2563eb), Color(0xff0ea5e9)],
+          ),
+          borderRadius: BorderRadius.circular(18),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    '${window.title} · $scopeName · ${net < 0 ? '净退回' : '净支出'}',
+                    style: const TextStyle(color: Colors.white, fontSize: 13),
+                  ),
                 ),
-                Color.alphaBlend(
-                  Colors.black.withValues(alpha: 0.56),
-                  cs.primary,
+                IconButton(
+                  tooltip: _hideTotals ? '显示汇总金额' : '隐藏汇总金额',
+                  icon: Icon(
+                    _hideTotals ? Icons.visibility_off : Icons.visibility,
+                    color: Colors.white,
+                  ),
+                  onPressed: () => setState(() => _hideTotals = !_hideTotals),
                 ),
               ],
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
             ),
-            borderRadius: BorderRadius.circular(20),
-            boxShadow: [
-              BoxShadow(
-                color: cs.primary.withValues(alpha: 0.18),
-                blurRadius: 14,
-                offset: const Offset(0, 6),
-              ),
-            ],
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              // 顶部周期切换条（按日 / 按周 / 按月 / 全部）+ 设预算 / 隐藏金额
-              Row(
-                children: [
-                  Expanded(
-                    child: Container(
-                      padding: const EdgeInsets.all(2),
-                      decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: 0.12),
-                        borderRadius: BorderRadius.circular(999),
-                      ),
-                      child: Row(
+            Row(
+              children: [
+                Expanded(child: amount(net, 30)),
+                TextButton(
+                  onPressed: () => showModalBottomSheet<void>(
+                    context: context,
+                    isScrollControlled: true,
+                    showDragHandle: true,
+                    builder: (_) => SafeArea(
+                      child: ListView(
+                        shrinkWrap: true,
+                        padding: const EdgeInsets.all(16),
                         children: [
-                          for (final m in _LedgerPeriodMode.values)
-                            Expanded(
-                              child: GestureDetector(
-                                key: ValueKey('ledger-period-${m.name}'),
-                                onTap: () {
-                                  if (m == _LedgerPeriodMode.custom) {
-                                    unawaited(_showCustomRangeSheet());
-                                    return;
-                                  }
-                                  setState(() {
-                                    _ledgerPeriod = m;
-                                    _selectedSevenDay = null;
-                                  });
-                                },
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    vertical: 4,
+                          Text('收支分析 · ${window.title}'),
+                          _buildMonthOverview(
+                            window.title,
+                            totalIncome,
+                            totalExpense,
+                            balance,
+                          ),
+                          if (!_hideTotals)
+                            LedgerSevenDayMiniChart(
+                              points: sevenDayPoints,
+                              onTapDay: (point) {
+                                Navigator.pop(context);
+                                _applyLedgerDateSelection(
+                                  LedgerDateSelection(
+                                    mode: 'day',
+                                    anchor: point.date,
                                   ),
-                                  decoration: BoxDecoration(
-                                    color: _ledgerPeriod == m
-                                        ? Colors.white.withValues(alpha: 0.92)
-                                        : Colors.transparent,
-                                    borderRadius: BorderRadius.circular(999),
-                                  ),
-                                  alignment: Alignment.center,
-                                  child: Text(
-                                    m.label,
-                                    style: TextStyle(
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w700,
-                                      color: _ledgerPeriod == m
-                                          ? Color.alphaBlend(
-                                              Colors.black.withValues(
-                                                alpha: 0.35,
-                                              ),
-                                              cs.primary,
-                                            )
-                                          : Colors.white.withValues(
-                                              alpha: 0.85,
-                                            ),
-                                    ),
-                                  ),
-                                ),
-                              ),
+                                );
+                              },
+                            ),
+                          _buildBudgetCard(s),
+
+                          _buildLedgerFilterBar(periodScoped),
+                          if (s.isAdmin &&
+                              s.showAdminFamilyLedger &&
+                              s.adminFamilyTx != null)
+                            Text(
+                              '管理员 · 家庭整合账单 · ${s.adminFamilyTx!['by_member']}',
                             ),
                         ],
                       ),
                     ),
                   ),
-                  const SizedBox(width: 6),
-                  InkWell(
-                    borderRadius: BorderRadius.circular(999),
-                    onTap: s.isConfigured ? _setBudgetDialog : null,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 9,
-                        vertical: 4,
-                      ),
-                      decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: 0.14),
-                        borderRadius: BorderRadius.circular(999),
-                      ),
-                      child: Text(
-                        monthBudgets.isEmpty ? '设预算' : '改预算',
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 11,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
+                  child: const Text(
+                    '收支分析 ›',
+                    style: TextStyle(color: Colors.white),
                   ),
-                  IconButton(
-                    tooltip: _hideTotals ? '显示汇总金额' : '隐藏汇总金额',
-                    visualDensity: VisualDensity.compact,
-                    onPressed: () => setState(() => _hideTotals = !_hideTotals),
-                    icon: Icon(
-                      _hideTotals
-                          ? Icons.visibility_off_outlined
-                          : Icons.visibility_outlined,
-                      size: 18,
-                      color: Colors.white.withValues(alpha: 0.9),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 6),
-              // 周期翻页条（< 2026年12月 · 本月 > + 回今天）
-              Row(
-                children: [
-                  if (_ledgerPeriod != _LedgerPeriodMode.all)
-                    InkWell(
-                      key: const ValueKey('ledger-period-prev'),
-                      borderRadius: BorderRadius.circular(8),
-                      onTap: () => _shiftLedgerAnchor(-1),
-                      child: Padding(
-                        padding: const EdgeInsets.all(2),
-                        child: Icon(
-                          Icons.chevron_left_rounded,
-                          size: 20,
-                          color: Colors.white.withValues(alpha: 0.9),
-                        ),
-                      ),
-                    ),
-                  Flexible(
-                    child: InkWell(
-                      borderRadius: BorderRadius.circular(6),
-                      onTap: _ledgerPeriod == _LedgerPeriodMode.custom
-                          ? _showCustomRangeSheet
-                          : null,
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 2,
-                          vertical: 1,
-                        ),
-                        child: Text(
-                          _ledgerPeriod == _LedgerPeriodMode.custom
-                              ? '${window.title} ▾'
-                              : window.title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: Colors.white.withValues(alpha: 0.94),
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                  if (_ledgerPeriod != _LedgerPeriodMode.all)
-                    InkWell(
-                      key: const ValueKey('ledger-period-next'),
-                      borderRadius: BorderRadius.circular(8),
-                      onTap: () => _shiftLedgerAnchor(1),
-                      child: Padding(
-                        padding: const EdgeInsets.all(2),
-                        child: Icon(
-                          Icons.chevron_right_rounded,
-                          size: 20,
-                          color: Colors.white.withValues(alpha: 0.9),
-                        ),
-                      ),
-                    ),
-                  if (!window.isCurrent) ...[
-                    const SizedBox(width: 6),
-                    InkWell(
-                      borderRadius: BorderRadius.circular(999),
-                      onTap: () => setState(() {
-                        _ledgerAnchor = DateTime.now();
-                        _selectedSevenDay = null;
-                      }),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 7,
-                          vertical: 2,
-                        ),
-                        decoration: BoxDecoration(
-                          color: Colors.white.withValues(alpha: 0.18),
-                          borderRadius: BorderRadius.circular(999),
-                        ),
-                        child: const Text(
-                          '回今天',
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 10.5,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ],
-              ),
-              const SizedBox(height: 6),
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                for (final item in [
+                  ('家庭净支出', familyExpSum),
+                  ('个人净支出', personalExpSum),
+                  ('已退回', refunds),
+                ])
                   Expanded(
-                    flex: 5,
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          window.metricLabel,
-                          style: TextStyle(
-                            color: Colors.white.withValues(alpha: 0.72),
+                          item.$1,
+                          style: const TextStyle(
+                            color: Colors.white70,
                             fontSize: 11,
                           ),
                         ),
-                        const SizedBox(height: 2),
-                        Text(
-                          _hideTotals
-                              ? '••••'
-                              : '¥${formatMoney(totalExpense)}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 30,
-                            fontWeight: FontWeight.w800,
-                            letterSpacing: -0.6,
-                            fontFeatures: [FontFeature.tabularFigures()],
-                          ),
-                        ),
-                        const SizedBox(height: 4),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 2,
-                          ),
-                          decoration: BoxDecoration(
-                            color: Colors.white.withValues(alpha: 0.13),
-                            borderRadius: BorderRadius.circular(6),
-                          ),
-                          child: Text(
-                            _hideTotals
-                                ? '今日 ••••'
-                                : '今日支出 ¥${formatMoney(todayExpense)} · ${visible.length} 笔',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 11,
-                              fontWeight: FontWeight.w600,
-                              fontFeatures: [FontFeature.tabularFigures()],
-                            ),
-                          ),
-                        ),
+                        amount(item.$2, 14),
                       ],
                     ),
                   ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    flex: 5,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.end,
-                      children: [
-                        // 内联显示选中的某一天金额（彻底移除底部黑框 SnackBar）
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 3,
-                          ),
-                          decoration: BoxDecoration(
-                            color: Colors.white.withValues(alpha: 0.16),
-                            borderRadius: BorderRadius.circular(999),
-                          ),
-                          child: Text(
-                            _hideTotals
-                                ? '近7日 ••••'
-                                : '${activeSevenDay.isToday ? '今日' : '${activeSevenDay.date.month}/${activeSevenDay.date.day}'} · ¥${formatMoney(activeSevenDay.amount)}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 11,
-                              fontWeight: FontWeight.w600,
-                              fontFeatures: [FontFeature.tabularFigures()],
-                            ),
-                          ),
-                        ),
-                        const SizedBox(height: 6),
-                        if (_hideTotals)
-                          const Text(
-                            '••••',
-                            style: TextStyle(color: Colors.white),
-                          )
-                        else
-                          LedgerSevenDayMiniChart(
-                            points: sevenDayPoints,
-                            onTapDay: (p) {
-                              final tappedKey = appFormatYmd(p.date);
-                              setState(() {
-                                _selectedSevenDay = p;
-                                if (tappedKey == todayKey) {
-                                  _todayCollapsed = false;
-                                } else {
-                                  _expandedLedgerDays.add(tappedKey);
-                                }
-                              });
-                            },
-                          ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              Divider(height: 1, color: Colors.white.withValues(alpha: 0.14)),
-              const SizedBox(height: 10),
-              Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '周期支出',
-                          style: TextStyle(
-                            color: Colors.white.withValues(alpha: 0.72),
-                            fontSize: 10.5,
-                          ),
-                        ),
-                        Text(
-                          _hideTotals
-                              ? '••••'
-                              : '¥${formatMoney(totalExpense)}',
-                          key: const ValueKey('ledger-total-expense'),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 14,
-                            fontWeight: FontWeight.w700,
-                            fontFeatures: [FontFeature.tabularFigures()],
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '周期收入',
-                          style: TextStyle(
-                            color: Colors.white.withValues(alpha: 0.72),
-                            fontSize: 10.5,
-                          ),
-                        ),
-                        Text(
-                          _hideTotals ? '••••' : '¥${formatMoney(totalIncome)}',
-                          key: const ValueKey('ledger-total-income'),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 14,
-                            fontWeight: FontWeight.w700,
-                            fontFeatures: [FontFeature.tabularFigures()],
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '周期结余',
-                          style: TextStyle(
-                            color: Colors.white.withValues(alpha: 0.72),
-                            fontSize: 10.5,
-                          ),
-                        ),
-                        Text(
-                          _hideTotals
-                              ? '••••'
-                              : '${balance >= 0 ? '+' : '-'}¥${formatMoney(balance.abs())}',
-                          key: const ValueKey('ledger-total-balance'),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 14,
-                            fontWeight: FontWeight.w700,
-                            fontFeatures: [FontFeature.tabularFigures()],
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-              if (monthBudgets.isNotEmpty &&
-                  budgetLimitTotal > 0 &&
-                  !_hideTotals) ...[
-                const SizedBox(height: 10),
-                InkWell(
-                  borderRadius: BorderRadius.circular(8),
-                  onTap: s.isConfigured ? _setBudgetDialog : null,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Text(
-                            '本月预算',
-                            style: TextStyle(
-                              color: Colors.white.withValues(alpha: 0.78),
-                              fontSize: 11,
-                            ),
-                          ),
-                          const Spacer(),
-                          Text(
-                            '¥${budgetSpentTotal.toStringAsFixed(0)} / ¥${budgetLimitTotal.toStringAsFixed(0)}${budgetSpentTotal > budgetLimitTotal ? '（已超支）' : ''}',
-                            style: TextStyle(
-                              color: budgetSpentTotal > budgetLimitTotal
-                                  ? const Color(0xFFFCA5A5)
-                                  : Colors.white.withValues(alpha: 0.92),
-                              fontSize: 11,
-                              fontWeight: FontWeight.w600,
-                              fontFeatures: const [
-                                FontFeature.tabularFigures(),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 4),
-                      ClipRRect(
-                        borderRadius: BorderRadius.circular(99),
-                        child: LinearProgressIndicator(
-                          value: (budgetSpentTotal / budgetLimitTotal).clamp(
-                            0.0,
-                            1.0,
-                          ),
-                          minHeight: 5,
-                          backgroundColor: Colors.white.withValues(alpha: 0.18),
-                          valueColor: AlwaysStoppedAnimation<Color>(
-                            budgetSpentTotal > budgetLimitTotal
-                                ? const Color(0xFFF87171)
-                                : const Color(0xFF6EE7B7),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
               ],
-            ],
+            ),
+          ],
+        ),
+      ),
+      if (remote == null)
+        () => TextButton(
+          onPressed: _requestingLedger ? null : _refreshServerLedgerSummary,
+          child: Text(
+            '本机已同步范围 · 待同步 ${s.pendingOutboxCount} 笔 ${_ledgerError ?? ""}',
           ),
         ),
-        Padding(
-          padding: const EdgeInsets.only(bottom: 8, left: 2, right: 2),
-          child: Row(
-            children: [
-              Expanded(
-                child: Wrap(
-                  spacing: 8,
-                  runSpacing: 6,
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFE0F2FE),
-                        borderRadius: BorderRadius.circular(999),
-                      ),
-                      child: Text(
-                        '家庭公账 ¥${formatMoney(_hideTotals ? 0 : displayFamilyExp)}',
-                        maxLines: 1,
-                        style: const TextStyle(fontSize: 11.5, color: Color(0xFF0369A1), fontWeight: FontWeight.w600),
-                      ),
-                    ),
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFF3E8FF),
-                        borderRadius: BorderRadius.circular(999),
-                      ),
-                      child: Text(
-                        '个人支出 ¥${formatMoney(_hideTotals ? 0 : displayPersonalExp)}',
-                        maxLines: 1,
-                        style: const TextStyle(fontSize: 11.5, color: Color(0xFF6D28D9), fontWeight: FontWeight.w600),
-                      ),
-                    ),
-                    if (!_ledgerQuery.trim().isNotEmpty)
-                      InkWell(
-                        key: const ValueKey('ledger-summary-search-entry'),
-                        borderRadius: BorderRadius.circular(999),
-                        onTap: () => _openLedgerSearchPage(s),
-                        child: const Padding(
-                          padding: EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                          child: Text(
-                            '搜索账单 ›',
-                            maxLines: 1,
-                            style: TextStyle(fontSize: 12, color: Color(0xFF1D4ED8), fontWeight: FontWeight.w600),
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
+      if (remote != null)
+        () => Text(
+          '共 $_lastLedgerVisibleCount 笔',
+          style: const TextStyle(fontSize: 12),
+        ),
+      () => const SizedBox(height: 8),
+      () => Row(
+        children: [
+          for (final entry in [
+            (
+              pendingTotal > 0 ? '待核对 $pendingTotal' : '待核对',
+              () => _openLedgerReview(s),
+            ),
+            (
+              dupGroups.isEmpty ? '疑似重复' : '疑似重复 ${dupGroups.length}',
+              () => _showDuplicateSheet(dupGroups),
+            ),
+            ('更多工具', () => _showLedgerToolsSheet(s)),
+          ])
+            Expanded(
+              child: TextButton(
+                key: entry.$1.startsWith('待核对')
+                    ? const ValueKey('ledger-reconcile-entry')
+                    : entry.$1 == '更多工具'
+                    ? const ValueKey('ledger-tools-button')
+                    : null,
+                style: TextButton.styleFrom(padding: EdgeInsets.zero),
+                onPressed: entry.$2,
+                child: Text(entry.$1, style: const TextStyle(fontSize: 13)),
               ),
-            ],
+            ),
+        ],
+      ),
+
+      if (pagedVisible.isEmpty)
+        () => Padding(
+          padding: const EdgeInsets.symmetric(vertical: 40),
+          child: Center(
+            child: Text(
+              confirmed.isEmpty ? '暂无个人账单，点右下角 + 手动记账或拍照 AI 识图记账' : '当前筛选下暂无账单',
+              textAlign: TextAlign.center,
+            ),
           ),
         ),
-        _buildLedgerShortcuts(s),
-        // v1.9 O7 / P1：待核对横幅置顶，点击滚动到待确认分区。
-        if (pendingTotal > 0) _buildPendingBanner(pendingTotal),
-        // 自动记账异常与中断漏记补录卡片（检测到中断 >=2h 直接提示并给出手动补录/导入账单入口）
-        AutoRecordHealthBanner(
-          service: widget.healthBannerService,
-          onManualAdd: s.isConfigured ? _addTransactionDialog : null,
-          onImportBills: () => Navigator.push(
-            context,
-            MaterialPageRoute<void>(builder: (_) => BillImportPage(state: s)),
+    ];
+    for (final dayKey in groupOrder) {
+      final dayTxs = dateGroups[dayKey]!;
+      final isTodayGroup = dayKey == todayKey;
+      final forceOpen =
+          _ledgerPeriod == _LedgerPeriodMode.day ||
+          (groupOrder.first == dayKey && !isTodayGroup) ||
+          (widget.highlightId != null &&
+              dayTxs.any((t) => t['id']?.toString() == widget.highlightId));
+      final expanded =
+          forceOpen ||
+          (isTodayGroup
+              ? !_todayCollapsed
+              : _expandedLedgerDays.contains(dayKey));
+      final dayStats = (remote?['days'] as Map?)?[dayKey] as Map?;
+      final dayNet =
+          ((dayStats?['net_cents'] as num?)?.toInt() ??
+              visible
+                  .where((tx) {
+                    final at = parseLedgerTimestamp(tx['occurred_at']);
+                    return at != null && appFormatYmd(at.toLocal()) == dayKey;
+                  })
+                  .fold<int>(0, (sum, t) => sum + ledgerNetCents(t))) /
+          100;
+      final surface = Theme.of(context).brightness == Brightness.light
+          ? Colors.white
+          : cs.surfaceContainerLow;
+      items.add(
+        () => Material(
+          color: surface,
+          borderRadius: BorderRadius.vertical(
+            top: const Radius.circular(16),
+            bottom: expanded ? Radius.zero : const Radius.circular(16),
           ),
-        ),
-        _buildLedgerFilterBar(confirmed),
-        // v1.9 O7：待确认分区上移并加锚点，横幅点击可定位；待核对条目首屏可见。
-        if (pendingMine.isNotEmpty) ...[
-          KeyedSubtree(
-            key: _pendingAnchorKey,
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            key: ValueKey('ledger-day-$dayKey'),
+            onTap: () => setState(() {
+              if (isTodayGroup) {
+                _todayCollapsed = !_todayCollapsed;
+              } else if (_expandedLedgerDays.contains(dayKey)) {
+                _expandedLedgerDays.remove(dayKey);
+              } else {
+                _expandedLedgerDays.add(dayKey);
+              }
+            }),
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(4, 8, 4, 4),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
               child: Row(
                 children: [
                   Expanded(
-                    child: Text(
-                      '待确认自动记账',
-                      style: Theme.of(context).textTheme.titleSmall,
-                    ),
-                  ),
-                  TextButton(
-                    key: const ValueKey('ledger-confirm-all-pending'),
-                    onPressed: _confirmAllBusy
-                        ? null
-                        : () => _confirmAllPending(s, pendingMine),
-                    child: const Text('全部确认'),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          ...pendingMine.map((tx) {
-            final amt = (tx['amount'] as num?)?.toDouble() ?? 0;
-            final isRefund = _isRefundTx(tx);
-            final isPositive = _isPositiveTx(tx);
-            final catRaw = (tx['category'] ?? '').toString().trim();
-            final catLabel = isRefund
-                ? '退款'
-                : (catRaw.isEmpty ? '待分类' : catRaw);
-            final txId = tx['id'].toString();
-            final meta = _pendingMetaLine(tx);
-            final noteText = (tx['note'] ?? '').toString();
-            return Card(
-              key: ValueKey('ledger-pending-$txId'),
-              color: Theme.of(context).colorScheme.secondaryContainer,
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(12, 8, 8, 4),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
                       children: [
-                        Expanded(
+                        Flexible(
                           child: Text(
-                            '$catLabel ${isPositive ? '+' : '-'}¥${formatMoney(amt)}',
-                            maxLines: 2,
+                            friendlyDateTitle(dayKey),
+                            maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: isRefund
-                                ? const TextStyle(
-                                    color: Color(0xFF10B981),
-                                    fontWeight: FontWeight.w600,
-                                  )
-                                : const TextStyle(fontWeight: FontWeight.w600),
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w700,
+                              color: isTodayGroup ? cs.primary : cs.onSurface,
+                            ),
                           ),
                         ),
-                      ],
-                    ),
-                    if (noteText.isNotEmpty)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 2),
-                        child: Text(
-                          noteText,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontSize: 12.5),
-                        ),
-                      ),
-                    if (meta.isNotEmpty)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 2),
-                        child: Text(
-                          meta,
-                          key: ValueKey('ledger-pending-meta-$txId'),
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
+                        const SizedBox(width: 6),
+                        Text(
+                          '${dayStats?['count'] ?? dayTxs.length} 笔',
                           style: TextStyle(
-                            fontSize: 11,
-                            color: Theme.of(context)
-                                .colorScheme
-                                .onSecondaryContainer
-                                .withValues(alpha: 0.8),
+                            fontSize: 11.5,
+                            color: cs.onSurfaceVariant,
                           ),
-                        ),
-                      ),
-                    Wrap(
-                      alignment: WrapAlignment.end,
-                      spacing: 4,
-                      children: [
-                        TextButton(
-                          key: ValueKey('ledger-not-bill-$txId'),
-                          onPressed: () => _rejectTransactionAsBill(s, tx),
-                          child: const Text('这不是账单'),
-                        ),
-                        TextButton(
-                          key: ValueKey('ledger-ignore-pending-$txId'),
-                          onPressed: () => s.deleteItem('transactions', txId),
-                          child: const Text('忽略'),
-                        ),
-                        FilledButton(
-                          key: ValueKey('ledger-confirm-pending-$txId'),
-                          onPressed: () => _confirmPendingTransaction(s, tx),
-                          child: const Text('确认'),
                         ),
                       ],
                     ),
-                  ],
-                ),
-              ),
-            );
-          }),
-        ],
-        if (dupGroups.isNotEmpty) _buildDuplicateBanner(dupGroups),
-        if (s.isAdmin && s.showAdminFamilyLedger && s.adminFamilyTx != null)
-          Card(
-            color: Theme.of(context).colorScheme.tertiaryContainer,
-            child: Padding(
-              padding: const EdgeInsets.all(12),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    '管理员 · 家庭整合账单（侧边栏已开启）',
-                    style: Theme.of(context).textTheme.titleSmall,
                   ),
-                  const SizedBox(height: 6),
-                  Text(
-                    '全家合计：支出 ¥${((s.adminFamilyTx!['total_expense'] as num?) ?? 0).toStringAsFixed(2)} · 收入 ¥${((s.adminFamilyTx!['total_income'] as num?) ?? 0).toStringAsFixed(2)}',
-                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        _hideTotals
+                            ? '••••'
+                            : '${dayNet < 0 ? "净退回" : "净支出"} ¥${formatMoney(dayNet.abs())}',
+                        style: const TextStyle(fontWeight: FontWeight.bold),
+                      ),
+                    ),
                   ),
-                  const SizedBox(height: 4),
-                  ...((s.adminFamilyTx!['by_member'] as List<dynamic>? ?? []).map((
-                    m,
-                  ) {
-                    final mm = m as Map<String, dynamic>;
-                    return Text(
-                      '· ${mm['member_name']}：支出 ¥${((mm['expense'] as num?) ?? 0).toStringAsFixed(2)} / 收入 ¥${((mm['income'] as num?) ?? 0).toStringAsFixed(2)}（${mm['count']}笔）',
-                      style: const TextStyle(fontSize: 12),
-                    );
-                  })),
+                  Icon(
+                    expanded
+                        ? Icons.keyboard_arrow_up_rounded
+                        : Icons.keyboard_arrow_down_rounded,
+                    size: 20,
+                    color: cs.onSurfaceVariant,
+                  ),
                 ],
               ),
             ),
           ),
-        if (visible.isEmpty)
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 40),
-            child: Center(
-              child: Text(
-                confirmed.isEmpty
-                    ? '暂无个人账单，点右下角 + 手动记账或拍照 AI 识图记账'
-                    : (_ledgerQuery.trim().isNotEmpty
-                          ? '没有匹配「${_ledgerQuery.trim()}」的账单'
-                          : '当前筛选下暂无账单'),
-                textAlign: TextAlign.center,
-              ),
-            ),
-          )
-        else ...[
-          for (final dayKey in groupOrder)
-            () {
-              final dayTxs = dateGroups[dayKey]!;
-              final isTodayGroup = dayKey == todayKey;
-              final forceOpen =
-                  _ledgerPeriod == _LedgerPeriodMode.day ||
-                  _ledgerQuery.trim().isNotEmpty ||
-                  (widget.highlightId != null &&
-                      dayTxs.any(
-                        (t) => t['id']?.toString() == widget.highlightId,
-                      ));
-              final expanded =
-                  forceOpen ||
-                  (isTodayGroup
-                      ? !_todayCollapsed
-                      : _expandedLedgerDays.contains(dayKey));
-              double dayExp = 0;
-              double dayInc = 0;
-              for (final t in dayTxs) {
-                final a = (t['amount'] as num?)?.toDouble() ?? 0;
-                if (_isPositiveTx(t)) {
-                  dayInc += a;
-                } else {
-                  dayExp += a;
-                }
-              }
-              return Container(
-                margin: const EdgeInsets.only(bottom: 8),
-                decoration: BoxDecoration(
-                  color: cs.surfaceContainerLow,
-                  borderRadius: BorderRadius.circular(16),
-                  border: Border.all(
-                    color: cs.outlineVariant.withValues(alpha: 0.35),
-                  ),
-                ),
-                clipBehavior: Clip.antiAlias,
-                child: Column(
-                  children: [
-                    InkWell(
-                      key: ValueKey('ledger-day-$dayKey'),
-                      onTap: () => setState(() {
-                        if (isTodayGroup) {
-                          _todayCollapsed = !_todayCollapsed;
-                        } else if (_expandedLedgerDays.contains(dayKey)) {
-                          _expandedLedgerDays.remove(dayKey);
-                        } else {
-                          _expandedLedgerDays.add(dayKey);
-                        }
-                      }),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 14,
-                          vertical: 11,
+        ),
+      );
+      if (expanded)
+        for (var idx = 0; idx < dayTxs.length; idx++) {
+          final rowIndex = idx;
+          items.add(
+            () => Material(
+              color: surface,
+              clipBehavior: Clip.antiAlias,
+              borderRadius: rowIndex == dayTxs.length - 1
+                  ? const BorderRadius.vertical(bottom: Radius.circular(16))
+                  : BorderRadius.zero,
+              child: Builder(
+                builder: (_) {
+                  final tx = dayTxs[rowIndex];
+                  final isRefund = ledgerRefund(tx);
+                  final isPositive = _isPositiveTx(tx);
+                  final amt = (tx['amount'] as num?)?.toDouble() ?? 0;
+                  final cat = isRefund
+                      ? '退款'
+                      : (tx['category'] ?? '其他').toString();
+                  final rawCatTrim = (tx['category'] ?? '').toString().trim();
+                  final srcLabel = rawCatTrim.isNotEmpty && !isRefund
+                      ? categorySourceLabel(tx['category_source'])
+                      : '';
+                  final merchant = (tx['merchant'] ?? tx['counterparty'] ?? '')
+                      .toString()
+                      .trim();
+                  final note = merchant.isNotEmpty
+                      ? merchant
+                      : (tx['note'] ?? '').toString();
+                  final occurred = (tx['occurred_at'] ?? '').toString();
+                  final parsedAt = parseLedgerTimestamp(occurred)?.toLocal();
+                  final timeLabel =
+                      parsedAt != null &&
+                          (occurred.contains('T') || occurred.contains(':'))
+                      ? '${parsedAt.hour.toString().padLeft(2, '0')}:${parsedAt.minute.toString().padLeft(2, '0')}'
+                      : dayKey;
+                  final txId = tx['id'].toString();
+                  final style = isRefund
+                      ? (
+                          Icons.assignment_return_outlined,
+                          const Color(0xFF10B981),
+                        )
+                      : _categoryStyle(cat, isPositive);
+                  return Column(
+                    children: [
+                      if (rowIndex > 0)
+                        Divider(
+                          height: 1,
+                          indent: 58,
+                          endIndent: 12,
+                          color: cs.outlineVariant.withValues(alpha: 0.28),
                         ),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Flexible(
-                                    child: Text(
-                                      friendlyDateTitle(dayKey),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontSize: 14,
-                                        fontWeight: FontWeight.w700,
-                                        color: isTodayGroup
-                                            ? cs.primary
-                                            : cs.onSurface,
-                                      ),
+                      _withHighlight(
+                        txId,
+                        InkWell(
+                          key: ValueKey('ledger-tx-$txId'),
+                          onTap: () => _openTxnDetail(s, tx),
+                          child: Padding(
+                            padding: const EdgeInsets.fromLTRB(12, 9, 8, 4),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 2),
+                                  child: CircleAvatar(
+                                    radius: 18,
+                                    backgroundColor: style.$2.withValues(
+                                      alpha: 0.14,
+                                    ),
+                                    child: Icon(
+                                      style.$1,
+                                      color: style.$2,
+                                      size: 18,
                                     ),
                                   ),
-                                  const SizedBox(width: 6),
-                                  Text(
-                                    '${dayTxs.length} 笔',
-                                    style: TextStyle(
-                                      fontSize: 11.5,
-                                      color: cs.onSurfaceVariant,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            if (!_hideTotals && (dayExp > 0 || dayInc > 0))
-                              Flexible(
-                                child: FittedBox(
-                                  fit: BoxFit.scaleDown,
-                                  alignment: Alignment.centerRight,
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
                                     children: [
-                                      if (dayExp > 0)
-                                        Text(
-                                          '-¥${formatMoney(dayExp)}',
-                                          style: const TextStyle(
-                                            fontSize: 13.5,
-                                            fontWeight: FontWeight.w700,
-                                            color: Color(0xFFE11D48),
-                                            fontFeatures: [
-                                              FontFeature.tabularFigures(),
-                                            ],
+                                      Row(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Expanded(
+                                            child: Text(
+                                              note.isNotEmpty ? note : cat,
+                                              style: const TextStyle(
+                                                fontWeight: FontWeight.w600,
+                                                fontSize: 14.5,
+                                              ),
+                                              maxLines: 2,
+                                              overflow: TextOverflow.ellipsis,
+                                            ),
                                           ),
-                                        ),
-                                      if (dayInc > 0) ...[
-                                        if (dayExp > 0)
                                           const SizedBox(width: 8),
-                                        Text(
-                                          '+¥${formatMoney(dayInc)}',
-                                          style: const TextStyle(
-                                            fontSize: 13,
-                                            fontWeight: FontWeight.w600,
-                                            color: Color(0xFF10B981),
-                                            fontFeatures: [
-                                              FontFeature.tabularFigures(),
-                                            ],
+                                          Flexible(
+                                            child: FittedBox(
+                                              fit: BoxFit.scaleDown,
+                                              child: Text(
+                                                '${isPositive ? '+' : '-'}¥${formatMoney(amt)}',
+                                                style: TextStyle(
+                                                  fontWeight: FontWeight.w700,
+                                                  fontSize: 15.5,
+                                                  fontFeatures: const [
+                                                    FontFeature.tabularFigures(),
+                                                  ],
+                                                  color: isPositive
+                                                      ? const Color(0xFF10B981)
+                                                      : const Color(0xFFE11D48),
+                                                ),
+                                              ),
+                                            ),
                                           ),
-                                        ),
-                                      ],
+                                        ],
+                                      ),
+                                      Row(
+                                        children: [
+                                          Expanded(
+                                            child: Row(
+                                              children: [
+                                                Container(
+                                                  margin: const EdgeInsets.only(
+                                                    right: 5,
+                                                  ),
+                                                  padding:
+                                                      const EdgeInsets.symmetric(
+                                                        horizontal: 4,
+                                                        vertical: 1,
+                                                      ),
+                                                  decoration: BoxDecoration(
+                                                    color:
+                                                        isTxSharedWithFamily(tx)
+                                                        ? const Color(
+                                                            0xFFE0F2FE,
+                                                          )
+                                                        : const Color(
+                                                            0xFFF3E8FF,
+                                                          ),
+                                                    borderRadius:
+                                                        BorderRadius.circular(
+                                                          4,
+                                                        ),
+                                                  ),
+                                                  child: Text(
+                                                    isTxSharedWithFamily(tx)
+                                                        ? '家庭'
+                                                        : '个人',
+                                                    style: TextStyle(
+                                                      fontSize: 9.5,
+                                                      color:
+                                                          isTxSharedWithFamily(
+                                                            tx,
+                                                          )
+                                                          ? const Color(
+                                                              0xFF0369A1,
+                                                            )
+                                                          : const Color(
+                                                              0xFF6D28D9,
+                                                            ),
+                                                    ),
+                                                  ),
+                                                ),
+                                                Expanded(
+                                                  child: Text(
+                                                    '${tx['kind'] == 'transfer' ? '不计支出' : cat} · $timeLabel${srcLabel.isNotEmpty ? ' · $srcLabel' : ''}',
+                                                    maxLines: 1,
+                                                    overflow:
+                                                        TextOverflow.ellipsis,
+                                                    style: TextStyle(
+                                                      fontSize: 11.5,
+                                                      color:
+                                                          cs.onSurfaceVariant,
+                                                    ),
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        ],
+                                      ),
                                     ],
                                   ),
                                 ),
-                              ),
-                            const SizedBox(width: 4),
-                            Icon(
-                              expanded
-                                  ? Icons.keyboard_arrow_up_rounded
-                                  : Icons.keyboard_arrow_down_rounded,
-                              size: 20,
-                              color: cs.onSurfaceVariant,
+                              ],
                             ),
-                          ],
+                          ),
                         ),
                       ),
-                    ),
-                    if (expanded) ...[
-                      Divider(
-                        height: 1,
-                        color: cs.outlineVariant.withValues(alpha: 0.3),
-                      ),
-                      for (var idx = 0; idx < dayTxs.length; idx++)
-                        () {
-                          final tx = dayTxs[idx];
-                          final isRefund = _isRefundTx(tx);
-                          final isPositive = _isPositiveTx(tx);
-                          final amt = (tx['amount'] as num?)?.toDouble() ?? 0;
-                          final cat = isRefund
-                              ? '退款'
-                              : (tx['category'] ?? '其他').toString();
-                          final rawCatTrim = (tx['category'] ?? '')
-                              .toString()
-                              .trim();
-                          final srcLabel = rawCatTrim.isNotEmpty && !isRefund
-                              ? categorySourceLabel(tx['category_source'])
-                              : '';
-                          final note = (tx['note'] ?? '').toString();
-                          final occurred = (tx['occurred_at'] ?? '').toString();
-                          final parsedAt = parseLedgerTimestamp(occurred)
-                              ?.toLocal();
-                          final timeLabel =
-                              parsedAt != null &&
-                                  (occurred.contains('T') ||
-                                      occurred.contains(':'))
-                              ? '${parsedAt.hour.toString().padLeft(2, '0')}:${parsedAt.minute.toString().padLeft(2, '0')}'
-                              : dayKey;
-                          final txId = tx['id'].toString();
-                          final style = isRefund
-                              ? (
-                                  Icons.assignment_return_outlined,
-                                  const Color(0xFF10B981),
-                                )
-                              : _categoryStyle(cat, isPositive);
-                          final compactBtnStyle = TextButton.styleFrom(
-                            visualDensity: VisualDensity.compact,
-                            padding: const EdgeInsets.symmetric(horizontal: 6),
-                            minimumSize: const Size(0, 28),
-                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                          );
-                          return Column(
-                            children: [
-                              if (idx > 0)
-                                Divider(
-                                  height: 1,
-                                  indent: 58,
-                                  endIndent: 12,
-                                  color: cs.outlineVariant.withValues(
-                                    alpha: 0.28,
-                                  ),
-                                ),
-                              _withHighlight(
-                                txId,
-                                InkWell(
-                                  key: ValueKey('ledger-tx-$txId'),
-                                  onTap: () => _openTxnDetail(s, tx),
-                                  child: Padding(
-                                    padding: const EdgeInsets.fromLTRB(
-                                      12,
-                                      9,
-                                      8,
-                                      4,
-                                    ),
-                                    child: Row(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        Padding(
-                                          padding: const EdgeInsets.only(
-                                            top: 2,
-                                          ),
-                                          child: CircleAvatar(
-                                            radius: 18,
-                                            backgroundColor: style.$2
-                                                .withValues(alpha: 0.14),
-                                            child: Icon(
-                                              style.$1,
-                                              color: style.$2,
-                                              size: 18,
-                                            ),
-                                          ),
-                                        ),
-                                        const SizedBox(width: 10),
-                                        Expanded(
-                                          child: Column(
-                                            crossAxisAlignment:
-                                                CrossAxisAlignment.start,
-                                            children: [
-                                              Row(
-                                                crossAxisAlignment:
-                                                    CrossAxisAlignment.start,
-                                                children: [
-                                                  Expanded(
-                                                    child: Text(
-                                                      note.isNotEmpty
-                                                          ? note
-                                                          : cat,
-                                                      style: const TextStyle(
-                                                        fontWeight:
-                                                            FontWeight.w600,
-                                                        fontSize: 14.5,
-                                                      ),
-                                                      maxLines: 2,
-                                                      overflow:
-                                                          TextOverflow.ellipsis,
-                                                    ),
-                                                  ),
-                                                  const SizedBox(width: 8),
-                                                  Text(
-                                                    '${isPositive ? '+' : '-'}¥${formatMoney(amt)}',
-                                                    style: TextStyle(
-                                                      fontWeight:
-                                                          FontWeight.w700,
-                                                      fontSize: 15.5,
-                                                      fontFeatures: const [
-                                                        FontFeature.tabularFigures(),
-                                                      ],
-                                                      color: isPositive
-                                                          ? const Color(
-                                                              0xFF10B981,
-                                                            )
-                                                          : const Color(
-                                                              0xFFE11D48,
-                                                            ),
-                                                    ),
-                                                  ),
-                                                ],
-                                              ),
-                                              Row(
-                                                children: [
-                                                  Expanded(
-                                                    child: Row(
-                                                      children: [
-                                                        Container(
-                                                          margin: const EdgeInsets.only(right: 5),
-                                                          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
-                                                          decoration: BoxDecoration(
-                                                            color: isTxSharedWithFamily(tx) ? const Color(0xFFE0F2FE) : const Color(0xFFF3E8FF),
-                                                            borderRadius: BorderRadius.circular(4),
-                                                          ),
-                                                          child: Text(
-                                                            isTxSharedWithFamily(tx) ? '家庭' : '个人',
-                                                            style: TextStyle(
-                                                              fontSize: 9.5,
-                                                              color: isTxSharedWithFamily(tx) ? const Color(0xFF0369A1) : const Color(0xFF6D28D9),
-                                                            ),
-                                                          ),
-                                                        ),
-                                                        Expanded(
-                                                          child: Text(
-                                                            '$cat · $timeLabel${srcLabel.isNotEmpty ? ' · $srcLabel' : ''}',
-                                                            maxLines: 1,
-                                                            overflow: TextOverflow.ellipsis,
-                                                            style: TextStyle(
-                                                              fontSize: 11.5,
-                                                              color: cs.onSurfaceVariant,
-                                                            ),
-                                                          ),
-                                                        ),
-                                                      ],
-                                                    ),
-                                                  ),
-                                                  TextButton(
-                                                    key: ValueKey(
-                                                      'ledger-edit-$txId',
-                                                    ),
-                                                    style: compactBtnStyle,
-                                                    onPressed: () =>
-                                                        _addTransactionDialog(
-                                                          editing: tx,
-                                                        ),
-                                                    child: const Text(
-                                                      '编辑',
-                                                      style: TextStyle(
-                                                        fontSize: 11.5,
-                                                      ),
-                                                    ),
-                                                  ),
-                                                  TextButton(
-                                                    key: ValueKey(
-                                                      'ledger-delete-$txId',
-                                                    ),
-                                                    style: compactBtnStyle,
-                                                    onPressed: () =>
-                                                        _deleteTransaction(
-                                                          s,
-                                                          tx,
-                                                        ),
-                                                    child: const Text(
-                                                      '删除',
-                                                      style: TextStyle(
-                                                        fontSize: 11.5,
-                                                      ),
-                                                    ),
-                                                  ),
-                                                ],
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ],
-                          );
-                        }(),
                     ],
-                  ],
-                ),
-              );
-            }(),
-        ],
-        if (visible.length > pagedVisible.length)
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 6),
-            child: Center(
-              child: OutlinedButton(
-                key: const ValueKey('ledger-load-more'),
-                onPressed: () => setState(() => _ledgerPageLimit += 30),
-                child: Text('加载更多（已显示 ${pagedVisible.length} / ${visible.length} 笔）'),
+                  );
+                },
+              ),
+            ),
+          );
+        }
+      items.add(() => const SizedBox(height: 8));
+    }
+    if (_lastLedgerVisibleCount > pagedVisible.length)
+      items.add(
+        () => Padding(
+          padding: const EdgeInsets.symmetric(vertical: 6),
+          child: Center(
+            child: OutlinedButton(
+              key: const ValueKey('ledger-load-more'),
+              onPressed: _requestingLedger ? null : _loadLedgerMore,
+              child: Text(
+                '加载更多（已显示 ${pagedVisible.length} / $_lastLedgerVisibleCount 笔）',
               ),
             ),
           ),
-        // 自动记账健康与保活入口收至页尾，正常时不占用首屏视觉焦点
-        const SizedBox(height: 6),
-        AutoRecordGuideEntry(service: widget.healthBannerService),
-      ],
+        ),
+      );
+    items.add(() => AutoRecordGuideEntry(service: widget.healthBannerService));
+    return ListView.builder(
+      key: const Key('ledger-list'),
+      controller: _ledgerScrollCtrl,
+      padding: EdgeInsets.fromLTRB(14, 10, 14, _listBottomPadding() + 24),
+      itemCount: items.length,
+      itemBuilder: (_, i) => items[i](),
     );
   }
 

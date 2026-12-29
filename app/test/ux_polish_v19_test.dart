@@ -359,19 +359,17 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
 
-      // 待核对横幅置顶。
-      final pendingBanner = find.byKey(const ValueKey('ledger-pending-banner'));
-      expect(pendingBanner, findsOneWidget);
-      expect(find.text('1 笔待核对'), findsOneWidget);
-
-      // v2.4 R4：记账页不再渲染重复 FAB，健康横幅在视口内完整显示无遮挡。
+      final pendingBanner = find.byKey(const ValueKey('ledger-reconcile-entry'));
+      expect(pendingBanner,findsOneWidget);
+      expect(find.text('待核对 1'),findsOneWidget);
+      expect(find.byType(FloatingActionButton),findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('ledger-tools-button')));
+      await tester.pumpAndSettle();
       final healthBanner = find.byKey(const ValueKey('auto_record_health_banner'));
-      expect(healthBanner, findsOneWidget);
-      expect(find.byType(FloatingActionButton), findsNothing);
-      final bannerRect = tester.getRect(healthBanner);
-      expect(bannerRect.bottom, lessThanOrEqualTo(800));
-
-      // 点击待核对横幅：滚动定位到待确认分区，待核对条目与确认按钮可见。
+      expect(healthBanner,findsOneWidget);
+      expect(tester.getRect(healthBanner).bottom,lessThanOrEqualTo(800));
+      Navigator.of(tester.element(healthBanner)).pop();
+      await tester.pumpAndSettle();
       await tester.tap(pendingBanner);
       await tester.pumpAndSettle();
       expect(find.text('待确认自动记账'), findsOneWidget);

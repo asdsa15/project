@@ -467,6 +467,14 @@ void main() {
     });
   });
 
+  Future<void> showAnalysis(WidgetTester tester) async {
+    await tester.tap(find.text('收支分析 ›'));
+    await tester.pumpAndSettle();
+  }
+  Future<void> closeAnalysis(WidgetTester tester) async {
+    Navigator.of(tester.element(find.byKey(const ValueKey('ledger-month-overview')))).pop();
+    await tester.pumpAndSettle();
+  }
   group('记账', () {
     testWidgets('空态：明确引导手动记账 / 识图记账', (tester) async {
       final state = await _freshState();
@@ -476,6 +484,7 @@ void main() {
       expect(tester.takeException(), isNull);
 
       expect(find.textContaining('暂无个人账单，点右下角 + 手动记账'), findsOneWidget);
+      await showAnalysis(tester);
       expect(find.text('全部 0'), findsOneWidget);
       expect(find.text('支出 0'), findsOneWidget);
       expect(find.text('收入 0'), findsOneWidget);
@@ -504,11 +513,15 @@ void main() {
           find.descendant(of: find.byKey(ValueKey('ledger-tx-$txId')), matching: find.text(text));
 
       // 记账默认按月，先切到「全部」周期，累计口径才能覆盖上月账单。
-      await tester.tap(find.byKey(const ValueKey('ledger-period-all')));
+      await tester.tap(find.byKey(const ValueKey('ledger-period-capsule')));
       await tester.pumpAndSettle();
+      await tester.tap(find.text('全部历史'));
+      await tester.pumpAndSettle();
+      await showAnalysis(tester);
       expect(find.text('全部 3'), findsOneWidget);
       expect(find.text('支出 2'), findsOneWidget);
       expect(find.text('收入 1'), findsOneWidget);
+      await closeAnalysis(tester);
       // 上月分组默认折叠，展开后再校验三条账单。
       final lastMonthKey =
           '${lastMonth.year}-${_two(lastMonth.month)}-${_two(lastMonth.day)}';
@@ -518,16 +531,18 @@ void main() {
       expect(rowAmount('tx1', '-¥1,234.50'), findsOneWidget);
       expect(rowAmount('tx2', '+¥20,000.00'), findsOneWidget);
       expect(rowAmount('tx3', '-¥5,000.00'), findsOneWidget);
-      expect(keyed('ledger-total-expense'), '¥6,234.50');
-      expect(keyed('ledger-total-income'), '¥20,000.00');
-      expect(keyed('ledger-total-balance'), '+¥13,765.50');
+      await showAnalysis(tester);
+      expect(keyed('ledger-month-expense'), '¥6,234.50');
+      expect(keyed('ledger-month-income'), '¥20,000.00');
+      expect(keyed('ledger-month-balance'), '+¥13,765.50');
+      await closeAnalysis(tester);
 
       // 编辑/删除按钮始终有文字标签且可点：滚到第一条账单，点击编辑弹出对话框。
-      final editBtn = find.byKey(const ValueKey('ledger-edit-tx1'));
-      final deleteBtn = find.byKey(const ValueKey('ledger-delete-tx1'));
-      expect(find.text('编辑'), findsNWidgets(3));
-      expect(find.text('删除'), findsNWidgets(3));
-      await tester.ensureVisible(editBtn);
+      await tester.tap(find.byKey(const ValueKey('ledger-tx-tx1')));
+      await tester.pumpAndSettle();
+      final editBtn = find.byKey(const ValueKey('txn_detail_edit'));
+      final deleteBtn = find.byKey(const ValueKey('txn_detail_delete'));
+      expect(deleteBtn, findsOneWidget);
       await tester.pumpAndSettle();
       await tester.tap(editBtn);
       await tester.pumpAndSettle();
@@ -536,6 +551,9 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(AlertDialog), findsNothing);
 
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      await showAnalysis(tester);
       // 切到「收入」：支出条目与支出汇总全部消失，只保留收入条目与收入汇总。
       final incomeChip = find.byKey(const ValueKey('ledger-filter-income'));
       await tester.ensureVisible(incomeChip);
@@ -550,10 +568,13 @@ void main() {
       expect(find.byKey(const ValueKey('ledger-tx-tx2')), findsOneWidget);
       expect(find.text('本月工资'), findsOneWidget);
       expect(rowAmount('tx2', '+¥20,000.00'), findsOneWidget);
-      expect(keyed('ledger-total-expense'), '¥0.00'); // 累计支出
-      expect(keyed('ledger-total-income'), '¥20,000.00'); // 累计收入 = 列表唯一一条
-      expect(keyed('ledger-total-balance'), '+¥20,000.00'); // 账面结余
+      await showAnalysis(tester);
+      expect(keyed('ledger-month-expense'), '¥0.00'); // 累计支出
+      expect(keyed('ledger-month-income'), '¥20,000.00'); // 累计收入 = 列表唯一一条
+      expect(keyed('ledger-month-balance'), '+¥20,000.00'); // 账面结余
 
+      await closeAnalysis(tester);
+      await showAnalysis(tester);
       // 切到「支出」：列表剩两条支出，收入条目/收入汇总消失。
       final expenseChip = find.byKey(const ValueKey('ledger-filter-expense'));
       await tester.ensureVisible(expenseChip);
@@ -568,10 +589,11 @@ void main() {
       expect(find.text('上月房租'), findsOneWidget);
       expect(rowAmount('tx1', '-¥1,234.50'), findsOneWidget);
       expect(rowAmount('tx3', '-¥5,000.00'), findsOneWidget);
-      expect(keyed('ledger-total-expense'), '¥6,234.50'); // 累计支出
-      expect(keyed('ledger-total-income'), '¥0.00'); // 累计收入
-      expect(keyed('ledger-total-balance'), '-¥6,234.50'); // 账面结余
-      expect(deleteBtn, findsOneWidget);
+      await showAnalysis(tester);
+      expect(keyed('ledger-month-expense'), '¥6,234.50'); // 累计支出
+      expect(keyed('ledger-month-income'), '¥0.00'); // 累计收入
+      expect(keyed('ledger-month-balance'), '-¥6,234.50'); // 账面结余
+      await closeAnalysis(tester);
     });
 
     testWidgets('筛选后无数据时给出「当前筛选下暂无账单」，不显示全量空态', (tester) async {
@@ -584,6 +606,7 @@ void main() {
       await tester.tap(find.text('记账'));
       await tester.pumpAndSettle();
 
+      await showAnalysis(tester);
       final incomeChip = find.byKey(const ValueKey('ledger-filter-income'));
       await tester.ensureVisible(incomeChip);
       await tester.pumpAndSettle();
@@ -594,7 +617,7 @@ void main() {
       expect(find.textContaining('午饭'), findsNothing);
     });
 
-    testWidgets('大量账单 + 超长备注在窄屏不溢出，滚到底最后一条的编辑/删除按钮位于 FAB 之上', (tester) async {
+    testWidgets('大量账单 + 超长备注在窄屏不溢出，滚到底最后一行避让 FAB 并可进入详情编辑或删除', (tester) async {
       final state = await _freshState();
       final now = DateTime.now();
       state.transactions = [
@@ -641,18 +664,16 @@ void main() {
       );
       expect(tester.takeException(), isNull);
 
-      final lastDelete = find.byKey(const ValueKey('ledger-delete-tx15'));
-      final lastEdit = find.byKey(const ValueKey('ledger-edit-tx15'));
-      expect(lastDelete, findsOneWidget);
-      expect(lastEdit, findsOneWidget);
-      // v2.4 R4：记账页已移除重复 FAB（保留常驻区「记一笔」主按钮），
-      // 滚到底后末行编辑/删除按钮均完整可见且位于视口底部之上，互不重叠。
-      expect(find.byType(FloatingActionButton), findsNothing);
-      final viewportBottom = tester.getRect(listFinder).bottom;
-      expect(tester.getRect(lastDelete).bottom, lessThanOrEqualTo(viewportBottom));
-      expect(tester.getRect(lastEdit).bottom, lessThanOrEqualTo(viewportBottom));
-      // 编辑与删除并排且互不重叠。
-      expect(tester.getRect(lastEdit).right, lessThanOrEqualTo(tester.getRect(lastDelete).left));
+      final last = find.byKey(const ValueKey('ledger-tx-tx15'));
+      expect(last, findsOneWidget);
+      expect(find.byType(FloatingActionButton), findsOneWidget);
+      expect(tester.getRect(last).bottom, lessThanOrEqualTo(tester.getRect(find.byType(FloatingActionButton)).top));
+      await tester.tap(last);
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(find.byKey(const ValueKey('txn_detail_edit')),200);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('txn_detail_edit')), findsOneWidget);
+      expect(find.byKey(const ValueKey('txn_detail_delete')), findsOneWidget);
     });
   });
 

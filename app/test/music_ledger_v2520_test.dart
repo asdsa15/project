@@ -1,4 +1,9 @@
 import 'package:flutter/material.dart';
+import 'package:just_audio/just_audio.dart';
+import 'package:lifeos_app/services/local_playback.dart';
+import 'package:lifeos_app/services/leisure_remote_service.dart';
+import 'package:lifeos_app/widgets/leisure/synced_lyrics_view.dart';
+import 'package:lifeos_app/pages/leisure/music_player_page.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lifeos_app/pages/action_page.dart';
@@ -15,7 +20,11 @@ import 'package:lifeos_app/widgets/leisure/music_atmosphere_background.dart';
 
 class _FakeLedgerState extends AppState {
   _FakeLedgerState() {
-    currentMember = <String, dynamic>{'id': 'u1', 'name': '甲', 'role': 'member'};
+    currentMember = <String, dynamic>{
+      'id': 'u1',
+      'name': '甲',
+      'role': 'member',
+    };
   }
 
   @override
@@ -54,7 +63,9 @@ Map<String, dynamic> _tx(
   String kind = 'payment',
 }) {
   final now = DateTime.now();
-  final at = occurredAt ?? DateTime(now.year, now.month, now.day, 12).toUtc().toIso8601String();
+  final at =
+      occurredAt ??
+      DateTime(now.year, now.month, now.day, 12).toUtc().toIso8601String();
   return <String, dynamic>{
     'id': id,
     'owner_id': 'u1',
@@ -71,7 +82,163 @@ Map<String, dynamic> _tx(
   };
 }
 
+class _Discovery extends LeisureRemoteService {
+  _Discovery(super.client);
+  final tracks = List.generate(
+    4,
+    (i) => LeisureRemoteTrack(
+      id: 'demo$i',
+      title: ['海岸', '夜行', '午后', '晴空'][i],
+      artist: '示例歌手',
+      album: '',
+      durationSec: 180,
+      streamUrl: '/api/leisure/music/stream/demo$i',
+      provider: 'test',
+    ),
+  );
+  @override
+  Future<({List<MusicChartGroup> charts, List<String> hotKeywords})>
+  fetchMusicCharts({bool refresh = false}) async => (
+    charts: [
+      for (final title in ['热歌榜', '飙升榜', '怀旧精选'])
+        MusicChartGroup(id: title, title: title, subtitle: '测试', items: tracks),
+    ],
+    hotKeywords: <String>[],
+  );
+  @override
+  Future<
+    ({
+      String scene,
+      String title,
+      String subtitle,
+      List<LeisureRemoteTrack> items,
+    })
+  >
+  fetchRecommendations({bool refresh = false}) async =>
+      (scene: 'demo', title: '午后轻听', subtitle: '最近常听', items: tracks);
+}
+
+class _Audio implements AudioPlayer {
+  @override
+  LoopMode get loopMode => LoopMode.all;
+  @override
+  bool get shuffleModeEnabled => false;
+  @override
+  Duration get duration => const Duration(minutes: 3);
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _Playback extends ChangeNotifier implements LocalPlayback {
+  @override
+  final player = _Audio();
+  @override
+  final current = LeisureMediaItem(
+    id: 'demo',
+    memberScope: 'u1',
+    mediaType: 'music',
+    uri: 'file:///demo',
+    displayName: '晴朗海岸 · 示例歌手',
+    durationMs: 180000,
+    updatedAt: 0,
+  );
+  @override
+  final playbackNotice = ValueNotifier<String?>(null);
+  @override
+  final positionListenable = ValueNotifier(const Duration(seconds: 30));
+  @override
+  final durationListenable = ValueNotifier(const Duration(minutes: 3));
+  @override
+  final playingListenable = ValueNotifier(true);
+  @override
+  bool get timerActive => false;
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 void main() {
+  testWidgets('发现榜单预览与播放器切换不移动标题', (tester) async {
+    final state = _FakeLedgerState();
+    final db = LeisureDatabase.memory();
+    addTearDown(db.close);
+    for (final size in [const Size(360, 800), const Size(320, 640)]) {
+      tester.view.physicalSize = size;
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final scale = size.width == 320 ? 1.3 : 1.0;
+      Widget surface(Widget page) => MaterialApp(
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context)
+              .copyWith(textScaler: TextScaler.linear(scale)),
+          child: child!,
+        ),
+        home: page,
+      );
+      await tester.pumpWidget(
+        surface(
+          MusicLibraryPage(
+            state: state,
+            db: db,
+            discoveryService: _Discovery(state.client),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('library_recommend_play_btn')),
+        findsOneWidget,
+      );
+      expect(find.text('热歌榜'), findsOneWidget);
+      await tester.tap(find.text('热歌榜'));
+      await tester.pumpAndSettle();
+      expect(find.text('晴空'), findsWidgets);
+      Navigator.of(tester.element(find.text('晴空').first)).pop();
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(
+        surface(MusicPlayerPage(state: state, playback: _Playback())),
+      );
+      await tester.pumpAndSettle();
+      final title = find.byKey(const ValueKey('music_player_title'));
+      final before = tester.getRect(title);
+      expect(find.byType(SyncedLyricsView), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('music_player_cover_card')));
+      await tester.pump();
+      expect(find.byType(SyncedLyricsView), findsOneWidget);
+      expect(tester.getRect(title), before);
+      await tester.tap(find.text('歌词 · 封面'));
+      await tester.pump();
+      expect(find.byType(SyncedLyricsView), findsNothing);
+      expect(tester.takeException(), isNull);
+    }
+  });
+  testWidgets('净支出按归属隔离，收入与还款不影响消费', (tester) async {
+    final state = _FakeLedgerState()
+      ..transactions = [
+        _tx('a', 80, note: '家庭采购', isShared: 1),
+        _tx('b', 20, note: '个人午餐'),
+        _tx('c', 15, note: '退款到账', isShared: 1, type: 'income', kind: 'refund'),
+        _tx('d', 100, note: '信用卡还款', kind: 'transfer'),
+        {..._tx('e', 30), 'confirm_status': 'pending'},
+        _tx('f', 8000, note: '工资', type: 'income'),
+      ];
+    tester.view.physicalSize = const Size(360, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      MaterialApp(home: ActionPage(state: state, initialTab: 1)),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('¥85.00'), findsOneWidget);
+    expect(find.text('¥65.00'), findsOneWidget);
+    expect(find.text('¥20.00'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('ledger-scope-family')));
+    await tester.pumpAndSettle();
+    expect(find.text('¥65.00'), findsNWidgets(2));
+    await tester.tap(find.byTooltip('隐藏汇总金额'));
+    await tester.pumpAndSettle();
+    expect(find.text('••••'), findsNWidgets(5));
+    expect(tester.takeException(), isNull);
+  });
   group('账本查询解析（精确金额 / 区间 / 模糊 / 归属）', () {
     test('纯数字匹配精确金额分位，不误伤相邻小数', () {
       final spec = parseLedgerQuery('186.6');
@@ -81,7 +248,11 @@ void main() {
       final intSpec = parseLedgerQuery('18');
       expect(ledgerMatchesQuerySpec(_tx('c', 18), intSpec), isTrue);
       expect(ledgerMatchesQuerySpec(_tx('d', 180), intSpec), isFalse);
-      expect(ledgerMatchesQuerySpec(_tx('e', -18), intSpec), isTrue, reason: '按 ABS(amount) 匹配');
+      expect(
+        ledgerMatchesQuerySpec(_tx('e', -18), intSpec),
+        isTrue,
+        reason: '按 ABS(amount) 匹配',
+      );
     });
 
     test('区间支持 - 与 ~ 分隔并按 ABS(amount) BETWEEN', () {
@@ -104,15 +275,33 @@ void main() {
       expect(ledgerMatchesQuerySpec(txA, spec), isTrue);
       expect(ledgerMatchesQuerySpec(txA, spec, scope: 'personal'), isFalse);
       expect(ledgerMatchesQuerySpec(txB, spec, scope: 'family'), isFalse);
-      expect(ledgerMatchesQuerySpec(_tx('r', 20, kind: 'refund', category: '退款'), parseLedgerQuery('退款')), isTrue);
+      expect(
+        ledgerMatchesQuerySpec(
+          _tx('r', 20, kind: 'refund', category: '退款'),
+          parseLedgerQuery('退款'),
+        ),
+        isTrue,
+      );
     });
   });
 
   group('Phase 2 账号隔离：离线 outbox 不串账', () {
     test('mergeReconcile 过滤属于其他成员的 outbox 条目', () {
       final entries = [
-        <String, dynamic>{'op': 'upsert', 'resource': 'transactions', 'id': 'o1', 'status': 'failed', 'payload': {'owner_id': 'u2', 'note': '乙的账单'}},
-        <String, dynamic>{'op': 'upsert', 'resource': 'transactions', 'id': 'o2', 'status': 'failed', 'payload': {'owner_id': 'u1', 'note': '甲的账单'}},
+        <String, dynamic>{
+          'op': 'upsert',
+          'resource': 'transactions',
+          'id': 'o1',
+          'status': 'failed',
+          'payload': {'owner_id': 'u2', 'note': '乙的账单'},
+        },
+        <String, dynamic>{
+          'op': 'upsert',
+          'resource': 'transactions',
+          'id': 'o2',
+          'status': 'failed',
+          'payload': {'owner_id': 'u1', 'note': '甲的账单'},
+        },
       ];
       final r1 = mergeReconcile(outboxEntries: entries, currentMemberId: 'u1');
       expect(r1.needsMe, hasLength(1));
@@ -124,10 +313,21 @@ void main() {
 
   group('音乐分享清洗与内置兜底图', () {
     test('分享文案剥离 URL 取有效歌名', () {
-      expect(extractSongQueryFromShare('分享歌名：\nhttps://v.douyin.com/abc/  \n晴天 - 周杰伦'), '分享歌名：');
-      expect(extractSongQueryFromShare('https://example.com\n《海阔天空》 - Beyond'), '《海阔天空》 - Beyond');
+      expect(
+        extractSongQueryFromShare(
+          '分享歌名：\nhttps://v.douyin.com/abc/  \n晴天 - 周杰伦',
+        ),
+        '分享歌名：',
+      );
+      expect(
+        extractSongQueryFromShare('https://example.com\n《海阔天空》 - Beyond'),
+        '《海阔天空》 - Beyond',
+      );
       expect(kMusicFallbackPresets, hasLength(3));
-      expect(musicFallbackForKey('track1').assetPath, startsWith('assets/music/'));
+      expect(
+        musicFallbackForKey('track1').assetPath,
+        startsWith('assets/music/'),
+      );
       expect(musicFallbackByHour(22).id, 'music_bg_night');
     });
 
@@ -141,26 +341,64 @@ void main() {
   });
 
   group('Phase 1 主账本两行顶栏与跳转', () {
-    Future<void> pumpLedger(WidgetTester tester, _FakeLedgerState state, {double width = 360, double height = 1800}) async {
+    Future<void> pumpLedger(
+      WidgetTester tester,
+      _FakeLedgerState state, {
+      double width = 360,
+      double height = 1800,
+    }) async {
       tester.view.physicalSize = Size(width, height);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
-      await tester.pumpWidget(MaterialApp(home: ActionPage(state: state, initialTab: 1)));
+      await tester.pumpWidget(
+        MaterialApp(home: ActionPage(state: state, initialTab: 1)),
+      );
       await tester.pumpAndSettle();
     }
 
     testWidgets('窄屏 12/01–12/29 自定义区间顶栏全员单行不折行，归属切换生效', (tester) async {
       final state = _FakeLedgerState();
-      final now = DateTime.now();
+      final now = DateTime(2026,12,15);
       state.transactions = [
-        _tx('t1', 50, note: '家庭采购', isShared: 1, occurredAt: DateTime(now.year, now.month, now.day, 10).toUtc().toIso8601String()),
-        _tx('t2', 30, note: '个人午餐', isShared: 0, occurredAt: DateTime(now.year, now.month, now.day, 11).toUtc().toIso8601String()),
+        _tx(
+          't1',
+          50,
+          note: '家庭采购',
+          isShared: 1,
+          occurredAt: DateTime(
+            now.year,
+            now.month,
+            now.day,
+            10,
+          ).toUtc().toIso8601String(),
+        ),
+        _tx(
+          't2',
+          30,
+          note: '个人午餐',
+          isShared: 0,
+          occurredAt: DateTime(
+            now.year,
+            now.month,
+            now.day,
+            11,
+          ).toUtc().toIso8601String(),
+        ),
       ];
       await pumpLedger(tester, state, width: 340);
 
-      expect(find.byKey(const ValueKey('ledger-period-capsule')), findsOneWidget);
-      expect(find.byKey(const ValueKey('ledger-header-search')), findsOneWidget);
-      expect(find.byKey(const ValueKey('ledger-header-reconcile')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('ledger-period-capsule')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('ledger-header-search')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('ledger-header-reconcile')),
+        findsOneWidget,
+      );
       expect(find.text('账本'), findsWidgets);
       expect(tester.takeException(), isNull);
 
@@ -169,11 +407,16 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(LedgerDatePage), findsOneWidget);
       final nav = tester.state<NavigatorState>(find.byType(Navigator).last);
-      nav.pop(LedgerDateSelection(
-        mode: 'custom',
-        anchor: DateTime(2026, 12, 1),
-        range: DateTimeRange(start: DateTime(2026, 12, 1), end: DateTime(2026, 12, 29)),
-      ));
+      nav.pop(
+        LedgerDateSelection(
+          mode: 'custom',
+          anchor: DateTime(2026, 12, 1),
+          range: DateTimeRange(
+            start: DateTime(2026, 12, 1),
+            end: DateTime(2026, 12, 29),
+          ),
+        ),
+      );
       await tester.pumpAndSettle();
 
       final capsuleText = find.descendant(
@@ -184,7 +427,11 @@ void main() {
       expect(widget.data, '12/01–12/29 ▾');
       expect(widget.maxLines, 1);
       expect(widget.softWrap, isFalse);
-      expect(tester.getSize(capsuleText).height, lessThan(24), reason: '12/01–12/29 不得竖排折行');
+      expect(
+        tester.getSize(capsuleText).height,
+        lessThan(24),
+        reason: '12/01–12/29 不得竖排折行',
+      );
 
       // 切到家庭公账只显示 is_shared=1 的记录
       await tester.tap(find.byKey(const ValueKey('ledger-scope-family')));
@@ -202,18 +449,31 @@ void main() {
       final now = DateTime.now();
       final base = DateTime(now.year, now.month, now.day, 6).toUtc();
       state.transactions = [
-        for (var i = 0; i < 45; i++) _tx('tx$i', 10 + i.toDouble(), note: '流水$i', occurredAt: base.subtract(Duration(minutes: i)).toIso8601String()),
+        for (var i = 0; i < 45; i++)
+          _tx(
+            'tx$i',
+            10 + i.toDouble(),
+            note: '流水$i',
+            occurredAt: base.subtract(Duration(minutes: i)).toIso8601String(),
+          ),
       ];
       await pumpLedger(tester, state, width: 400, height: 3400);
       expect(find.byKey(const ValueKey('ledger-tx-tx0')), findsOneWidget);
-      expect(find.byKey(const ValueKey('ledger-tx-tx35')), findsNothing, reason: '首屏只构建前 30 条窗口内流水');
+      expect(
+        find.byKey(const ValueKey('ledger-tx-tx35')),
+        findsNothing,
+        reason: '首屏只构建前 30 条窗口内流水',
+      );
 
       // 点击第一条进账目详情页而非直接弹编辑框
       await tester.tap(find.byKey(const ValueKey('ledger-tx-tx0')));
       await tester.pumpAndSettle();
       expect(find.byType(TxnDetailPage), findsOneWidget);
       expect(find.text('账目详情'), findsOneWidget);
-      expect(find.byKey(const ValueKey('txn_detail_toggle_scope')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('txn_detail_toggle_scope')),
+        findsOneWidget,
+      );
       await tester.pageBack();
       await tester.pumpAndSettle();
 
@@ -223,7 +483,11 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(moreBtn);
       await tester.pumpAndSettle();
-      await tester.scrollUntilVisible(find.byKey(const ValueKey('ledger-tx-tx35')), 200, scrollable: find.byType(Scrollable).first);
+      await tester.scrollUntilVisible(
+        find.byKey(const ValueKey('ledger-tx-tx35')),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
       expect(find.byKey(const ValueKey('ledger-tx-tx35')), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
@@ -239,26 +503,51 @@ void main() {
       tester.view.physicalSize = const Size(400, 1200);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
-      await tester.pumpWidget(MaterialApp(home: LedgerSearchPage(state: state, useRemote: false)));
+      await tester.pumpWidget(
+        MaterialApp(home: LedgerSearchPage(state: state, useRemote: false)),
+      );
       await tester.pumpAndSettle();
 
-      await tester.enterText(find.byKey(const ValueKey('ledger_search_input')), '186.6');
+      await tester.enterText(
+        find.byKey(const ValueKey('ledger_search_input')),
+        '186.6',
+      );
       await tester.pump(const Duration(milliseconds: 350));
       await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('ledger_search_item_s1')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('ledger_search_item_s1')),
+        findsOneWidget,
+      );
       expect(find.byKey(const ValueKey('ledger_search_item_s4')), findsNothing);
-      expect(tester.widget<Text>(find.byKey(const ValueKey('ledger_search_summary'))).data, contains('命中 1 笔'));
+      expect(
+        tester
+            .widget<Text>(find.byKey(const ValueKey('ledger_search_summary')))
+            .data,
+        contains('命中 1 笔'),
+      );
 
-      await tester.enterText(find.byKey(const ValueKey('ledger_search_input')), '100-250');
+      await tester.enterText(
+        find.byKey(const ValueKey('ledger_search_input')),
+        '100-250',
+      );
       await tester.pump(const Duration(milliseconds: 350));
       await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('ledger_search_item_s1')), findsOneWidget);
-      expect(find.byKey(const ValueKey('ledger_search_item_s3')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('ledger_search_item_s1')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('ledger_search_item_s3')),
+        findsOneWidget,
+      );
       expect(find.byKey(const ValueKey('ledger_search_item_s2')), findsNothing);
 
       // 叠加金额段 ¥50以下 后无命中，再切回全部金额
-      await tester.tap(find.byKey(const ValueKey('ledger_search_band_under50')));
+      await tester.tap(
+        find.byKey(const ValueKey('ledger_search_band_under50')),
+      );
       await tester.pumpAndSettle();
+      expect(find.textContaining('命中 0 笔'), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('ledger_search_band_all')));
       await tester.pumpAndSettle();
 
@@ -268,9 +557,15 @@ void main() {
       await tester.pageBack();
       await tester.pumpAndSettle();
       expect(find.byType(LedgerSearchPage), findsOneWidget);
-      final inputField = tester.widget<TextField>(find.byKey(const ValueKey('ledger_search_input')));
+      final inputField = tester.widget<TextField>(
+        find.byKey(const ValueKey('ledger_search_input')),
+      );
       expect(inputField.controller!.text, '100-250');
-      expect(find.byKey(const ValueKey('ledger_search_item_s3')), findsOneWidget, reason: '返回后筛选条件不丢');
+      expect(
+        find.byKey(const ValueKey('ledger_search_item_s3')),
+        findsOneWidget,
+        reason: '返回后筛选条件不丢',
+      );
     });
   });
 
@@ -279,7 +574,11 @@ void main() {
       final db = LeisureDatabase.memory();
       addTearDown(db.close);
       final state = _FakeLedgerState();
-      await tester.pumpWidget(MaterialApp(home: MusicLibraryPage(state: state, db: db)));
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MusicLibraryPage(state: state, db: db),
+        ),
+      );
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('music_home_tab_0')), findsOneWidget);
       expect(find.byKey(const ValueKey('music_home_tab_1')), findsOneWidget);
@@ -292,7 +591,7 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('music_home_tab_2')));
       await tester.pumpAndSettle();
       expect(find.text('家庭共享歌单'), findsOneWidget);
-      expect(find.text('外部导入歌单'), findsOneWidget);
+      expect(find.text('我的歌单'), findsOneWidget);
 
       await tester.tap(find.byKey(const ValueKey('music_import_playlist_btn')));
       await tester.pumpAndSettle();
@@ -307,7 +606,10 @@ void main() {
       await tester.pumpWidget(MaterialApp(home: MusicSearchPage(state: state)));
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('music_recognize_btn')), findsNothing);
-      expect(find.byKey(const ValueKey('music_search_page_input')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('music_search_page_input')),
+        findsOneWidget,
+      );
     });
   });
 }

@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:typed_data';
 
-
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:just_audio/just_audio.dart';
@@ -43,8 +42,10 @@ String? _kugouHashOf(LeisureMediaItem track) {
   if (track.id.startsWith('remote-kugou-')) {
     return track.id.substring('remote-kugou-'.length);
   }
-  final m = RegExp(r'kugou(?::|%3A)([A-Za-z0-9]+)', caseSensitive: false)
-      .firstMatch(track.uri);
+  final m = RegExp(
+    r'kugou(?::|%3A)([A-Za-z0-9]+)',
+    caseSensitive: false,
+  ).firstMatch(track.uri);
   return m?.group(1);
 }
 
@@ -56,21 +57,26 @@ class MusicPlayerPage extends StatefulWidget {
   const MusicPlayerPage({
     super.key,
     required this.state,
+    this.playback,
     this.onToggleFavorite,
     this.onSelectQueueTrack,
   });
 
   final AppState state;
+  final LocalPlayback? playback;
   final Future<void> Function(LeisureMediaItem track)? onToggleFavorite;
-  final Future<void> Function(List<LeisureMediaItem> queue, LeisureMediaItem track)?
-      onSelectQueueTrack;
+  final Future<void> Function(
+    List<LeisureMediaItem> queue,
+    LeisureMediaItem track,
+  )?
+  onSelectQueueTrack;
 
   @override
   State<MusicPlayerPage> createState() => _MusicPlayerPageState();
 }
 
 class _MusicPlayerPageState extends State<MusicPlayerPage> {
-  final _audio = LocalPlayback.instance;
+  late final _audio = widget.playback ?? LocalPlayback.instance;
   final _picker = ImagePicker();
 
   String? _loadedTrackId;
@@ -116,7 +122,9 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
 
   void _onCoverCacheChanged() {
     final cur = _audio.current;
-    final cached = cur != null ? MusicCoverCache.instance.getCover(cur.id) : null;
+    final cached = cur != null
+        ? MusicCoverCache.instance.getCover(cur.id)
+        : null;
     if (cached != null && cached != _coverUrl && mounted) {
       setState(() => _coverUrl = cached);
     }
@@ -181,8 +189,12 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
         durationMs: _audio.player?.duration?.inMilliseconds ?? track.durationMs,
       );
       if (!mounted || _audio.current?.id != track.id) return;
-      final parsed = res.lrc.isNotEmpty ? parseLrcLines(res.lrc) : const <LrcLine>[];
-      final resolvedCover = res.coverUrl.trim().isNotEmpty ? res.coverUrl.trim() : cachedCover;
+      final parsed = res.lrc.isNotEmpty
+          ? parseLrcLines(res.lrc)
+          : const <LrcLine>[];
+      final resolvedCover = res.coverUrl.trim().isNotEmpty
+          ? res.coverUrl.trim()
+          : cachedCover;
       if (resolvedCover.isNotEmpty) {
         MusicCoverCache.instance.putCover(track.id, resolvedCover);
       }
@@ -264,7 +276,8 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
             coverUrl: _coverUrl,
             trackKey: _audio.current?.id ?? '',
             onAccentChanged: (c) {
-              if (mounted && _accentColor != c) setState(() => _accentColor = c);
+              if (mounted && _accentColor != c)
+                setState(() => _accentColor = c);
             },
           ),
         ],
@@ -281,7 +294,8 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
           errorBuilder: (_, _, _) => ColoredBox(color: baseColor),
         );
       }
-    } else if (cfg.mode == MusicBackgroundMode.custom && cfg.customUrl.isNotEmpty) {
+    } else if (cfg.mode == MusicBackgroundMode.custom &&
+        cfg.customUrl.isNotEmpty) {
       final fullUrl = _resolveServerUrl(cfg.customUrl);
       imageLayer = Image.network(
         fullUrl,
@@ -447,7 +461,9 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
     );
   }
 
-  Future<void> _pickAndCropCustomBackground(MusicBackgroundConfig current) async {
+  Future<void> _pickAndCropCustomBackground(
+    MusicBackgroundConfig current,
+  ) async {
     final picked = await _picker.pickImage(
       source: ImageSource.gallery,
       maxWidth: 1600,
@@ -458,7 +474,9 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
     if (bytes.isEmpty || !mounted) return;
     final mime = picked.name.toLowerCase().endsWith('.png')
         ? 'image/png'
-        : (picked.name.toLowerCase().endsWith('.webp') ? 'image/webp' : 'image/jpeg');
+        : (picked.name.toLowerCase().endsWith('.webp')
+              ? 'image/webp'
+              : 'image/jpeg');
 
     final cropped = await _showCropPositionDialog(
       bytes: bytes,
@@ -476,7 +494,10 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
     }
 
     try {
-      final url = await widget.state.uploadMusicBackgroundImage(bytes, mime: mime);
+      final url = await widget.state.uploadMusicBackgroundImage(
+        bytes,
+        mime: mime,
+      );
       final next = current.copyWith(
         mode: MusicBackgroundMode.custom,
         customUrl: url,
@@ -486,21 +507,19 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
       );
       await widget.state.saveMusicBackgroundConfig(next);
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('已应用自定义背景并同步到账号')),
-        );
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('已应用自定义背景并同步到账号')));
       }
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('上传自定义背景失败：$e')),
-        );
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('上传自定义背景失败：$e')));
       }
     }
   }
 
   Future<({double alignX, double alignY, MusicBackgroundTone tone})?>
-      _showCropPositionDialog({
+  _showCropPositionDialog({
     required Uint8List bytes,
     required double initialAlignX,
     required double initialAlignY,
@@ -509,7 +528,9 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
     var ax = initialAlignX;
     var ay = initialAlignY;
     var tone = initialTone;
-    return showDialog<({double alignX, double alignY, MusicBackgroundTone tone})>(
+    return showDialog<
+      ({double alignX, double alignY, MusicBackgroundTone tone})
+    >(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDlg) => AlertDialog(
@@ -548,10 +569,11 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                             alignment: Alignment(ax, ay),
                           ),
                           ColoredBox(
-                            color: (tone == MusicBackgroundTone.dark
-                                    ? Colors.black
-                                    : Colors.white)
-                                .withValues(alpha: 0.35),
+                            color:
+                                (tone == MusicBackgroundTone.dark
+                                        ? Colors.black
+                                        : Colors.white)
+                                    .withValues(alpha: 0.35),
                           ),
                           Center(
                             child: Text(
@@ -595,7 +617,8 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
               child: const Text('取消'),
             ),
             FilledButton(
-              onPressed: () => Navigator.pop(ctx, (alignX: ax, alignY: ay, tone: tone)),
+              onPressed: () =>
+                  Navigator.pop(ctx, (alignX: ax, alignY: ay, tone: tone)),
               child: const Text('确认使用'),
             ),
           ],
@@ -653,10 +676,14 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                       if (nextMode == MusicBackgroundMode.builtin &&
                           _builtinPresets.isNotEmpty &&
                           cfg.presetId.isEmpty) {
-                        unawaited(apply(cfg.copyWith(
-                          mode: nextMode,
-                          presetId: _builtinPresets.first.id,
-                        )));
+                        unawaited(
+                          apply(
+                            cfg.copyWith(
+                              mode: nextMode,
+                              presetId: _builtinPresets.first.id,
+                            ),
+                          ),
+                        );
                       } else {
                         unawaited(apply(cfg.copyWith(mode: nextMode)));
                       }
@@ -666,7 +693,10 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                   if (cfg.mode == MusicBackgroundMode.cover)
                     Text(
                       '自动提取当前曲目真实封面并做柔和模糊氛围，换歌自动切换；无封面时采用克制纯色兜底。',
-                      style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: cs.onSurfaceVariant,
+                      ),
                     ),
                   if (cfg.mode == MusicBackgroundMode.builtin) ...[
                     if (_builtinPresets.isEmpty)
@@ -679,7 +709,10 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                         ),
                         child: Text(
                           '内置背景图包（music-backgrounds.zip）尚未导入工程资源目录，导入后将自动显示全部 9 张暗/浅内置场景图。',
-                          style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: cs.onSurfaceVariant,
+                          ),
                         ),
                       )
                     else
@@ -691,13 +724,18 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                           separatorBuilder: (_, _) => const SizedBox(width: 10),
                           itemBuilder: (_, i) {
                             final preset = _builtinPresets[i];
-                            final selected = cfg.presetId == preset.id ||
+                            final selected =
+                                cfg.presetId == preset.id ||
                                 (cfg.presetId.isEmpty && i == 0);
                             return GestureDetector(
-                              onTap: () => unawaited(apply(cfg.copyWith(
-                                mode: MusicBackgroundMode.builtin,
-                                presetId: preset.id,
-                              ))),
+                              onTap: () => unawaited(
+                                apply(
+                                  cfg.copyWith(
+                                    mode: MusicBackgroundMode.builtin,
+                                    presetId: preset.id,
+                                  ),
+                                ),
+                              ),
                               child: SizedBox(
                                 width: 82,
                                 child: Column(
@@ -705,9 +743,13 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                                     Expanded(
                                       child: Container(
                                         decoration: BoxDecoration(
-                                          borderRadius: BorderRadius.circular(12),
+                                          borderRadius: BorderRadius.circular(
+                                            12,
+                                          ),
                                           border: Border.all(
-                                            color: selected ? cs.primary : cs.outlineVariant,
+                                            color: selected
+                                                ? cs.primary
+                                                : cs.outlineVariant,
                                             width: selected ? 2.2 : 1,
                                           ),
                                         ),
@@ -715,20 +757,29 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                                         child: Stack(
                                           fit: StackFit.expand,
                                           children: [
-                                            Image.asset(preset.assetPath, fit: BoxFit.cover),
+                                            Image.asset(
+                                              preset.assetPath,
+                                              fit: BoxFit.cover,
+                                            ),
                                             Positioned(
                                               right: 4,
                                               top: 4,
                                               child: Container(
-                                                padding: const EdgeInsets.symmetric(
-                                                  horizontal: 5,
-                                                  vertical: 2,
-                                                ),
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                      horizontal: 5,
+                                                      vertical: 2,
+                                                    ),
                                                 decoration: BoxDecoration(
                                                   color: preset.isDark
-                                                      ? Colors.black.withValues(alpha: 0.65)
-                                                      : Colors.white.withValues(alpha: 0.80),
-                                                  borderRadius: BorderRadius.circular(6),
+                                                      ? Colors.black.withValues(
+                                                          alpha: 0.65,
+                                                        )
+                                                      : Colors.white.withValues(
+                                                          alpha: 0.80,
+                                                        ),
+                                                  borderRadius:
+                                                      BorderRadius.circular(6),
                                                 ),
                                                 child: Text(
                                                   preset.isDark ? '暗' : '浅',
@@ -753,8 +804,9 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                                       overflow: TextOverflow.ellipsis,
                                       style: TextStyle(
                                         fontSize: 11,
-                                        fontWeight:
-                                            selected ? FontWeight.w700 : FontWeight.w500,
+                                        fontWeight: selected
+                                            ? FontWeight.w700
+                                            : FontWeight.w500,
                                       ),
                                     ),
                                   ],
@@ -774,8 +826,13 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                               Navigator.pop(ctx);
                               unawaited(_pickAndCropCustomBackground(cfg));
                             },
-                            icon: const Icon(Icons.photo_library_outlined, size: 18),
-                            label: Text(cfg.customUrl.isEmpty ? '从相册选图并裁剪' : '重新选图'),
+                            icon: const Icon(
+                              Icons.photo_library_outlined,
+                              size: 18,
+                            ),
+                            label: Text(
+                              cfg.customUrl.isEmpty ? '从相册选图并裁剪' : '重新选图',
+                            ),
                           ),
                         ),
                       ],
@@ -786,22 +843,35 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                         children: [
                           Text(
                             '文字明暗',
-                            style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: cs.onSurfaceVariant,
+                            ),
                           ),
                           const Spacer(),
                           ChoiceChip(
                             label: const Text('深底白字'),
-                            selected: cfg.customTone == MusicBackgroundTone.dark,
+                            selected:
+                                cfg.customTone == MusicBackgroundTone.dark,
                             onSelected: (_) => unawaited(
-                              apply(cfg.copyWith(customTone: MusicBackgroundTone.dark)),
+                              apply(
+                                cfg.copyWith(
+                                  customTone: MusicBackgroundTone.dark,
+                                ),
+                              ),
                             ),
                           ),
                           const SizedBox(width: 8),
                           ChoiceChip(
                             label: const Text('浅底深字'),
-                            selected: cfg.customTone == MusicBackgroundTone.light,
+                            selected:
+                                cfg.customTone == MusicBackgroundTone.light,
                             onSelected: (_) => unawaited(
-                              apply(cfg.copyWith(customTone: MusicBackgroundTone.light)),
+                              apply(
+                                cfg.copyWith(
+                                  customTone: MusicBackgroundTone.light,
+                                ),
+                              ),
                             ),
                           ),
                         ],
@@ -813,7 +883,10 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                     children: [
                       Text(
                         '遮罩浓度',
-                        style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: cs.onSurfaceVariant,
+                        ),
                       ),
                       Expanded(
                         child: Slider(
@@ -824,7 +897,8 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                             cfg = cfg.copyWith(scrim: v);
                             setSheet(() {});
                           },
-                          onChangeEnd: (v) => unawaited(apply(cfg.copyWith(scrim: v))),
+                          onChangeEnd: (v) =>
+                              unawaited(apply(cfg.copyWith(scrim: v))),
                         ),
                       ),
                       SizedBox(
@@ -832,7 +906,10 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                         child: Text(
                           '${(cfg.scrim * 100).round()}%',
                           textAlign: TextAlign.end,
-                          style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: cs.onSurfaceVariant,
+                          ),
                         ),
                       ),
                     ],
@@ -855,7 +932,10 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
           mainAxisSize: MainAxisSize.min,
           children: [
             const ListTile(
-              title: Text('定时停止播放', style: TextStyle(fontWeight: FontWeight.w700)),
+              title: Text(
+                '定时停止播放',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
             ),
             for (final mins in const [15, 30, 45, 60])
               ListTile(
@@ -864,9 +944,9 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                 onTap: () {
                   _audio.sleepAfter(mins);
                   Navigator.pop(ctx);
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(content: Text('已设置 $mins 分钟后自动暂停')),
-                  );
+                  ScaffoldMessenger.of(
+                    context,
+                  ).showSnackBar(SnackBar(content: Text('已设置 $mins 分钟后自动暂停')));
                 },
               ),
             if (_audio.timerActive)
@@ -904,7 +984,10 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                   children: [
                     Text(
                       '当前播放列表 (${queue.length})',
-                      style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+                      style: const TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w700,
+                      ),
                     ),
                   ],
                 ),
@@ -930,7 +1013,9 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
-                          fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                          fontWeight: active
+                              ? FontWeight.w700
+                              : FontWeight.w500,
                           color: active ? cs.primary : cs.onSurface,
                         ),
                       ),
@@ -946,7 +1031,9 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                         if (widget.onSelectQueueTrack != null) {
                           unawaited(widget.onSelectQueueTrack!(queue, item));
                         } else {
-                          unawaited(_audio.player?.seek(Duration.zero, index: i));
+                          unawaited(
+                            _audio.player?.seek(Duration.zero, index: i),
+                          );
                           unawaited(_audio.player?.play());
                         }
                       },
@@ -979,12 +1066,12 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
     final parts = _splitTitleArtist(track.displayName);
     final isRepeatOne = player.loopMode == LoopMode.one;
     final isShuffle = player.shuffleModeEnabled;
-    final screenH = MediaQuery.sizeOf(context).height;
-    final coverSize = (screenH * 0.31).clamp(184.0, 268.0);
 
     return Scaffold(
       extendBodyBehindAppBar: true,
-      backgroundColor: isDarkBg ? const Color(0xFF14181F) : const Color(0xFFF3F2EE),
+      backgroundColor: isDarkBg
+          ? const Color(0xFF14181F)
+          : const Color(0xFFF3F2EE),
       body: Stack(
         fit: StackFit.expand,
         children: [
@@ -1008,70 +1095,73 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                       ),
                       Expanded(
                         child: Center(
-                          child: Text(
-                            _lyricSource == 'kugou'
-                                ? '酷狗歌词'
-                                : _lyricSource == 'lrclib'
-                                    ? 'LRCLIB 歌词'
-                                    : (cfg.mode == MusicBackgroundMode.cover
-                                        ? '正在播放'
-                                        : cfg.mode.label),
-                            style: TextStyle(
-                              fontSize: 12,
-                              letterSpacing: 0.6,
-                              color: fgMuted,
+                          child: TextButton(
+                            onPressed: () => setState(
+                              () => _lyricsExpanded = !_lyricsExpanded,
+                            ),
+                            child: Text(
+                              _lyricsExpanded ? '歌词 · 封面' : '封面 · 歌词',
+                              style: TextStyle(color: fg),
                             ),
                           ),
                         ),
                       ),
-                      IconButton(
-                        key: const ValueKey('music_player_bg_btn'),
-                        tooltip: '播放器背景',
-                        icon: Icon(Icons.wallpaper_rounded, size: 21, color: fg),
-                        onPressed: _showBackgroundSheet,
-                      ),
-                      IconButton(
-                        tooltip: '定时关闭',
-                        icon: Icon(
-                          _audio.timerActive
-                              ? Icons.bedtime_rounded
-                              : Icons.bedtime_outlined,
-                          size: 21,
-                          color: _audio.timerActive ? fg : fgMuted,
-                        ),
-                        onPressed: _showSleepSheet,
-                      ),
-                      IconButton(
-                        tooltip: '重新匹配歌词',
-                        icon: Icon(Icons.lyrics_outlined, size: 21, color: fgMuted),
-                        onPressed: _loadingLyrics
-                            ? null
-                            : () => _fetchLyricsForCurrent(force: true),
+                      PopupMenuButton<VoidCallback>(
+                        tooltip: '更多',
+                        icon: Icon(Icons.more_horiz, color: fg),
+                        onSelected: (action) => action(),
+                        itemBuilder: (_) => [
+                          PopupMenuItem(
+                            value: _showBackgroundSheet,
+                            child: const Text('播放器背景'),
+                          ),
+                          PopupMenuItem(
+                            value: _showSleepSheet,
+                            child: Text(_audio.timerActive ? '定时已开启' : '定时关闭'),
+                          ),
+                          PopupMenuItem(
+                            value: () => _fetchLyricsForCurrent(force: true),
+                            child: Text('重新匹配歌词 · $_lyricSource'),
+                          ),
+                        ],
                       ),
                     ],
                   ),
                 ),
 
-                // 视觉中心：封面（点击可展开沉浸全屏歌词）
-                AnimatedCrossFade(
-                  duration: const Duration(milliseconds: 240),
-                  crossFadeState: _lyricsExpanded
-                      ? CrossFadeState.showSecond
-                      : CrossFadeState.showFirst,
-                  firstChild: Padding(
-                    padding: const EdgeInsets.only(top: 10, bottom: 14),
-                    child: Center(
-                      child: _buildCoverVisual(
-                        title: parts.title,
-                        artist: parts.artist,
-                        isDarkBg: isDarkBg,
-                        size: coverSize,
-                      ),
-                    ),
+                Expanded(
+                  child: LayoutBuilder(
+                    builder: (context, constraints) {
+                      if (_lyricsExpanded)
+                        return ValueListenableBuilder<Duration>(
+                          valueListenable: _audio.positionListenable,
+                          builder: (context, pos, _) {
+                            return SyncedLyricsView(
+                              lines: _lrcLines,
+                              position: pos,
+                              isDarkBackground: isDarkBg,
+                              plainLyrics: _plainLyrics,
+                              loading: _loadingLyrics,
+                              activeFontSize: 20,
+                              onSeek: (d) => _audio.seek(d),
+                              onRetryMatch: () =>
+                                  _fetchLyricsForCurrent(force: true),
+                            );
+                          },
+                        );
+                      final size = (constraints.biggest.shortestSide - 32)
+                          .clamp(0.0, 268.0);
+                      return Center(
+                        child: _buildCoverVisual(
+                          title: parts.title,
+                          artist: parts.artist,
+                          isDarkBg: isDarkBg,
+                          size: size,
+                        ),
+                      );
+                    },
                   ),
-                  secondChild: const SizedBox(height: 6),
                 ),
-
                 // 歌名 / 歌手（全页唯一一处）+ 喜欢按钮 + 切换封面/歌词按钮
                 Padding(
                   padding: const EdgeInsets.fromLTRB(24, 0, 16, 6),
@@ -1098,23 +1188,14 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                                 parts.artist,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: TextStyle(fontSize: 13.5, color: fgMuted),
+                                style: TextStyle(
+                                  fontSize: 13.5,
+                                  color: fgMuted,
+                                ),
                               ),
                             ],
                           ],
                         ),
-                      ),
-                      IconButton(
-                        tooltip: _lyricsExpanded ? '显示封面' : '全屏歌词',
-                        icon: Icon(
-                          _lyricsExpanded
-                              ? Icons.album_outlined
-                              : Icons.fullscreen_rounded,
-                          size: 22,
-                          color: fgMuted,
-                        ),
-                        onPressed: () =>
-                            setState(() => _lyricsExpanded = !_lyricsExpanded),
                       ),
                       if (widget.onToggleFavorite != null)
                         IconButton(
@@ -1123,7 +1204,9 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                             track.favorite
                                 ? Icons.favorite_rounded
                                 : Icons.favorite_border_rounded,
-                            color: track.favorite ? const Color(0xFFFF5A6E) : fgMuted,
+                            color: track.favorite
+                                ? const Color(0xFFFF5A6E)
+                                : fgMuted,
                           ),
                           onPressed: () async {
                             await widget.onToggleFavorite!(track);
@@ -1131,25 +1214,6 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                           },
                         ),
                     ],
-                  ),
-                ),
-
-                // 无边框沉浸歌词区（手滑不拉回 + 真实行高不漂移 + 上下渐隐 + ValueNotifier 局部进度驱动）
-                Expanded(
-                  child: ValueListenableBuilder<Duration>(
-                    valueListenable: _audio.positionListenable,
-                    builder: (context, pos, _) {
-                      return SyncedLyricsView(
-                        lines: _lrcLines,
-                        position: pos,
-                        isDarkBackground: isDarkBg,
-                        plainLyrics: _plainLyrics,
-                        loading: _loadingLyrics,
-                        activeFontSize: 20,
-                        onSeek: (d) => _audio.seek(d),
-                        onRetryMatch: () => _fetchLyricsForCurrent(force: true),
-                      );
-                    },
                   ),
                 ),
 
@@ -1164,34 +1228,38 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                           final total = durValue.inMilliseconds > 0
                               ? durValue
                               : (player.duration ??
-                                  Duration(
-                                    milliseconds:
-                                        track.durationMs > 0 ? track.durationMs : 0,
-                                  ));
+                                    Duration(
+                                      milliseconds: track.durationMs > 0
+                                          ? track.durationMs
+                                          : 0,
+                                    ));
                           final maxMs = total.inMilliseconds > 0
                               ? total.inMilliseconds.toDouble()
                               : 1.0;
                           return ValueListenableBuilder<Duration>(
                             valueListenable: _audio.positionListenable,
                             builder: (context, posValue, _) {
-                              final currentMs = (_draggingMs ??
-                                      posValue.inMilliseconds.toDouble())
-                                  .clamp(0.0, maxMs);
+                              final currentMs =
+                                  (_draggingMs ??
+                                          posValue.inMilliseconds.toDouble())
+                                      .clamp(0.0, maxMs);
                               return Column(
                                 children: [
                                   SliderTheme(
                                     data: SliderTheme.of(context).copyWith(
                                       trackHeight: 3.2,
                                       activeTrackColor: _accentColor,
-                                      inactiveTrackColor:
-                                          fg.withValues(alpha: 0.22),
+                                      inactiveTrackColor: fg.withValues(
+                                        alpha: 0.22,
+                                      ),
                                       thumbColor: _accentColor,
                                       thumbShape: const RoundSliderThumbShape(
                                         enabledThumbRadius: 6,
                                       ),
-                                      overlayShape: const RoundSliderOverlayShape(
-                                        overlayRadius: 14,
-                                      ),
+                                      overlayShape:
+                                          const RoundSliderOverlayShape(
+                                            overlayRadius: 14,
+                                          ),
                                     ),
                                     child: Slider(
                                       key: const ValueKey(
@@ -1201,13 +1269,18 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                                       min: 0,
                                       max: maxMs,
                                       onChanged: total.inMilliseconds > 0
-                                          ? (v) => setState(() => _draggingMs = v)
+                                          ? (v) =>
+                                                setState(() => _draggingMs = v)
                                           : null,
                                       onChangeEnd: total.inMilliseconds > 0
                                           ? (v) async {
-                                              setState(() => _draggingMs = null);
+                                              setState(
+                                                () => _draggingMs = null,
+                                              );
                                               await _audio.seek(
-                                                Duration(milliseconds: v.round()),
+                                                Duration(
+                                                  milliseconds: v.round(),
+                                                ),
                                               );
                                             }
                                           : null,
@@ -1266,8 +1339,8 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                               isShuffle
                                   ? Icons.shuffle_rounded
                                   : (isRepeatOne
-                                      ? Icons.repeat_one_rounded
-                                      : Icons.repeat_rounded),
+                                        ? Icons.repeat_one_rounded
+                                        : Icons.repeat_rounded),
                               color: (isShuffle || isRepeatOne) ? fg : fgMuted,
                             ),
                             onPressed: () async {

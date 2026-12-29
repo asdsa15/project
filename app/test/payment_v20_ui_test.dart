@@ -111,6 +111,8 @@ void main() {
 
     await _pumpAction(tester, state);
     expect(tester.takeException(), isNull);
+      await tester.tap(find.byKey(const ValueKey('ledger-reconcile-entry')));
+      await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('ledger-pending-p1')), findsOneWidget);
     final meta = tester.widget<Text>(find.byKey(const ValueKey('ledger-pending-meta-p1'))).data ?? '';
     expect(meta, contains('来源 解析'));
@@ -133,6 +135,8 @@ void main() {
     state.transactions = [_pendingTx(id: 'p1')];
 
     await _pumpAction(tester, state);
+      await tester.tap(find.byKey(const ValueKey('ledger-reconcile-entry')));
+      await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('ledger-not-bill-p1')));
     await tester.pumpAndSettle();
     expect(state.rejectCalls, ['p1']);
@@ -185,7 +189,9 @@ void main() {
     ];
     await _pumpAction(tester, state);
 
-    await tester.tap(find.byKey(const ValueKey('ledger-edit-tx1')));
+    await tester.tap(find.byKey(const ValueKey('ledger-tx-tx1')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('txn_detail_edit')));
     await tester.pumpAndSettle();
     expect(find.text('编辑账单'), findsOneWidget);
     // 分类未改变时不显示学习勾选
@@ -255,7 +261,9 @@ void main() {
     ];
     await _pumpAction(tester, state);
 
-    await tester.tap(find.byKey(const ValueKey('ledger-edit-tx1')));
+    await tester.tap(find.byKey(const ValueKey('ledger-tx-tx1')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('txn_detail_edit')));
     await tester.pumpAndSettle();
     await tester.tap(find.widgetWithText(ChoiceChip, '交通'));
     await tester.pumpAndSettle();
@@ -281,7 +289,7 @@ void main() {
     expect(state.learnCalls, isEmpty);
 
     // 取消只放弃规则；本笔已保存并关闭编辑面板。重新打开改到另一分类再选择学习。
-    await tester.tap(find.byKey(const ValueKey('ledger-edit-tx1')));
+    await tester.tap(find.byKey(const ValueKey('txn_detail_edit')));
     await tester.pumpAndSettle();
     await tester.tap(find.widgetWithText(ChoiceChip, '购物'));
     await tester.pumpAndSettle();

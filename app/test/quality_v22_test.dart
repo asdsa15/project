@@ -402,7 +402,7 @@ void main() {
       // 记账 Tab：R4 修复后只保留常驻区「记一笔」一处主操作，不渲染重复 FAB。
       await tester.tap(find.text('记账'));
       await tester.pumpAndSettle();
-      expect(find.byType(FloatingActionButton), findsNothing);
+      expect(find.byType(FloatingActionButton), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('ledger-quick-add')));
       await tester.pumpAndSettle();
       expect(find.text('记一笔（个人私密账本）'), findsOneWidget);
@@ -495,29 +495,27 @@ void main() {
       expect(find.byKey(const ValueKey('ledger-tx-tx1')), findsOneWidget);
       expect(find.byKey(const ValueKey('ledger-tx-tx2')), findsOneWidget);
 
-      await tester.enterText(find.byKey(const ValueKey('ledger-search-field')), '工资');
+      await tester.tap(find.byKey(const ValueKey('ledger-header-search')));
       await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('ledger-tx-tx2')), findsOneWidget);
-      expect(find.byKey(const ValueKey('ledger-tx-tx1')), findsNothing);
-      expect(find.byKey(const ValueKey('ledger-tx-tx3')), findsNothing);
-      expect(
-        tester.widget<Text>(find.byKey(const ValueKey('ledger-total-expense'))).data,
-        '¥0.00',
-      );
-      expect(
-        tester.widget<Text>(find.byKey(const ValueKey('ledger-total-income'))).data,
-        '¥20,000.00',
-      );
-      // 搜索与筛选叠加：切到支出后无匹配。
-      await tester.tap(find.byKey(const ValueKey('ledger-filter-expense')));
+      final field = find.byKey(const ValueKey('ledger_search_input'));
+      await tester.enterText(field,'工资');
+      await tester.pump(const Duration(milliseconds:350));
       await tester.pumpAndSettle();
-      expect(find.text('没有匹配「工资」的账单'), findsOneWidget);
-
-      // 清空搜索恢复支出条目。
-      await tester.tap(find.byKey(const ValueKey('ledger-search-clear')));
+      expect(find.byKey(const ValueKey('ledger_search_item_tx2')),findsOneWidget);
+      expect(find.byKey(const ValueKey('ledger_search_item_tx1')),findsNothing);
+      expect(find.byKey(const ValueKey('ledger_search_item_tx3')),findsNothing);
+      expect(find.textContaining('命中 1 笔 · 净支出 ¥0.00'),findsOneWidget);
+      expect(find.textContaining('20000.00'),findsWidgets);
+      await tester.tap(find.text('全部收支'));
       await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('ledger-tx-tx1')), findsOneWidget);
-      expect(find.byKey(const ValueKey('ledger-tx-tx3')), findsOneWidget);
+      await tester.tap(find.text('支出').last);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('没有匹配的账单'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('ledger_search_clear_btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('ledger_search_item_tx1')), findsOneWidget);
+      expect(find.byKey(const ValueKey('ledger_search_item_tx3')), findsOneWidget);
+      expect(find.byKey(const ValueKey('ledger_search_item_tx2')), findsNothing);
       expect(find.byKey(const ValueKey('ledger-tx-tx2')), findsNothing);
       expect(tester.takeException(), isNull);
     });
@@ -527,6 +525,9 @@ void main() {
       final state = _ActionFakeState();
       state.transactions = [_pendingTx(id: 'p1')];
       await tester.pumpWidget(MaterialApp(home: ActionPage(state: state, initialTab: 1)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('ledger-reconcile-entry')));
+      await tester.pumpAndSettle();
       await tester.pumpAndSettle();
 
       await tester.ensureVisible(find.byKey(const ValueKey('ledger-confirm-pending-p1')));
@@ -552,6 +553,9 @@ void main() {
       await tester.pumpWidget(MaterialApp(home: ActionPage(state: state, initialTab: 1)));
       await tester.pumpAndSettle();
 
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('ledger-reconcile-entry')));
+      await tester.pumpAndSettle();
       await tester.ensureVisible(find.byKey(const ValueKey('ledger-confirm-all-pending')));
       await tester.tap(find.byKey(const ValueKey('ledger-confirm-all-pending')));
       await tester.pumpAndSettle();

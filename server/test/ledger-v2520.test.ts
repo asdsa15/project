@@ -445,3 +445,89 @@ test('v2.5.20 严格成员隔离：他人 summary/列表/共享标记记录均�
   })).json();
   assertIds(aFam, ['iso-a1']);
 });
+
+test('已确认账本按分聚合，跨页同日小计与归属一致', async () => {
+  const {db,admin,app} = await setupEnv();
+  const base = {ownerId:admin.id,occurredAt:'2026-12-28T16:00:00.000Z',type:'expense' as const};
+  seedTxn(db,{...base,id:'family',amount:80,isShared:1});
+  seedTxn(db,{...base,id:'personal',amount:20});
+  seedTxn(db,{...base,id:'refund',amount:15,isShared:1,type:'income',kind:'refund'});
+  seedTxn(db,{...base,id:'repayment',amount:100,kind:'transfer',category:'信用卡还款'});
+  seedTxn(db,{...base,id:'pending',amount:30,confirmStatus:'pending'});
+  const list = async (filter = '') => (await app.inject({
+    method:'GET', url:'/api/ledger/transactions?confirmed=1&offset_minutes=480'+filter,
+    headers:{'x-api-key':ADMIN_KEY},
+  })).json();
+  for (const [scope, expected] of [['all',8500],['family',6500],['personal',2000]]) {
+    const result = await list('&scope='+scope);
+    assert.equal(result.net_cents,expected);
+  }
+  seedTxn(db,{...base,id:'salary',amount:8000,type:'income'});
+  seedTxn(db,{...base,id:'deleted',amount:99,deletedAt:base.occurredAt});
+  for(let i=0;i<60;i++) seedTxn(db,{...base,id:'row'+i,amount:1,type:'income'});
+  const ids = new Set<string>();
+  let cursor = '';
+  for (const n of [30,30,5]) {
+    const page = await list(cursor);
+    assert.equal(page.items.length,n);
+    assert.equal(page.total_count,65);
+    assert.equal(page.net_cents,8500);
+    assert.equal(page.income_cents,806000);
+    assert.equal(page.days['2026-12-29'].net_cents,8500);
+    assert.equal(page.days['2026-12-29'].count,65);
+    for(const item of page.items) ids.add(item.id);
+    cursor = '&cursor='+encodeURIComponent(page.next_cursor);
+  }
+  assert.equal(ids.size,65);
+  assert.equal(ids.has('pending'),false);
+  assert.equal(ids.has('deleted'),false);
+});
+
+test('500 与 10000 笔确认流水的同日分页和索引计划', async () => {
+  const {db,admin,app} = await setupEnv();
+  const seed = db.transaction((start:number,end:number)=>{
+    for(let i=start;i<end;i++) seedTxn(db,{id:'batch-'+i,ownerId:admin.id,amount:1.01,type:'expense',occurredAt:'2026-12-01T15:59:59.000Z'});
+  });
+  for(const size of [500,10000]){
+    seed(size===500 ? 0 : 500,size);
+    const first:number[] = [], next:number[] = [];
+    const ids = new Set<string>();
+    let cursor = '';
+    for(let page=0;page<10;page++){
+      const start = performance.now();
+      const result = (await app.inject({method:'GET',url:'/api/ledger/transactions?confirmed=1&offset_minutes=480'+cursor,headers:{'x-api-key':ADMIN_KEY}})).json();
+      (cursor ? next : first).push(performance.now()-start);
+      assert.equal(result.total_count,size);
+      assert.equal(result.net_cents,size*101);
+      assert.equal(result.days['2026-12-01'].count,size);
+      assert.equal(result.items.length,30);
+      for(const row of result.items) ids.add(row.id);
+      cursor='&cursor='+encodeURIComponent(result.next_cursor);
+    }
+    assert.equal(ids.size,300);
+    console.log('ledger',size,'first ms',first,'next ms',next);
+  }
+  console.log('plan',db.prepare("EXPLAIN QUERY PLAN SELECT * FROM transactions WHERE owner_id=? AND deleted_at IS NULL AND confirm_status='confirmed' ORDER BY occurred_at DESC,id DESC LIMIT 31").all(admin.id));
+});
+
+test('合并保留双源、跨成员拒绝、失败原子回滚与恢复', async () => {
+  const {db,admin,app} = await setupEnv();
+  createMember(db,'other',SECOND_KEY);
+  const row = {ownerId:admin.id,amount:50,type:'expense' as const,occurredAt:'2026-12-01T12:00:00.000Z'};
+  seedTxn(db,{...row,id:'a'});
+  seedTxn(db,{...row,id:'b'});
+  seedTxn(db,{...row,id:'c',ownerId:'other'});
+  db.prepare("UPDATE transactions SET source='import' WHERE id='b'").run();
+  const call = (method:'GET'|'POST',path:string,key=ADMIN_KEY,payload?:object)=>app.inject({method,url:'/api/ledger/merges'+path,headers:{'x-api-key':key},payload});
+  assert.equal((await call('POST','',ADMIN_KEY,{keep:'b',remove:['a','c']})).statusCode,409);
+  assert.equal((await call('GET','')).json().items.length,0);
+  assert.equal((await call('POST','',ADMIN_KEY,{keep:'b',remove:['a']})).statusCode,200);
+  const [source] = (await call('GET','')).json().items;
+  assert.equal(source.kept_source,'import');
+  assert.equal(source.removed_source,'manual');
+  assert.equal((await call('GET','',SECOND_KEY)).json().items.length,0);
+  assert.equal((await call('POST','/a/restore',SECOND_KEY)).statusCode,404);
+  assert.equal((await call('POST','/a/restore')).statusCode,200);
+  assert.equal((await call('GET','')).json().items.length,0);
+  assert.equal((await app.inject({method:'GET',url:'/api/ledger/transactions?confirmed=1',headers:{'x-api-key':ADMIN_KEY}})).json().total_count,2);
+});
