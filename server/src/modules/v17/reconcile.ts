@@ -26,6 +26,25 @@ import {
 } from '../v19/reimburse.js';
 
 type ReconcileStatus = 'needs_me' | 'system_retrying';
+export type ReconcileDuplicateCandidate = {
+  id: string;
+  title: string;
+  counterparty?: string | null;
+  note?: string | null;
+  category?: string | null;
+  source?: string | null;
+  amount: number;
+  type: string;
+  kind: string;
+  confirm_status: string;
+  is_shared: number;
+  occurred_at: string;
+  updated_at?: string | null;
+  has_split?: boolean;
+  can_merge: boolean;
+  merge_blocked_reason?: string;
+};
+
 type ReconcileItem = {
   key: string;
   kind: string;
@@ -37,6 +56,12 @@ type ReconcileItem = {
   detail?: string;
   /** v2.5.15：duplicate_suspect 携带内容指纹，供「保留两笔」持久化忽略使用 */
   fingerprint?: string;
+  /** v2.5.22：服务端明确给出的疑似重复候选集合与可合并判定，客户端不按金额猜配对 */
+  candidate_ids?: string[];
+  candidates?: ReconcileDuplicateCandidate[];
+  can_merge?: boolean;
+  merge_blocked_reason?: string;
+  same_amount_diff_merchant?: boolean;
 };
 
 type PaymentEventRow = {
@@ -67,8 +92,13 @@ type TxRow = {
   counterparty: string | null;
   note: string | null;
   category: string | null;
+  source: string | null;
+  is_shared: number | null;
+  split_json: string | null;
+  parent_txn_id: string | null;
   occurred_at: string;
   created_at: string;
+  updated_at: string | null;
   bj_day: string | null;
 };
 
@@ -244,9 +274,17 @@ export function collectReconcileItems(db: ReturnType<typeof getDb>, ownerId: str
     }
 
     // ---- 2) 交易：疑似重复 + 待确认 ----
+    const txCols = tableColumns('transactions');
+    const txExtraCols = [
+      txCols.has('source') ? 'source' : 'NULL AS source',
+      txCols.has('is_shared') ? 'is_shared' : '0 AS is_shared',
+      txCols.has('split_json') ? 'split_json' : 'NULL AS split_json',
+      txCols.has('parent_txn_id') ? 'parent_txn_id' : 'NULL AS parent_txn_id',
+      txCols.has('updated_at') ? 'updated_at' : 'NULL AS updated_at',
+    ].join(', ');
     const txns = db
       .prepare(
-        `SELECT id, amount, type, kind, confirm_status, counterparty, note, category, occurred_at, created_at,
+        `SELECT id, amount, type, kind, confirm_status, counterparty, note, category, ${txExtraCols}, occurred_at, created_at,
                 date(occurred_at, '+8 hours') AS bj_day
            FROM transactions
           WHERE owner_id = ? AND deleted_at IS NULL
@@ -254,13 +292,31 @@ export function collectReconcileItems(db: ReturnType<typeof getDb>, ownerId: str
       )
       .all(ownerId) as TxRow[];
 
+    const txById = new Map<string, TxRow>();
+    const childRefundParents = new Set<string>();
+    for (const t of txns) {
+      txById.set(t.id, t);
+      if (t.parent_txn_id && t.parent_txn_id.trim() !== '') {
+        childRefundParents.add(t.parent_txn_id.trim());
+      }
+    }
+
     const dupReasons = new Map<string, string[]>();
-    const addReason = (id: string, reason: string): void => {
+    const dupPeers = new Map<string, Set<string>>();
+    const addReason = (id: string, reason: string, peerId?: string): void => {
       const cur = dupReasons.get(id);
       if (cur) {
         if (!cur.includes(reason)) cur.push(reason);
       } else {
         dupReasons.set(id, [reason]);
+      }
+      if (peerId && peerId !== id) {
+        let peers = dupPeers.get(id);
+        if (!peers) {
+          peers = new Set<string>();
+          dupPeers.set(id, peers);
+        }
+        peers.add(peerId);
       }
     };
 
@@ -285,9 +341,8 @@ export function collectReconcileItems(db: ReturnType<typeof getDb>, ownerId: str
         for (let j = i - 1; j >= 0; j--) {
           const prev = list[j] as (typeof list)[number];
           if (cur.ts - prev.ts > TEN_MIN_MS) break;
-          // 与更早的一笔相差 ≤10 分钟：当前这笔是“后发生/多余”的
-          addReason(cur.row.id, '10 分钟内同额同方向流水疑似重复');
-          break;
+          // 与更早的一笔相差 ≤10 分钟：当前这笔是“后发生/多余”的，记录所有命中对照
+          addReason(cur.row.id, '10 分钟内同额同方向流水疑似重复', prev.row.id);
         }
       }
     }
@@ -310,10 +365,46 @@ export function collectReconcileItems(db: ReturnType<typeof getDb>, ownerId: str
         const tb = b.ts ?? Number.MAX_SAFE_INTEGER;
         return ta - tb || a.row.created_at.localeCompare(b.row.created_at) || a.row.id.localeCompare(b.row.id) || a.ord - b.ord;
       });
+      const earliest = list[0] as (typeof list)[number];
       for (let i = 1; i < list.length; i++) {
-        addReason((list[i] as (typeof list)[number]).row.id, '同商户同日多笔疑似重复');
+        addReason((list[i] as (typeof list)[number]).row.id, '同商户同日多笔疑似重复', earliest.row.id);
       }
     }
+
+    const mergeBlockedReasonForPair = (a: TxRow, b: TxRow): string | null => {
+      if (a.confirm_status !== 'confirmed' || b.confirm_status !== 'confirmed') {
+        return '包含待确认流水，请先确认入账或关联通知';
+      }
+      if (a.type !== b.type) {
+        return '收支方向相反，禁止直接合并';
+      }
+      if ((a.kind || 'payment') !== (b.kind || 'payment')) {
+        return '退款与消费等不同类型记录，禁止直接合并';
+      }
+      if (a.kind === 'transfer' || b.kind === 'transfer') {
+        return '内部转账记录不参与合并';
+      }
+      const ca = centsOf(a.amount);
+      const cb = centsOf(b.amount);
+      if (ca === null || cb === null || ca !== cb) {
+        return '金额不一致，仅建议核实，不支持直接合并';
+      }
+      if (Number(a.is_shared ?? 0) !== Number(b.is_shared ?? 0)) {
+        return '归属不同（家庭账与个人账），禁止直接合并';
+      }
+      const ta = parseTs(a.occurred_at);
+      const tb = parseTs(b.occurred_at);
+      if (ta === null || tb === null || Math.abs(ta - tb) > TEN_MIN_MS) {
+        return '发生时间间隔超过 10 分钟，仅建议核实，不支持直接合并';
+      }
+      if ((a.split_json && a.split_json.trim() !== '') || (b.split_json && b.split_json.trim() !== '')) {
+        return '包含 AA 分摊记录，暂不支持直接合并';
+      }
+      if (childRefundParents.has(a.id) || childRefundParents.has(b.id) || a.parent_txn_id || b.parent_txn_id) {
+        return '关联退款记录无法自动迁移，暂不支持直接合并';
+      }
+      return null;
+    };
 
     const ignoredFingerprints = loadIgnoredDuplicateFingerprints(db, ownerId);
 
@@ -325,6 +416,83 @@ export function collectReconcileItems(db: ReturnType<typeof getDb>, ownerId: str
       const baseTitle = firstNonEmpty(t.counterparty, t.note, t.category);
       const fp = duplicateContentFingerprint(ownerId, t);
       if (reasons && reasons.length > 0 && !ignoredFingerprints.has(fp)) {
+        const peerSet = dupPeers.get(t.id);
+        const groupRows: TxRow[] = [];
+        const seenGroup = new Set<string>();
+        const pushRow = (r: TxRow | undefined): void => {
+          if (!r || seenGroup.has(r.id)) return;
+          seenGroup.add(r.id);
+          groupRows.push(r);
+        };
+        if (peerSet) {
+          for (const pid of peerSet) pushRow(txById.get(pid));
+        }
+        pushRow(t);
+        groupRows.sort((a, b) => {
+          const ta = parseTs(a.occurred_at) ?? Number.MAX_SAFE_INTEGER;
+          const tb = parseTs(b.occurred_at) ?? Number.MAX_SAFE_INTEGER;
+          return ta - tb || a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id);
+        });
+
+        let groupCanMerge = false;
+        let firstBlockedReason: string | undefined;
+        let sameAmountDiffMerchant = false;
+        const candidateItems: ReconcileDuplicateCandidate[] = groupRows.map((row) => {
+          let rowCanMerge = false;
+          let rowBlocked: string | undefined;
+          if (row.id === t.id) {
+            for (const other of groupRows) {
+              if (other.id === row.id) continue;
+              const blocked = mergeBlockedReasonForPair(row, other);
+              if (blocked === null) {
+                rowCanMerge = true;
+                groupCanMerge = true;
+                const cpA = (row.counterparty ?? '').trim().toLowerCase();
+                const cpB = (other.counterparty ?? '').trim().toLowerCase();
+                if (cpA !== '' && cpB !== '' && cpA !== cpB) {
+                  sameAmountDiffMerchant = true;
+                }
+              } else if (!rowBlocked) {
+                rowBlocked = blocked;
+              }
+            }
+          } else {
+            const blocked = mergeBlockedReasonForPair(t, row);
+            if (blocked === null) {
+              rowCanMerge = true;
+              groupCanMerge = true;
+              const cpA = (t.counterparty ?? '').trim().toLowerCase();
+              const cpB = (row.counterparty ?? '').trim().toLowerCase();
+              if (cpA !== '' && cpB !== '' && cpA !== cpB) {
+                sameAmountDiffMerchant = true;
+              }
+            } else {
+              rowBlocked = blocked;
+            }
+          }
+          if (!rowCanMerge && rowBlocked && !firstBlockedReason) {
+            firstBlockedReason = rowBlocked;
+          }
+          return {
+            id: row.id,
+            title: firstNonEmpty(row.counterparty, row.note, row.category) ?? '未命名账单',
+            counterparty: row.counterparty,
+            note: row.note,
+            category: row.category,
+            source: row.source,
+            amount: (centsOf(row.amount) ?? 0) / 100,
+            type: row.type,
+            kind: row.kind,
+            confirm_status: row.confirm_status,
+            is_shared: Number(row.is_shared ?? 0),
+            occurred_at: row.occurred_at,
+            updated_at: row.updated_at,
+            has_split: Boolean(row.split_json && row.split_json.trim() !== ''),
+            can_merge: rowCanMerge,
+            ...(rowCanMerge || !rowBlocked ? {} : { merge_blocked_reason: rowBlocked }),
+          };
+        });
+
         const item: ReconcileItem = {
           key: `transaction:${t.id}`,
           kind: 'duplicate_suspect',
@@ -334,6 +502,11 @@ export function collectReconcileItems(db: ReturnType<typeof getDb>, ownerId: str
           source_id: t.id,
           detail: `疑似重复：${reasons.join('；')}`,
           fingerprint: fp,
+          candidate_ids: candidateItems.map((c) => c.id),
+          candidates: candidateItems,
+          can_merge: groupCanMerge,
+          ...(groupCanMerge || !firstBlockedReason ? {} : { merge_blocked_reason: firstBlockedReason }),
+          ...(sameAmountDiffMerchant ? { same_amount_diff_merchant: true } : {}),
         };
         if (cents !== null) item.amount = cents / 100;
         items.push(item);
@@ -459,6 +632,7 @@ export function registerReconcileRoutes(app: FastifyInstance): void {
       items,
       needs_me_count: needsMeCount,
       retrying_count: retryingCount,
+      capabilities: { ledger_merge: true },
       ...(monthFinance ?? {}),
     };
   });

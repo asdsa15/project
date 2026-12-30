@@ -19,6 +19,7 @@ class LeisureRemoteTrack {
     required this.streamUrl,
     required this.provider,
     this.isLive = false,
+    this.coverUrl = '',
   });
 
   final String id;
@@ -29,6 +30,7 @@ class LeisureRemoteTrack {
   final String streamUrl;
   final String provider;
   final bool isLive;
+  final String coverUrl;
 
   factory LeisureRemoteTrack.fromJson(Map<String, dynamic> m) {
     return LeisureRemoteTrack(
@@ -40,6 +42,7 @@ class LeisureRemoteTrack {
       streamUrl: (m['stream_url'] ?? '').toString(),
       provider: (m['provider'] ?? '').toString(),
       isLive: m['is_live'] == true,
+      coverUrl: (m['cover_url'] ?? m['cover'] ?? '').toString(),
     );
   }
 }

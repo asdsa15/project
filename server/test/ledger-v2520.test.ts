@@ -531,3 +531,105 @@ test('合并保留双源、跨成员拒绝、失败原子回滚与恢复', async
   assert.equal((await call('GET','')).json().items.length,0);
   assert.equal((await app.inject({method:'GET',url:'/api/ledger/transactions?confirmed=1',headers:{'x-api-key':ADMIN_KEY}})).json().total_count,2);
 });
+
+test('2.5.22 硬性验收：两笔 28 元合并为 1 笔 28 元并幂等撤销、三笔合两笔剩两笔、非法组合禁止合并与候选输出', async () => {
+  const { db, admin, app } = await setupEnv();
+  const auth = { 'x-api-key': ADMIN_KEY };
+  const mergeCall = (payload: object) =>
+    app.inject({ method: 'POST', url: '/api/ledger/merges', headers: auth, payload });
+
+  // 1) 两笔 28 元：合并前 2 笔 56 元 → 合并后 1 笔 28 元（保留原 ID）→ 幂等重放不二次扣减 → 撤销回到 2 笔 56 元
+  seedTxn(db, {
+    id: 'm28-a',
+    ownerId: admin.id,
+    amount: 28,
+    type: 'expense',
+    counterparty: '小满餐厅',
+    category: '餐饮',
+    occurredAt: '2026-12-30T04:03:00.000Z',
+  });
+  seedTxn(db, {
+    id: 'm28-b',
+    ownerId: admin.id,
+    amount: 28,
+    type: 'expense',
+    counterparty: '小满餐厅',
+    category: '餐饮',
+    occurredAt: '2026-12-30T04:04:00.000Z',
+  });
+  db.prepare("UPDATE transactions SET source='import' WHERE id='m28-a'").run();
+  db.prepare("UPDATE transactions SET source='auto_notification' WHERE id='m28-b'").run();
+
+  // /api/reconcile/today 返回明确候选与可合并能力
+  const recBefore = (await app.inject({ method: 'GET', url: '/api/reconcile/today', headers: auth })).json();
+  assert.equal(recBefore.capabilities?.ledger_merge, true);
+  const dupItem = recBefore.items.find((i: { key: string }) => i.key === 'transaction:m28-b');
+  assert.ok(dupItem, '应检出 m28-b 疑似重复');
+  assert.equal(dupItem.can_merge, true);
+  assert.deepEqual(dupItem.candidate_ids, ['m28-a', 'm28-b']);
+  assert.equal(dupItem.candidates.length, 2);
+
+  const beforeSummary = (await app.inject({ method: 'GET', url: '/api/ledger/summary?year=2026', headers: auth })).json();
+  assert.equal(beforeSummary.count, 2);
+  assert.equal(beforeSummary.expense, 56);
+
+  const mergedRes = await mergeCall({ keep: 'm28-a', remove: ['m28-b'] });
+  assert.equal(mergedRes.statusCode, 200);
+  assert.equal(mergedRes.json().kept_id, 'm28-a');
+
+  // 重复提交同一合并请求（超时重试）必须幂等成功，不二次扣减
+  const replayRes = await mergeCall({ keep: 'm28-a', remove: ['m28-b'] });
+  assert.equal(replayRes.statusCode, 200);
+  assert.equal(replayRes.json().idempotent, true);
+
+  const afterSummary = (await app.inject({ method: 'GET', url: '/api/ledger/summary?year=2026', headers: auth })).json();
+  assert.equal(afterSummary.count, 1);
+  assert.equal(afterSummary.expense, 28);
+
+  // 合并历史按 kept_id 查询可追溯双源
+  const hist = (await app.inject({ method: 'GET', url: '/api/ledger/merges?kept_id=m28-a', headers: auth })).json();
+  assert.equal(hist.items.length, 1);
+  assert.equal(hist.items[0].kept_source, 'import');
+  assert.equal(hist.items[0].removed_source, 'auto_notification');
+
+  // 撤销恢复回到 2 笔 56 元
+  const restoreRes = await app.inject({ method: 'POST', url: '/api/ledger/merges/m28-b/restore', headers: auth });
+  assert.equal(restoreRes.statusCode, 200);
+  const restoredSummary = (await app.inject({ method: 'GET', url: '/api/ledger/summary?year=2026', headers: auth })).json();
+  assert.equal(restoredSummary.count, 2);
+  assert.equal(restoredSummary.expense, 56);
+
+  // 2) 三笔只合其中两笔，必须剩两笔（未勾选的第 3 笔不动）
+  seedTxn(db, {
+    id: 'm28-c',
+    ownerId: admin.id,
+    amount: 28,
+    type: 'expense',
+    counterparty: '小满餐厅',
+    category: '餐饮',
+    occurredAt: '2026-12-30T04:05:00.000Z',
+  });
+  assert.equal((await mergeCall({ keep: 'm28-a', remove: ['m28-b'] })).statusCode, 200);
+  const threeSummary = (await app.inject({ method: 'GET', url: '/api/ledger/summary?year=2026', headers: auth })).json();
+  assert.equal(threeSummary.count, 2);
+  assert.equal(threeSummary.expense, 56);
+
+  // 3) 跨归属、收支相反、退款与消费、AA 分摊禁止直接合并
+  seedTxn(db, { id: 'fam-1', ownerId: admin.id, amount: 40, type: 'expense', isShared: 1, occurredAt: '2026-12-30T05:00:00.000Z' });
+  seedTxn(db, { id: 'per-1', ownerId: admin.id, amount: 40, type: 'expense', isShared: 0, occurredAt: '2026-12-30T05:01:00.000Z' });
+  assert.equal((await mergeCall({ keep: 'fam-1', remove: ['per-1'] })).statusCode, 409);
+
+  seedTxn(db, { id: 'inc-1', ownerId: admin.id, amount: 40, type: 'income', isShared: 0, occurredAt: '2026-12-30T05:02:00.000Z' });
+  assert.equal((await mergeCall({ keep: 'per-1', remove: ['inc-1'] })).statusCode, 409);
+
+  seedTxn(db, { id: 'ref-1', ownerId: admin.id, amount: 40, type: 'expense', kind: 'refund', isShared: 0, occurredAt: '2026-12-30T05:02:00.000Z' });
+  assert.equal((await mergeCall({ keep: 'per-1', remove: ['ref-1'] })).statusCode, 409);
+
+  // 同额不同商户在 reconcile/today 中标记 same_amount_diff_merchant
+  seedTxn(db, { id: 'diff-a', ownerId: admin.id, amount: 35, type: 'expense', counterparty: '甲店', occurredAt: '2026-12-30T06:00:00.000Z' });
+  seedTxn(db, { id: 'diff-b', ownerId: admin.id, amount: 35, type: 'expense', counterparty: '乙店', occurredAt: '2026-12-30T06:02:00.000Z' });
+  const recDiff = (await app.inject({ method: 'GET', url: '/api/reconcile/today', headers: auth })).json();
+  const diffItem = recDiff.items.find((i: { key: string }) => i.key === 'transaction:diff-b');
+  assert.ok(diffItem);
+  assert.equal(diffItem.same_amount_diff_merchant, true);
+});

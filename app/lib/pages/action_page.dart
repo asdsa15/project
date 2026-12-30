@@ -20,6 +20,7 @@ import '../services/voice_input_service.dart';
 import '../theme/tokens.dart';
 import '../utils/ledger_aa.dart' show decodeAaSplit;
 import '../utils/ledger_duplicates.dart';
+import '../widgets/duplicate_merge_sheet.dart';
 import '../widgets/txn_rule_preview_dialog.dart';
 import '../widgets/voice_assist_text_field.dart';
 import '../utils/inbox_organize.dart';
@@ -1756,6 +1757,8 @@ class _ActionPageState extends State<ActionPage> {
     List<List<Map<String, dynamic>>> groups,
   ) async {
     final remaining = List<List<Map<String, dynamic>>>.of(groups);
+    DuplicateMergeResult? lastOutcome;
+    bool undoing = false;
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -1771,28 +1774,83 @@ class _ActionPageState extends State<ActionPage> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Text(
-                    '疑似重复的账目',
-                    style: Theme.of(sheetCtx).textTheme.titleMedium,
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '疑似重复的账目',
+                          style: Theme.of(sheetCtx).textTheme.titleMedium,
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: _showLedgerMergeHistory,
+                        child: const Text('合并记录与恢复'),
+                      ),
+                    ],
                   ),
                   const SizedBox(height: 4),
                   const Text(
-                    '请核对商户、来源与时间，合并前选择保留项。',
+                    '请核对商户、来源与时间，点击合并后选择要保留的那一笔。',
                     style: TextStyle(fontSize: 12, color: Colors.grey),
                   ),
                   const SizedBox(height: 8),
-                  TextButton(
-                    onPressed: _showLedgerMergeHistory,
-                    child: const Text('合并记录与恢复'),
-                  ),
-                  if (remaining.isEmpty)
+                  if (lastOutcome != null && lastOutcome!.keptRow != null)
+                    DuplicateMergeOutcomeCard(
+                      title: (lastOutcome!.keptRow!['counterparty'] ??
+                              lastOutcome!.keptRow!['note'] ??
+                              lastOutcome!.keptRow!['category'] ??
+                              '已保留账单')
+                          .toString(),
+                      amount: (lastOutcome!.keptRow!['amount'] as num?)
+                              ?.toDouble() ??
+                          0,
+                      keptRow: lastOutcome!.keptRow!,
+                      outsideFilterHint:
+                          _outsideFilterHintFor(lastOutcome!.keptRow!),
+                      undoBusy: undoing,
+                      onViewBill: () {
+                        final kept = lastOutcome!.keptRow!;
+                        Navigator.of(sheetCtx).pop();
+                        unawaited(_openTxnDetail(widget.state, kept));
+                      },
+                      onUndo: () async {
+                        if (undoing) return;
+                        setSheet(() => undoing = true);
+                        try {
+                          for (final id in lastOutcome!.removedIds) {
+                            await widget.state.client.restoreLedgerRow(id);
+                          }
+                          await widget.state.syncAll();
+                          if (!mounted) return;
+                          unawaited(_refreshServerLedgerSummary());
+                          setSheet(() {
+                            undoing = false;
+                            lastOutcome = null;
+                          });
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('已撤销合并，两条账单已恢复')),
+                          );
+                        } catch (_) {
+                          if (!mounted) return;
+                          setSheet(() => undoing = false);
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('撤销失败，请刷新后重试')),
+                          );
+                        }
+                      },
+                    ),
+                  if (remaining.isEmpty && lastOutcome == null)
                     const Padding(
                       padding: EdgeInsets.symmetric(vertical: 24),
-
                       child: Center(child: Text('已处理完所有疑似重复')),
                     ),
                   ...remaining.map(
-                    (group) => _duplicateGroupCard(group, remaining, setSheet),
+                    (group) => _duplicateGroupCard(
+                      group,
+                      remaining,
+                      setSheet,
+                      onMerged: (res) => setSheet(() => lastOutcome = res),
+                    ),
                   ),
                 ],
               ),
@@ -1803,80 +1861,144 @@ class _ActionPageState extends State<ActionPage> {
     );
   }
 
+  String? _outsideFilterHintFor(Map<String, dynamic> row) {
+    final isShared = row['is_shared'] == 1 || row['is_shared'] == true;
+    final scopeText = isShared ? '家庭' : '个人';
+    final at = parseLedgerTimestamp(row['occurred_at'])?.toLocal();
+    final dateText = at != null ? appFormatYmd(at) : '';
+    final w = _ledgerPeriodWindow(DateTime.now());
+    final scopeMismatch =
+        (_ledgerScope == 'family' && !isShared) ||
+        (_ledgerScope == 'personal' && isShared);
+    final dateMismatch =
+        at != null &&
+        ((w.start != null && at.isBefore(w.start!)) ||
+            (w.end != null && !at.isBefore(w.end!)));
+    if (scopeMismatch || dateMismatch) {
+      return '该笔属于$scopeText账${dateText.isNotEmpty ? ' · $dateText' : ''}，不在当前筛选范围内，点「查看账单」可直接打开';
+    }
+    return null;
+  }
+
   Widget _duplicateGroupCard(
     List<Map<String, dynamic>> group,
     List<List<Map<String, dynamic>>> remaining,
-    StateSetter setSheet,
-  ) {
+    StateSetter setSheet, {
+    ValueChanged<DuplicateMergeResult>? onMerged,
+  }) {
     final key = _duplicateGroupKey(group);
+    Widget entryBox(Map<String, dynamic> tx) {
+      final amt = (tx['amount'] as num?)?.toDouble() ?? 0;
+      final isPositive = _isPositiveTx(tx);
+      final cat = _isRefundTx(tx) ? '退款' : (tx['category'] ?? '其他').toString();
+      final note = (tx['note'] ?? '').toString();
+      final cp = (tx['counterparty'] ?? '').toString();
+      final title = cp.isNotEmpty ? cp : (note.isNotEmpty ? note : cat);
+      final occurred = parseLedgerTimestamp(tx['occurred_at']);
+      final timeLabel = occurred == null
+          ? (tx['occurred_at'] ?? '').toString()
+          : _formatLocalDateTime(occurred.toLocal());
+      final sourceLabel = duplicateSourceLabel(tx['source']);
+      return Container(
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: Theme.of(context).colorScheme.surfaceContainerLow,
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              sourceLabel,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w700,
+                color: Theme.of(context).colorScheme.primary,
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13.5),
+            ),
+            const SizedBox(height: 2),
+            Text(
+              '${isPositive ? '+' : '-'}¥${amt.toStringAsFixed(2)}',
+              style: TextStyle(
+                fontWeight: FontWeight.w700,
+                fontSize: 14,
+                color: isPositive
+                    ? const Color(0xFF10B981)
+                    : const Color(0xFFE11D48),
+              ),
+            ),
+            const SizedBox(height: 2),
+            Text(
+              '$cat · $timeLabel',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 11.5, color: Colors.grey),
+            ),
+          ],
+        ),
+      );
+    }
+
     return AppCard(
       key: ValueKey('duplicate-group-$key'),
       padding: const EdgeInsets.all(12),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          ...group.map((tx) {
-            final amt = (tx['amount'] as num?)?.toDouble() ?? 0;
-            final isPositive = _isPositiveTx(tx);
-            final cat = _isRefundTx(tx)
-                ? '退款'
-                : (tx['category'] ?? '其他').toString();
-            final note = (tx['note'] ?? '').toString();
-            final occurred = parseLedgerTimestamp(tx['occurred_at']);
-            final timeLabel = occurred == null
-                ? (tx['occurred_at'] ?? '').toString()
-                : _formatLocalDateTime(occurred.toLocal());
-            final sourceLabel = _ledgerSourceLabel(tx['source']?.toString());
-            return Padding(
-              padding: const EdgeInsets.only(bottom: 8),
-              child: Row(
+          LayoutBuilder(
+            builder: (ctx, constraints) {
+              final narrow = constraints.maxWidth < 330 || group.length > 2;
+              if (narrow) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    for (var i = 0; i < group.length; i++) ...[
+                      if (i > 0) const SizedBox(height: 6),
+                      entryBox(group[i]),
+                    ],
+                  ],
+                );
+              }
+              return Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          note.isNotEmpty ? note : cat,
-                          style: const TextStyle(
-                            fontWeight: FontWeight.w600,
-                            fontSize: 14,
-                          ),
-                        ),
-                        Text(
-                          '$cat · $timeLabel',
-                          style: const TextStyle(
-                            fontSize: 12,
-                            color: Colors.grey,
-                          ),
-                        ),
-                        Text(
-                          '来源：$sourceLabel',
-                          style: const TextStyle(
-                            fontSize: 12,
-                            color: Colors.grey,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
+                  Expanded(child: entryBox(group[0])),
                   const SizedBox(width: 8),
-                  Text(
-                    '${isPositive ? '+' : '-'}¥${amt.toStringAsFixed(2)}',
-                    style: TextStyle(
-                      fontWeight: FontWeight.w600,
-                      fontSize: 14,
-                      color: isPositive
-                          ? const Color(0xFF10B981)
-                          : const Color(0xFFE11D48),
-                    ),
-                  ),
+                  Expanded(child: entryBox(group[1])),
                 ],
-              ),
-            );
-          }),
+              );
+            },
+          ),
+          const SizedBox(height: 10),
           Row(
             children: [
+              Expanded(
+                flex: 2,
+                child: FilledButton(
+                  key: ValueKey('duplicate-merge-$key'),
+                  style: FilledButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  onPressed: () => _mergeDuplicateGroup(
+                    group,
+                    remaining,
+                    setSheet,
+                    onMerged: onMerged,
+                  ),
+                  child: const Text('合并为 1 笔', style: TextStyle(fontSize: 12)),
+                ),
+              ),
+              const SizedBox(width: 8),
               Expanded(
                 child: OutlinedButton(
                   key: ValueKey('duplicate-keep-$key'),
@@ -1895,26 +2017,12 @@ class _ActionPageState extends State<ActionPage> {
                     setState(() {});
                     setSheet(() => remaining.remove(group));
                   },
-                  child: const Text('保留两条', style: TextStyle(fontSize: 12)),
+                  child: const Text('分别保留', style: TextStyle(fontSize: 12)),
                 ),
               ),
               TextButton(
                 onPressed: () => setSheet(() => remaining.remove(group)),
-                child: const Text('忽略'),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                flex: 2,
-                child: FilledButton(
-                  key: ValueKey('duplicate-merge-$key'),
-                  style: FilledButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(horizontal: 4),
-                    visualDensity: VisualDensity.compact,
-                  ),
-                  onPressed: () =>
-                      _mergeDuplicateGroup(group, remaining, setSheet),
-                  child: const Text('合并', style: TextStyle(fontSize: 12)),
-                ),
+                child: const Text('稍后再看', style: TextStyle(fontSize: 12)),
               ),
             ],
           ),
@@ -1941,9 +2049,14 @@ class _ActionPageState extends State<ActionPage> {
                 if (rows.isEmpty) const Text('暂无合并记录'),
                 for (final row in rows)
                   ListTile(
-                    title: Text('${row['kept_source']} · ${row['kept_id']}'),
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(
+                      '保留：${row['kept_title'] ?? row['kept_id']} (${duplicateSourceLabel(row['kept_source'])})',
+                      style: const TextStyle(fontSize: 13.5),
+                    ),
                     subtitle: Text(
-                      '${row['removed_source']} · ${row['removed_id']}',
+                      '已归档：${row['removed_title'] ?? row['removed_id']} (${duplicateSourceLabel(row['removed_source'])})',
+                      style: const TextStyle(fontSize: 12),
                     ),
                     trailing: TextButton(
                       onPressed: () async {
@@ -1954,11 +2067,13 @@ class _ActionPageState extends State<ActionPage> {
                           );
                           if (ctx.mounted) Navigator.pop(ctx);
                           await state.syncAll();
+                          unawaited(_refreshServerLedgerSummary());
                         } catch (_) {
-                          if (ctx.mounted)
+                          if (ctx.mounted) {
                             ScaffoldMessenger.of(ctx).showSnackBar(
                               const SnackBar(content: Text('恢复失败，请刷新后重试')),
                             );
+                          }
                         }
                       },
                       child: const Text('恢复'),
@@ -1976,67 +2091,47 @@ class _ActionPageState extends State<ActionPage> {
         ),
       );
     } catch (_) {
-      if (mounted)
+      if (mounted) {
         ScaffoldMessenger.of(context)
             .showSnackBar(const SnackBar(content: Text('合并记录暂不可用，请联网重试')));
+      }
     }
   }
 
   Future<void> _mergeDuplicateGroup(
     List<Map<String, dynamic>> group,
     List<List<Map<String, dynamic>>> remaining,
-    StateSetter setSheet,
-  ) async {
+    StateSetter setSheet, {
+    ValueChanged<DuplicateMergeResult>? onMerged,
+  }) async {
     final state = widget.state;
     final member = state.currentMember?['id'];
-    final keep = await showDialog<String>(
-      context: context,
-      builder: (ctx) => SimpleDialog(
-        title: const Text('选择保留的账单'),
-        children: [
-          for (final row in group)
-            SimpleDialogOption(
-              onPressed: () => Navigator.pop(ctx, row['id'].toString()),
-              child: Text(
-                '${row['note'] ?? row['category']} · ${row['source']} · ${row['occurred_at']}',
-              ),
-            ),
-        ],
-      ),
+    final ownerId = member?.toString() ?? '';
+    final result = await showDuplicateMergeSheet(
+      context,
+      candidates: group,
+      client: state.client,
+      onKeepBoth: () async {
+        final fps = duplicateGroupFingerprints(
+          group,
+          fallbackOwnerId: ownerId,
+        );
+        await state.ignoreDuplicateFingerprints(fps);
+      },
     );
-    if (keep == null || !mounted || member != state.currentMember?['id'])
+    if (!mounted || result == null || member != state.currentMember?['id']) {
       return;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('确认合并这组账单？'),
-        content: const Text('可在合并记录中查看来源和恢复原单。'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('合并'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true || !mounted || member != state.currentMember?['id'])
-      return;
-    try {
-      await state.client.mergeLedgerRows(
-        keep,
-        group.map((r) => r['id'].toString()).where((id) => id != keep).toList(),
-      );
-      if (!mounted || member != state.currentMember?['id']) return;
+    }
+    if (result.action == DuplicateMergeAction.merged) {
       setSheet(() => remaining.remove(group));
+      onMerged?.call(result);
       await state.syncAll();
-    } catch (_) {
-      if (mounted)
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('合并未确认，请刷新后核对记录')));
+      unawaited(state.refreshReconcileLight());
+      unawaited(_refreshServerLedgerSummary());
+    } else if (result.action == DuplicateMergeAction.keepBoth ||
+        result.action == DuplicateMergeAction.snoozed) {
+      setState(() {});
+      setSheet(() => remaining.remove(group));
     }
   }
 
@@ -2682,47 +2777,63 @@ class _ActionPageState extends State<ActionPage> {
               fg: Theme.of(context).colorScheme.onSurface,
             ),
 
-            Stack(
-              clipBehavior: Clip.none,
-              children: [
-                _ledgerHeaderIcon(
-                  key: const ValueKey('ledger-header-reconcile'),
-                  tooltip: '核对与导入',
-                  icon: Icons.check_circle_outline_rounded,
-                  onTap: () => _openLedgerReview(s),
-                  fg: Theme.of(context).colorScheme.onSurface,
-                ),
-                if (s.pendingReviewCount > 0)
-                  Positioned(
-                    top: -3,
-                    right: -4,
-                    child: IgnorePointer(
-                      child: Container(
-                        constraints: const BoxConstraints(
-                          minWidth: 15,
-                          minHeight: 15,
+            Material(
+              color: Colors.transparent,
+              child: InkWell(
+                key: const ValueKey('ledger-header-reconcile'),
+                customBorder: const CircleBorder(),
+                onTap: () => _openLedgerReview(s),
+                child: Tooltip(
+                  message: s.pendingReviewCount > 0
+                      ? '待核对 ${s.pendingReviewCount}'
+                      : '待核对',
+                  child: SizedBox(
+                    width: 48,
+                    height: 48,
+                    child: Stack(
+                      alignment: Alignment.center,
+                      clipBehavior: Clip.none,
+                      children: [
+                        Icon(
+                          Icons.check_circle_outline_rounded,
+                          size: 21,
+                          color: Theme.of(context).colorScheme.onSurface,
                         ),
-                        padding: const EdgeInsets.symmetric(horizontal: 3),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFFE11D48),
-                          borderRadius: BorderRadius.circular(99),
-                        ),
-                        alignment: Alignment.center,
-                        child: Text(
-                          s.pendingReviewCount > 99
-                              ? '99+'
-                              : '${s.pendingReviewCount}',
-                          maxLines: 1,
-                          style: const TextStyle(
-                            fontSize: 9,
-                            color: Colors.white,
-                            fontWeight: FontWeight.w700,
+                        if (s.pendingReviewCount > 0)
+                          Positioned(
+                            top: 6,
+                            right: 4,
+                            child: Container(
+                              constraints: const BoxConstraints(
+                                minWidth: 16,
+                                minHeight: 16,
+                              ),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 3.5,
+                              ),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFE11D48),
+                                borderRadius: BorderRadius.circular(99),
+                              ),
+                              alignment: Alignment.center,
+                              child: Text(
+                                s.pendingReviewCount > 99
+                                    ? '99+'
+                                    : '${s.pendingReviewCount}',
+                                maxLines: 1,
+                                style: const TextStyle(
+                                  fontSize: 9.5,
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
                           ),
-                        ),
-                      ),
+                      ],
                     ),
                   ),
-              ],
+                ),
+              ),
             ),
           ],
         ],
@@ -3539,195 +3650,16 @@ class _ActionPageState extends State<ActionPage> {
     }
   }
 
-  void _openLedgerReview(AppState s) {
-    Navigator.push(
+  /// 点「待核对」或右上角角标：直接进入统一待核对页（本机通知 + 支付事件 + 待确认流水 + 疑似重复），
+  /// 不再经过只列待确认流水的中转页；返回后同步刷新角标并保持账本原滚动位置。
+  Future<void> _openLedgerReview(AppState s) async {
+    await Navigator.push<void>(
       context,
-      MaterialPageRoute<void>(
-        builder: (_) => Scaffold(
-          appBar: AppBar(title: const Text('核对与导入')),
-          body: AnimatedBuilder(
-            animation: s,
-            builder: (context, _) {
-              final pendingMine = s.pendingTransactions;
-              final groups = findDuplicateGroups(s.transactions)
-                  .where(
-                    (group) => !isDuplicateGroupIgnored(
-                      group,
-                      s.ignoredDuplicateFingerprints,
-                      fallbackOwnerId: s.currentMember?['id']?.toString() ?? '',
-                    ),
-                  )
-                  .toList();
-              return ListView(
-                padding: const EdgeInsets.all(14),
-                children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextButton(
-                          onPressed: () => Navigator.push(
-                            context,
-                            MaterialPageRoute<void>(
-                              builder: (_) => ReconcilePage(state: s),
-                            ),
-                          ),
-                          child: const Text('支付核对'),
-                        ),
-                      ),
-                      Expanded(
-                        child: TextButton(
-                          onPressed: () => _showDuplicateSheet(groups),
-                          child: const Text('疑似重复'),
-                        ),
-                      ),
-                      Expanded(
-                        child: TextButton(
-                          onPressed: () => Navigator.push(
-                            context,
-                            MaterialPageRoute<void>(
-                              builder: (_) => BillImportPage(state: s),
-                            ),
-                          ),
-                          child: const Text('导入账单'),
-                        ),
-                      ),
-                    ],
-                  ),
-                  if (pendingMine.isEmpty) const Text('暂无待确认流水'),
-                  if (pendingMine.isNotEmpty) ...[
-                    KeyedSubtree(
-                      key: const ValueKey('ledger-pending-section'),
-                      child: Padding(
-                        padding: const EdgeInsets.fromLTRB(4, 8, 4, 4),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                '待确认自动记账',
-                                style: Theme.of(context).textTheme.titleSmall,
-                              ),
-                            ),
-                            TextButton(
-                              key: const ValueKey('ledger-confirm-all-pending'),
-                              onPressed: _confirmAllBusy
-                                  ? null
-                                  : () => _confirmAllPending(s, pendingMine),
-                              child: const Text('全部确认'),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    ...pendingMine.map((tx) {
-                      final amt = (tx['amount'] as num?)?.toDouble() ?? 0;
-                      final isRefund = _isRefundTx(tx);
-                      final isPositive = _isPositiveTx(tx);
-                      final catRaw = (tx['category'] ?? '').toString().trim();
-                      final catLabel = isRefund
-                          ? '退款'
-                          : (catRaw.isEmpty ? '待分类' : catRaw);
-                      final txId = tx['id'].toString();
-                      final meta = _pendingMetaLine(tx);
-                      final noteText = (tx['note'] ?? '').toString();
-                      return Card(
-                        key: ValueKey('ledger-pending-$txId'),
-                        color: Theme.of(context).colorScheme.secondaryContainer,
-                        child: Padding(
-                          padding: const EdgeInsets.fromLTRB(12, 8, 8, 4),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Row(
-                                children: [
-                                  Expanded(
-                                    child: Text(
-                                      '$catLabel ${isPositive ? '+' : '-'}¥${formatMoney(amt)}',
-                                      maxLines: 2,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: isRefund
-                                          ? const TextStyle(
-                                              color: Color(0xFF10B981),
-                                              fontWeight: FontWeight.w600,
-                                            )
-                                          : const TextStyle(
-                                              fontWeight: FontWeight.w600,
-                                            ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                              if (noteText.isNotEmpty)
-                                Padding(
-                                  padding: const EdgeInsets.only(top: 2),
-                                  child: Text(
-                                    noteText,
-                                    maxLines: 2,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(fontSize: 12.5),
-                                  ),
-                                ),
-                              if (meta.isNotEmpty)
-                                Padding(
-                                  padding: const EdgeInsets.only(top: 2),
-                                  child: Text(
-                                    meta,
-                                    key: ValueKey('ledger-pending-meta-$txId'),
-                                    maxLines: 2,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 11,
-                                      color: Theme.of(context)
-                                          .colorScheme
-                                          .onSecondaryContainer
-                                          .withValues(alpha: 0.8),
-                                    ),
-                                  ),
-                                ),
-                              Wrap(
-                                alignment: WrapAlignment.end,
-                                spacing: 4,
-                                children: [
-                                  TextButton(
-                                    onPressed: () =>
-                                        _addTransactionDialog(editing: tx),
-                                    child: const Text('补录与分类'),
-                                  ),
-                                  TextButton(
-                                    key: ValueKey('ledger-not-bill-$txId'),
-                                    onPressed: () =>
-                                        _rejectTransactionAsBill(s, tx),
-                                    child: const Text('这不是账单'),
-                                  ),
-                                  TextButton(
-                                    key: ValueKey(
-                                      'ledger-ignore-pending-$txId',
-                                    ),
-                                    onPressed: () => _openTxnDetail(s, tx),
-                                    child: const Text('详情'),
-                                  ),
-                                  FilledButton(
-                                    key: ValueKey(
-                                      'ledger-confirm-pending-$txId',
-                                    ),
-                                    onPressed: () =>
-                                        _confirmPendingTransaction(s, tx),
-                                    child: const Text('确认'),
-                                  ),
-                                ],
-                              ),
-                            ],
-                          ),
-                        ),
-                      );
-                    }),
-                  ],
-                ],
-              );
-            },
-          ),
-        ),
-      ),
+      MaterialPageRoute<void>(builder: (_) => ReconcilePage(state: s)),
     );
+    if (!mounted) return;
+    unawaited(s.refreshReconcileLight());
+    unawaited(_refreshServerLedgerSummary());
   }
 
   Future<void> _confirmAllPending(
@@ -4092,24 +4024,37 @@ class _ActionPageState extends State<ActionPage> {
           for (final entry in [
             (
               pendingTotal > 0 ? '待核对 $pendingTotal' : '待核对',
-              () => _openLedgerReview(s),
+              () => unawaited(_openLedgerReview(s)),
+              const ValueKey('ledger-reconcile-entry'),
             ),
             (
               dupGroups.isEmpty ? '疑似重复' : '疑似重复 ${dupGroups.length}',
               () => _showDuplicateSheet(dupGroups),
+              const ValueKey('ledger-duplicate-entry'),
             ),
-            ('更多工具', () => _showLedgerToolsSheet(s)),
+            (
+              '更多工具',
+              () => _showLedgerToolsSheet(s),
+              const ValueKey('ledger-tools-button'),
+            ),
           ])
             Expanded(
-              child: TextButton(
-                key: entry.$1.startsWith('待核对')
-                    ? const ValueKey('ledger-reconcile-entry')
-                    : entry.$1 == '更多工具'
-                    ? const ValueKey('ledger-tools-button')
-                    : null,
-                style: TextButton.styleFrom(padding: EdgeInsets.zero),
-                onPressed: entry.$2,
-                child: Text(entry.$1, style: const TextStyle(fontSize: 13)),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 48, minWidth: 48),
+                child: TextButton(
+                  key: entry.$3,
+                  style: TextButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                  ),
+                  onPressed: entry.$2,
+                  child: Text(
+                    entry.$1,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 13),
+                  ),
+                ),
               ),
             ),
         ],

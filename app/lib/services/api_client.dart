@@ -1694,9 +1694,30 @@ class LifeOsApiClient {
     body: <String, dynamic>{'id': id, 'confirm_status': 'confirmed'},
   );
 
-  Future<Map<String,dynamic>> getLedgerMerges() => _request('GET','/api/ledger/merges');
-  Future<Map<String,dynamic>> mergeLedgerRows(String keep,List<String> remove) => _request('POST','/api/ledger/merges',body:{'keep':keep,'remove':remove});
-  Future<Map<String,dynamic>> restoreLedgerRow(String id) => _request('POST','/api/ledger/merges/${Uri.encodeComponent(id)}/restore');
+  Future<Map<String, dynamic>> getLedgerMerges({String? keptId}) {
+    final query = (keptId != null && keptId.trim().isNotEmpty)
+        ? '?kept_id=${Uri.encodeQueryComponent(keptId.trim())}'
+        : '';
+    return _request('GET', '/api/ledger/merges$query');
+  }
+
+  Future<Map<String, dynamic>> mergeLedgerRows(
+    String keep,
+    List<String> remove, {
+    Map<String, String>? expectedVersions,
+  }) => _request(
+    'POST',
+    '/api/ledger/merges',
+    body: <String, dynamic>{
+      'keep': keep,
+      'remove': remove,
+      if (expectedVersions != null && expectedVersions.isNotEmpty)
+        'expected_versions': expectedVersions,
+    },
+  );
+
+  Future<Map<String, dynamic>> restoreLedgerRow(String id) =>
+      _request('POST', '/api/ledger/merges/${Uri.encodeComponent(id)}/restore');
 
   /// 账本周期预聚合汇总（服务端 SQL 聚合，不返回原始流水明细）。
   Future<Map<String, dynamic>> getLedgerSummary({

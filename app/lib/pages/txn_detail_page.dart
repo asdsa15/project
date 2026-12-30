@@ -6,6 +6,7 @@ import '../services/payment_inbox_service.dart' show categorySourceLabel;
 import '../utils/ledger_aa.dart' show decodeAaSplit;
 import '../utils/ledger_search_query.dart';
 import '../utils/period.dart' show parseLedgerTimestamp;
+import '../widgets/duplicate_merge_sheet.dart' show duplicateSourceLabel;
 import '../widgets/todo_formatters.dart' show formatMoney;
 
 /// 独立「账目详情页」：承载完整明细、分类规则、同步状态、小票缩略图、原始通知全文、
@@ -34,6 +35,8 @@ class _TxnDetailPageState extends State<TxnDetailPage> {
   String? _receiptUrl;
   bool _loadingExtra = false;
   bool _scopeBusy = false;
+  List<Map<String, dynamic>> _mergeHistory = const <Map<String, dynamic>>[];
+  final Set<String> _restoringIds = <String>{};
 
   bool get _isPositive => _tx['type'] == 'income' || _tx['type'] == 'refund';
 
@@ -45,8 +48,7 @@ class _TxnDetailPageState extends State<TxnDetailPage> {
         .trim();
     final inlineRaw = (_tx['raw_text'] ?? '').toString().trim();
     if (inlineRaw.isNotEmpty) _rawNotification = inlineRaw;
-    if (widget.state?.isConfigured == true &&
-        (_rawNotification == null || _receiptUrl?.isNotEmpty != true)) {
+    if (widget.state?.isConfigured == true) {
       _loadExtra();
     }
   }
@@ -77,21 +79,61 @@ class _TxnDetailPageState extends State<TxnDetailPage> {
           matched = e;
         }
       }
-      if (!mounted || matched == null) return;
-      final matchedRow = matched;
-      setState(() {
-        final raw = (matchedRow['raw_text'] ?? '').toString().trim();
-        if (raw.isNotEmpty) _rawNotification = raw;
-        final evImg =
-            (matchedRow['image_url'] ?? matchedRow['receipt_url'] ?? '')
-                .toString()
-                .trim();
-        if (evImg.isNotEmpty) _receiptUrl = evImg;
-      });
+      if (!mounted) return;
+      if (matched != null) {
+        final matchedRow = matched;
+        setState(() {
+          final raw = (matchedRow['raw_text'] ?? '').toString().trim();
+          if (raw.isNotEmpty) _rawNotification = raw;
+          final evImg =
+              (matchedRow['image_url'] ?? matchedRow['receipt_url'] ?? '')
+                  .toString()
+                  .trim();
+          if (evImg.isNotEmpty) _receiptUrl = evImg;
+        });
+      }
+      if (txId.isNotEmpty) {
+        try {
+          final mRes = await s.client.getLedgerMerges(keptId: txId);
+          final mItems = (mRes['items'] as List? ?? const [])
+              .whereType<Map>()
+              .map((m) => Map<String, dynamic>.from(m))
+              .toList(growable: false);
+          if (mounted) setState(() => _mergeHistory = mItems);
+        } catch (_) {
+          // 合并历史拉取失败不阻塞详情展示
+        }
+      }
     } catch (_) {
       // 网络不可用时保留本地已有字段，不阻塞详情查看
     } finally {
       if (mounted) setState(() => _loadingExtra = false);
+    }
+  }
+
+  Future<void> _restoreMergedRow(String removedId) async {
+    final s = widget.state;
+    if (s == null || _restoringIds.contains(removedId)) return;
+    setState(() => _restoringIds.add(removedId));
+    try {
+      await s.client.restoreLedgerRow(removedId);
+      await s.syncAll();
+      if (!mounted) return;
+      setState(() {
+        _restoringIds.remove(removedId);
+        _mergeHistory = _mergeHistory
+            .where((m) => m['removed_id']?.toString() != removedId)
+            .toList(growable: false);
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('已恢复原账单')),
+      );
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _restoringIds.remove(removedId));
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('恢复失败，请刷新后重试')),
+      );
     }
   }
 
@@ -465,6 +507,34 @@ class _TxnDetailPageState extends State<TxnDetailPage> {
                         ),
                       ),
                     ],
+                  ),
+                ),
+            ]),
+          if (_mergeHistory.isNotEmpty)
+            _sectionCard('合并历史与来源追溯', [
+              for (final m in _mergeHistory)
+                ListTile(
+                  key: ValueKey('txn_detail_merge_${m['removed_id']}'),
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(
+                    '${m['removed_title'] ?? m['removed_id']} · ${duplicateSourceLabel(m['removed_source'])}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  subtitle: Text(
+                    '合并时间：${(m['merged_at'] ?? '').toString().replaceFirst('T', ' ').split('.').first}',
+                    style: const TextStyle(fontSize: 11.5),
+                  ),
+                  trailing: TextButton(
+                    key: ValueKey('txn_detail_merge_restore_${m['removed_id']}'),
+                    onPressed:
+                        _restoringIds.contains(m['removed_id']?.toString())
+                        ? null
+                        : () => _restoreMergedRow(
+                            m['removed_id']?.toString() ?? '',
+                          ),
+                    child: const Text('恢复'),
                   ),
                 ),
             ]),

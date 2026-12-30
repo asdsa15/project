@@ -14,8 +14,10 @@ import '../utils/payment_review_ui.dart';
 import '../utils/reconcile_cards.dart';
 import '../utils/reconcile_ignored_duplicates.dart';
 import '../utils/reconcile_merge.dart';
+import '../widgets/duplicate_merge_sheet.dart';
 import '../widgets/payment_association_dialog.dart';
 import '../widgets/txn_rule_preview_dialog.dart';
+import 'txn_detail_page.dart';
 
 /// 支付事件 resolve 的结果：取消由 null 表达；跳过与入账分别提示。
 class _ResolvePaymentOutcome {
@@ -55,8 +57,14 @@ class _ReconcilePageState extends State<ReconcilePage> {
   Listenable? _listenable;
   Map<String, dynamic>? _data;
   bool _loading = true;
+  bool _hasLoadedSuccessfully = false;
+  DateTime? _lastSyncedAt;
   String? _error;
   int _requestSeq = 0;
+
+  /// 最近一次合并的结果（用于保留结果卡展示与一键撤销，避免最后一组处理完出现空白页）。
+  DuplicateMergeResult? _lastMergeOutcome;
+  bool _undoingMerge = false;
 
   /// 正在处理中的条目（防重复点击）。
   final Set<String> _busy = <String>{};
@@ -92,6 +100,14 @@ class _ReconcilePageState extends State<ReconcilePage> {
       if (widget.client == null) {
         unawaited(s.syncDuplicateIgnores());
       }
+      // 若 AppState 已有当前成员的最近快照，先直接展示缓存列表，避免首屏闪烁或空白。
+      final cached = s.lastReconcileSnapshot;
+      if (cached != null) {
+        _data = cached;
+        _loadedMemberId = s.currentMember?['id']?.toString() ?? 'anon';
+        _lastSyncedAt = s.lastReconcileSnapshotAt;
+        _hasLoadedSuccessfully = true;
+      }
     }
     _fetch(initial: true);
   }
@@ -114,6 +130,8 @@ class _ReconcilePageState extends State<ReconcilePage> {
       setState(() {
         _data = res;
         _loadedMemberId = _state?.currentMember?['id']?.toString() ?? 'anon';
+        _lastSyncedAt = DateTime.now();
+        _hasLoadedSuccessfully = true;
         _loading = false;
         _error = null;
         _handled.clear();
@@ -201,9 +219,11 @@ class _ReconcilePageState extends State<ReconcilePage> {
     if (_loadedMemberId != null && _loadedMemberId != curMemberId) {
       _loadedMemberId = null;
       _data = null;
+      _lastSyncedAt = null;
+      _hasLoadedSuccessfully = false;
+      _lastMergeOutcome = null;
       _snoozed.clear();
       _handled.clear();
-      _snoozed.clear();
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _fetch();
       });
@@ -269,7 +289,10 @@ class _ReconcilePageState extends State<ReconcilePage> {
         extraCards.isNotEmpty ||
         needsMe.isNotEmpty ||
         retrying.isNotEmpty ||
-        ignoredDups.isNotEmpty;
+        ignoredDups.isNotEmpty ||
+        _lastMergeOutcome != null;
+    final totalPendingCount =
+        localCards.length + extraCards.length + needsMe.length;
     final isEmpty = !hasContent;
 
     final Widget body;
@@ -284,7 +307,7 @@ class _ReconcilePageState extends State<ReconcilePage> {
               const CircularProgressIndicator(),
               const SizedBox(height: 14),
               Text(
-                '正在核对今日账目…',
+                '正在核对账目…',
                 style: tt.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
               ),
             ],
@@ -329,6 +352,9 @@ class _ReconcilePageState extends State<ReconcilePage> {
         ),
       );
     } else {
+      final syncTimeText = _lastSyncedAt != null
+          ? '上次同步 ${_lastSyncedAt!.hour.toString().padLeft(2, '0')}:${_lastSyncedAt!.minute.toString().padLeft(2, '0')}'
+          : '';
       body = Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -351,7 +377,9 @@ class _ReconcilePageState extends State<ReconcilePage> {
                   const SizedBox(width: 6),
                   Expanded(
                     child: Text(
-                      '服务端核对结果加载失败，本机待核对仍可处理',
+                      syncTimeText.isNotEmpty
+                          ? '离线/刷新失败（$syncTimeText），当前显示已缓存与本机待核对'
+                          : '服务端核对结果加载失败，本机待核对仍可处理',
                       style: tt.labelSmall?.copyWith(
                         color: cs.onSurfaceVariant,
                       ),
@@ -365,8 +393,26 @@ class _ReconcilePageState extends State<ReconcilePage> {
                 ],
               ),
             ),
+          if (_lastMergeOutcome != null && _lastMergeOutcome!.keptRow != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: DuplicateMergeOutcomeCard(
+                title: (_lastMergeOutcome!.keptRow!['title'] ??
+                        _lastMergeOutcome!.keptRow!['counterparty'] ??
+                        _lastMergeOutcome!.keptRow!['note'] ??
+                        '已保留账单')
+                    .toString(),
+                amount: (_lastMergeOutcome!.keptRow!['amount'] as num?)
+                        ?.toDouble() ??
+                    0,
+                keptRow: _lastMergeOutcome!.keptRow!,
+                undoBusy: _undoingMerge,
+                onViewBill: () => _openKeptBill(_lastMergeOutcome!.keptRow!),
+                onUndo: () => _undoLastMerge(_lastMergeOutcome!),
+              ),
+            ),
           if (_snoozed.isNotEmpty) _snoozedBanner(context, cs, tt),
-          if (isEmpty)
+          if (isEmpty && _hasLoadedSuccessfully && _error == null)
             _emptyState(context)
           else ...[
             Padding(
@@ -486,7 +532,21 @@ class _ReconcilePageState extends State<ReconcilePage> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('今日待核对'),
+        title: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              totalPendingCount > 0 ? '待核对 $totalPendingCount' : '今日待核对',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+            Text(
+              '全部日期',
+              style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant),
+            ),
+          ],
+        ),
         actions: [
           if (_state != null)
             IconButton(
@@ -840,25 +900,27 @@ class _ReconcilePageState extends State<ReconcilePage> {
       btns.add(btn('snooze', '稍后处理', () => _snooze(item)));
     } else if (isTxn) {
       if (item.reason == kReasonDuplicateSuspect) {
-        // 三个明确动作：同一笔，合并（保留早笔，晚笔入回收站）/ 另记一笔（两笔均留并静音）/ 忽略（忽略本次提醒）。
+        final hasCandidates = item.candidates.length >= 2;
+        final canMerge = hasCandidates && item.canMerge != false;
+        // 共用确认面板：选择保留项后走 /api/ledger/merges，绝不回退到单笔 DELETE。
         btns.add(
           FilledButton.tonal(
-            key: Key('reconcile_act_delete_$id'),
-            onPressed: disabled ? null : () => _onDeleteDuplicate(context, item),
-            child: const Text('同一笔，合并', maxLines: 1),
+            key: Key('reconcile_act_merge_$id'),
+            onPressed: disabled ? null : () => _onMergeDuplicate(context, item),
+            child: Text(canMerge ? '合并为 1 笔' : '核对详情', maxLines: 1),
           ),
         );
         btns.add(
           OutlinedButton(
             key: Key('reconcile_act_keep_$id'),
             onPressed: disabled ? null : () => _onKeepBoth(context, item),
-            child: const Text('另记一笔', maxLines: 1),
+            child: const Text('分别保留', maxLines: 1),
           ),
         );
         btns.add(
           btn(
             'ignore_dup',
-            '忽略',
+            '稍后再看',
             () => _onIgnoreDuplicateNotice(item),
           ),
         );
@@ -1091,113 +1153,122 @@ class _ReconcilePageState extends State<ReconcilePage> {
     );
   }
 
-  /// 撞单左右双源对比（如支付通知 vs 微信账单 / 账本已有流水），只展示事实与三个明确动作。
+  /// 撞单对照面板：严格使用服务端返回的明确候选集合，绝不按金额在客户端猜测配对；
+  /// 窄屏上下排列，宽屏并排对照。
   Widget _buildDuplicateComparePanel(BuildContext context, ReconcileItem item) {
     final cs = Theme.of(context).colorScheme;
-    final sid = _sidOf(item, 'transaction:');
-    Map<String, dynamic>? currentTx;
-    Map<String, dynamic>? peerTx;
-    final st = _state;
-    if (st != null) {
-      final curAmt = item.amount;
-      for (final tx in st.transactions) {
-        final id = tx['id']?.toString();
-        if (id == sid) {
-          currentTx = tx;
-          continue;
-        }
-      }
-      if (curAmt != null) {
-        for (final tx in st.transactions) {
-          if (tx['id']?.toString() == sid) continue;
-          if (curAmt is double) {
-            final a = (tx['amount'] as num?)?.toDouble() ?? -1;
-            if ((a - curAmt).abs() > 0.005) continue;
-          }
-          peerTx = tx;
-          break;
-        }
-      }
-    }
+    final candidates = item.candidates;
 
-    Widget sideBox({
-      required Key key,
-      required String sourceLabel,
-      required String title,
-      required double? amount,
-      required String? date,
-      required String extra,
-    }) {
-      return Expanded(
-        child: Container(
-          key: key,
-          padding: const EdgeInsets.all(10),
-          decoration: BoxDecoration(
-            color: cs.surfaceContainerLow,
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(color: cs.outlineVariant.withValues(alpha: 0.4)),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(sourceLabel, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: cs.primary)),
-              const SizedBox(height: 6),
-              Text(title.isEmpty ? '$sourceLabel：未命名' : '$sourceLabel：$title', maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
-              const SizedBox(height: 4),
-              Text(amount != null ? '$sourceLabel 金额 ¥${formatYuan(amount)}' : '$sourceLabel 金额待确认', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w800, fontFeatures: [FontFeature.tabularFigures()])),
-              if (date != null && date.isNotEmpty) ...[
-                const SizedBox(height: 3),
-                Text('时间 $date', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant)),
-              ],
-              if (extra.isNotEmpty) ...[
-                const SizedBox(height: 3),
-                Text('说明 $extra', maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant)),
-              ],
-            ],
-          ),
+    if (candidates.length < 2) {
+      return Container(
+        key: Key('reconcile_dup_missing_candidates_${item.id}'),
+        width: double.infinity,
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: cs.surfaceContainerLow,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: cs.outlineVariant.withValues(alpha: 0.5)),
+        ),
+        child: Text(
+          item.mergeBlockedReason ??
+              '服务端未返回明确的对照候选记录，暂不允许直接合并（可选择「分别保留」或「稍后再看」）。',
+          style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
         ),
       );
     }
 
-    final leftTitle = currentTx != null
-        ? ((currentTx['note'] ?? currentTx['category'] ?? item.title).toString())
-        : item.title;
-    final leftDate = currentTx != null
-        ? (currentTx['occurred_at'] ?? item.date ?? '').toString()
-        : (item.date ?? '');
-    final rightTitle = peerTx != null
-        ? ((peerTx['note'] ?? peerTx['counterparty'] ?? peerTx['category'] ?? '账本已有流水').toString())
-        : '账本已有早一笔（更早入账）';
-    final rightExtra = peerTx != null
-        ? '分类 ${peerTx['category'] ?? '-'}'
-        : (item.detail?.trim() ?? '');
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Row(
+    Widget candidateBox(Map<String, dynamic> c, int idx) {
+      final title = (c['title'] ?? c['counterparty'] ?? c['note'] ?? '未命名账单')
+          .toString();
+      final amount = (c['amount'] as num?)?.toDouble();
+      final occurred = (c['occurred_at'] ?? '').toString();
+      final source = duplicateSourceLabel(c['source']);
+      final scope =
+          (c['is_shared'] == 1 || c['is_shared'] == true) ? '家庭' : '个人';
+      final cat = (c['category'] ?? '').toString().trim();
+      return Container(
+        key: Key('reconcile_dup_cand_${item.id}_${c['id'] ?? idx}'),
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: cs.surfaceContainerLow,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: cs.outlineVariant.withValues(alpha: 0.45)),
+        ),
+        child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            sideBox(
-              key: Key('reconcile_dup_left_${item.id}'),
-              sourceLabel: '当前流水 / 通知',
-              title: leftTitle,
-              amount: item.hasAmount ? item.amount : ((currentTx?['amount'] as num?)?.toDouble()),
-              date: leftDate,
-              extra: '原因：${item.reasonLabel}',
+            Text(
+              '$source · $scope',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w700,
+                color: cs.primary,
+              ),
             ),
-            const SizedBox(width: 8),
-            sideBox(
-              key: Key('reconcile_dup_right_${item.id}'),
-              sourceLabel: '对照来源',
-              title: rightTitle,
-              amount: ((peerTx?['amount'] as num?)?.toDouble() ?? item.amount),
-              date: (peerTx?['occurred_at'] ?? '').toString().isNotEmpty ? peerTx!['occurred_at'].toString() : null,
-              extra: rightExtra,
+            const SizedBox(height: 4),
+            Text(
+              title,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
             ),
+            const SizedBox(height: 4),
+            Text(
+              amount != null ? '¥${formatYuan(amount)}' : '金额待确认',
+              style: const TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w800,
+                fontFeatures: [FontFeature.tabularFigures()],
+              ),
+            ),
+            if (occurred.isNotEmpty) ...[
+              const SizedBox(height: 3),
+              Text(
+                reconcileTimeText(occurred),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+              ),
+            ],
+            if (cat.isNotEmpty) ...[
+              const SizedBox(height: 2),
+              Text(
+                '分类：$cat',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+              ),
+            ],
           ],
         ),
-      ],
+      );
+    }
+
+    return LayoutBuilder(
+      builder: (ctx, constraints) {
+        final narrow = constraints.maxWidth < 340 || candidates.length > 2;
+        if (narrow) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (var i = 0; i < candidates.length; i++) ...[
+                if (i > 0) const SizedBox(height: 6),
+                candidateBox(candidates[i], i),
+              ],
+            ],
+          );
+        }
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(child: candidateBox(candidates[0], 0)),
+            const SizedBox(width: 8),
+            Expanded(child: candidateBox(candidates[1], 1)),
+          ],
+        );
+      },
     );
   }
 
@@ -1796,28 +1867,96 @@ class _ReconcilePageState extends State<ReconcilePage> {
     }, success: '已确认入账');
   }
 
-  Future<void> _onDeleteDuplicate(
+  Future<void> _onMergeDuplicate(
     BuildContext context,
     ReconcileItem item,
   ) async {
     if (_busy.contains(item.id)) return;
-    final sid = _sidOf(item, 'transaction:');
-    if (sid.isEmpty) {
-      _snack('缺少账单编号，无法去重');
-      return;
-    }
-    final amountHint = item.hasAmount ? '（¥${formatYuan(item.amount!)}）' : '';
-    final ok = await _confirmDialog(
+    final result = await showDuplicateMergeSheet(
       context,
-      title: '删除这笔（去重）',
-      message: '将把「${item.title}」$amountHint移入回收站，保留更早的那一笔；删除后可在回收站恢复。',
-      confirmLabel: '删除这笔',
-      danger: true,
+      candidates: item.candidates,
+      client: _client,
+      serverCanMerge: item.canMerge,
+      serverBlockedReason: item.mergeBlockedReason,
+      sameAmountDiffMerchant: item.sameAmountDiffMerchant,
+      onKeepBoth: () => _onKeepBoth(context, item),
+      onSnooze: () => _onIgnoreDuplicateNotice(item),
     );
-    if (!ok || !mounted) return;
-    await _runAction(item, () async {
-      await _client.deleteResource('transactions', sid);
-    }, success: '已删除这笔，保留更早的一笔');
+    if (!mounted || result == null) return;
+    if (result.action == DuplicateMergeAction.merged) {
+      setState(() {
+        _handled.add(item.id);
+        _lastMergeOutcome = result;
+      });
+      final title = (result.keptRow?['title'] ??
+              result.keptRow?['counterparty'] ??
+              result.keptRow?['note'] ??
+              item.title)
+          .toString();
+      final amt = (result.keptRow?['amount'] as num?)?.toDouble() ??
+          (item.amount ?? 0);
+      _snack('已合并，保留 $title ¥${formatYuan(amt)}');
+      await _fetch(silent: true, tolerant: true);
+      final st = _state;
+      if (st != null &&
+          st.isConfigured &&
+          (widget.client == null || widget.state != null)) {
+        unawaited(st.syncAll());
+        unawaited(st.refreshReconcileLight());
+      }
+    }
+  }
+
+  Future<void> _undoLastMerge(DuplicateMergeResult outcome) async {
+    if (_undoingMerge || outcome.removedIds.isEmpty) return;
+    setState(() => _undoingMerge = true);
+    try {
+      for (final id in outcome.removedIds) {
+        await _client.restoreLedgerRow(id);
+      }
+      if (!mounted) return;
+      setState(() {
+        _undoingMerge = false;
+        _lastMergeOutcome = null;
+      });
+      _snack('已撤销合并，两条账单已恢复');
+      await _fetch(silent: true, tolerant: true);
+      final st = _state;
+      if (st != null &&
+          st.isConfigured &&
+          (widget.client == null || widget.state != null)) {
+        unawaited(st.syncAll());
+        unawaited(st.refreshReconcileLight());
+      }
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() => _undoingMerge = false);
+      _snack('撤销失败：${_actionErrorText(e)}');
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _undoingMerge = false);
+      _snack('撤销失败，请检查网络后重试');
+    }
+  }
+
+  void _openKeptBill(Map<String, dynamic> keptRow) {
+    final st = _state;
+    Map<String, dynamic> target = keptRow;
+    final id = keptRow['id']?.toString() ?? '';
+    if (st != null && id.isNotEmpty) {
+      for (final tx in st.transactions) {
+        if (tx['id']?.toString() == id) {
+          target = tx;
+          break;
+        }
+      }
+    }
+    Navigator.push<void>(
+      context,
+      MaterialPageRoute<void>(
+        builder: (_) => TxnDetailPage(transaction: target, state: st),
+      ),
+    );
   }
 
   String? _resolveDuplicateFingerprint(ReconcileItem item) {

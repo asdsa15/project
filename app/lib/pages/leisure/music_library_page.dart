@@ -56,19 +56,10 @@ class _MusicLibraryPageState extends State<MusicLibraryPage>
   final _audio = LocalPlayback.instance;
   bool _importing = false;
 
-  // 三段式：0=发现与推荐 1=我的曲库 2=歌单
+  // 三段式：0=发现 1=曲库 2=歌单
   int _homeTab = 0;
   bool _discoveryLoading = true;
   List<MusicChartGroup> _charts = const [];
-  List<String> _hotKeywords = const [
-    '周杰伦',
-    '粤语经典',
-    '陈奕迅',
-    '林俊杰',
-    '晴天',
-    '治愈纯音乐',
-    '晚间散步',
-  ];
 
   String _recommendTitle = '';
   String _recommendSubtitle = '';
@@ -78,7 +69,10 @@ class _MusicLibraryPageState extends State<MusicLibraryPage>
   List<Map<String, dynamic>> _familyPlaylists = const [];
   List<KugouPlaylist> _kugouPlaylists = const [];
   bool _playlistsLoading = false;
-  Color _accent = const Color(0xFF7DD3FC);
+  Color _accent = const Color(0xFF7FA8C9);
+  static const Color _inkBg = Color(0xFF0B111E);
+  static const Color _inkSurface = Color(0xFF131B2E);
+  static const Color _mistBlue = Color(0xFF7FA8C9);
 
   void _changed() {
     if (mounted) setState(() {});
@@ -244,7 +238,6 @@ class _MusicLibraryPageState extends State<MusicLibraryPage>
           _charts = res.charts
               .where((c) => c.items.any((t) => t.streamUrl.isNotEmpty))
               .toList(growable: false);
-          if (res.hotKeywords.isNotEmpty) _hotKeywords = res.hotKeywords;
           _discoveryLoading = false;
         });
       }
@@ -320,7 +313,6 @@ class _MusicLibraryPageState extends State<MusicLibraryPage>
         _recommendItems = const [];
         _recommendTitle = '';
         _recommendSubtitle = '';
-        _hotKeywords = const [];
         _savedPlaylists = const [];
         _familyPlaylists = const [];
         _kugouPlaylists = const [];
@@ -1756,15 +1748,19 @@ class _MusicLibraryPageState extends State<MusicLibraryPage>
       return null;
     }
     final parts = _splitTrackDisplay(track);
-    final coverUrl = MusicCoverCache.instance.getCover(track.id) ?? "";
+    final coverUrl = MusicCoverCache.instance.getCover(track.id) ?? '';
     return SafeArea(
       top: false,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
-        child: MusicGlassBox(
-          borderRadius: 20,
-          backgroundAlpha: 0.13,
-          padding: const EdgeInsets.fromLTRB(12, 4, 8, 4),
+        padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+        child: Container(
+          key: const ValueKey('music_mini_bar'),
+          decoration: BoxDecoration(
+            color: _inkSurface.withValues(alpha: 0.94),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
+          ),
+          clipBehavior: Clip.antiAlias,
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -1778,96 +1774,77 @@ class _MusicLibraryPageState extends State<MusicLibraryPage>
                     value: duration > 0
                         ? (pos.inMilliseconds / duration).clamp(0.0, 1.0)
                         : 0,
-                    color: _accent,
+                    color: _mistBlue,
+                    backgroundColor: Colors.white.withValues(alpha: 0.08),
                   );
                 },
               ),
-              Row(
-                children: [
-                  InkWell(
-                    onTap: _openPlayerPage,
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(11),
-                      child: Container(
-                        width: 38,
-                        height: 38,
-                        color: Colors.white.withValues(alpha: 0.14),
-                        child: coverUrl.isNotEmpty
-                            ? Image.network(
-                                coverUrl,
-                                fit: BoxFit.cover,
-                                errorBuilder: (_, _, _) => Icon(
-                                  Icons.album_rounded,
-                                  color: _accent,
-                                  size: 22,
-                                ),
-                              )
-                            : Icon(
-                                Icons.album_rounded,
-                                color: _accent,
-                                size: 22,
-                              ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: InkWell(
-                      borderRadius: BorderRadius.circular(8),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(10, 6, 6, 6),
+                child: Row(
+                  children: [
+                    InkWell(
                       onTap: _openPlayerPage,
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 2),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              parts.title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                fontSize: 14,
-                                fontWeight: FontWeight.w700,
-                                color: Colors.white,
+                      child: _trackThumb(coverUrl, track.id, size: 40),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(8),
+                        onTap: _openPlayerPage,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 2),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                parts.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 13.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: Colors.white,
+                                ),
                               ),
-                            ),
-                            const SizedBox(height: 1),
-                            Text(
-                              '${parts.subtitle} · 点此看歌词',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                fontSize: 11,
-                                color: Color(0xFFB8C0CE),
+                              const SizedBox(height: 1),
+                              Text(
+                                parts.subtitle,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 11.5,
+                                  color: Color(0xFF94A3B8),
+                                ),
                               ),
-                            ),
-                          ],
+                            ],
+                          ),
                         ),
                       ),
                     ),
-                  ),
-
-                  ValueListenableBuilder<bool>(
-                    valueListenable: _audio.playingListenable,
-                    builder: (_, playing, _) => IconButton(
-                      tooltip: playing ? '暂停' : '播放',
-                      onPressed: _audio.toggle,
-                      icon: Icon(
-                        playing
-                            ? Icons.pause_circle_filled_rounded
-                            : Icons.play_circle_filled_rounded,
-                        size: 34,
-                        color: _accent,
+                    ValueListenableBuilder<bool>(
+                      valueListenable: _audio.playingListenable,
+                      builder: (_, playing, _) => IconButton(
+                        tooltip: playing ? '暂停' : '播放',
+                        onPressed: _audio.toggle,
+                        icon: Icon(
+                          playing
+                              ? Icons.pause_rounded
+                              : Icons.play_arrow_rounded,
+                          size: 28,
+                          color: Colors.white,
+                        ),
                       ),
                     ),
-                  ),
-                  IconButton(
-                    tooltip: '下一首',
-                    visualDensity: VisualDensity.compact,
-                    color: Colors.white,
-                    onPressed: () => unawaited(_audio.skipNext()),
-                    icon: const Icon(Icons.skip_next_rounded),
-                  ),
-                ],
+                    IconButton(
+                      tooltip: '下一首',
+                      visualDensity: VisualDensity.compact,
+                      color: Colors.white.withValues(alpha: 0.82),
+                      onPressed: () => unawaited(_audio.skipNext()),
+                      icon: const Icon(Icons.skip_next_outlined),
+                    ),
+                  ],
+                ),
               ),
             ],
           ),
@@ -1880,15 +1857,15 @@ class _MusicLibraryPageState extends State<MusicLibraryPage>
   Widget build(BuildContext context) {
     final darkScheme =
         ColorScheme.fromSeed(
-          seedColor: _accent,
+          seedColor: _mistBlue,
           brightness: Brightness.dark,
         ).copyWith(
-          primary: _accent,
-          surface: const Color(0xFF151A24),
-          surfaceContainerLow: const Color(0xFF1B2230),
-          surfaceContainerHighest: const Color(0xFF283244),
+          primary: _mistBlue,
+          surface: _inkSurface,
+          surfaceContainerLow: const Color(0xFF162033),
+          surfaceContainerHighest: const Color(0xFF212E45),
           onSurface: Colors.white,
-          onSurfaceVariant: const Color(0xFFB8C0CE),
+          onSurfaceVariant: const Color(0xFF94A3B8),
         );
     final visible = _applySort(
       _onlyFavorites
@@ -1903,15 +1880,16 @@ class _MusicLibraryPageState extends State<MusicLibraryPage>
     return Theme(
       data: ThemeData.dark(useMaterial3: true).copyWith(
         colorScheme: darkScheme,
+        scaffoldBackgroundColor: _inkBg,
         textTheme: Theme.of(context).textTheme
             .apply(bodyColor: Colors.white, displayColor: Colors.white),
       ),
       child: Builder(
         builder: (context) => Scaffold(
-          extendBodyBehindAppBar: true,
-          backgroundColor: const Color(0xFF0A0D14),
+          extendBodyBehindAppBar: false,
+          backgroundColor: _inkBg,
           appBar: AppBar(
-            backgroundColor: Colors.transparent,
+            backgroundColor: _inkBg,
             elevation: 0,
             scrolledUnderElevation: 0,
             foregroundColor: Colors.white,
@@ -1920,7 +1898,8 @@ class _MusicLibraryPageState extends State<MusicLibraryPage>
               '音乐',
               style: TextStyle(
                 color: Colors.white,
-                fontWeight: FontWeight.w800,
+                fontSize: 19,
+                fontWeight: FontWeight.w700,
               ),
             ),
             actions: <Widget>[
@@ -1946,98 +1925,289 @@ class _MusicLibraryPageState extends State<MusicLibraryPage>
             ],
           ),
           bottomNavigationBar: _controls(),
-          body: Stack(
-            fit: StackFit.expand,
-            children: [
-              MusicAtmosphereBackground(
-                coverUrl: coverUrl,
-                trackKey: cur?.id ?? '',
-                sigma: 44,
-                overlayAlphaScale: 0.95,
-                onAccentChanged: (c) {
-                  if (mounted && _accent != c) setState(() => _accent = c);
-                },
-              ),
-              SafeArea(
-                child: _loading
-                    ? const Center(
-                        child: CircularProgressIndicator(color: Colors.white),
-                      )
-                    : Column(
-                        children: <Widget>[
-                          Padding(
-                            padding: const EdgeInsets.fromLTRB(14, 2, 14, 10),
-                            child: MusicGlassBox(
-                              borderRadius: 999,
-                              padding: const EdgeInsets.all(3),
-                              blur: 14,
-                              child: Row(
-                                children: [
-                                  for (final seg in const [
-                                    (0, '发现与推荐'),
-                                    (1, '我的曲库'),
-                                    (2, '歌单'),
-                                  ])
-                                    Expanded(
-                                      child: InkWell(
-                                        key: ValueKey(
-                                          'music_home_tab_${seg.$1}',
-                                        ),
-                                        borderRadius: BorderRadius.circular(
-                                          999,
-                                        ),
-                                        onTap: () {
-                                          setState(() => _homeTab = seg.$1);
-                                          if (seg.$1 == 2)
-                                            _loadSavedPlaylists();
-                                          if (seg.$1 == 0 && _charts.isEmpty)
-                                            _loadDiscovery();
-                                        },
-                                        child: Container(
-                                          padding: const EdgeInsets.symmetric(
-                                            vertical: 8,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            color: _homeTab == seg.$1
-                                                ? _accent
-                                                : Colors.transparent,
-                                            borderRadius: BorderRadius.circular(
-                                              999,
-                                            ),
-                                          ),
-                                          alignment: Alignment.center,
-                                          child: Text(
-                                            seg.$2,
-                                            maxLines: 1,
-                                            softWrap: false,
-                                            style: TextStyle(
-                                              fontSize: 12.5,
-                                              fontWeight: FontWeight.w700,
-                                              color: _homeTab == seg.$1
-                                                  ? const Color(0xFF0A0D14)
-                                                  : Colors.white,
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                ],
-                              ),
+          body: SafeArea(
+            top: false,
+            child: _loading
+                ? const Center(
+                    child: CircularProgressIndicator(color: _mistBlue),
+                  )
+                : Column(
+                    children: <Widget>[
+                      // 三段导航：文字粗细 + 短下划线表达选中，取消整排胶囊
+                      Container(
+                        padding: const EdgeInsets.fromLTRB(16, 2, 16, 8),
+                        decoration: BoxDecoration(
+                          color: _inkBg,
+                          border: Border(
+                            bottom: BorderSide(
+                              color: Colors.white.withValues(alpha: 0.06),
                             ),
                           ),
+                        ),
+                        child: Row(
+                          children: [
+                            for (final seg in const [
+                              (0, '发现'),
+                              (1, '曲库'),
+                              (2, '歌单'),
+                            ])
+                              Padding(
+                                padding: const EdgeInsets.only(right: 24),
+                                child: InkWell(
+                                  key: ValueKey('music_home_tab_${seg.$1}'),
+                                  borderRadius: BorderRadius.circular(8),
+                                  onTap: () {
+                                    setState(() => _homeTab = seg.$1);
+                                    if (seg.$1 == 2) _loadSavedPlaylists();
+                                    if (seg.$1 == 0 && _charts.isEmpty) {
+                                      _loadDiscovery();
+                                    }
+                                  },
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      vertical: 6,
+                                    ),
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Text(
+                                          seg.$2,
+                                          maxLines: 1,
+                                          softWrap: false,
+                                          style: TextStyle(
+                                            fontSize: _homeTab == seg.$1
+                                                ? 16
+                                                : 14.5,
+                                            fontWeight: _homeTab == seg.$1
+                                                ? FontWeight.w700
+                                                : FontWeight.w400,
+                                            color: _homeTab == seg.$1
+                                                ? Colors.white
+                                                : const Color(0xFF94A3B8),
+                                          ),
+                                        ),
+                                        const SizedBox(height: 5),
+                                        AnimatedContainer(
+                                          duration: const Duration(
+                                            milliseconds: 180,
+                                          ),
+                                          width: _homeTab == seg.$1 ? 18 : 0,
+                                          height: 2.5,
+                                          decoration: BoxDecoration(
+                                            color: _mistBlue,
+                                            borderRadius: BorderRadius.circular(
+                                              2,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                      Expanded(
+                        child: _homeTab == 0
+                            ? _buildDiscoverySection()
+                            : (_homeTab == 1
+                                  ? _buildMyLibrarySection(darkScheme, visible)
+                                  : _buildPlaylistsSection(darkScheme)),
+                      ),
+                    ],
+                  ),
+          ),
+        ),
+      ),
+    );
+  }
 
-                          Expanded(
-                            child: _homeTab == 0
-                                ? _buildDiscoverySection()
-                                : (_homeTab == 1
-                                      ? _buildMyLibrarySection(
-                                          darkScheme,
-                                          visible,
-                                        )
-                                      : _buildPlaylistsSection(darkScheme)),
+  Widget _trackThumb(String coverUrl, String trackKey, {double size = 44}) {
+    final fallback = musicFallbackForKey(trackKey);
+    Widget placeholder() => Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        color: const Color(0xFF1A2438),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Stack(
+        alignment: Alignment.center,
+        children: [
+          Container(
+            width: size * 0.64,
+            height: size * 0.64,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              border: Border.all(
+                color: fallback.accent.withValues(alpha: 0.25),
+                width: 1,
+              ),
+            ),
+          ),
+          Container(
+            width: size * 0.2,
+            height: size * 0.2,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: fallback.accent.withValues(alpha: 0.45),
+            ),
+          ),
+        ],
+      ),
+    );
+
+    if (coverUrl.trim().isEmpty) return placeholder();
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(8),
+      child: SizedBox(
+        width: size,
+        height: size,
+        child: Image.network(
+          coverUrl,
+          fit: BoxFit.cover,
+          loadingBuilder: (_, child, progress) =>
+              progress == null ? child : placeholder(),
+          errorBuilder: (_, _, _) => placeholder(),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildHeroRecommendationCard(List<LeisureMediaItem> localFallback) {
+    final hasRemote = _recommendItems.isNotEmpty;
+    final hasLocal = localFallback.isNotEmpty;
+    final heroTitle = hasRemote
+        ? (_recommendTitle.isNotEmpty ? _recommendTitle : '今日推荐')
+        : (hasLocal ? '本地曲库精选' : '找歌或导入本地音频');
+    final heroMeta = hasRemote
+        ? '${_recommendSubtitle.isNotEmpty ? _recommendSubtitle : '站内精选'} · ${_recommendItems.length} 首'
+        : (hasLocal ? '本地音频 · ${localFallback.length} 首' : '点击搜索在线曲目或导入本地音乐');
+    final heroCoverUrl = hasRemote
+        ? (_recommendItems.first.coverUrl.isNotEmpty
+              ? _recommendItems.first.coverUrl
+              : (MusicCoverCache.instance.getCover(
+                      'remote-${_recommendItems.first.provider}-${_recommendItems.first.id}',
+                    ) ??
+                    ''))
+        : (hasLocal
+              ? (MusicCoverCache.instance.getCover(localFallback.first.id) ??
+                    '')
+              : '');
+    final fallbackPreset = musicFallbackForKey(
+      hasRemote
+          ? _recommendItems.first.id
+          : (hasLocal ? localFallback.first.id : 'hero-default'),
+    );
+
+    void onTapHero() {
+      if (hasRemote) {
+        unawaited(_playRemoteResults(_recommendItems, _recommendItems.first));
+      } else if (hasLocal) {
+        unawaited(_playTrack(localFallback, localFallback.first));
+      } else {
+        _openSearchPage();
+      }
+    }
+
+    return GestureDetector(
+      key: const ValueKey('music_hero_recommend_card'),
+      onTap: onTapHero,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(14),
+        child: SizedBox(
+          height: 148,
+          width: double.infinity,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              if (heroCoverUrl.isNotEmpty)
+                Image.network(
+                  heroCoverUrl,
+                  fit: BoxFit.cover,
+                  loadingBuilder: (_, child, progress) => progress == null
+                      ? child
+                      : Image.asset(
+                          fallbackPreset.assetPath,
+                          fit: BoxFit.cover,
+                        ),
+                  errorBuilder: (_, _, _) => Image.asset(
+                    fallbackPreset.assetPath,
+                    fit: BoxFit.cover,
+                  ),
+                )
+              else
+                Image.asset(fallbackPreset.assetPath, fit: BoxFit.cover),
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [
+                      _inkBg.withValues(alpha: 0.12),
+                      _inkBg.withValues(alpha: 0.50),
+                      _inkBg.withValues(alpha: 0.88),
+                    ],
+                    stops: const [0.0, 0.52, 1.0],
+                  ),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 14, 14, 14),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Expanded(
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.end,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            heroTitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 18,
+                              fontWeight: FontWeight.w700,
+                              height: 1.2,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            heroMeta,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Color(0xFFCBD5E1),
+                              fontSize: 12,
+                            ),
                           ),
                         ],
                       ),
+                    ),
+                    const SizedBox(width: 12),
+                    Material(
+                      color: Colors.white.withValues(alpha: 0.92),
+                      shape: const CircleBorder(),
+                      child: InkWell(
+                        key: const ValueKey('library_recommend_play_btn'),
+                        customBorder: const CircleBorder(),
+                        onTap: onTapHero,
+                        child: const SizedBox(
+                          width: 44,
+                          height: 44,
+                          child: Icon(
+                            Icons.play_arrow_rounded,
+                            color: _inkBg,
+                            size: 26,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ],
           ),
@@ -2049,125 +2219,79 @@ class _MusicLibraryPageState extends State<MusicLibraryPage>
   Widget _buildDiscoverySection() {
     final fallback = _tracks.where((t) => t.uri.isNotEmpty).take(15).toList();
     return ListView(
-      padding: const EdgeInsets.fromLTRB(14, 2, 14, 16),
+      key: const PageStorageKey<String>('music_discovery_list'),
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
       children: [
         if (_discoveryFailed)
-          TextButton(
-            onPressed: () => _loadDiscovery(force: true),
-            child: const Text('部分内容加载失败，点此重试'),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton.icon(
+              onPressed: () => _loadDiscovery(force: true),
+              icon: const Icon(Icons.refresh, size: 16),
+              label: const Text('部分内容加载失败，点此重试'),
+            ),
           ),
-        MusicGlassBox(
-          padding: const EdgeInsets.all(16),
-          backgroundAlpha: 0.13,
-          child: Row(
-            children: [
-              Container(
-                width: 44,
-                height: 44,
-                decoration: BoxDecoration(
-                  color: _accent.withValues(alpha: 0.24),
-                  borderRadius: BorderRadius.circular(13),
-                ),
-                child: Icon(Icons.auto_awesome_rounded, color: _accent),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      _recommendTitle.isNotEmpty
-                          ? _recommendTitle
-                          : (fallback.isEmpty ? '找歌或导入本地音频' : '我的曲库'),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 15,
-                        fontWeight: FontWeight.w800,
-                      ),
-                    ),
-                    const SizedBox(height: 3),
-                    Text(
-                      _recommendSubtitle.isNotEmpty
-                          ? '$_recommendSubtitle · ${_recommendItems.length} 首'
-                          : '可用曲目 ${fallback.length} 首',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: Color(0xFFB8C0CE),
-                        fontSize: 11.5,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              if (_recommendItems.isNotEmpty)
-                FilledButton(
-                  key: const ValueKey('library_recommend_play_btn'),
-                  style: FilledButton.styleFrom(
-                    backgroundColor: _accent,
-                    foregroundColor: const Color(0xFF0A0D14),
-                  ),
-                  onPressed: () => _playRemoteResults(
-                    _recommendItems,
-                    _recommendItems.first,
-                  ),
-                  child: const Text(
-                    '播放',
-                    style: TextStyle(fontWeight: FontWeight.w700),
-                  ),
-                )
-              else if (fallback.isNotEmpty)
-                FilledButton(
-                  onPressed: () => _playTrack(fallback, fallback.first),
-                  child: const Text('播放'),
-                ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 16),
+        _buildHeroRecommendationCard(fallback),
+        const SizedBox(height: 20),
         const Text(
           '榜单与精选',
-          style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+          style: TextStyle(
+            fontSize: 16,
+            fontWeight: FontWeight.w700,
+            color: Colors.white,
+          ),
         ),
+        const SizedBox(height: 10),
         if (_discoveryLoading)
           const Center(
             child: Padding(
               padding: EdgeInsets.all(24),
-              child: CircularProgressIndicator(color: Colors.white),
+              child: CircularProgressIndicator(color: _mistBlue),
             ),
           )
         else if (_charts.isEmpty)
           Padding(
-            padding: const EdgeInsets.symmetric(vertical: 16),
+            padding: const EdgeInsets.symmetric(vertical: 12),
             child: Text(
               widget.state.isConfigured
-                  ? '榜单暂未拉到（可能酷狗服务未配置），可直接点上方热搜词搜索'
-                  : '连接服务器后即可浏览站内热歌榜与推荐',
-              style: const TextStyle(color: Color(0xFFB8C0CE), fontSize: 12.5),
+                  ? '榜单暂不可用，可点右上角搜索找歌'
+                  : '连接服务器后即可浏览站内榜单与推荐',
+              style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 12.5),
             ),
           )
-        else ...[
+        else
           SingleChildScrollView(
             scrollDirection: Axis.horizontal,
             child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                for (final chart in _charts)
-                  Padding(
-                    padding: const EdgeInsets.only(right: 10),
-                    child: InkWell(
+                for (var idx = 0; idx < _charts.length; idx++) ...[
+                  if (idx > 0) const SizedBox(width: 10),
+                  () {
+                    final chart = _charts[idx];
+                    return InkWell(
                       key: ValueKey('library_chart_chip_${chart.id}'),
+                      borderRadius: BorderRadius.circular(12),
                       onTap: () => showModalBottomSheet<void>(
                         context: context,
                         showDragHandle: true,
+                        backgroundColor: _inkSurface,
                         builder: (_) => SafeArea(
                           child: ListView(
                             children: [
                               ListTile(
-                                title: Text(chart.title),
+                                title: Text(
+                                  chart.title,
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
                                 trailing: IconButton(
-                                  icon: const Icon(Icons.play_arrow),
+                                  icon: const Icon(
+                                    Icons.play_arrow_rounded,
+                                    color: Colors.white,
+                                  ),
                                   onPressed: () => _playRemoteResults(
                                     chart.items,
                                     chart.items.first,
@@ -2184,64 +2308,71 @@ class _MusicLibraryPageState extends State<MusicLibraryPage>
                           ),
                         ),
                       ),
-                      child: MusicGlassBox(
+                      child: Container(
+                        width: 152,
                         padding: const EdgeInsets.all(12),
-                        child: SizedBox(
-                          width: 136,
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                chart.title,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  color: _accent,
-                                  fontWeight: FontWeight.bold,
-                                ),
-                              ),
-                              const SizedBox(height: 8),
-                              for (final entry
-                                  in chart.items.take(3).toList().asMap().entries)
-                                Text(
-                                  '${entry.key + 1}  ${entry.value.title}',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontSize: 12,
-                                    height: 1.7,
-                                  ),
-                                ),
-                            ],
+                        decoration: BoxDecoration(
+                          color: _inkSurface,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(
+                            color: Colors.white.withValues(alpha: 0.06),
                           ),
                         ),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              chart.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            for (final entry
+                                in chart.items.take(3).toList().asMap().entries)
+                              Text(
+                                '${entry.key + 1}  ${entry.value.title}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  height: 1.65,
+                                  color: Color(0xFFCBD5E1),
+                                ),
+                              ),
+                          ],
+                        ),
                       ),
-                    ),
-                  ),
+                    );
+                  }(),
+                ],
               ],
             ),
           ),
-        ],
-        Wrap(
-          children: [
-            for (final word in _hotKeywords.take(5))
-              TextButton(
-                onPressed: () => _openSearchWithPreset(word),
-                child: Text(word),
-              ),
-          ],
-        ),
+        const SizedBox(height: 20),
         Row(
           children: [
             const Expanded(
               child: Text(
                 '为你挑选',
-                style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w700,
+                  color: Colors.white,
+                ),
               ),
             ),
             TextButton(
               onPressed: () => _loadDiscovery(force: true),
-              child: const Text('换一组'),
+              style: TextButton.styleFrom(
+                foregroundColor: const Color(0xFF94A3B8),
+              ),
+              child: const Text('换一组', style: TextStyle(fontSize: 12.5)),
             ),
           ],
         ),
@@ -2249,15 +2380,80 @@ class _MusicLibraryPageState extends State<MusicLibraryPage>
           _remoteTrackRow(_recommendItems, entry.key, entry.value),
         if (_recommendItems.isEmpty)
           for (final track in fallback)
-            ListTile(
-              title: Text(
-                track.displayName,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
-              onTap: () => _playTrack(fallback, track),
-            ),
+            _localFallbackTrackRow(fallback, track),
       ],
+    );
+  }
+
+  Widget _localFallbackTrackRow(
+    List<LeisureMediaItem> list,
+    LeisureMediaItem track,
+  ) {
+    final parts = _splitTrackDisplay(track);
+    final playing = _audio.current?.id == track.id;
+    final coverUrl = MusicCoverCache.instance.getCover(track.id) ?? '';
+    return InkWell(
+      borderRadius: BorderRadius.circular(10),
+      onTap: () => _playTrack(list, track),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 7),
+        child: Row(
+          children: [
+            _trackThumb(coverUrl, track.id, size: 44),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      if (playing) ...[
+                        const Icon(
+                          Icons.graphic_eq_rounded,
+                          size: 15,
+                          color: _mistBlue,
+                        ),
+                        const SizedBox(width: 5),
+                      ],
+                      Expanded(
+                        child: Text(
+                          parts.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: playing ? _mistBlue : Colors.white,
+                            fontWeight: FontWeight.w600,
+                            fontSize: 14.5,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    parts.subtitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: Color(0xFF94A3B8),
+                      fontSize: 12,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            IconButton(
+              tooltip: '更多',
+              icon: const Icon(
+                Icons.more_horiz_rounded,
+                color: Color(0xFF94A3B8),
+                size: 20,
+              ),
+              onPressed: () => _playTrack(list, track),
+            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -2266,51 +2462,120 @@ class _MusicLibraryPageState extends State<MusicLibraryPage>
     int index,
     LeisureRemoteTrack t,
   ) {
+    final trackId = 'remote-${t.provider}-${t.id}';
+    final playing = _audio.current?.id == trackId;
+    final coverUrl = t.coverUrl.isNotEmpty
+        ? t.coverUrl
+        : (MusicCoverCache.instance.getCover(trackId) ?? '');
     return InkWell(
+      key: ValueKey('discovery_track_$trackId'),
       borderRadius: BorderRadius.circular(10),
       onTap: () => _playRemoteResults(list, t),
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 9),
+        padding: const EdgeInsets.symmetric(vertical: 7),
         child: Row(
           children: [
-            SizedBox(
-              width: 26,
-              child: Text(
-                '${index + 1}',
-                style: const TextStyle(
-                  color: Color(0xFFB8C0CE),
-                  fontWeight: FontWeight.w700,
-                  fontSize: 13,
-                ),
-              ),
-            ),
+            _trackThumb(coverUrl, trackId, size: 44),
+            const SizedBox(width: 12),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
-                    t.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontWeight: FontWeight.w600,
-                      fontSize: 14,
-                    ),
+                  Row(
+                    children: [
+                      if (playing) ...[
+                        const Icon(
+                          Icons.graphic_eq_rounded,
+                          size: 15,
+                          color: _mistBlue,
+                        ),
+                        const SizedBox(width: 5),
+                      ],
+                      Expanded(
+                        child: Text(
+                          t.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: playing ? _mistBlue : Colors.white,
+                            fontWeight: FontWeight.w600,
+                            fontSize: 14.5,
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
+                  const SizedBox(height: 2),
                   Text(
                     t.artist.isEmpty ? '在线音源' : t.artist,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
-                      color: Color(0xFFB8C0CE),
-                      fontSize: 11.5,
+                      color: Color(0xFF94A3B8),
+                      fontSize: 12,
                     ),
                   ),
                 ],
               ),
             ),
-            Icon(Icons.play_circle_outline_rounded, color: _accent, size: 22),
+            IconButton(
+              tooltip: '更多',
+              icon: const Icon(
+                Icons.more_horiz_rounded,
+                color: Color(0xFF94A3B8),
+                size: 20,
+              ),
+              onPressed: () => _showRemoteTrackActions(list, t),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _showRemoteTrackActions(
+    List<LeisureRemoteTrack> list,
+    LeisureRemoteTrack t,
+  ) {
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      backgroundColor: _inkSurface,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              title: Text(
+                t.title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              subtitle: Text(
+                t.artist.isEmpty ? '在线音源' : t.artist,
+                style: const TextStyle(color: Color(0xFF94A3B8)),
+              ),
+            ),
+            ListTile(
+              leading: const Icon(Icons.play_arrow_outlined, color: Colors.white),
+              title: const Text('立即播放', style: TextStyle(color: Colors.white)),
+              onTap: () {
+                Navigator.pop(ctx);
+                unawaited(_playRemoteResults(list, t));
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.library_add_outlined, color: Colors.white),
+              title: const Text('保存到我的曲库', style: TextStyle(color: Colors.white)),
+              onTap: () {
+                Navigator.pop(ctx);
+                unawaited(_saveRemoteTrack(t));
+              },
+            ),
           ],
         ),
       ),

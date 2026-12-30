@@ -30,6 +30,13 @@ class _FakeClient extends LifeOsApiClient {
   Future<Map<String, dynamic>> Function(String id)? ignorePayment;
   Future<Map<String, dynamic>> Function(String id)? confirmTxn;
   Future<Map<String, dynamic>> Function(String resource, String id)? remove;
+  Future<Map<String, dynamic>> Function(
+    String keep,
+    List<String> remove,
+    Map<String, String>? expectedVersions,
+  )?
+  mergeRows;
+  Future<Map<String, dynamic>> Function(String id)? restoreRow;
 
   int reconcileCalls = 0;
   final List<int> requestedDays = <int>[];
@@ -40,6 +47,8 @@ class _FakeClient extends LifeOsApiClient {
   final List<String> ignoreCalls = <String>[];
   final List<String> confirmCalls = <String>[];
   final List<String> deleteCalls = <String>[];
+  final List<Map<String, dynamic>> mergeCalls = <Map<String, dynamic>>[];
+  final List<String> restoreCalls = <String>[];
 
   @override
   Future<Map<String, dynamic>> getReconcileToday() {
@@ -191,6 +200,30 @@ class _FakeClient extends LifeOsApiClient {
     final h = remove;
     if (h != null) return h(resource, id);
     return <String, dynamic>{'ok': true};
+  }
+
+  @override
+  Future<Map<String, dynamic>> mergeLedgerRows(
+    String keep,
+    List<String> remove, {
+    Map<String, String>? expectedVersions,
+  }) async {
+    mergeCalls.add(<String, dynamic>{
+      'keep': keep,
+      'remove': List<String>.from(remove),
+      'expected_versions': expectedVersions,
+    });
+    final h = mergeRows;
+    if (h != null) return h(keep, remove, expectedVersions);
+    return <String, dynamic>{'ok': true, 'kept_id': keep, 'removed_ids': remove};
+  }
+
+  @override
+  Future<Map<String, dynamic>> restoreLedgerRow(String id) async {
+    restoreCalls.add(id);
+    final h = restoreRow;
+    if (h != null) return h(id);
+    return <String, dynamic>{'ok': true, 'restored_id': id};
   }
 }
 
@@ -1389,50 +1422,131 @@ void main() {
       expect(find.text('已忽略，不记入收支'), findsOneWidget);
     });
 
-    _tallTestWidgets('疑似重复·删除这笔（去重）：确认后调 DELETE transactions/:id 并刷新', (tester) async {
+    _tallTestWidgets('疑似重复·合并为 1 笔：默认不选，选保留项后调 POST /api/ledger/merges 且绝不发 DELETE，支持撤销恢复', (tester) async {
       final client = _FakeClient();
+      final dupWithCandidates = <String, dynamic>{
+        ...dupItem(id: '2', title: '小满餐厅', amount: 28),
+        'can_merge': true,
+        'candidate_ids': <String>['1', '2'],
+        'candidates': <Map<String, dynamic>>[
+          <String, dynamic>{
+            'id': '1',
+            'title': '小满餐厅',
+            'counterparty': '小满餐厅',
+            'source': 'wechat',
+            'amount': 28.0,
+            'type': 'expense',
+            'kind': 'payment',
+            'confirm_status': 'confirmed',
+            'is_shared': 0,
+            'occurred_at': '2026-12-20T04:03:00Z',
+            'can_merge': true,
+          },
+          <String, dynamic>{
+            'id': '2',
+            'title': '小满餐厅',
+            'counterparty': '小满餐厅',
+            'source': 'auto_notification',
+            'amount': 28.0,
+            'type': 'expense',
+            'kind': 'payment',
+            'confirm_status': 'confirmed',
+            'is_shared': 0,
+            'occurred_at': '2026-12-20T04:04:00Z',
+            'can_merge': true,
+          },
+        ],
+      };
       final items = <Map<String, dynamic>>[
-        dupItem(id: '2'),
+        dupWithCandidates,
         payItem(id: '4', title: '咖啡', amount: 9),
       ];
       client.reconcile = () async => <String, dynamic>{
             'date': '2026-12-20',
             'items': List<Map<String, dynamic>>.from(items),
           };
-      client.remove = (resource, id) async {
-        // resource 是复数（transactions），条目 source_id 才是单条 id。
-        items.removeWhere((e) => e['source_id'] == id);
-        return <String, dynamic>{'ok': true};
+      client.mergeRows = (keep, remove, _) async {
+        items.removeWhere((e) => remove.contains(e['source_id']));
+        return <String, dynamic>{'ok': true, 'kept_id': keep, 'removed_ids': remove};
+      };
+      client.restoreRow = (id) async {
+        items.insert(0, dupWithCandidates);
+        return <String, dynamic>{'ok': true, 'restored_id': id};
       };
       await tester.pumpWidget(_wrap(ReconcilePage(client: client)));
       await tester.pumpAndSettle();
-      expect(find.text('疑似重复：超市'), findsOneWidget);
+      expect(find.text('小满餐厅'), findsWidgets);
       expect(
         find.byKey(const Key('reconcile_act_keep_transaction:2')),
         findsOneWidget,
       );
 
       await tester.tap(
-        find.byKey(const Key('reconcile_act_delete_transaction:2')),
+        find.byKey(const Key('reconcile_act_merge_transaction:2')),
       );
       await tester.pumpAndSettle();
-      expect(find.textContaining('移入回收站，保留更早的那一笔'), findsOneWidget);
-      await tester.tap(find.byKey(const Key('reconcile_dialog_cancel')));
+      expect(find.text('这两笔是同一次消费吗？'), findsOneWidget);
+      // 默认不选保留项，提交按钮禁用。
+      expect(
+        tester
+            .widget<FilledButton>(
+              find.byKey(const Key('duplicate_merge_confirm_btn')),
+            )
+            .onPressed,
+        isNull,
+      );
+      // 点击整行选择保留 ID=1。
+      await tester.tap(find.byKey(const Key('duplicate_candidate_row_1')));
       await tester.pumpAndSettle();
-      expect(client.deleteCalls, isEmpty);
-      expect(find.text('疑似重复：超市'), findsOneWidget);
+      expect(find.text('保留此笔'), findsOneWidget);
+      expect(find.textContaining('合并后保留 1 笔，计入支出 ¥28.00'), findsOneWidget);
 
+      await tester.tap(find.byKey(const Key('duplicate_merge_confirm_btn')));
+      await tester.pumpAndSettle();
+
+      // 绝不发出单笔 DELETE，只走 /api/ledger/merges。
+      expect(client.deleteCalls, isEmpty);
+      expect(client.mergeCalls, hasLength(1));
+      expect(client.mergeCalls.single['keep'], '1');
+      expect(client.mergeCalls.single['remove'], <String>['2']);
+      expect(find.byKey(const Key('duplicate_merge_outcome_card')), findsOneWidget);
+      expect(find.textContaining('已合并，保留 小满餐厅 ¥28.00'), findsWidgets);
+
+      // 撤销合并应调用 restoreLedgerRow，且绝不发 DELETE。
+      await tester.tap(find.byKey(const Key('duplicate_merge_outcome_undo_btn')));
+      await tester.pumpAndSettle();
+      expect(client.restoreCalls, <String>['2']);
+      expect(client.deleteCalls, isEmpty);
+      expect(find.byKey(const Key('duplicate_merge_outcome_card')), findsNothing);
+    });
+
+    _tallTestWidgets('疑似重复·旧服务缺少候选时禁用合并且绝不回退 DELETE', (tester) async {
+      final client = _FakeClient();
+      client.reconcile = () async => <String, dynamic>{
+            'date': '2026-12-20',
+            'items': <dynamic>[dupItem(id: '2', title: '疑似重复：超市', amount: 20)],
+          };
+      await tester.pumpWidget(_wrap(ReconcilePage(client: client)));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('reconcile_dup_missing_candidates_transaction:2')),
+        findsOneWidget,
+      );
       await tester.tap(
-        find.byKey(const Key('reconcile_act_delete_transaction:2')),
+        find.byKey(const Key('reconcile_act_merge_transaction:2')),
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('reconcile_dialog_confirm')));
-      await tester.pumpAndSettle();
-      expect(client.deleteCalls, <String>['transactions:2']);
-      expect(client.reconcileCalls, 2);
-      expect(find.text('疑似重复：超市'), findsNothing);
-      expect(find.text('咖啡'), findsOneWidget);
-      expect(find.text('已删除这笔，保留更早的一笔'), findsOneWidget);
+      expect(find.byKey(const Key('duplicate_merge_blocked_banner')), findsOneWidget);
+      expect(
+        tester
+            .widget<FilledButton>(
+              find.byKey(const Key('duplicate_merge_confirm_btn')),
+            )
+            .onPressed,
+        isNull,
+      );
+      expect(client.deleteCalls, isEmpty);
+      expect(client.mergeCalls, isEmpty);
     });
 
     _tallTestWidgets('保留两笔 / 稍后处理只在本机暂存：不调写接口，可全部恢复；全部暂存后显示空态', (tester) async {

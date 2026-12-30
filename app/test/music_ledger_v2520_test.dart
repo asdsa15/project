@@ -11,6 +11,7 @@ import 'package:lifeos_app/pages/ledger_date_page.dart';
 import 'package:lifeos_app/pages/ledger_search_page.dart';
 import 'package:lifeos_app/pages/leisure/music_library_page.dart';
 import 'package:lifeos_app/pages/leisure/music_search_page.dart';
+import 'package:lifeos_app/pages/reconcile_page.dart';
 import 'package:lifeos_app/pages/txn_detail_page.dart';
 import 'package:lifeos_app/services/app_state.dart';
 import 'package:lifeos_app/services/leisure_store.dart';
@@ -610,6 +611,55 @@ void main() {
         find.byKey(const ValueKey('music_search_page_input')),
         findsOneWidget,
       );
+    });
+
+    testWidgets('点待核对直达 ReconcilePage：仅本机通知时不显示暂无待确认流水', (tester) async {
+      final state = _FakeLedgerState();
+      state.paymentReviews = <Map<String, dynamic>>[
+        <String, dynamic>{
+          'review_id': 'rev-local-1',
+          'member_id': 'u1',
+          'title': '星巴克咖啡',
+          'amount': 32.0,
+          'direction': 'expense',
+          'reason': 'local_notice',
+          'channel': '微信支付',
+          'occurred_at': '2026-12-30T04:00:00.000Z',
+        },
+      ];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ActionPage(state: state, initialTab: 1),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('待核对 1'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('ledger-reconcile-entry')));
+      await tester.pumpAndSettle();
+      expect(find.byType(ReconcilePage), findsOneWidget);
+      expect(find.text('星巴克咖啡'), findsOneWidget);
+      expect(find.text('暂无待确认流水'), findsNothing);
+      expect(find.text('全部日期'), findsOneWidget);
+    });
+
+    testWidgets('全屏播放器无封面采用抽象唱片纹理占位：不写 LOCAL、不重复歌名', (tester) async {
+      final state = _FakeLedgerState();
+      final playback = _Playback();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MusicPlayerPage(state: state, playback: playback),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('music_player_vinyl_placeholder')),
+        findsOneWidget,
+      );
+      expect(find.text('LOCAL'), findsNothing);
+      expect(find.text('晴朗海岸'), findsOneWidget);
+      expect(find.text('示例歌手'), findsOneWidget);
+      expect(tester.takeException(), isNull);
     });
   });
 }

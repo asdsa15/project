@@ -201,56 +201,256 @@ export function registerLedgerRoutes(app: FastifyInstance): void {
 
 
   app.get('/api/ledger/merges', async (req) => {
-    const rows = getDb().prepare(`SELECT removed_id, kept_id, removed_source, kept_source, merged_at
-      FROM ledger_merges WHERE owner_id=? AND restored_at IS NULL ORDER BY merged_at DESC`).all(req.member.id);
+    const q = (req.query ?? {}) as Record<string, unknown>;
+    const keptId = firstStr(q['kept_id'])?.trim() ?? '';
+    const db = getDb();
+    const conds = ['m.owner_id = ?', 'm.restored_at IS NULL'];
+    const params: Array<string | number> = [req.member.id];
+    if (keptId) {
+      conds.push('m.kept_id = ?');
+      params.push(keptId);
+    }
+    const rows = db
+      .prepare(
+        `SELECT m.removed_id, m.kept_id, m.removed_source, m.kept_source, m.merged_at,
+                COALESCE(NULLIF(TRIM(k.counterparty), ''), NULLIF(TRIM(k.note), ''), k.category) AS kept_title,
+                COALESCE(NULLIF(TRIM(r.counterparty), ''), NULLIF(TRIM(r.note), ''), r.category) AS removed_title,
+                k.amount AS amount,
+                k.type AS type,
+                k.occurred_at AS kept_occurred_at,
+                r.occurred_at AS removed_occurred_at,
+                k.is_shared AS is_shared
+           FROM ledger_merges m
+           LEFT JOIN transactions k ON k.owner_id = m.owner_id AND k.id = m.kept_id
+           LEFT JOIN transactions r ON r.owner_id = m.owner_id AND r.id = m.removed_id
+          WHERE ${conds.join(' AND ')}
+          ORDER BY m.merged_at DESC`,
+      )
+      .all(...params);
     return { items: rows };
   });
 
   app.post('/api/ledger/merges', async (req) => {
-    const body = req.body as { keep?: string; remove?: string[] } | undefined;
+    const body = req.body as {
+      keep?: string;
+      remove?: string[];
+      expected_versions?: Record<string, string>;
+    } | undefined;
     const keep = body?.keep;
     const remove = body?.remove;
-    if (typeof keep !== 'string' || !keep || !Array.isArray(remove) || !remove.length || remove.length > 50 ||
-        remove.some(id => typeof id !== 'string' || !id || id === keep) || new Set(remove).size !== remove.length) {
+    const expectedVersions =
+      body?.expected_versions && typeof body.expected_versions === 'object'
+        ? body.expected_versions
+        : null;
+    if (
+      typeof keep !== 'string' ||
+      !keep ||
+      !Array.isArray(remove) ||
+      !remove.length ||
+      remove.length > 50 ||
+      remove.some((id) => typeof id !== 'string' || !id || id === keep) ||
+      new Set(remove).size !== remove.length
+    ) {
       throw new HttpError(400, 'invalid_merge', '请选择要保留和合并的账单');
     }
     const db = getDb();
     const owner = req.member.id;
     const now = new Date().toISOString();
-    const getRow = db.prepare(`SELECT id,amount,type,source,occurred_at,is_shared FROM transactions
-      WHERE owner_id=? AND id=? AND deleted_at IS NULL AND confirm_status='confirmed'`);
+    const txCols = new Set(
+      (db.prepare(`PRAGMA table_info(transactions)`).all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      ),
+    );
+    const extraSelect = [
+      txCols.has('kind') ? 'kind' : "'payment' AS kind",
+      txCols.has('split_json') ? 'split_json' : 'NULL AS split_json',
+      txCols.has('parent_txn_id') ? 'parent_txn_id' : 'NULL AS parent_txn_id',
+      txCols.has('counterparty') ? 'counterparty' : 'NULL AS counterparty',
+      txCols.has('note') ? 'note' : 'NULL AS note',
+      txCols.has('category') ? 'category' : 'NULL AS category',
+      txCols.has('updated_at') ? 'updated_at' : 'NULL AS updated_at',
+    ].join(', ');
+    const getRow = db.prepare(
+      `SELECT id, amount, type, source, occurred_at, is_shared, ${extraSelect}
+         FROM transactions
+        WHERE owner_id = ? AND id = ? AND deleted_at IS NULL AND confirm_status = 'confirmed'`,
+    );
+
+    const hasExternalRelations = (txnId: string): boolean => {
+      if (txCols.has('parent_txn_id')) {
+        const child = db
+          .prepare(
+            `SELECT 1 FROM transactions WHERE owner_id = ? AND parent_txn_id = ? AND deleted_at IS NULL LIMIT 1`,
+          )
+          .get(owner, txnId);
+        if (child) return true;
+      }
+      try {
+        const reimb = db
+          .prepare(
+            `SELECT 1 FROM reimbursement_links WHERE owner_id = ? AND (expense_txn_id = ? OR income_txn_id = ?) LIMIT 1`,
+          )
+          .get(owner, txnId, txnId);
+        if (reimb) return true;
+      } catch {
+        // 表不存在时忽略
+      }
+      return false;
+    };
+
+    const parseTimeMs = (raw: unknown): number | null => {
+      if (typeof raw !== 'string' || raw.trim() === '') return null;
+      let s = raw.trim();
+      if (!/([zZ]|[+-]\d\d:?\d\d)$/.test(s)) s = `${s.replace(' ', 'T')}Z`;
+      const ms = Date.parse(s);
+      return Number.isFinite(ms) ? ms : null;
+    };
+
+    let idempotent = false;
+    let keptRow: TxnRow | undefined;
+
     db.transaction(() => {
       const winner = getRow.get(owner, keep) as TxnRow | undefined;
-      if (!winner) throw new HttpError(409, 'merge_conflict', '保留项已变化');
+      if (!winner) throw new HttpError(409, 'merge_conflict', '保留项已变化或已被删除');
+      if (winner['kind'] === 'transfer') {
+        throw new HttpError(409, 'merge_conflict', '内部转账记录不支持合并');
+      }
+      if (expectedVersions && typeof expectedVersions[keep] === 'string' && expectedVersions[keep] !== '') {
+        if (String(winner['updated_at'] ?? '') !== expectedVersions[keep]) {
+          throw new HttpError(409, 'merge_conflict', '保留项已被他人或别处修改，请刷新后重试');
+        }
+      }
+
+      // 幂等重放检查：若所有待合并项均已由当前成员归档到同一个 keep，直接返回成功，避免二次扣减或报错。
+      const existingMerged = db
+        .prepare(
+          `SELECT removed_id FROM ledger_merges
+            WHERE owner_id = ? AND kept_id = ? AND restored_at IS NULL`,
+        )
+        .all(owner, keep) as Array<{ removed_id: string }>;
+      const existingSet = new Set(existingMerged.map((r) => r.removed_id));
+      if (remove.every((id) => existingSet.has(id))) {
+        idempotent = true;
+        keptRow = winner;
+        return;
+      }
+
+      const winnerCents = Math.round(Number(winner['amount']) * 100);
+      const winnerShared = Number(winner['is_shared'] ?? 0);
+      const winnerKind = String(winner['kind'] ?? 'payment');
+      const winnerTs = parseTimeMs(winner['occurred_at']);
+      if (winnerTs === null) {
+        throw new HttpError(409, 'merge_conflict', '保留项发生时间无效');
+      }
+
+      const rowsToRemove: TxnRow[] = [];
       for (const id of remove) {
         const row = getRow.get(owner, id) as TxnRow | undefined;
-        if (!row || row.type !== winner.type || row.amount !== winner.amount || row.is_shared !== winner.is_shared ||
-            Math.abs(Date.parse(row.occurred_at)-Date.parse(winner.occurred_at)) > 300000) {
-          throw new HttpError(409, 'merge_conflict', '账单已变化，请重新核对');
+        if (!row) {
+          throw new HttpError(409, 'merge_conflict', '参与合并的账单已变化、未确认或不属于当前成员');
         }
-        db.prepare(`INSERT INTO ledger_merges(owner_id, removed_id, kept_id, removed_source, kept_source, merged_at)
-          VALUES(?,?,?,?,?,?)`).run(owner,id,keep,row.source,winner.source,now);
-        db.prepare('UPDATE transactions SET deleted_at=?,updated_at=? WHERE owner_id=? AND id=?').run(now,now,owner,id);
+        if (expectedVersions && typeof expectedVersions[id] === 'string' && expectedVersions[id] !== '') {
+          if (String(row['updated_at'] ?? '') !== expectedVersions[id]) {
+            throw new HttpError(409, 'merge_conflict', '账单版本已变化，请刷新后重新核对');
+          }
+        }
+        const rowCents = Math.round(Number(row['amount']) * 100);
+        const rowShared = Number(row['is_shared'] ?? 0);
+        const rowKind = String(row['kind'] ?? 'payment');
+        const rowTs = parseTimeMs(row['occurred_at']);
+        if (row['type'] !== winner['type']) {
+          throw new HttpError(409, 'merge_conflict', '收支方向相反，禁止直接合并');
+        }
+        if (rowKind !== winnerKind || rowKind === 'transfer') {
+          throw new HttpError(409, 'merge_conflict', '退款或转账与普通消费不能直接合并');
+        }
+        if (rowCents !== winnerCents) {
+          throw new HttpError(409, 'merge_conflict', '账单金额不一致，请重新核对');
+        }
+        if (rowShared !== winnerShared) {
+          throw new HttpError(409, 'merge_conflict', '跨归属（家庭/个人）账单禁止直接合并');
+        }
+        if (rowTs === null || Math.abs(rowTs - winnerTs) > 600000) {
+          throw new HttpError(409, 'merge_conflict', '发生时间间隔超过 10 分钟，请重新核对');
+        }
+        if (typeof row['split_json'] === 'string' && row['split_json'].trim() !== '') {
+          throw new HttpError(409, 'merge_has_split', '包含 AA 分摊记录，暂不支持直接合并');
+        }
+        if ((typeof row['parent_txn_id'] === 'string' && row['parent_txn_id'].trim() !== '') || hasExternalRelations(id)) {
+          throw new HttpError(409, 'merge_has_relations', '关联退款或报销记录无法自动迁移，已中止合并');
+        }
+        rowsToRemove.push(row);
       }
+
+      for (const row of rowsToRemove) {
+        const id = row.id;
+        db.prepare(
+          `INSERT INTO ledger_merges(owner_id, removed_id, kept_id, removed_source, kept_source, merged_at)
+           VALUES(?, ?, ?, ?, ?, ?)`,
+        ).run(owner, id, keep, row['source'] ?? null, winner['source'] ?? null, now);
+        const upd = db
+          .prepare(
+            `UPDATE transactions SET deleted_at = ?, updated_at = ?
+              WHERE owner_id = ? AND id = ? AND deleted_at IS NULL`,
+          )
+          .run(now, now, owner, id);
+        if (upd.changes !== 1) {
+          throw new HttpError(409, 'merge_conflict', '账单已被修改，合并已回滚');
+        }
+      }
+      keptRow = winner;
     })();
-    return { ok:true };
+
+    return {
+      ok: true,
+      idempotent,
+      kept_id: keep,
+      removed_ids: remove,
+      merged_at: now,
+      kept: keptRow
+        ? {
+            id: keptRow.id,
+            amount: keptRow['amount'],
+            type: keptRow['type'],
+            category: keptRow['category'],
+            note: keptRow['note'],
+            counterparty: keptRow['counterparty'],
+            source: keptRow['source'],
+            occurred_at: keptRow['occurred_at'],
+            is_shared: keptRow['is_shared'],
+          }
+        : undefined,
+    };
   });
 
   app.post('/api/ledger/merges/:id/restore', async (req) => {
-    const {id} = req.params as {id:string};
+    const { id } = req.params as { id: string };
     const db = getDb();
     const owner = req.member.id;
     const now = new Date().toISOString();
+    let keptId = '';
     db.transaction(() => {
-      const row = db.prepare('SELECT merged_at FROM ledger_merges WHERE owner_id=? AND removed_id=? AND restored_at IS NULL')
-        .get(owner,id) as { merged_at:string } | undefined;
-      if (!row) throw new HttpError(404,'merge_missing','未找到可恢复的账单');
-      const result = db.prepare('UPDATE transactions SET deleted_at=NULL,updated_at=? WHERE owner_id=? AND id=? AND deleted_at=?')
-        .run(now,owner,id,row.merged_at);
-      if (result.changes !== 1) throw new HttpError(409,'merge_conflict','账单已变化，请刷新');
-      db.prepare('UPDATE ledger_merges SET restored_at=? WHERE owner_id=? AND removed_id=? AND restored_at IS NULL').run(now,owner,id);
+      const row = db
+        .prepare(
+          `SELECT merged_at, kept_id FROM ledger_merges
+            WHERE owner_id = ? AND removed_id = ? AND restored_at IS NULL`,
+        )
+        .get(owner, id) as { merged_at: string; kept_id: string } | undefined;
+      if (!row) throw new HttpError(404, 'merge_missing', '未找到可恢复的账单');
+      keptId = row.kept_id;
+      const result = db
+        .prepare(
+          `UPDATE transactions SET deleted_at = NULL, updated_at = ?
+            WHERE owner_id = ? AND id = ? AND deleted_at = ?`,
+        )
+        .run(now, owner, id, row.merged_at);
+      if (result.changes !== 1) throw new HttpError(409, 'merge_conflict', '账单已变化，请刷新');
+      db.prepare(
+        `UPDATE ledger_merges SET restored_at = ?
+          WHERE owner_id = ? AND removed_id = ? AND restored_at IS NULL`,
+      ).run(now, owner, id);
     })();
-    return {ok:true};
+    return { ok: true, restored_id: id, kept_id: keptId };
   });
 
   app.get('/api/ledger/summary', async (req) => {

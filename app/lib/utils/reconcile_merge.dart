@@ -88,6 +88,13 @@ class ReconcileItem {
   /// v2.5.15：服务端为 duplicate_suspect 生成的内容指纹（不依赖交易 ID）。
   final String? fingerprint;
 
+  /// v2.5.22：服务端给出的疑似重复候选集合与可合并判定（客户端绝不按金额猜配对）。
+  final List<String> candidateIds;
+  final List<Map<String, dynamic>> candidates;
+  final bool? canMerge;
+  final String? mergeBlockedReason;
+  final bool sameAmountDiffMerchant;
+
   const ReconcileItem({
     required this.id,
     required this.source,
@@ -99,6 +106,11 @@ class ReconcileItem {
     this.detail,
     this.sourceId,
     this.fingerprint,
+    this.candidateIds = const <String>[],
+    this.candidates = const <Map<String, dynamic>>[],
+    this.canMerge,
+    this.mergeBlockedReason,
+    this.sameAmountDiffMerchant = false,
   });
 
   bool get isNeedsMe => status == kReconcileNeedsMe;
@@ -203,6 +215,23 @@ ReconcileItem? _serverItem(dynamic raw, {required String fallbackStatus}) {
     id = 'server:$kind:${date ?? ''}:${amount ?? ''}:$title';
   }
   final fingerprint = _str(m['fingerprint']);
+  final rawCandidateIds = m['candidate_ids'];
+  final candidateIds = rawCandidateIds is List
+      ? rawCandidateIds
+            .map((e) => _str(e))
+            .where((e) => e.isNotEmpty)
+            .toList(growable: false)
+      : const <String>[];
+  final rawCandidates = m['candidates'];
+  final candidates = rawCandidates is List
+      ? rawCandidates
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList(growable: false)
+      : const <Map<String, dynamic>>[];
+  final canMerge = m['can_merge'] is bool ? m['can_merge'] as bool : null;
+  final mergeBlockedReason = _str(m['merge_blocked_reason']);
+  final sameAmountDiffMerchant = m['same_amount_diff_merchant'] == true;
   return ReconcileItem(
     id: id,
     source: 'server',
@@ -214,6 +243,11 @@ ReconcileItem? _serverItem(dynamic raw, {required String fallbackStatus}) {
     detail: detail.isEmpty ? null : detail,
     sourceId: sourceId.isEmpty ? null : sourceId,
     fingerprint: fingerprint.isEmpty ? null : fingerprint,
+    candidateIds: candidateIds,
+    candidates: candidates,
+    canMerge: canMerge,
+    mergeBlockedReason: mergeBlockedReason.isEmpty ? null : mergeBlockedReason,
+    sameAmountDiffMerchant: sameAmountDiffMerchant,
   );
 }
 
