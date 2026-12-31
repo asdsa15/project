@@ -568,10 +568,12 @@ void main() {
       expect(find.byKey(const ValueKey('ledger-tx-tx2')), findsOneWidget);
       expect(find.text('本月工资'), findsOneWidget);
       expect(rowAmount('tx2', '+¥20,000.00'), findsOneWidget);
+      // 方向筛选只改明细；本月总览与整期汇总保持全部方向口径（整期净支出/普通收入/结余）。
+      expect(find.byKey(const ValueKey('ledger-detail-filter-banner')), findsOneWidget);
       await showAnalysis(tester);
-      expect(keyed('ledger-month-expense'), '¥0.00'); // 累计支出
-      expect(keyed('ledger-month-income'), '¥20,000.00'); // 累计收入 = 列表唯一一条
-      expect(keyed('ledger-month-balance'), '+¥20,000.00'); // 账面结余
+      expect(keyed('ledger-month-expense'), '¥6,234.50'); // 整期净支出（不随明细筛选变化）
+      expect(keyed('ledger-month-income'), '¥20,000.00'); // 整期普通收入
+      expect(keyed('ledger-month-balance'), '+¥13,765.50'); // 整期结余
 
       await closeAnalysis(tester);
       await showAnalysis(tester);
@@ -590,9 +592,9 @@ void main() {
       expect(rowAmount('tx1', '-¥1,234.50'), findsOneWidget);
       expect(rowAmount('tx3', '-¥5,000.00'), findsOneWidget);
       await showAnalysis(tester);
-      expect(keyed('ledger-month-expense'), '¥6,234.50'); // 累计支出
-      expect(keyed('ledger-month-income'), '¥0.00'); // 累计收入
-      expect(keyed('ledger-month-balance'), '-¥6,234.50'); // 账面结余
+      expect(keyed('ledger-month-expense'), '¥6,234.50'); // 整期净支出（不随明细筛选变化）
+      expect(keyed('ledger-month-income'), '¥20,000.00'); // 整期普通收入
+      expect(keyed('ledger-month-balance'), '+¥13,765.50'); // 整期结余
       await closeAnalysis(tester);
     });
 

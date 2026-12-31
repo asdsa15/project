@@ -403,7 +403,7 @@ void main() {
       expect(find.byKey(const ValueKey('home_card_metrics')), findsNothing);
     });
 
-    testWidgets('预算卡 M 档追加「另有 ¥26.00 待核对」副文案，不替换原有徽标', (tester) async {
+    testWidgets('预算卡 M 档不再重复旧待核对徽标与副文案（今日去重，由唯一入口承载）', (tester) async {
       _useViewport(tester);
       final state = _fixture();
       state.memberSettings = <String, dynamic>{
@@ -411,9 +411,12 @@ void main() {
       };
       await _pump(tester, _shell(state));
       expect(tester.takeException(), isNull);
-      expect(_inKey('home_hero_card', find.text('待核对 2 笔')), findsOneWidget);
-      expect(find.byKey(const ValueKey('home_pending_amount')), findsOneWidget);
-      expect(find.textContaining('另有 ¥26.00 待核对'), findsOneWidget);
+      expect(_inKey('home_hero_card', find.text('待核对 2 笔')), findsNothing);
+      expect(_inKey('home_hero_card', find.byKey(const ValueKey('home_pending_badge'))), findsNothing);
+      expect(find.byKey(const ValueKey('home_pending_amount')), findsNothing);
+      expect(find.textContaining('另有 ¥26.00 待核对'), findsNothing);
+      // 预算卡主体数据保持完整。
+      expect(_inKey('home_hero_card', find.text('¥2,975.00')), findsOneWidget);
     });
   });
 

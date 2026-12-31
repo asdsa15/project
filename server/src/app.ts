@@ -77,7 +77,7 @@ import { getTelemetry } from './lib/telemetry.js';
 import { scrubText, scrubUrl } from './lib/redact.js';
 
 /** 服务端与客户端对齐版本（不在此处改版本号；版本升级另行走版本流程） */
-const APP_VERSION = '2.5.22';
+const APP_VERSION = '2.5.23';
 
 /** 请求起始时间（performance.now）——用于 x-processing-ms */
 const REQUEST_START = Symbol('lifeosRequestStart');
@@ -319,8 +319,8 @@ export async function buildApp(
   // 客户端自托管版本检查（免鉴权，方便家人检查更新）
 app.get('/api/app/version', async () => ({
   version: APP_VERSION,
-  build_date: '2026-12-29',
-  changelog: '记账两行顶栏与周期/搜索/详情跳转页、服务端预聚合与30条游标分页、撞单三选一与账号隔离；音乐封面模糊氛围背景与3张兜底图、ValueNotifier局部刷新与切歌防断流、全平台歌单导入限流队列、站内榜单推荐与分享直搜/可选识曲。',
+  build_date: '2026-12-31',
+  changelog: '切号核对页请求隔离与跨成员旧响应丢弃；待核对排重与批量确认只提交已核查流水，疑似重复/缺金额单独处理并支持补录与原位撤销；服务端新增账单原子确认(版本+疑似重复+本人校验)；账本净支出/退款/结余统一整数分口径，整期汇总与明细筛选分离、失败不沿用旧范围；首页待核对去重统一入口；音乐唱片按就绪/前台/歌词状态旋转。',
     download_hint: '请联系管理员获取最新安装包，或在正式服启用自托管下载',
   }));
 

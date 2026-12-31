@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 
 import 'auto_record_guide_page.dart';
 
@@ -82,34 +83,118 @@ class _ReconcilePageState extends State<ReconcilePage> {
   /// 历史导入积压批量入账防重复点击。
   bool _batchResolving = false;
 
+  /// 待确认自动记账批量确认防重复点击。
+  bool _confirmAllPendingBusy = false;
+
+  /// 当前页面所属会话（会话代次 + 成员 + 服务入口）；变化即失效所有旧请求与旧画面数据。
+  String _sessionKey = '';
+  bool _sessionChangeCheckScheduled = false;
+
+  String _currentSessionKey() {
+    final s = _state;
+    if (s == null) return '';
+    return '${s.sessionIdentityKey}|${identical(s, widget.state) ? 'in' : 'out'}';
+  }
+
+  /// 每个会话重新取当前客户端：切换成员/服务入口后旧客户端（及旧密钥）作废。
+  LifeOsApiClient _clientForSession() {
+    final s = _state;
+    if (s != null) return s.client;
+    return widget.client ?? LifeOsApiClient(baseUrl: '', apiKey: '');
+  }
+
   @override
   void initState() {
     super.initState();
     _state = widget.state ?? AppState.activeInstance;
+    final s = _state;
+    _sessionKey = _currentSessionKey();
     _client =
         widget.client ??
         _state?.client ??
         LifeOsApiClient(baseUrl: '', apiKey: '');
-    final s = _state;
     if (s != null) {
       // 同时监听 AppState（服务端数据）与本机发件箱（入队/重试/失败）。
       _listenable = Listenable.merge(<Listenable>[s, s.outbox]);
+      s.addListener(_onAppStateChanged);
       // 只有页面使用 state 自带客户端时才自动拉取服务端忽略指纹。
       // 显式注入 client（测试/嵌入）时不能拿 state 自带的另一个客户端发请求，
       // 否则会在测试结束或页面销毁后残留 20s 的请求超时定时器。
       if (widget.client == null) {
         unawaited(s.syncDuplicateIgnores());
       }
-      // 若 AppState 已有当前成员的最近快照，先直接展示缓存列表，避免首屏闪烁或空白。
-      final cached = s.lastReconcileSnapshot;
+      // 仅接受属于当前成员、当前会话的有效缓存；旧成员快照绝不回显。
+      final cached = s.reconcileSnapshotForCurrentMember;
       if (cached != null) {
         _data = cached;
         _loadedMemberId = s.currentMember?['id']?.toString() ?? 'anon';
-        _lastSyncedAt = s.lastReconcileSnapshotAt;
+        _lastSyncedAt = s.reconcileSnapshotAtForCurrentMember;
         _hasLoadedSuccessfully = true;
       }
     }
     _fetch(initial: true);
+  }
+
+  @override
+  void dispose() {
+    _state?.removeListener(_onAppStateChanged);
+    super.dispose();
+  }
+
+  /// 切号/换成员/切服务入口：清空本页全部旧会话状态，让在途请求失效并重建当前会话请求。
+  void _onAppStateChanged() {
+    if (!mounted) return;
+    final next = _currentSessionKey();
+    if (next == _sessionKey) return;
+    // 不在 build/布局阶段同步 setState，推迟到帧末执行。
+    if (WidgetsBinding.instance.schedulerPhase != SchedulerPhase.idle) {
+      if (_sessionChangeCheckScheduled) return;
+      _sessionChangeCheckScheduled = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _sessionChangeCheckScheduled = false;
+        if (mounted) _applySessionChangeIfNeeded();
+      });
+      return;
+    }
+    _applySessionChangeIfNeeded();
+  }
+
+  void _applySessionChangeIfNeeded() {
+    if (!mounted) return;
+    final next = _currentSessionKey();
+    if (next == _sessionKey) return;
+    setState(() {
+      _sessionKey = next;
+      // 让所有旧会话的在途请求回调（成功、异常、结束）全部失效。
+      _requestSeq++;
+      _data = null;
+      _error = null;
+      _lastSyncedAt = null;
+      _hasLoadedSuccessfully = false;
+      _loading = true;
+      _loadedMemberId = null;
+      _lastMergeOutcome = null;
+      _undoingMerge = false;
+      _busy.clear();
+      _unignoring.clear();
+      _snoozed.clear();
+      _handled.clear();
+      _batchResolving = false;
+      _confirmAllPendingBusy = false;
+      // 重建当前会话客户端（服务入口/密钥/成员已变化）。
+      _client = _clientForSession();
+    });
+    // 新会话只展示属于当前成员的有效缓存（若有）。
+    final cached = _state?.reconcileSnapshotForCurrentMember;
+    if (cached != null && mounted) {
+      setState(() {
+        _data = cached;
+        _loadedMemberId = _state?.currentMember?['id']?.toString() ?? 'anon';
+        _lastSyncedAt = _state?.reconcileSnapshotAtForCurrentMember;
+        _hasLoadedSuccessfully = true;
+      });
+    }
+    unawaited(_fetch(initial: true));
   }
 
   Future<void> _fetch({
@@ -118,6 +203,16 @@ class _ReconcilePageState extends State<ReconcilePage> {
     bool tolerant = false,
   }) async {
     final seq = ++_requestSeq;
+    // 请求发出前捕获成员、会话、请求序号与当前会话客户端。
+    final s = _state;
+    final sessionAtStart = _currentSessionKey();
+    final memberAtStart = s?.currentMember?['id']?.toString() ?? '';
+    final clientAtRequest = _client;
+    bool stale() =>
+        !mounted ||
+        seq != _requestSeq ||
+        sessionAtStart != _currentSessionKey() ||
+        !identical(clientAtRequest, _client);
     if (!initial && !silent) {
       setState(() {
         _loading = true;
@@ -125,11 +220,11 @@ class _ReconcilePageState extends State<ReconcilePage> {
       });
     }
     try {
-      final res = await _client.getReconcileToday();
-      if (!mounted || seq != _requestSeq) return;
+      final res = await clientAtRequest.getReconcileToday();
+      if (stale()) return;
       setState(() {
         _data = res;
-        _loadedMemberId = _state?.currentMember?['id']?.toString() ?? 'anon';
+        _loadedMemberId = memberAtStart;
         _lastSyncedAt = DateTime.now();
         _hasLoadedSuccessfully = true;
         _loading = false;
@@ -137,14 +232,14 @@ class _ReconcilePageState extends State<ReconcilePage> {
         _handled.clear();
       });
     } on ApiException catch (e) {
-      if (!mounted || seq != _requestSeq) return;
+      if (stale()) return;
       if (tolerant && _data != null) return;
       setState(() {
         _loading = false;
         _error = _reconcileErrorText(e);
       });
     } catch (_) {
-      if (!mounted || seq != _requestSeq) return;
+      if (stale()) return;
       if (tolerant && _data != null) return;
       setState(() {
         _loading = false;
@@ -214,19 +309,24 @@ class _ReconcilePageState extends State<ReconcilePage> {
 
   @override
   Widget build(BuildContext context) {
-    // Phase 2 切号隔离：成员变化立即清空旧成员的核对数据与暂存状态并重新拉取，绝不串账。
-    final curMemberId = _state?.currentMember?['id']?.toString() ?? 'anon';
-    if (_loadedMemberId != null && _loadedMemberId != curMemberId) {
-      _loadedMemberId = null;
-      _data = null;
-      _lastSyncedAt = null;
-      _hasLoadedSuccessfully = false;
-      _lastMergeOutcome = null;
-      _snoozed.clear();
-      _handled.clear();
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _fetch();
-      });
+    // 兜底：若监听回调未覆盖到（例如构造时尚未挂载），发现会话变化时先清空再重建请求。
+    if (_currentSessionKey() != _sessionKey) {
+      if (!_sessionChangeCheckScheduled) {
+        _sessionChangeCheckScheduled = true;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          _sessionChangeCheckScheduled = false;
+          if (mounted) _applySessionChangeIfNeeded();
+        });
+      }
+      // 本帧仍按已清空后的状态渲染，绝不展示旧成员数据。
+      if (_data != null && _loadedMemberId != _currentMemberId()) {
+        _data = null;
+        _lastSyncedAt = null;
+        _hasLoadedSuccessfully = false;
+        _lastMergeOutcome = null;
+        _snoozed.clear();
+        _handled.clear();
+      }
     }
     final listenable = _listenable;
     if (listenable == null) {
@@ -237,6 +337,9 @@ class _ReconcilePageState extends State<ReconcilePage> {
       builder: (context, _) => _buildScaffold(context, _merged(_state)),
     );
   }
+
+  String _currentMemberId() =>
+      _state?.currentMember?['id']?.toString() ?? 'anon';
 
   bool _hiddenItem(ReconcileItem item) {
     if (_snoozed.contains(item.id) || _handled.contains(item.id)) return true;
@@ -259,7 +362,7 @@ class _ReconcilePageState extends State<ReconcilePage> {
       return '${now.year.toString().padLeft(4, '0')}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
     })();
 
-    final needsMe = result.needsMe
+    final needsMeAll = result.needsMe
         .where((e) => !_hiddenItem(e))
         .toList(growable: false);
     final retrying = result.retrying
@@ -268,11 +371,64 @@ class _ReconcilePageState extends State<ReconcilePage> {
     // v2.3 B1：本机通知卡永远先显示（不依赖服务端接口成败）；服务端返回后
     // 再把未被旧列表覆盖的事件/流水卡接在后面，避免同一流水重复成两张卡。
     final board = _board(_state, result);
+    // 服务端已明确标记的疑似重复流水（服务端结论优先于本地 pending 状态）。
+    final dupIds = _duplicateSuspectIds();
+    final reconcileVerified = _data != null && _data!['items'] is List;
+    final linkedTxnIds = <String>{};
+    for (final c in board.cards) {
+      if (c.txnId.isEmpty) continue;
+      if (c.isLocal || c.bucket == kCardBucketEvent) linkedTxnIds.add(c.txnId);
+    }
+    // 待确认自动记账流水（当前成员、未删除、confirm_status == 'pending'）：
+    // 今日角标、核对列表与批量名单共用同一成员快照与同一排重/核查结论。
+    final curMemberId = _state?.currentMember?['id']?.toString().trim() ?? '';
+    final pendingEntries = (_state?.transactions ?? const <Map<String, dynamic>>[])
+        .where((tx) {
+          if (tx['deleted_at'] != null || tx['is_deleted'] == true) return false;
+          if ((tx['confirm_status'] ?? '').toString().trim() != 'pending') {
+            return false;
+          }
+          final owner = (tx['owner_id'] ?? '').toString().trim();
+          if (curMemberId.isNotEmpty && owner.isNotEmpty && owner != curMemberId) {
+            return false;
+          }
+          final id = (tx['id'] ?? '').toString().trim();
+          if (id.isEmpty) return false;
+          final key = 'transaction:$id';
+          return !_snoozed.contains(key) && !_handled.contains(key);
+        })
+        .map(
+          (tx) => _classifyPendingBill(
+            tx,
+            duplicateIds: dupIds,
+            linkedTxnIds: linkedTxnIds,
+            reconcileVerified: reconcileVerified,
+          ),
+        )
+        .toList(growable: false);
+    final pendingTxIds = pendingEntries
+        .map((e) => e.id)
+        .where((id) => id.isNotEmpty)
+        .toSet();
+    final needsMe = needsMeAll
+        .where((item) {
+          if (item.reason == 'bill_pending') {
+            final sid = _sidOf(item, 'transaction:');
+            if (sid.isNotEmpty && pendingTxIds.contains(sid)) return false;
+          }
+          return true;
+        })
+        .toList(growable: false);
+    final retryingCards = retrying;
     final localCards = board.cards
         .where((c) => c.isLocal)
         .toList(growable: false);
     final extraCards = board.cards
-        .where((c) => !c.isLocal)
+        .where((c) {
+          if (c.isLocal) return false;
+          if (c.txnId.isNotEmpty && pendingTxIds.contains(c.txnId)) return false;
+          return true;
+        })
         .toList(growable: false);
     // 已忽略的疑似重复：忽略只静音提醒，不删除账单，仍在这里保留取消入口。
     // 指纹匹配全部本机账单（而非仅当前重复分组），因为服务端重复规则比本机更宽，
@@ -286,13 +442,17 @@ class _ReconcilePageState extends State<ReconcilePage> {
           );
     final hasContent =
         localCards.isNotEmpty ||
+        pendingEntries.isNotEmpty ||
         extraCards.isNotEmpty ||
         needsMe.isNotEmpty ||
-        retrying.isNotEmpty ||
+        retryingCards.isNotEmpty ||
         ignoredDups.isNotEmpty ||
         _lastMergeOutcome != null;
     final totalPendingCount =
-        localCards.length + extraCards.length + needsMe.length;
+        localCards.length +
+        pendingEntries.length +
+        extraCards.length +
+        needsMe.length;
     final isEmpty = !hasContent;
 
     final Widget body;
@@ -437,6 +597,9 @@ class _ReconcilePageState extends State<ReconcilePage> {
                 ],
               ),
             ),
+            if (pendingEntries.isNotEmpty) ...[
+              _buildPendingBillsSection(context, cs, tt, pendingEntries),
+            ],
             if (localCards.isNotEmpty || extraCards.isNotEmpty) ...[
               _sectionHeader(
                 context,
@@ -1270,6 +1433,573 @@ class _ReconcilePageState extends State<ReconcilePage> {
         );
       },
     );
+  }
+
+  // ---------------------------------------------------------------------------
+  // 待确认自动记账分区（bill_pending）：来源/规则/置信度/候选、单笔/批量确认与撤销、「这不是账单」
+  // ---------------------------------------------------------------------------
+
+  String _pendingTxMetaLine(Map<String, dynamic> tx) {
+    final src = categorySourceLabel(tx['category_source']);
+    final note = (tx['note'] ?? '').toString();
+    final ruleVer =
+        RegExp(r'payment-rules-[\d.]+').firstMatch(note)?.group(0) ?? '';
+    final confRaw = tx['category_confidence'];
+    final double? conf = confRaw is num
+        ? confRaw.toDouble()
+        : (confRaw is String ? double.tryParse(confRaw.trim()) : null);
+    final candRaw = tx['candidate_categories'];
+    final candidates = candRaw is List
+        ? candRaw
+              .map((e) => e.toString().trim())
+              .where((e) => e.isNotEmpty)
+              .toList()
+        : const <String>[];
+    final parts = <String>[];
+    if (src.isNotEmpty ||
+        tx['source'] == 'auto_notification' ||
+        tx['source'] == 'auto') {
+      parts.add('来源 ${src.isNotEmpty ? src : '解析'}');
+    }
+    if (ruleVer.isNotEmpty) parts.add('规则 $ruleVer');
+    if (conf != null && conf.isFinite) {
+      parts.add('置信度 ${(conf.clamp(0.0, 1.0) * 100).round()}%');
+    }
+    if (candidates.isNotEmpty) parts.add('候选 ${candidates.join('/')}');
+    return parts.join(' · ');
+  }
+
+  Set<String> _duplicateSuspectIds() {
+    final out = <String>{};
+    final items = _data?['items'];
+    if (items is! List) return out;
+    for (final raw in items) {
+      if (raw is! Map) continue;
+      if ((raw['kind'] ?? '').toString().trim() != 'duplicate_suspect') {
+        continue;
+      }
+      final sid = (raw['source_id'] ?? '').toString().trim();
+      if (sid.isNotEmpty) out.add(sid);
+      final key = (raw['key'] ?? '').toString().trim();
+      if (key.startsWith('transaction:')) {
+        out.add(key.substring('transaction:'.length));
+      }
+    }
+    return out;
+  }
+
+  _PendingBillEntry _classifyPendingBill(
+    Map<String, dynamic> tx, {
+    required Set<String> duplicateIds,
+    required Set<String> linkedTxnIds,
+    required bool reconcileVerified,
+    String? ignoreBusyId,
+  }) {
+    final id = (tx['id'] ?? '').toString().trim();
+    _PendingBillEntry make(_PendingBillState s, String reason) =>
+        _PendingBillEntry(tx: tx, id: id, state: s, reason: reason);
+    if (_busy.contains('transaction:$id') && id != ignoreBusyId) {
+      return make(_PendingBillState.processing, '处理中，请稍候');
+    }
+    // 服务端的重复/冲突结论优先于本地 pending 状态。
+    if (duplicateIds.contains(id)) {
+      return make(_PendingBillState.duplicate, '疑似重复，先合并或分别保留');
+    }
+    final amt = (tx['amount'] as num?)?.toDouble();
+    if (amt == null || !amt.isFinite || amt <= 0) {
+      return make(_PendingBillState.missingAmount, '缺金额，先补录并复核');
+    }
+    final dir = (tx['type'] ?? '').toString().trim();
+    if (dir != 'expense' && dir != 'income') {
+      return make(_PendingBillState.missingDirection, '缺收支方向，先补录并复核');
+    }
+    if (linkedTxnIds.contains(id)) {
+      return make(_PendingBillState.linked, '已关联通知/支付事件，在对应卡片处理');
+    }
+    if (!reconcileVerified) {
+      return make(_PendingBillState.unverified, '尚未完成重复与冲突核查，暂不能批量确认');
+    }
+    return make(_PendingBillState.confirmable, '可确认');
+  }
+
+  Widget _buildPendingBillsSection(
+    BuildContext context,
+    ColorScheme cs,
+    TextTheme tt,
+    List<_PendingBillEntry> entries,
+  ) {
+    final confirmable = entries.where((e) => e.confirmable).toList();
+    final skipped = entries.where((e) => !e.confirmable).toList();
+    final confirmCents = confirmable.fold<int>(
+      0,
+      (sum, e) => sum + (((e.amount ?? 0) * 100).round()),
+    );
+    final skipCounts = <String, int>{};
+    for (final e in skipped) {
+      final label = e.reasonLabel;
+      skipCounts[label] = (skipCounts[label] ?? 0) + 1;
+    }
+    final skipSummary = skipCounts.entries
+        .map((kv) => '${kv.key} ${kv.value} 笔')
+        .join('、');
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          key: const Key('reconcile_pending_bills_header'),
+          padding: const EdgeInsets.only(top: 14, bottom: 8),
+          child: Row(
+            children: [
+              Container(
+                width: 4,
+                height: 16,
+                decoration: BoxDecoration(
+                  color: cs.primary,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                '待确认自动记账',
+                style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(width: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                decoration: BoxDecoration(
+                  color: cs.primary.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  '${entries.length}',
+                  style: tt.labelSmall?.copyWith(
+                    color: cs.primary,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              const Spacer(),
+              if (confirmable.isNotEmpty)
+                FilledButton.tonal(
+                  key: const ValueKey('ledger-confirm-all-pending'),
+                  onPressed: _confirmAllPendingBusy
+                      ? null
+                      : () => _onConfirmAllPendingTx(entries),
+                  child: Text(
+                    _confirmAllPendingBusy
+                        ? '确认中…'
+                        : '确认 ${confirmable.length} 笔',
+                  ),
+                ),
+            ],
+          ),
+        ),
+        if (confirmable.isNotEmpty)
+          Container(
+            key: const Key('ledger-pending-plan'),
+            margin: const EdgeInsets.only(bottom: 8),
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: cs.surfaceContainerLow,
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '本次将确认 ${confirmable.length} 笔 · 合计 ¥${formatMoney(confirmCents / 100)}',
+                  key: const Key('ledger-pending-plan-summary'),
+                  style: tt.labelMedium?.copyWith(fontWeight: FontWeight.w700),
+                ),
+                const SizedBox(height: 4),
+                for (final e in confirmable)
+                  Text(
+                    '· ${e.title} ${e.directionIsIncome ? '+' : '-'}¥${formatMoney(e.amount ?? 0)}（${e.scopeLabel}）',
+                    key: ValueKey('ledger-pending-plan-item-${e.id}'),
+                    style: tt.labelSmall,
+                  ),
+                for (final e in skipped)
+                  Text(
+                    '跳过 ${e.title}：${e.reason}',
+                    key: ValueKey('ledger-pending-plan-skip-${e.id}'),
+                    style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant),
+                  ),
+              ],
+            ),
+          )
+        else
+          Padding(
+            key: const Key('ledger-pending-no-confirmable'),
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Text(
+              '暂无可直接确认的流水'
+              '${skipSummary.isNotEmpty ? '：$skipSummary' : ''}。请先补齐金额/方向、处理疑似重复，或稍后重试核查。',
+              style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant),
+            ),
+          ),
+        for (final e in entries)
+          _PendingBillCard(
+            key: ValueKey('pending_bill_${e.id}'),
+            entry: e,
+            busy: _confirmAllPendingBusy || _busy.contains('transaction:${e.id}'),
+            metaLine: _pendingTxMetaLine(e.tx),
+            onConfirm: e.singleConfirmable ? () => _onConfirmPendingTx(e) : null,
+            onSaveDraft: e.state == _PendingBillState.missingAmount ||
+                    e.state == _PendingBillState.missingDirection
+                ? (amount, direction, category) =>
+                    _onSavePendingDraft(e, amount, direction, category)
+                : null,
+            onReject: e.singleConfirmable ||
+                    e.state == _PendingBillState.duplicate
+                ? () => _onRejectPendingTx(context, e.tx)
+                : null,
+            onSnooze: () {
+              setState(() => _snoozed.add('transaction:${e.id}'));
+              _snack('已忽略此次，本次会话不再提示（不屏蔽后续通知）');
+            },
+          ),
+      ],
+    );
+  }
+
+  /// 与 AppState 中已同步流水重新对齐：成员、会话、状态、版本与重复结论都要一致。
+  Future<({bool ok, String reason, String? postVersion})> _tryConfirmPending(
+    Map<String, dynamic> captured, {
+    required String sessionAtStart,
+    bool requireVerified = true,
+  }) async {
+    final st = _state;
+    if (st == null) {
+      return (ok: false, reason: '未连接账号', postVersion: null);
+    }
+    if (!mounted || _currentSessionKey() != sessionAtStart) {
+      return (ok: false, reason: '已切换成员或服务，已停止提交', postVersion: null);
+    }
+    final id = (captured['id'] ?? '').toString().trim();
+    if (id.isEmpty) {
+      return (ok: false, reason: '缺少流水编号', postVersion: null);
+    }
+    Map<String, dynamic>? latest;
+    for (final tx in st.transactions) {
+      if ((tx['id'] ?? '').toString().trim() == id) {
+        latest = tx;
+        break;
+      }
+    }
+    if (latest == null) {
+      return (ok: false, reason: '记录已不存在，请刷新', postVersion: null);
+    }
+    final curMemberId = st.currentMember?['id']?.toString().trim() ?? '';
+    final owner = (latest['owner_id'] ?? '').toString().trim();
+    if (curMemberId.isNotEmpty && owner.isNotEmpty && owner != curMemberId) {
+      return (ok: false, reason: '不属于当前成员，禁止提交', postVersion: null);
+    }
+    if (latest['deleted_at'] != null || latest['is_deleted'] == true) {
+      return (ok: false, reason: '记录已删除，请刷新', postVersion: null);
+    }
+    if ((latest['confirm_status'] ?? '').toString().trim() != 'pending') {
+      return (ok: false, reason: '状态已变化，请刷新', postVersion: null);
+    }
+    if (_versionToken(latest) != _versionToken(captured)) {
+      return (ok: false, reason: '记录已被修改，请刷新后重试', postVersion: null);
+    }
+    final verdict = _classifyPendingBill(
+      latest,
+      duplicateIds: _duplicateSuspectIds(),
+      linkedTxnIds: _linkedTxnIdsForConfirm(st),
+      reconcileVerified: _data != null && _data!['items'] is List,
+      ignoreBusyId: id,
+    );
+    if (!verdict.confirmable &&
+        !(!requireVerified && verdict.state == _PendingBillState.unverified)) {
+      return (ok: false, reason: verdict.reason, postVersion: null);
+    }
+    try {
+      await st.confirmTransaction(latest);
+    } catch (e) {
+      return (ok: false, reason: '确认失败：$e', postVersion: null);
+    }
+    if (!mounted || _currentSessionKey() != sessionAtStart) {
+      return (ok: true, reason: '响应到达前已切换会话', postVersion: null);
+    }
+    // 记录确认后的版本，撤销时只回退本次成功且未被再次修改的记录。
+    Map<String, dynamic>? after;
+    for (final tx in st.transactions) {
+      if ((tx['id'] ?? '').toString().trim() == id) {
+        after = tx;
+        break;
+      }
+    }
+    return (
+      ok: true,
+      reason: '',
+      postVersion: after == null ? null : _versionToken(after),
+    );
+  }
+
+  String _versionToken(Map<String, dynamic> tx) {
+    final updated = (tx['updated_at'] ?? '').toString().trim();
+    final version = (tx['version'] ?? '').toString().trim();
+    return '${updated.isEmpty ? '-' : updated}#${version.isEmpty ? '-' : version}';
+  }
+
+  Set<String> _linkedTxnIdsForConfirm(AppState st) {
+    final out = <String>{};
+    for (final r in st.paymentReviews) {
+      for (final k in const <String>[
+        'txn_id',
+        'transaction_id',
+        'linked_txn_id',
+      ]) {
+        final v = (r[k] ?? '').toString().trim();
+        if (v.isNotEmpty) out.add(v);
+      }
+    }
+    return out;
+  }
+
+  Future<bool> _onSavePendingDraft(
+    _PendingBillEntry entry,
+    double amount,
+    String direction,
+    String category,
+  ) async {
+    final st = _state;
+    if (st == null) return false;
+    final sessionAtStart = _currentSessionKey();
+    final id = entry.id;
+    if (id.isEmpty || !mounted) return false;
+    if (amount <= 0 || !amount.isFinite) return false;
+    if (direction != 'expense' && direction != 'income') return false;
+    setState(() => _busy.add('transaction:$id'));
+    try {
+      await st.saveTransaction(<String, dynamic>{
+        'id': id,
+        'amount': amount,
+        'type': direction,
+        if (category.trim().isNotEmpty) 'category': category.trim(),
+        // 补录只补齐字段，不直接入账；仍需重新核对后再确认。
+        'confirm_status': 'pending',
+      });
+      if (!mounted) return false;
+      if (_currentSessionKey() != sessionAtStart) return false;
+      setState(() => _busy.remove('transaction:$id'));
+      _snack('已补录，正在重新核对；确认前不会计入正式账本');
+      unawaited(_fetch(silent: true, tolerant: true));
+      return true;
+    } catch (e) {
+      if (!mounted) return false;
+      setState(() => _busy.remove('transaction:$id'));
+      _snack('补录失败，已保留输入：$e');
+      return false;
+    }
+  }
+
+  Future<void> _onConfirmPendingTx(_PendingBillEntry entry) async {
+    final st = _state;
+    if (st == null || !mounted) return;
+    final id = entry.id;
+    if (id.isEmpty) return;
+    final keyId = 'transaction:$id';
+    if (_busy.contains(keyId) || _confirmAllPendingBusy) return;
+    final sessionAtStart = _currentSessionKey();
+    setState(() => _busy.add(keyId));
+    // 单独确认属于逐笔核对：服务端核查未完成时仍允许本人确认，但批量必须已核查。
+    final outcome = await _tryConfirmPending(
+      entry.tx,
+      sessionAtStart: sessionAtStart,
+      requireVerified: false,
+    );
+    if (!mounted) return;
+    if (_currentSessionKey() != sessionAtStart) return;
+    setState(() => _busy.remove(keyId));
+    if (!outcome.ok) {
+      _snack('未确认：${outcome.reason}');
+      return;
+    }
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(
+      SnackBar(
+        content: const Text('已确认入账'),
+        action: SnackBarAction(
+          key: ValueKey('ledger-undo-confirm-$id'),
+          label: '撤销',
+          onPressed: () => _undoConfirmedIds(
+            <String, String?>{id: outcome.postVersion},
+            sessionAtStart: sessionAtStart,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _onConfirmAllPendingTx(List<_PendingBillEntry> entries) async {
+    final st = _state;
+    if (st == null || _confirmAllPendingBusy || !mounted) return;
+    final targets = entries.where((e) => e.confirmable).toList(growable: false);
+    if (targets.isEmpty) return;
+    final skipped = entries.where((e) => !e.confirmable).toList(growable: false);
+    final sessionAtStart = _currentSessionKey();
+    setState(() => _confirmAllPendingBusy = true);
+    final succeeded = <String, String?>{};
+    final failedReasons = <String>[];
+    var stoppedBySession = false;
+    for (final e in targets) {
+      if (!mounted) return;
+      if (_currentSessionKey() != sessionAtStart) {
+        stoppedBySession = true;
+        break;
+      }
+      final outcome = await _tryConfirmPending(
+        e.tx,
+        sessionAtStart: sessionAtStart,
+      );
+      if (!mounted) return;
+      if (_currentSessionKey() != sessionAtStart) {
+        // 响应回来时已经切号：本次成功的结果只留给原成员登录后核对，不在新成员画面继续操作。
+        if (outcome.ok) succeeded[e.id] = outcome.postVersion;
+        stoppedBySession = true;
+        break;
+      }
+      if (outcome.ok) {
+        succeeded[e.id] = outcome.postVersion;
+      } else {
+        failedReasons.add('${e.title}：${outcome.reason}');
+      }
+    }
+    if (!mounted || _currentSessionKey() != sessionAtStart) return;
+    setState(() => _confirmAllPendingBusy = false);
+    final parts = <String>['已确认 ${succeeded.length} 笔'];
+    if (failedReasons.isNotEmpty) {
+      parts.add('${failedReasons.length} 笔失败（${failedReasons.first}${failedReasons.length > 1 ? ' 等' : ''}）');
+    }
+    if (skipped.isNotEmpty) {
+      final counts = <String, int>{};
+      for (final e in skipped) {
+        counts[e.reasonLabel] = (counts[e.reasonLabel] ?? 0) + 1;
+      }
+      parts.add(
+        '跳过 ${skipped.length} 笔（${counts.entries.map((kv) => '${kv.key} ${kv.value}').join('、')}）',
+      );
+    }
+    if (stoppedBySession) parts.add('已切换成员，剩余项停止提交');
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(parts.join(' · ')),
+        action: succeeded.isEmpty
+            ? null
+            : SnackBarAction(
+                key: const ValueKey('ledger-undo-confirm-all'),
+                label: '撤销',
+                onPressed: () => _undoConfirmedIds(
+                  succeeded,
+                  sessionAtStart: sessionAtStart,
+                ),
+              ),
+      ),
+    );
+  }
+
+  /// 只撤销本次成功且之后未被再次修改的记录（逐条校验成员、状态与版本）。
+  Future<void> _undoConfirmedIds(
+    Map<String, String?> postVersions, {
+    required String sessionAtStart,
+  }) async {
+    final st = _state;
+    if (st == null) return;
+    if (!mounted || _currentSessionKey() != sessionAtStart) {
+      return;
+    }
+    var reverted = 0;
+    var skipped = 0;
+    for (final entry in postVersions.entries) {
+      if (!mounted || _currentSessionKey() != sessionAtStart) break;
+      final id = entry.key;
+      Map<String, dynamic>? latest;
+      for (final tx in st.transactions) {
+        if ((tx['id'] ?? '').toString().trim() == id) {
+          latest = tx;
+          break;
+        }
+      }
+      if (latest == null) {
+        skipped += 1;
+        continue;
+      }
+      final curMemberId = st.currentMember?['id']?.toString().trim() ?? '';
+      final owner = (latest['owner_id'] ?? '').toString().trim();
+      if (curMemberId.isNotEmpty && owner.isNotEmpty && owner != curMemberId) {
+        skipped += 1;
+        continue;
+      }
+      if ((latest['confirm_status'] ?? '').toString().trim() != 'confirmed') {
+        skipped += 1;
+        continue;
+      }
+      final expected = entry.value;
+      if (expected != null && expected != _versionToken(latest)) {
+        // 他处或本机后续修改过：不覆盖。
+        skipped += 1;
+        continue;
+      }
+      try {
+        await st.saveTransaction(<String, dynamic>{
+          'id': id,
+          'confirm_status': 'pending',
+        });
+        reverted += 1;
+      } catch (_) {
+        skipped += 1;
+      }
+    }
+    if (!mounted) return;
+    if (skipped == 0 && postVersions.length == 1) {
+      _snack('已撤销确认，恢复为待核对');
+    } else {
+      _snack(
+        skipped == 0
+            ? '已撤销 $reverted 笔确认，恢复为待核对'
+            : '已撤销 $reverted 笔，$skipped 笔因已修改或状态变化未撤销',
+      );
+    }
+  }
+
+  Future<void> _onRejectPendingTx(
+    BuildContext context,
+    Map<String, dynamic> tx,
+  ) async {
+    final st = _state;
+    final id = (tx['id'] ?? '').toString().trim();
+    if (st == null || id.isEmpty) return;
+    final keyId = 'transaction:$id';
+    if (_busy.contains(keyId)) return;
+    final sourceHint = (tx['counterparty'] ?? tx['note'] ?? '该来源')
+        .toString()
+        .trim();
+    final ok = await _confirmDialog(
+      context,
+      title: '标记为「这不是账单」？',
+      message:
+          '将移除当前待核对记录，并将「$sourceHint」加入屏蔽关键词，后续同类通知不再自动入账；已确认的正常账单不受影响。',
+      confirmLabel: '确认标记',
+      danger: true,
+    );
+    if (!ok || !mounted) return;
+    setState(() => _busy.add(keyId));
+    try {
+      await st.rejectTransactionAsBill(tx);
+      if (!mounted) return;
+      setState(() => _busy.remove(keyId));
+      _snack('已移除原记录并屏蔽该来源关键词，正常账单不受影响');
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _busy.remove(keyId));
+      _snack('操作失败：$e');
+    }
   }
 
   void _onIgnoreDuplicateNotice(ReconcileItem item) {
@@ -2755,6 +3485,354 @@ class _PaymentReviewSheetState extends State<_PaymentReviewSheet> {
             ],
           ),
         ],
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 待确认自动记账模型与卡片：统一状态分类（可确认 / 待核查 / 疑似重复 / 缺金额 / 缺方向 / 关联 / 处理中）
+// ---------------------------------------------------------------------------
+
+enum _PendingBillState {
+  confirmable,
+  unverified,
+  duplicate,
+  missingAmount,
+  missingDirection,
+  linked,
+  processing,
+}
+
+class _PendingBillEntry {
+  const _PendingBillEntry({
+    required this.tx,
+    required this.id,
+    required this.state,
+    required this.reason,
+  });
+
+  final Map<String, dynamic> tx;
+  final String id;
+  final _PendingBillState state;
+  final String reason;
+
+  /// 已完成服务端重复/冲突核查，可进入批量名单。
+  bool get confirmable => state == _PendingBillState.confirmable;
+
+  /// 可单笔确认（逐笔核对）；服务端核查未完成时仍允许本人逐笔确认。
+  bool get singleConfirmable =>
+      state == _PendingBillState.confirmable ||
+      state == _PendingBillState.unverified;
+
+  double? get amount {
+    final raw = tx['amount'];
+    if (raw is num && raw.isFinite && raw > 0) return raw.toDouble();
+    return null;
+  }
+
+  bool get directionIsIncome =>
+      (tx['type'] ?? '').toString().trim() == 'income';
+
+  String get scopeLabel =>
+      (tx['is_shared'] == 1 || tx['is_shared'] == true) ? '家庭' : '个人';
+
+  String get title {
+    final cp = (tx['counterparty'] ?? '').toString().trim();
+    if (cp.isNotEmpty) return cp;
+    final note = (tx['note'] ?? '').toString().trim();
+    if (note.isNotEmpty) return note;
+    final cat = (tx['category'] ?? '').toString().trim();
+    return cat.isNotEmpty ? cat : '待确认流水';
+  }
+
+  String get reasonLabel => switch (state) {
+    _PendingBillState.confirmable => '可确认',
+    _PendingBillState.unverified => '待核查',
+    _PendingBillState.duplicate => '疑似重复',
+    _PendingBillState.missingAmount => '缺金额',
+    _PendingBillState.missingDirection => '缺方向',
+    _PendingBillState.linked => '关联记录',
+    _PendingBillState.processing => '处理中',
+  };
+}
+
+class _PendingBillCard extends StatefulWidget {
+  const _PendingBillCard({
+    super.key,
+    required this.entry,
+    required this.busy,
+    required this.metaLine,
+    this.onConfirm,
+    this.onSaveDraft,
+    this.onReject,
+    this.onSnooze,
+  });
+
+  final _PendingBillEntry entry;
+  final bool busy;
+  final String metaLine;
+  final VoidCallback? onConfirm;
+  final Future<bool> Function(double amount, String direction, String category)?
+  onSaveDraft;
+  final VoidCallback? onReject;
+  final VoidCallback? onSnooze;
+
+  @override
+  State<_PendingBillCard> createState() => _PendingBillCardState();
+}
+
+class _PendingBillCardState extends State<_PendingBillCard> {
+  late final TextEditingController _amountCtrl;
+  late final TextEditingController _catCtrl;
+  late String _direction;
+  bool _saving = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    final tx = widget.entry.tx;
+    final amt = widget.entry.amount;
+    _amountCtrl = TextEditingController(
+      text: amt != null ? formatYuan(amt) : '',
+    );
+    _catCtrl = TextEditingController(
+      text: (tx['category'] ?? '').toString().trim(),
+    );
+    final type = (tx['type'] ?? '').toString().trim();
+    _direction = type == 'income' || type == 'expense' ? type : '';
+  }
+
+  @override
+  void didUpdateWidget(covariant _PendingBillCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // 会话切换或记录被确认/删除后重建卡片时重置本地草稿状态。
+    if (oldWidget.entry.id != widget.entry.id) {
+      _amountCtrl.text = widget.entry.amount != null
+          ? formatYuan(widget.entry.amount!)
+          : '';
+      _catCtrl.text = (widget.entry.tx['category'] ?? '').toString().trim();
+      final type = (widget.entry.tx['type'] ?? '').toString().trim();
+      _direction = type == 'income' || type == 'expense' ? type : '';
+      _error = null;
+      _saving = false;
+    }
+  }
+
+  @override
+  void dispose() {
+    _amountCtrl.dispose();
+    _catCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _saveDraft() async {
+    if (_saving || widget.busy || widget.onSaveDraft == null) return;
+    final cents = parseYuanToCents(_amountCtrl.text);
+    if (cents == null || cents <= 0) {
+      setState(() => _error = '请输入大于 0 的金额，最多两位小数');
+      return;
+    }
+    if (_direction != 'expense' && _direction != 'income') {
+      setState(() => _error = '请选择收支方向');
+      return;
+    }
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    final ok = await widget.onSaveDraft!(
+      cents / 100,
+      _direction,
+      _catCtrl.text.trim(),
+    );
+    if (!mounted) return;
+    setState(() {
+      _saving = false;
+      if (!ok) _error = '补录未成功，已保留输入，可重试';
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    final e = widget.entry;
+    final tx = e.tx;
+    final id = e.id;
+    final hasAmount = e.amount != null;
+    final isIncome = e.directionIsIncome;
+    final catLabel = (tx['category'] ?? '').toString().trim().isEmpty
+        ? '待分类'
+        : (tx['category'] ?? '').toString().trim();
+    final note = (tx['note'] ?? '').toString().trim();
+    final title = e.title;
+    final amtSummary = hasAmount
+        ? '$catLabel ${isIncome ? '+' : '-'}¥${formatMoney(e.amount!)}'
+        : '$catLabel · 金额待补';
+    final editorOpen = widget.onSaveDraft != null;
+    final confirmDisabled = widget.busy || _saving || widget.onConfirm == null;
+
+    return Card(
+      key: ValueKey('ledger-pending-$id'),
+      margin: const EdgeInsets.only(bottom: kGapItem),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: Text(
+                    title,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: tt.titleSmall?.copyWith(fontWeight: FontWeight.w600),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  amtSummary,
+                  style: tt.titleSmall?.copyWith(
+                    fontWeight: FontWeight.w700,
+                    color: hasAmount
+                        ? (isIncome
+                              ? const Color(0xFF10B981)
+                              : const Color(0xFFE11D48))
+                        : kWarning,
+                  ),
+                ),
+              ],
+            ),
+            if (note.isNotEmpty && note != title)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(
+                  note,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                ),
+              ),
+            if (widget.metaLine.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(
+                  widget.metaLine,
+                  key: ValueKey('ledger-pending-meta-$id'),
+                  style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant),
+                ),
+              ),
+            if (!e.confirmable)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(
+                  '${e.reasonLabel} · ${e.reason}',
+                  key: ValueKey('ledger-pending-reason-$id'),
+                  style: tt.labelSmall?.copyWith(
+                    color: e.singleConfirmable ? cs.onSurfaceVariant : kWarning,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            if (editorOpen) ...[
+              const SizedBox(height: 10),
+              TextField(
+                key: ValueKey('ledger-pending-amount-$id'),
+                controller: _amountCtrl,
+                keyboardType: const TextInputType.numberWithOptions(
+                  decimal: true,
+                ),
+                decoration: const InputDecoration(
+                  labelText: '金额（元）',
+                  isDense: true,
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(
+                    child: ChoiceChip(
+                      key: ValueKey('ledger-pending-direction-expense-$id'),
+                      label: const Text('支出'),
+                      selected: _direction == 'expense',
+                      onSelected: (_) => setState(() => _direction = 'expense'),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: ChoiceChip(
+                      key: ValueKey('ledger-pending-direction-income-$id'),
+                      label: const Text('收入'),
+                      selected: _direction == 'income',
+                      onSelected: (_) => setState(() => _direction = 'income'),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                key: ValueKey('ledger-pending-category-$id'),
+                controller: _catCtrl,
+                decoration: const InputDecoration(
+                  labelText: '分类（可选）',
+                  isDense: true,
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              if (_error != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Text(
+                    _error!,
+                    key: ValueKey('ledger-pending-error-$id'),
+                    style: tt.labelSmall?.copyWith(color: cs.error),
+                  ),
+                ),
+              const SizedBox(height: 8),
+              FilledButton.tonal(
+                key: ValueKey('ledger-pending-save-$id'),
+                onPressed: _saving || widget.busy ? null : _saveDraft,
+                child: Text(_saving ? '保存中…' : '保存并重新核对'),
+              ),
+            ] else
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Wrap(
+                  spacing: 4,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    if (widget.onConfirm != null)
+                      FilledButton.tonal(
+                        key: ValueKey('ledger-confirm-pending-$id'),
+                        onPressed: confirmDisabled ? null : widget.onConfirm,
+                        child: Text(widget.busy ? '确认中…' : '确认'),
+                      ),
+                    if (widget.onReject != null)
+                      TextButton(
+                        key: ValueKey('ledger-not-bill-$id'),
+                        style: TextButton.styleFrom(
+                          foregroundColor: cs.error,
+                        ),
+                        onPressed: widget.busy ? null : widget.onReject,
+                        child: const Text('这不是账单'),
+                      ),
+                    if (widget.onSnooze != null)
+                      TextButton(
+                        key: ValueKey('ledger-snooze-pending-$id'),
+                        onPressed: widget.busy ? null : widget.onSnooze,
+                        child: const Text('忽略此次'),
+                      ),
+                  ],
+                ),
+              ),
+          ],
+        ),
       ),
     );
   }

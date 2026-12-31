@@ -7,6 +7,7 @@
 import type { FastifyInstance } from 'fastify';
 import { getDb } from '../db/index.js';
 import { HttpError } from '../lib/sync.js';
+import { collectReconcileItems } from '../modules/v17/reconcile.js';
 
 export type LedgerSearchAmountFilter =
   | { amount: number }
@@ -561,6 +562,62 @@ export function registerLedgerRoutes(app: FastifyInstance): void {
       year,
       monthly,
     };
+  });
+
+  // v2.5.23：待确认流水原子确认（条件更新）。向后兼容：旧客户端继续走通用 upsert，
+  // 新客户端在确认前调用本接口，由服务端保证「本人 + 未删 + 仍 pending + 版本一致 + 非疑似重复」。
+  app.post('/api/ledger/transactions/:id/confirm', async (req) => {
+    const params = req.params as { id?: string };
+    const txnId = String(params.id ?? '').trim();
+    if (!txnId) throw new HttpError(400, 'invalid_id', '缺少流水编号');
+    const body = (req.body ?? {}) as { expected_updated_at?: unknown };
+    const expected =
+      typeof body.expected_updated_at === 'string' ? body.expected_updated_at : null;
+    const db = getDb();
+    const owner = req.member.id;
+    const row = db
+      .prepare(
+        `SELECT * FROM transactions WHERE id = ? AND owner_id = ? AND deleted_at IS NULL`,
+      )
+      .get(txnId, owner) as TxnRow | undefined;
+    if (!row) throw new HttpError(404, 'not_found', '记录不存在或无权访问');
+    const currentUpdated = String(row['updated_at'] ?? '');
+    if (String(row['confirm_status'] ?? '') !== 'pending') {
+      throw new HttpError(409, 'already_processed', '该流水已确认或状态已变化，请刷新后重试', {
+        row,
+      });
+    }
+    if (expected !== null && expected !== currentUpdated) {
+      throw new HttpError(409, 'version_conflict', '记录已被修改，请刷新后重试', { row });
+    }
+    // 服务端重复/冲突结论优先于本地 pending 状态。
+    const dup = collectReconcileItems(db, owner).find(
+      (item) => item.kind === 'duplicate_suspect' && item.source_id === txnId,
+    );
+    if (dup) {
+      throw new HttpError(409, 'duplicate_suspect', '该流水疑似重复，请先合并或分别保留', {
+        candidates: dup.candidates ?? [],
+        candidate_ids: dup.candidate_ids ?? [],
+      });
+    }
+    const now = new Date().toISOString();
+    const updated = db
+      .prepare(
+        `UPDATE transactions
+            SET confirm_status = 'confirmed', updated_at = ?
+          WHERE id = ? AND owner_id = ? AND deleted_at IS NULL
+            AND confirm_status = 'pending' AND updated_at IS ?`,
+      )
+      .run(now, txnId, owner, row['updated_at'] ?? null);
+    if (Number(updated.changes) !== 1) {
+      const latest = db
+        .prepare(`SELECT * FROM transactions WHERE id = ? AND owner_id = ?`)
+        .get(txnId, owner) as TxnRow | undefined;
+      throw new HttpError(409, 'version_conflict', '记录已被修改，请刷新后重试', {
+        row: latest ?? null,
+      });
+    }
+    return { ok: true, id: txnId, confirm_status: 'confirmed', updated_at: now };
   });
 
   app.get('/api/ledger/transactions', async (req) => {

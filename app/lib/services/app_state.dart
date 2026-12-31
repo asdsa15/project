@@ -315,11 +315,7 @@ class AppState extends ChangeNotifier {
   ReconcileBoard get reconcileBoard {
     final memberId = currentMember?['id']?.toString();
     // 切人后旧成员的对账快照不再展示（快照所属成员为空时兼容直接注入的场景）。
-    final snapshot =
-        _reconcileSnapshotMemberId.isEmpty ||
-            _reconcileSnapshotMemberId == memberId
-        ? lastReconcileSnapshot
-        : null;
+    final snapshot = reconcileSnapshotForCurrentMember;
     return buildReconcileBoard(
       localReviews: paymentReviews,
       serverResponse: snapshot,
@@ -328,6 +324,25 @@ class AppState extends ChangeNotifier {
       currentMemberId: memberId,
     );
   }
+
+  /// 当前成员可用的对账快照；快照属于其他成员时返回 null（切号后不回显旧成员数据）。
+  Map<String, dynamic>? get reconcileSnapshotForCurrentMember {
+    final memberId = currentMember?['id']?.toString() ?? '';
+    final snapshotMember = _reconcileSnapshotMemberId.isEmpty
+        ? memberId
+        : _reconcileSnapshotMemberId;
+    if (snapshotMember != memberId) return null;
+    // 同一成员但会话代次已变化（例如切走再切回）时，旧快照也不再视为可信缓存。
+    if (_reconcileSnapshotSessionGen >= 0 &&
+        _reconcileSnapshotSessionGen != _sessionGen) {
+      return null;
+    }
+    return lastReconcileSnapshot;
+  }
+
+  /// 当前成员对账快照的同步时间；无有效快照时返回 null。
+  DateTime? get reconcileSnapshotAtForCurrentMember =>
+      reconcileSnapshotForCurrentMember == null ? null : lastReconcileSnapshotAt;
 
   /// v2.3 B1：当前成员可操作的待核对卡片（已按 review_id / 流水 ID / 事件 ID 明确关联去重）。
   List<ReconcileCard> get reconcileCards => reconcileBoard.cards;
@@ -458,6 +473,12 @@ class AppState extends ChangeNotifier {
 
   /// 当前会话代次（测试与诊断用）。
   int get sessionGen => _sessionGen;
+
+  /// 账号会话标识：会话代次 + 当前成员 + 服务入口。
+  /// 登录、退出、换成员或切换服务地址后都会变化；页面在发出请求前捕获它，
+  /// 回包时若已变化则整份丢弃，避免旧成员的晚到响应写入新成员画面。
+  String get sessionIdentityKey =>
+      '$_sessionGen|${currentMember?['id']?.toString() ?? ''}|${serverUrl.trim()}';
 
   /// 当前离线启动已记住的成员 ID（`currentMember` 尚未恢复时用于定位该成员的分区队列）。
   String _accountMemberId = '';
@@ -1681,6 +1702,7 @@ class AppState extends ChangeNotifier {
     lastReconcileSnapshot = null;
     lastReconcileSnapshotAt = null;
     _reconcileSnapshotMemberId = '';
+    _reconcileSnapshotSessionGen = -1;
     recycleItems = <Map<String, dynamic>>[];
     todos = [];
     goals = [];
@@ -5533,6 +5555,34 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> confirmTransaction(Map<String, dynamic> tx) async {
+    final id = tx['id']?.toString().trim() ?? '';
+    // 新服务：原子条件确认（本人、未删、仍待确认、版本一致、非疑似重复）。
+    // 旧服务（404/405）或网络异常时回退原有乐观写入 + 发件箱链路，逐笔确认保持可用。
+    if (id.isNotEmpty && isConfigured) {
+      try {
+        final res = await client.confirmLedgerTransaction(
+          id,
+          expectedUpdatedAt: (tx['updated_at'] ?? '').toString(),
+        );
+        await _optimisticUpsert('transactions', {
+          'id': id,
+          'confirm_status': 'confirmed',
+          if (res['updated_at'] != null) 'updated_at': res['updated_at'],
+        });
+        unawaited(refreshReconcileLight());
+        return;
+      } on ApiException catch (e) {
+        // 401/403 鉴权失败与 409 冲突直接抛出，由页面提示真实原因，不能静默重放。
+        if (e.statusCode == 401 ||
+            e.statusCode == 403 ||
+            e.statusCode == 409) {
+          rethrow;
+        }
+        // 400/404/405（旧服务无此路由）或 5xx：退回原有链路。
+      } catch (_) {
+        // 网络异常/超时：保留原离线队列兜底。
+      }
+    }
     await _optimisticUpsert('transactions', {
       'id': tx['id'],
       'confirm_status': 'confirmed',
@@ -6265,6 +6315,8 @@ class AppState extends ChangeNotifier {
 
   /// 最近一次对账快照所属成员；切人/换分区后旧快照作废。
   String _reconcileSnapshotMemberId = '';
+  /// 最近一次对账快照所属会话代次；会话切换后旧快照不再视为当前成员的有效缓存。
+  int _reconcileSnapshotSessionGen = -1;
   int reconcileSnapshotVersion = 0;
 
   /// 待核对页可订阅的回调（页面可不必轮询；不订阅也不影响其它逻辑）。
@@ -6290,6 +6342,7 @@ class AppState extends ChangeNotifier {
       lastReconcileSnapshot = snapshot;
       lastReconcileSnapshotAt = DateTime.now();
       _reconcileSnapshotMemberId = memberAtStart;
+      _reconcileSnapshotSessionGen = genAtStart;
       reconcileSnapshotVersion++;
       for (final listener in List<void Function(Map<String, dynamic>)>.of(
         reconcileUpdateListeners,

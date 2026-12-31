@@ -1269,14 +1269,15 @@ class _HomeViewState extends State<HomeView> {
   }
 
   /// v2.3：首页与编辑态共用的「实际在场卡」集合（按需卡有数据才计入）。
+  /// 今日去重：待核对统一由下栏 AttentionStrip 承载，不再因待核对数量单独唤起「需要留意」卡。
   Set<HomeCard> _presentCardsFor(HomeDashboardData data) {
-    // 待核对账单也算「需要留意」：即使模型提醒为空，有待核对时也让该区浮现。
-    final attentionTotal =
-        data.reminders.length + (data.pendingCount > 0 ? 1 : 0);
-    return <HomeCard>{
-      ...data.presentCards,
-      if (attentionTotal > 0) HomeCard.reminders,
-    };
+    final present = <HomeCard>{...data.presentCards};
+    if (data.reminders.isEmpty) {
+      present.remove(HomeCard.reminders);
+    } else {
+      present.add(HomeCard.reminders);
+    }
+    return present;
   }
 
   List<HomeCard> _dailyOrder(List<HomeCard> cards) {
@@ -2860,7 +2861,7 @@ class _HomeViewState extends State<HomeView> {
                           HomeJourneys(state: state, now: now),
                         ],
                       ],
-                      if (_overview && state.pendingReviewCount > 0) ...[
+                      if (state.pendingReviewCount > 0) ...[
                         SizedBox(height: gap),
                         AttentionStrip(state),
                       ],
@@ -4267,8 +4268,6 @@ class _HomeViewState extends State<HomeView> {
                     ),
                   ),
                 ),
-                if (data.pendingCount > 0)
-                  _pendingBadge(data.pendingCount, p, dense: true),
                 const SizedBox(width: 2),
                 SizedBox(
                   width: 28,
@@ -4306,7 +4305,6 @@ class _HomeViewState extends State<HomeView> {
     final remaining = data.monthBudget - spent;
     final amount = over ? -remaining : remaining;
     final pct = data.budgetUsedPercent;
-    final pending = data.pendingCount;
     return DecoratedBox(
       key: const ValueKey('home_hero_card'),
       decoration: p.cardDecoration(radius: 16),
@@ -4351,7 +4349,6 @@ class _HomeViewState extends State<HomeView> {
                           ),
                         ),
                       ),
-                      if (pending > 0) _pendingBadge(pending, p, dense: true),
                     ],
                   ),
                 ),
@@ -4465,9 +4462,7 @@ class _HomeViewState extends State<HomeView> {
                       ),
                     ),
                   ),
-                  if (pending > 0)
-                    _pendingBadge(pending, p, dense: true)
-                  else
+                  if (pending == 0)
                     Text(
                       '账目已清',
                       key: const ValueKey('home_pending_clear'),
@@ -4621,23 +4616,6 @@ class _HomeViewState extends State<HomeView> {
                 ],
               ),
             ),
-            if (data.pendingAmount > 0) ...<Widget>[
-              const SizedBox(height: 4),
-              Text(
-                '另有 ${formatHomeYuan(data.pendingAmount)} 待核对',
-                key: const ValueKey('home_pending_amount'),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: _tabular(
-                  TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w500,
-                    height: 1.25,
-                    color: p.inkSecondary,
-                  ),
-                ),
-              ),
-            ],
           ],
         ),
       ),
@@ -4710,16 +4688,16 @@ class _HomeViewState extends State<HomeView> {
                     ],
                   ),
                 ),
-                const SizedBox(width: 8),
-                Flexible(
-                  child: FittedBox(
-                    fit: BoxFit.scaleDown,
-                    alignment: Alignment.centerRight,
-                    child: pending > 0
-                        ? _pendingBadge(pending, p)
-                        : _pendingClear(p),
+                if (pending == 0) ...<Widget>[
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      alignment: Alignment.centerRight,
+                      child: _pendingClear(p),
+                    ),
                   ),
-                ),
+                ],
               ],
             ),
             const SizedBox(height: 14),
@@ -4819,23 +4797,6 @@ class _HomeViewState extends State<HomeView> {
                   ),
               ],
             ),
-            if (pending > 0 && data.pendingAmount > 0) ...<Widget>[
-              const SizedBox(height: 6),
-              Text(
-                '另有 ${formatHomeYuan(data.pendingAmount)} 待核对',
-                key: const ValueKey('home_pending_amount'),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: _tabular(
-                  TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w500,
-                    height: 1.25,
-                    color: p.inkSecondary,
-                  ),
-                ),
-              ),
-            ],
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 14),
               child: Container(height: 1, color: p.hairline),
@@ -4902,48 +4863,6 @@ class _HomeViewState extends State<HomeView> {
               ),
             ),
           ],
-        ),
-      ),
-    );
-  }
-
-  Widget _pendingBadge(int count, _HomePalette p, {bool dense = false}) {
-    return Material(
-      color: p.coralSoft,
-      borderRadius: BorderRadius.circular(999),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        key: const ValueKey('home_pending_badge'),
-        onTap: () => _handleTap(HomeTap.verifySheet),
-        child: Padding(
-          padding: dense
-              ? const EdgeInsets.symmetric(horizontal: 7, vertical: 2)
-              : const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              Container(
-                width: dense ? 5 : 6,
-                height: dense ? 5 : 6,
-                decoration: BoxDecoration(
-                  color: p.coral,
-                  shape: BoxShape.circle,
-                ),
-              ),
-              SizedBox(width: dense ? 4 : 6),
-              Text(
-                '待核对 $count 笔',
-                style: _tabular(
-                  TextStyle(
-                    fontSize: dense ? 10.5 : 12.5,
-                    fontWeight: FontWeight.w700,
-                    height: 1.2,
-                    color: p.coral,
-                  ),
-                ),
-              ),
-            ],
-          ),
         ),
       ),
     );
@@ -5762,13 +5681,12 @@ class _HomeViewState extends State<HomeView> {
     bool dense = false,
   }) {
     final reminders = data.reminders;
-    final pending = data.pendingCount;
-    final total = reminders.length + (pending > 0 ? 1 : 0);
+    final total = reminders.length;
     final maxRows = size == HomeCardSizes.s
         ? 1
         : (size == HomeCardSizes.l ? 4 : 2);
     final limit = dense
-        ? (maxRows - (pending > 0 ? 1 : 0)).clamp(0, reminders.length)
+        ? maxRows.clamp(0, reminders.length)
         : (_attentionExpanded ? reminders.length : _attentionMaxRows);
     final shown = reminders.take(limit).toList(growable: false);
     final hiddenCount = reminders.length - shown.length;
@@ -5832,18 +5750,6 @@ class _HomeViewState extends State<HomeView> {
                 palette: p,
                 dense: dense,
                 onTap: () => _handleTap(HomeTap.actionPage),
-              ),
-            if (pending > 0)
-              _attentionRow(
-                key: const ValueKey('home_attention_pending'),
-                icon: Icons.fact_check_outlined,
-                color: p.coral,
-                soft: p.coralSoft,
-                tag: '待核对',
-                title: '$pending 笔账目等待确认',
-                subtitle: '花一分钟核对，让账本更可信',
-                palette: p,
-                onTap: () => _handleTap(HomeTap.verifySheet),
               ),
             for (var i = 0; i < shown.length; i++)
               _attentionRow(

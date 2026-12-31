@@ -75,9 +75,18 @@ class MusicPlayerPage extends StatefulWidget {
   State<MusicPlayerPage> createState() => _MusicPlayerPageState();
 }
 
-class _MusicPlayerPageState extends State<MusicPlayerPage> {
+class _MusicPlayerPageState extends State<MusicPlayerPage>
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late final _audio = widget.playback ?? LocalPlayback.instance;
   final _picker = ImagePicker();
+  late final AnimationController _spinCtrl = AnimationController(
+    vsync: this,
+    duration: const Duration(seconds: 24),
+  );
+
+  static const Color _warmBg = Color(0xFFFFFAF1);
+  static const Color _warmInk = Color(0xFF392D25);
+  static const Color _terracotta = Color(0xFFA64C29);
 
   String? _loadedTrackId;
   bool _loadingLyrics = false;
@@ -87,14 +96,25 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
   String _plainLyrics = '';
   double? _draggingMs;
   bool _lyricsExpanded = false;
+  bool _spinEnabled = true;
+  bool _nightMode = false;
+  bool _appResumed = true;
+  bool _disableAnimations = false;
   List<MusicBackgroundPreset> _builtinPresets = const <MusicBackgroundPreset>[];
-  Color _accentColor = const Color(0xFF7DD3FC);
+  Color _accentColor = const Color(0xFFA64C29);
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     bindMusicUrlResolver(widget.state.client);
     _audio.addListener(_onAudioChanged);
+    _audio.playingListenable.addListener(_syncVinylSpin);
+    try {
+      _audio.readyListenable.addListener(_syncVinylSpin);
+    } catch (_) {
+      // 测试桩未实现处理状态通道：忽略，仅由播放状态控制旋转。
+    }
     _audio.playbackNotice.addListener(_onPlaybackNotice);
     MusicCoverCache.instance.addListener(_onCoverCacheChanged);
     widget.state.addListener(_onStateChanged);
@@ -104,11 +124,72 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _audio.removeListener(_onAudioChanged);
+    _audio.playingListenable.removeListener(_syncVinylSpin);
+    try {
+      _audio.readyListenable.removeListener(_syncVinylSpin);
+    } catch (_) {}
     _audio.playbackNotice.removeListener(_onPlaybackNotice);
     MusicCoverCache.instance.removeListener(_onCoverCacheChanged);
     widget.state.removeListener(_onStateChanged);
+    _spinCtrl.dispose();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _appResumed = state == AppLifecycleState.resumed;
+    _syncVinylSpin();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _disableAnimations = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    _syncVinylSpin();
+  }
+
+  String? _safePlaybackError() {
+    try {
+      return _audio.error;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 音源是否已就绪：真实播放器读取处理状态（缓冲/加载/失败为未就绪）；
+  /// 测试桩或未实现该通道时按就绪处理，仅由播放状态与界面条件控制旋转。
+  bool _safePlaybackReady() {
+    try {
+      return _audio.readyListenable.value;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  void _syncVinylSpin() {
+    if (!mounted) return;
+    final playing = _audio.playingListenable.value;
+    final hasError = _safePlaybackError() != null;
+    final shouldSpin =
+        _spinEnabled &&
+        !_disableAnimations &&
+        _appResumed &&
+        !_lyricsExpanded &&
+        playing &&
+        !hasError &&
+        _safePlaybackReady() &&
+        _audio.current != null;
+    if (shouldSpin) {
+      if (!_spinCtrl.isAnimating) {
+        _spinCtrl.repeat();
+      }
+    } else {
+      if (_spinCtrl.isAnimating) {
+        _spinCtrl.stop(canceled: false);
+      }
+    }
   }
 
   void _onPlaybackNotice() {
@@ -141,6 +222,7 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
       _fetchLyricsForCurrent();
       setState(() {});
     }
+    _syncVinylSpin();
     // 其余播放/暂停状态由底部控制区 ValueListenableBuilder 局部消费，不再整页重建。
   }
 
@@ -241,12 +323,13 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
     return _builtinPresets.first;
   }
 
-  /// 计算当前实际生效的背景明暗倾向：决定歌词与图标采用深底白字还是浅底深字。
+  /// 计算当前实际生效的背景明暗倾向：默认暖色明亮，夜间深色可选。
   bool _isDarkSurface(BuildContext context, MusicBackgroundConfig cfg) {
+    if (_nightMode) return true;
     switch (cfg.mode) {
       case MusicBackgroundMode.cover:
-        // 跟随封面模式统一叠加深色氛围遮罩（含 3 张内置兜底图），始终白字深色底。
-        return true;
+        // 默认暖色明亮（#FFFAF1），夜间模式下才切深色氛围。
+        return false;
       case MusicBackgroundMode.builtin:
         final preset = _activePreset(cfg);
         if (preset != null) return preset.isDark;
@@ -265,10 +348,28 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
     bool isDarkBg,
   ) {
     final fallbackDark = const Color(0xFF14181F);
-    final fallbackLight = const Color(0xFFF3F2EE);
+    final fallbackLight = _warmBg;
     final baseColor = isDarkBg ? fallbackDark : fallbackLight;
 
     if (cfg.mode == MusicBackgroundMode.cover) {
+      if (!isDarkBg) {
+        return ColoredBox(
+          color: _warmBg,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [
+                  const Color(0xFFFFF5E6),
+                  _warmBg,
+                  const Color(0xFFF9EFE0),
+                ],
+              ),
+            ),
+          ),
+        );
+      }
       return Stack(
         fit: StackFit.expand,
         children: [
@@ -339,48 +440,97 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
     );
   }
 
-  /// 封面视觉中心：真实封面（约 288 dp，圆角 12 dp，无厚重黑影）；
-  /// 无封面 / 加载中 / 加载失败沿用同一抽象唱片纹理占位（不写 LOCAL，不重复歌名，避免闪白）。
+  /// 旋转黑胶唱片视觉中心：每 24 秒一圈，暂停停在原角度，RepaintBoundary 独立隔离重绘；
+  /// 点击与歌词同区域切换；无封面/加载中沿用同色系唱片纹理占位，避免切歌闪白。
   Widget _buildCoverVisual({
     required String trackKey,
     required bool isDarkBg,
     required double size,
   }) {
-    final borderCol = isDarkBg
-        ? Colors.white.withValues(alpha: 0.12)
-        : Colors.black.withValues(alpha: 0.08);
+    final rimOuter = isDarkBg
+        ? const Color(0xFF1D2433)
+        : const Color(0xFF2B231E);
+    final grooveCol = Colors.white.withValues(alpha: isDarkBg ? 0.12 : 0.14);
     final surfaceCol = isDarkBg
         ? const Color(0xFF141C2B)
-        : const Color(0xFFE7E5DF);
+        : const Color(0xFFEDE2D3);
+    final artSize = size * 0.64;
 
     Widget placeholder() => _coverVinylPlaceholder(
       trackKey: trackKey,
       isDarkBg: isDarkBg,
       surfaceCol: surfaceCol,
-      size: size,
+      size: artSize,
     );
 
     return GestureDetector(
       key: const ValueKey('music_player_cover_card'),
-      onTap: () => setState(() => _lyricsExpanded = !_lyricsExpanded),
-      child: Container(
-        width: size,
-        height: size,
-        decoration: BoxDecoration(
-          color: surfaceCol,
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: borderCol, width: 1),
+      onTap: () {
+        setState(() => _lyricsExpanded = !_lyricsExpanded);
+        _syncVinylSpin();
+      },
+      child: RepaintBoundary(
+        child: RotationTransition(
+          key: const ValueKey('music_player_vinyl_rotor'),
+          turns: _spinCtrl,
+          child: Container(
+            width: size,
+            height: size,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: rimOuter,
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: isDarkBg ? 0.35 : 0.14),
+                  blurRadius: 22,
+                  offset: const Offset(0, 10),
+                ),
+              ],
+            ),
+            child: Stack(
+              alignment: Alignment.center,
+              children: [
+                for (final ratio in const [0.92, 0.84, 0.76])
+                  Container(
+                    width: size * ratio,
+                    height: size * ratio,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      border: Border.all(color: grooveCol, width: 1),
+                    ),
+                  ),
+                ClipOval(
+                  child: SizedBox(
+                    width: artSize,
+                    height: artSize,
+                    child: _coverUrl.isNotEmpty
+                        ? Image.network(
+                            _coverUrl,
+                            fit: BoxFit.cover,
+                            gaplessPlayback: true,
+                            loadingBuilder: (_, child, progress) =>
+                                progress == null ? child : placeholder(),
+                            errorBuilder: (_, _, _) => placeholder(),
+                          )
+                        : placeholder(),
+                  ),
+                ),
+                Container(
+                  width: size * 0.08,
+                  height: size * 0.08,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: isDarkBg ? const Color(0xFF14181F) : _warmBg,
+                    border: Border.all(
+                      color: isDarkBg ? Colors.white24 : const Color(0xFFD6C7B6),
+                      width: 2,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
         ),
-        clipBehavior: Clip.antiAlias,
-        child: _coverUrl.isNotEmpty
-            ? Image.network(
-                _coverUrl,
-                fit: BoxFit.cover,
-                loadingBuilder: (_, child, progress) =>
-                    progress == null ? child : placeholder(),
-                errorBuilder: (_, _, _) => placeholder(),
-              )
-            : placeholder(),
       ),
     );
   }
@@ -1059,17 +1209,16 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
 
     final cfg = widget.state.musicBackgroundConfig;
     final isDarkBg = _isDarkSurface(context, cfg);
-    final fg = isDarkBg ? Colors.white : const Color(0xFF1A1E24);
+    final fg = isDarkBg ? Colors.white : _warmInk;
     final fgMuted = fg.withValues(alpha: 0.62);
+    final accent = isDarkBg ? Colors.white : _terracotta;
     final parts = _splitTitleArtist(track.displayName);
     final isRepeatOne = player.loopMode == LoopMode.one;
     final isShuffle = player.shuffleModeEnabled;
 
     return Scaffold(
       extendBodyBehindAppBar: true,
-      backgroundColor: isDarkBg
-          ? const Color(0xFF14181F)
-          : const Color(0xFFF3F2EE),
+      backgroundColor: isDarkBg ? const Color(0xFF14181F) : _warmBg,
       body: Stack(
         fit: StackFit.expand,
         children: [
@@ -1094,9 +1243,12 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                       Expanded(
                         child: Center(
                           child: TextButton(
-                            onPressed: () => setState(
-                              () => _lyricsExpanded = !_lyricsExpanded,
-                            ),
+                            onPressed: () {
+                              setState(
+                                () => _lyricsExpanded = !_lyricsExpanded,
+                              );
+                              _syncVinylSpin();
+                            },
                             child: Text(
                               _lyricsExpanded ? '歌词 · 封面' : '封面 · 歌词',
                               style: TextStyle(color: fg),
@@ -1109,6 +1261,20 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                         icon: Icon(Icons.more_horiz, color: fg),
                         onSelected: (action) => action(),
                         itemBuilder: (_) => [
+                          PopupMenuItem(
+                            key: const ValueKey('music_toggle_spin'),
+                            value: () {
+                              setState(() => _spinEnabled = !_spinEnabled);
+                              _syncVinylSpin();
+                            },
+                            child: Text(_spinEnabled ? '关闭唱片转动' : '开启唱片转动'),
+                          ),
+                          PopupMenuItem(
+                            key: const ValueKey('music_toggle_night'),
+                            value: () =>
+                                setState(() => _nightMode = !_nightMode),
+                            child: Text(_nightMode ? '切换暖色明亮' : '切换夜间深色'),
+                          ),
                           PopupMenuItem(
                             value: _showBackgroundSheet,
                             child: const Text('播放器背景'),
@@ -1244,16 +1410,12 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                                 children: [
                                   SliderTheme(
                                     data: SliderTheme.of(context).copyWith(
-                                      trackHeight: 2.2,
-                                      activeTrackColor: isDarkBg
-                                          ? Colors.white
-                                          : const Color(0xFF1D222B),
+                                      trackHeight: 2.4,
+                                      activeTrackColor: accent,
                                       inactiveTrackColor: fg.withValues(
                                         alpha: 0.20,
                                       ),
-                                      thumbColor: isDarkBg
-                                          ? Colors.white
-                                          : const Color(0xFF1D222B),
+                                      thumbColor: accent,
                                       thumbShape: const RoundSliderThumbShape(
                                         enabledThumbRadius: 4.5,
                                       ),
@@ -1365,9 +1527,7 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                             icon: const Icon(Icons.skip_previous_outlined),
                           ),
                           Material(
-                            color: isDarkBg
-                                ? Colors.white
-                                : const Color(0xFF1A1E24),
+                            color: accent,
                             shape: const CircleBorder(),
                             child: InkWell(
                               key: const ValueKey('music_player_play_btn'),

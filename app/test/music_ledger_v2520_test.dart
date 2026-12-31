@@ -189,16 +189,24 @@ void main() {
         find.byKey(const ValueKey('library_recommend_play_btn')),
         findsOneWidget,
       );
+      await tester.scrollUntilVisible(
+        find.text('热歌榜'),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.ensureVisible(find.text('热歌榜'));
+      await tester.pumpAndSettle();
       expect(find.text('热歌榜'), findsOneWidget);
       await tester.tap(find.text('热歌榜'));
       await tester.pumpAndSettle();
       expect(find.text('晴空'), findsWidgets);
       Navigator.of(tester.element(find.text('晴空').first)).pop();
       await tester.pumpAndSettle();
+      final playback = _Playback();
       await tester.pumpWidget(
-        surface(MusicPlayerPage(state: state, playback: _Playback())),
+        surface(MusicPlayerPage(state: state, playback: playback)),
       );
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 300));
       final title = find.byKey(const ValueKey('music_player_title'));
       final before = tester.getRect(title);
       expect(find.byType(SyncedLyricsView), findsNothing);
@@ -237,7 +245,10 @@ void main() {
     expect(find.text('¥65.00'), findsNWidgets(2));
     await tester.tap(find.byTooltip('隐藏汇总金额'));
     await tester.pumpAndSettle();
-    expect(find.text('••••'), findsNWidgets(5));
+    // 隐藏开关同时遮住汇总（4 处）、日小计（1 处）和明细行（2 笔家庭账单）
+    expect(find.text('••••'), findsNWidgets(7));
+    expect(find.text('-¥80.00'), findsNothing);
+    expect(find.text('+¥15.00'), findsNothing);
     expect(tester.takeException(), isNull);
   });
   group('账本查询解析（精确金额 / 区间 / 模糊 / 归属）', () {
@@ -651,7 +662,7 @@ void main() {
           home: MusicPlayerPage(state: state, playback: playback),
         ),
       );
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 300));
       expect(
         find.byKey(const ValueKey('music_player_vinyl_placeholder')),
         findsOneWidget,

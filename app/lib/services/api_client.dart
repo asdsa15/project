@@ -1716,6 +1716,20 @@ class LifeOsApiClient {
     },
   );
 
+  /// v2.5.23：原子确认单笔待核对流水（服务端条件更新：本人、未删、仍待确认且版本一致；
+  /// 服务端疑似重复/冲突结论优先）。旧服务没有该路由时返回 404/405，由调用方回退原链路。
+  Future<Map<String, dynamic>> confirmLedgerTransaction(
+    String id, {
+    String? expectedUpdatedAt,
+  }) => _request(
+    'POST',
+    '/api/ledger/transactions/${Uri.encodeComponent(id)}/confirm',
+    body: <String, dynamic>{
+      if (expectedUpdatedAt != null && expectedUpdatedAt.trim().isNotEmpty)
+        'expected_updated_at': expectedUpdatedAt.trim(),
+    },
+  );
+
   Future<Map<String, dynamic>> restoreLedgerRow(String id) =>
       _request('POST', '/api/ledger/merges/${Uri.encodeComponent(id)}/restore');
 

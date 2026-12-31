@@ -633,10 +633,11 @@ void main() {
       isTrue,
       reason: '金额应使用 tabular figures',
     );
-    expect(_inKey(heroKey, find.text('待核对 2 笔')), findsOneWidget);
+    // 今日去重：预算卡不再重复挂待核对徽标，待核对统一由下方唯一入口承载。
+    expect(_inKey(heroKey, find.text('待核对 2 笔')), findsNothing);
     expect(
       _inKey(heroKey, find.byKey(const ValueKey('home_pending_badge'))),
-      findsOneWidget,
+      findsNothing,
     );
     expect(_inKey(heroKey, find.text('1%')), findsOneWidget);
     expect(
@@ -756,8 +757,9 @@ void main() {
       tester.getRect(find.byKey(const ValueKey('home_card_metrics'))).height,
       lessThanOrEqualTo(96),
     );
-    // 待核对徽标仍在（不因未设预算丢失）。
-    expect(_inKey('home_card_metrics', find.text('待核对 2 笔')), findsOneWidget);
+    // 今日去重：未设预算时也不再在预算卡重复待核对，统一由下方唯一入口承载。
+    expect(_inKey('home_card_metrics', find.text('待核对 2 笔')), findsNothing);
+    expect(find.byKey(const ValueKey('home_pending_badge')), findsNothing);
 
     // L 档未设预算：保留旧版完整 Hero（本月已支出 + 去设置）。
     final lState = _fixture(budget: null);
@@ -780,7 +782,7 @@ void main() {
       matching: find.byType(FractionallySizedBox),
     );
     expect(tester.widget<FractionallySizedBox>(progress).widthFactor, 0.0);
-    expect(_inKey('home_hero_card', find.text('待核对 2 笔')), findsOneWidget);
+    expect(_inKey('home_hero_card', find.text('待核对 2 笔')), findsNothing);
   });
 
   testWidgets('预算卡 M 档无待核对：显示「账目已清」而不是徽标', (tester) async {
@@ -1125,16 +1127,17 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('home_card_reminders')), findsOneWidget);
     expect(_inKey('home_card_reminders', find.text('需要留意')), findsOneWidget);
+    // 今日去重：需要留意卡不再重复「待核对 N 笔」提醒行，条目数只统计真实提醒。
     expect(
       _inKey(
         'home_card_reminders',
         find.byKey(const ValueKey('home_attention_pending')),
       ),
-      findsOneWidget,
+      findsNothing,
     );
     expect(
-      _inKey('home_card_reminders', find.text('2 笔账目等待确认')),
-      findsOneWidget,
+      _inKey('home_card_reminders', find.textContaining('笔账目等待确认')),
+      findsNothing,
     );
     expect(
       _inKey(
@@ -1146,7 +1149,7 @@ void main() {
     expect(
       _inKey(
         'home_card_reminders',
-        find.text('${data.reminders.length + 1} 项'),
+        find.text('${data.reminders.length} 项'),
       ),
       findsOneWidget,
     );
@@ -1424,8 +1427,9 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(find.byKey(const ValueKey('home_card_reminders')), findsNothing);
     expect(find.text('需要留意'), findsNothing);
-    // 待核对仍在预算卡徽标中可见。
-    expect(_inKey('home_hero_card', find.text('待核对 2 笔')), findsOneWidget);
+    // 隐藏「需要留意」不影响唯一待核对入口；预算卡不再重复旧徽标。
+    expect(_inKey('home_hero_card', find.text('待核对 2 笔')), findsNothing);
+    expect(find.byKey(const ValueKey('home_pending_badge')), findsNothing);
   });
 
   testWidgets('深色模式：首页底色从当前 ColorScheme.surface 派生（不是旧色板），文字与卡片不溢出', (
@@ -1522,7 +1526,8 @@ void main() {
       expect(find.byKey(const ValueKey('home_card_weather')), findsOneWidget);
       await _reveal(tester, find.byKey(const ValueKey('home_hero_card')));
       expect(_inKey('home_hero_card', find.text('¥2,975.00')), findsOneWidget);
-      expect(_inKey('home_hero_card', find.text('待核对 2 笔')), findsOneWidget);
+      // 今日去重：预算卡不再重复待核对徽标。
+      expect(_inKey('home_hero_card', find.text('待核对 2 笔')), findsNothing);
       await _reveal(tester, find.byKey(const ValueKey('home_card_oil')));
       expect(find.byKey(const ValueKey('home_card_oil')), findsOneWidget);
       await _reveal(tester, find.byKey(const ValueKey('home_card_ai')));

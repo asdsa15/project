@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lifeos_app/pages/action_page.dart';
 import 'package:lifeos_app/pages/trends_page.dart';
+import 'package:lifeos_app/services/api_client.dart';
 import 'package:lifeos_app/services/app_state.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -58,6 +59,51 @@ class _UiFakeState extends AppState {
   }
 }
 
+
+/// 已通过服务端重复/冲突核查的假客户端（空核对列表 + 合法账本统计）。
+class _VerifiedClient extends LifeOsApiClient {
+  _VerifiedClient() : super(baseUrl: 'http://127.0.0.1:9', apiKey: 'test-key');
+  @override
+  Future<Map<String, dynamic>> getReconcileToday() async =>
+      <String, dynamic>{
+        'date': '2026-12-21',
+        'items': <dynamic>[],
+        'needs_me_count': 0,
+        'retrying_count': 0,
+      };
+  @override
+  Future<Map<String, dynamic>> getLedgerTransactions({
+    bool confirmed = false,
+    String? from,
+    String? to,
+    String scope = 'all',
+    String type = 'all',
+    String? q,
+    double? amount,
+    double? minAmount,
+    double? maxAmount,
+    int limit = 30,
+    String? cursor,
+  }) async => <String, dynamic>{
+    'items': <dynamic>[],
+    'next_cursor': null,
+    'has_more': false,
+    'total_count': 0,
+    'net_cents': 0,
+    'refund_cents': 0,
+    'income_cents': 0,
+    'family_net_cents': 0,
+    'personal_net_cents': 0,
+    'days': <String, dynamic>{},
+  };
+}
+
+/// 批量确认要求服务端已完成重复核查；该用例保留原批量确认/撤销断言，同时满足核查前置。
+class _VerifiedUiFakeState extends _UiFakeState {
+  @override
+  LifeOsApiClient get client => _VerifiedClient();
+}
+
 Map<String, dynamic> _pendingTx({
   required String id,
   String category = '餐饮',
@@ -101,7 +147,7 @@ Future<void> _pumpAction(WidgetTester tester, AppState state) async {
 void main() {
   testWidgets('待核对卡片展示来源/规则/置信度/候选，全部确认批量调用 confirmTransaction', (tester) async {
     SharedPreferences.setMockInitialValues({});
-    final state = _UiFakeState();
+    final state = _VerifiedUiFakeState();
     state.apiKey = 'test-key';
     state.currentMember = {'id': 'm1', 'name': '甲'};
     final tx1 = _pendingTx(id: 'p1');
@@ -132,15 +178,40 @@ void main() {
     final state = _UiFakeState();
     state.apiKey = 'test-key';
     state.currentMember = {'id': 'm1', 'name': '甲'};
-    state.transactions = [_pendingTx(id: 'p1')];
+    final normalTx = {
+      'id': 'normal-1',
+      'owner_id': 'm1',
+      'amount': 50.0,
+      'type': 'expense',
+      'category': '餐饮',
+      'confirm_status': 'confirmed',
+      'note': '正常午餐',
+      'occurred_at': '2026-12-21T02:00:00.000Z',
+      'created_at': '2026-12-21T02:00:00.000Z',
+    };
+    state.transactions = [_pendingTx(id: 'p1'), normalTx];
 
     await _pumpAction(tester, state);
-      await tester.tap(find.byKey(const ValueKey('ledger-reconcile-entry')));
-      await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('ledger-reconcile-entry')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('ledger-not-bill-p1')));
+    await tester.pumpAndSettle();
+    // 验证二次确认提示包含关键词范围与正常账单不受影响说明
+    expect(find.textContaining('屏蔽关键词'), findsOneWidget);
+    expect(find.textContaining('正常账单不受影响'), findsOneWidget);
+    // 先点取消：原记录不移除
+    await tester.tap(find.byKey(const Key('reconcile_dialog_cancel')));
+    await tester.pumpAndSettle();
+    expect(state.rejectCalls, isEmpty);
+    expect(find.byKey(const ValueKey('ledger-pending-p1')), findsOneWidget);
+    // 再次点击并确认
+    await tester.tap(find.byKey(const ValueKey('ledger-not-bill-p1')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('reconcile_dialog_confirm')));
     await tester.pumpAndSettle();
     expect(state.rejectCalls, ['p1']);
     expect(find.byKey(const ValueKey('ledger-pending-p1')), findsNothing);
+    expect(state.transactions.any((e) => e['id'] == 'normal-1'), isTrue);
     await tester.pump(const Duration(seconds: 5));
   });
 

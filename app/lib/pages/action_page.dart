@@ -45,6 +45,7 @@ import 'ledger_date_page.dart';
 import 'ledger_search_page.dart';
 import 'txn_detail_page.dart';
 import '../utils/ledger_search_query.dart';
+import '../utils/ledger_math.dart';
 import 'reimbursements_page.dart';
 import 'wishlist_page.dart';
 import 'life_planner/bill_import_page.dart';
@@ -233,6 +234,14 @@ class _ActionPageState extends State<ActionPage> {
   int _ledgerPageLimit = 30;
   int _lastLedgerVisibleCount = 0;
   Map<String, dynamic>? _remotePage;
+
+  /// 未筛选整期汇总缓存：按 服务入口|会话|成员|起止时间|时区|归属|确认状态|数据修订号 区分。
+  final Map<String, Map<String, dynamic>> _ledgerSummaryCache =
+      <String, Map<String, dynamic>>{};
+  final Map<String, String> _ledgerSummaryErrors = <String, String>{};
+
+  /// 当前明细列表对应的条件键（归属/日期/方向/游标等）；不匹配的旧明细一律不展示。
+  String? _remoteDetailKey;
   bool _requestingLedger = false;
   String? _ledgerError;
   String? _ledgerMember;
@@ -375,57 +384,195 @@ class _ActionPageState extends State<ActionPage> {
     }
   }
 
+  String _ledgerSessionBase(AppState s) =>
+      '${s.serverUrl.trim()}|${s.sessionGen}|${s.currentMember?['id']?.toString() ?? ''}';
+
+  /// 本地数据修订号：流水条数与最近同步时间变化后，旧整期汇总自动失效。
+  String _ledgerDataRevision(AppState s) =>
+      '${s.transactions.length}:${s.lastSyncedAt?.millisecondsSinceEpoch ?? 0}';
+
+  String _ledgerSummaryKey(
+    AppState s, {
+    required String scope,
+    required String fromIso,
+    required String toIso,
+  }) =>
+      '${_ledgerSessionBase(s)}|$fromIso|$toIso|$scope|confirmed|${_ledgerDataRevision(s)}';
+
+  String _ledgerDetailKey(
+    AppState s, {
+    required String scope,
+    required String type,
+    required String fromIso,
+    required String toIso,
+    String q = '',
+    String cursor = '',
+  }) =>
+      '${_ledgerSessionBase(s)}|$fromIso|$toIso|$scope|confirmed|type=$type|q=$q|cursor=$cursor';
+
   Future<void> _refreshServerLedgerSummary({bool more = false}) async {
     final s = widget.state;
     final member = s.currentMember?['id']?.toString();
+    final w = _ledgerPeriodWindow(DateTime.now());
+    final fromIso = w.start?.toUtc().toIso8601String() ?? '';
+    final toIso = w.end?.toUtc().toIso8601String() ?? '';
+    final filterAtReq = _ledgerFilter;
+    final scopeAtReq = _ledgerScope;
+    final sessionAtReq = '${s.serverUrl.trim()}|${s.sessionGen}';
+    final detailKey = _ledgerDetailKey(
+      s,
+      scope: scopeAtReq,
+      type: filterAtReq,
+      fromIso: fromIso,
+      toIso: toIso,
+    );
+    final summaryKey = _ledgerSummaryKey(
+      s,
+      scope: scopeAtReq,
+      fromIso: fromIso,
+      toIso: toIso,
+    );
+    final memberChanged = _ledgerMember != null && _ledgerMember != member;
+    final cursor = more &&
+            !memberChanged &&
+            _remoteDetailKey == detailKey &&
+            _remotePage != null
+        ? (_remotePage?['next_cursor']?.toString())
+        : null;
     final seq = ++_ledgerSummarySeq;
-    final cursor = more ? (_remotePage?['next_cursor']?.toString()) : null;
+    final canRequest = s.isConfigured && s.pendingOutboxCount == 0;
     setState(() {
       _ledgerMember = member;
       _ledgerError = null;
-      if (!more) {
+      if (memberChanged) {
+        _remoteDetailKey = null;
+        _remoteRows = [];
+        _remotePage = null;
+        _ledgerPageLimit = 30;
+      } else if (!more) {
+        // 条件改变先让旧明细失效，再发新请求。
+        _remoteDetailKey = detailKey;
         _remoteRows = [];
         _remotePage = null;
         _ledgerPageLimit = 30;
       }
-      _requestingLedger = s.isConfigured && s.pendingOutboxCount == 0;
+      _requestingLedger = canRequest;
     });
-    if (!_requestingLedger) return;
-    final w = _ledgerPeriodWindow(DateTime.now());
+    if (!canRequest) return;
+
+    bool isCurrentCondition() {
+      if (!mounted || seq != _ledgerSummarySeq) return false;
+      final cur = widget.state;
+      if (cur.currentMember?['id']?.toString() != member) return false;
+      if ('${cur.serverUrl.trim()}|${cur.sessionGen}' != sessionAtReq) {
+        return false;
+      }
+      if (_ledgerFilter != filterAtReq || _ledgerScope != scopeAtReq) {
+        return false;
+      }
+      if (_remoteDetailKey != detailKey) return false;
+      return true;
+    }
+
+    void recordSummaryError(String message) {
+      _ledgerSummaryErrors[summaryKey] = message;
+    }
+
+    // ── 1) 明细（当前方向/归属/日期） ────────────────────────────────
+    Map<String, dynamic>? detail;
     try {
       final result = await s.client.getLedgerTransactions(
         confirmed: true,
-        scope: _ledgerScope,
-        type: _ledgerFilter,
+        scope: scopeAtReq,
+        type: filterAtReq,
         cursor: cursor,
-        from: w.start?.toUtc().toIso8601String(),
-        to: w.end?.toUtc().toIso8601String(),
+        from: fromIso.isEmpty ? null : fromIso,
+        to: toIso.isEmpty ? null : toIso,
       );
-      if (!mounted ||
-          seq != _ledgerSummarySeq ||
-          member != s.currentMember?['id']?.toString())
-        return;
-      if (result['net_cents'] is! num || result['days'] is! Map)
+      if (result['items'] is! List) {
+        throw StateError('明细缺少条目列表');
+      }
+      if (filterAtReq == 'all' &&
+          !LedgerPeriodNet.isValidRemoteSummary(result)) {
         throw StateError('缺少完整统计');
-      final rows = (result['items'] as List)
+      }
+      detail = result;
+    } catch (_) {
+      detail = null;
+    }
+
+    if (!mounted) return;
+    if (detail != null && isCurrentCondition()) {
+      final rows = (detail['items'] as List)
           .map((r) => Map<String, dynamic>.from(r as Map))
           .toList();
-      final seen = _remoteRows.map((row) => row['id']).toSet();
+      if (filterAtReq == 'all' &&
+          LedgerPeriodNet.isValidRemoteSummary(detail)) {
+        _ledgerSummaryCache[summaryKey] = detail;
+        _ledgerSummaryErrors.remove(summaryKey);
+      }
       setState(() {
+        final seen = _remoteRows.map((row) => row['id']).toSet();
         _remoteRows.addAll(rows.where((row) => seen.add(row['id'])));
-        _remotePage = result;
-        _requestingLedger = false;
+        _remotePage = detail;
       });
-    } catch (_) {
-      if (!mounted || seq != _ledgerSummarySeq) return;
+    } else if (detail == null && isCurrentCondition()) {
       setState(() {
-        _requestingLedger = false;
-        _remotePage = null;
-        _remoteRows = [];
-        _ledgerError = '服务端账本不可用，点此重试';
+        if (more && _remoteRows.isNotEmpty) {
+          // 续页失败保留已加载页、游标与滚动位置，不清空列表。
+          _ledgerError = '加载更多失败，点此重试';
+        } else {
+          _remotePage = null;
+          _ledgerRowsClear();
+          _ledgerError = '服务端账本不可用，点此重试';
+        }
       });
     }
+
+    // ── 2) 未筛选整期汇总（与明细分开保存；失败不冒充零元也不沿用其他范围） ──
+    if (filterAtReq == 'all') {
+      // 整期汇总即本次 all 明细响应；缺字段/失败已在上面记录。
+      if (detail == null &&
+          LedgerPeriodNet.isValidRemoteSummary(_ledgerSummaryCache[summaryKey]) ==
+              false) {
+        recordSummaryError('${_scopeLabelOf(scopeAtReq)}汇总暂不可用，点此重试');
+      }
+    } else if (!more) {
+      try {
+        final unfiltered = await s.client.getLedgerTransactions(
+          confirmed: true,
+          scope: scopeAtReq,
+          type: 'all',
+          limit: 1,
+          from: fromIso.isEmpty ? null : fromIso,
+          to: toIso.isEmpty ? null : toIso,
+        );
+        if (!LedgerPeriodNet.isValidRemoteSummary(unfiltered)) {
+          throw StateError('整期汇总缺少关键字段');
+        }
+        _ledgerSummaryCache[summaryKey] = unfiltered;
+        _ledgerSummaryErrors.remove(summaryKey);
+      } catch (_) {
+        // 保留同条件的既有有效缓存（若存在），否则由界面提示不可用并回退本机快照。
+        recordSummaryError('${_scopeLabelOf(scopeAtReq)}汇总暂不可用，点此重试');
+      }
+    }
+
+    if (!mounted) return;
+    if (seq == _ledgerSummarySeq) {
+      setState(() => _requestingLedger = false);
+    }
   }
+
+  void _ledgerRowsClear() {
+    _remoteRows.clear();
+  }
+
+  String _scopeLabelOf(String scope) => const {
+    'all': '全部',
+    'family': '家庭',
+    'personal': '个人',
+  }[scope] ?? scope;
 
   String _ledgerCapsuleLabel() {
     String two(int v) => v.toString().padLeft(2, '0');
@@ -1028,6 +1175,10 @@ class _ActionPageState extends State<ActionPage> {
     final String dialogInitialCategory = category;
     // 默认只改本笔；勾选「以后同类也这样分」才预览并保存规则。
     bool learnRule = false;
+    // 新增默认个人（is_shared = 0）；编辑保留原记录的 is_shared，不靠当前筛选推断共享授权。
+    bool isShared = isEdit
+        ? (editing['is_shared'] == 1 || editing['is_shared'] == true)
+        : false;
     String occurredDate = isEdit
         ? appFormatYmd(
             parseLedgerTimestamp(editing['occurred_at'])?.toLocal() ??
@@ -1090,6 +1241,28 @@ class _ActionPageState extends State<ActionPage> {
                     selected: {type},
                     onSelectionChanged: (v) => setD(() => type = v.first),
                   ),
+                  const SizedBox(height: 10),
+                  SegmentedButton<bool>(
+                    key: const ValueKey('ledger-scope-toggle'),
+                    segments: const [
+                      ButtonSegment(value: false, label: Text('个人账单')),
+                      ButtonSegment(value: true, label: Text('家庭共享')),
+                    ],
+                    selected: {isShared},
+                    onSelectionChanged: (v) => setD(() => isShared = v.first),
+                  ),
+                  if (isShared)
+                    const Padding(
+                      padding: EdgeInsets.only(top: 6),
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          '设为家庭共享后，家庭成员可见该笔账单并计入家庭净支出',
+                          key: ValueKey('ledger-scope-shared-hint'),
+                          style: TextStyle(fontSize: 11.5, color: kWarning),
+                        ),
+                      ),
+                    ),
                   const SizedBox(height: 10),
                   TextField(
                     controller: amountCtrl,
@@ -1419,6 +1592,7 @@ class _ActionPageState extends State<ActionPage> {
                     'category': category,
                     'note': noteCtrl.text,
                     'occurred_at': occurredDate,
+                    'is_shared': isShared ? 1 : 0,
                     'split_json': splitEntries == null
                         ? null
                         : jsonEncode(splitEntries),
@@ -1461,6 +1635,7 @@ class _ActionPageState extends State<ActionPage> {
         (result['occurred_at']?.toString().trim() ?? '').isNotEmpty
         ? result['occurred_at'].toString().trim()
         : occurredDate;
+    final int finalIsShared = result['is_shared'] == 1 ? 1 : 0;
     try {
       if (isEdit) {
         // 更新是「最小键合并」：带上完整字段与 id，split_json 即使为 null 也要显式传入才能清空旧分摊。
@@ -1471,6 +1646,7 @@ class _ActionPageState extends State<ActionPage> {
           'category': finalCategory,
           'note': note,
           'occurred_at': finalOccurred,
+          'is_shared': finalIsShared,
           'split_json': splitJson,
           if (categoryChanged) 'category_source': 'user',
         });
@@ -1481,6 +1657,7 @@ class _ActionPageState extends State<ActionPage> {
           'category': finalCategory,
           'note': note,
           'occurred_at': finalOccurred,
+          'is_shared': finalIsShared,
           'source': 'manual',
           'confirm_status': 'confirmed',
           'split_json': ?splitJson,
@@ -1692,7 +1869,7 @@ class _ActionPageState extends State<ActionPage> {
                 ),
                 Expanded(
                   child: _monthStat(
-                    '支出',
+                    expense < 0 ? '净退回' : '净支出',
                     expense,
                     const Color(0xFFE11D48),
                     const ValueKey('ledger-month-expense'),
@@ -3718,7 +3895,6 @@ class _ActionPageState extends State<ActionPage> {
 
     final pendingTotal = s.pendingReviewCount;
     final ownerId = s.currentMember?['id']?.toString();
-    final remote = ownerId == _ledgerMember ? _remotePage : null;
     final confirmed =
         s.transactions
             .where(
@@ -3734,6 +3910,25 @@ class _ActionPageState extends State<ActionPage> {
     final todayStart = DateTime(today.year, today.month, today.day);
     final todayKey = appFormatYmd(todayStart);
     final window = _ledgerPeriodWindow(todayStart);
+    final windowFromIso = window.start?.toUtc().toIso8601String() ?? '';
+    final windowToIso = window.end?.toUtc().toIso8601String() ?? '';
+    final summaryKey = _ledgerSummaryKey(
+      s,
+      scope: _ledgerScope,
+      fromIso: windowFromIso,
+      toIso: windowToIso,
+    );
+    final remoteSummary = _ledgerSummaryCache[summaryKey];
+    final summaryError =
+        remoteSummary == null ? _ledgerSummaryErrors[summaryKey] : null;
+    final detailKey = _ledgerDetailKey(
+      s,
+      scope: _ledgerScope,
+      type: _ledgerFilter,
+      fromIso: windowFromIso,
+      toIso: windowToIso,
+    );
+    final remote = _remoteDetailKey == detailKey ? _remotePage : null;
 
     final allPeriod = confirmed.where((tx) {
       if (window.start == null || window.end == null) return true;
@@ -3757,24 +3952,17 @@ class _ActionPageState extends State<ActionPage> {
     }).toList();
     final visible = filtered;
 
-    double totalExpense = 0;
-    double totalIncome = 0;
-    for (final tx in visible) {
-      final amt = (tx['amount'] as num?)?.toDouble() ?? 0;
-      if (ledgerRefund(tx) || tx['kind'] == 'transfer') continue;
-      if (_isPositiveTx(tx)) {
-        totalIncome += amt;
-      } else {
-        totalExpense += ledgerNetCents(tx) / 100;
-      }
-    }
-    if (remote != null) {
-      totalIncome = (remote['income_cents'] as num) / 100;
-      totalExpense =
-          ((remote['net_cents'] as num) + (remote['refund_cents'] as num)) /
-          100;
-    }
-    final balance = totalIncome - totalExpense;
+    // 整数分统一口径：净支出 = 消费 − 退款；结余 = 普通收入 − 净支出（退款只抵扣一次）。
+    // 整期统计始终基于未按支出/收入过滤的 periodScoped，避免将明细筛选结果冒充整期消费。
+    final localNet = LedgerPeriodNet.fromTransactions(periodScoped);
+    final netAgg = remoteSummary != null
+        ? LedgerPeriodNet.fromRemoteSummary(remoteSummary)
+        : localNet;
+    final totalIncome = netAgg.incomeCents / 100;
+    final net = netAgg.netCents / 100;
+    final refunds = netAgg.refundCents / 100;
+    final grossExpense = netAgg.grossExpenseCents / 100;
+    final balance = netAgg.balanceCents / 100;
     final chartStartDay =
         (window.end ?? todayStart.add(const Duration(days: 1))).subtract(
           const Duration(days: 7),
@@ -3858,20 +4046,11 @@ class _ActionPageState extends State<ActionPage> {
       return '$prefix${dt.month}月${dt.day}日 周$wd';
     }
 
-    final net =
-        ((remote?['net_cents'] as num?)?.toInt() ??
-            visible.fold<int>(0, (sum, tx) => sum + ledgerNetCents(tx))) /
-        100;
-    final refunds =
-        ((remote?['refund_cents'] as num?)?.toInt() ??
-            visible
-                .where(ledgerRefund)
-                .fold<int>(0, (sum, tx) => sum - ledgerNetCents(tx))) /
-        100;
     familyExpSum =
-        (remote?['family_net_cents'] as num?)?.toDouble() ?? familyExpSum * 100;
+        (remoteSummary?['family_net_cents'] as num?)?.toDouble() ??
+        familyExpSum * 100;
     personalExpSum =
-        (remote?['personal_net_cents'] as num?)?.toDouble() ??
+        (remoteSummary?['personal_net_cents'] as num?)?.toDouble() ??
         personalExpSum * 100;
     familyExpSum /= 100;
     personalExpSum /= 100;
@@ -3942,7 +4121,7 @@ class _ActionPageState extends State<ActionPage> {
                           _buildMonthOverview(
                             window.title,
                             totalIncome,
-                            totalExpense,
+                            net,
                             balance,
                           ),
                           if (!_hideTotals)
@@ -3978,12 +4157,47 @@ class _ActionPageState extends State<ActionPage> {
                 ),
               ],
             ),
+            const SizedBox(height: 4),
+            Text(
+              _hideTotals
+                  ? '消费 •••• − 退款 ••••'
+                  : '消费 ¥${formatMoney(grossExpense.abs())} − 退款 ¥${formatMoney(refunds.abs())}',
+              style: const TextStyle(color: Colors.white70, fontSize: 12),
+            ),
+            if (summaryError != null)
+              GestureDetector(
+                key: const ValueKey('ledger-summary-retry'),
+                behavior: HitTestBehavior.opaque,
+                onTap: _requestingLedger
+                    ? null
+                    : () => unawaited(_refreshServerLedgerSummary()),
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Text(
+                    '$summaryError（当前显示本机已同步范围 · 点此重试）',
+                    style: const TextStyle(
+                      color: Color(0xFFFDE68A),
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              )
+            else if (remoteSummary == null && s.isConfigured)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(
+                  '本机已同步范围 · 待同步 ${s.pendingOutboxCount} 笔',
+                  key: const ValueKey('ledger-local-snapshot-note'),
+                  style: const TextStyle(color: Colors.white70, fontSize: 11.5),
+                ),
+              ),
             const SizedBox(height: 8),
             Row(
               children: [
                 for (final item in [
-                  ('家庭净支出', familyExpSum),
-                  ('个人净支出', personalExpSum),
+                  (familyExpSum < 0 ? '家庭净退回' : '家庭净支出', familyExpSum),
+                  (personalExpSum < 0 ? '个人净退回' : '个人净支出', personalExpSum),
                   ('已退回', refunds),
                 ])
                   Expanded(
@@ -4006,11 +4220,47 @@ class _ActionPageState extends State<ActionPage> {
           ],
         ),
       ),
-      if (remote == null)
+      if (_ledgerFilter != 'all')
+        () => Padding(
+          padding: const EdgeInsets.only(top: 6),
+          child: Row(
+            key: const ValueKey('ledger-detail-filter-banner'),
+            children: [
+              Icon(Icons.filter_alt_outlined, size: 15, color: cs.primary),
+              const SizedBox(width: 4),
+              Expanded(
+                child: Text(
+                  '明细筛选：仅${_ledgerFilter == 'expense' ? '支出' : '收入'}（上方汇总仍为整期）',
+                  style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                ),
+              ),
+              TextButton(
+                onPressed: () {
+                  setState(() => _ledgerFilter = 'all');
+                  unawaited(_refreshServerLedgerSummary());
+                },
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                ),
+                child: const Text('查看全部', style: TextStyle(fontSize: 12)),
+              ),
+            ],
+          ),
+        ),
+      if (remote == null || _ledgerError != null)
         () => TextButton(
-          onPressed: _requestingLedger ? null : _refreshServerLedgerSummary,
+          onPressed: _requestingLedger
+              ? null
+              : () => unawaited(
+                    _refreshServerLedgerSummary(
+                      more: remote != null && _remoteRows.isNotEmpty,
+                    ),
+                  ),
           child: Text(
-            '本机已同步范围 · 待同步 ${s.pendingOutboxCount} 笔 ${_ledgerError ?? ""}',
+            remote != null
+                ? (_ledgerError ?? '')
+                : '本机已同步范围 · 待同步 ${s.pendingOutboxCount} 笔 ${_ledgerError ?? ""}',
           ),
         ),
       if (remote != null)
@@ -4274,7 +4524,9 @@ class _ActionPageState extends State<ActionPage> {
                                             child: FittedBox(
                                               fit: BoxFit.scaleDown,
                                               child: Text(
-                                                '${isPositive ? '+' : '-'}¥${formatMoney(amt)}',
+                                                _hideTotals
+                                                    ? '••••'
+                                                    : '${isPositive ? '+' : '-'}¥${formatMoney(amt)}',
                                                 style: TextStyle(
                                                   fontWeight: FontWeight.w700,
                                                   fontSize: 15.5,

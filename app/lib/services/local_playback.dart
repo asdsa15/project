@@ -34,6 +34,9 @@ class LocalPlayback extends ChangeNotifier {
   final ValueNotifier<Duration> positionListenable = ValueNotifier<Duration>(Duration.zero);
   final ValueNotifier<Duration> durationListenable = ValueNotifier<Duration>(Duration.zero);
   final ValueNotifier<bool> playingListenable = ValueNotifier<bool>(false);
+
+  /// 音源是否已就绪（loading/buffering/失败时为 false）；唱片旋转必须同时满足就绪且播放。
+  final ValueNotifier<bool> readyListenable = ValueNotifier<bool>(false);
   final ValueNotifier<LeisureMediaItem?> currentTrackListenable =
       ValueNotifier<LeisureMediaItem?>(null);
 
@@ -103,6 +106,7 @@ class LocalPlayback extends ChangeNotifier {
     _queue = [];
     error = null;
     playingListenable.value = false;
+    readyListenable.value = false;
     currentTrackListenable.value = null;
     positionListenable.value = Duration.zero;
     durationListenable.value = Duration.zero;
@@ -144,6 +148,9 @@ class LocalPlayback extends ChangeNotifier {
     final p = AudioPlayer();
     p.playerStateStream.listen((state) {
       if (p != _player) return;
+      final ready = state.processingState == ProcessingState.ready ||
+          state.processingState == ProcessingState.completed;
+      if (readyListenable.value != ready) readyListenable.value = ready;
       if (state.playing) {
         _saveTimer ??= Timer.periodic(const Duration(seconds: 10), (_) {
           if (p.playing) unawaited(save());

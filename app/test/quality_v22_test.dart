@@ -15,6 +15,7 @@ import 'package:lifeos_app/pages/family_hub_page.dart';
 import 'package:lifeos_app/pages/family_page.dart';
 import 'package:lifeos_app/pages/life_planner/bill_import_page.dart';
 import 'package:lifeos_app/services/admin_service.dart';
+import 'package:lifeos_app/services/api_client.dart';
 import 'package:lifeos_app/services/app_state.dart';
 import 'package:lifeos_app/services/announcement_service.dart';
 import 'package:lifeos_app/services/capture_health.dart';
@@ -241,6 +242,52 @@ Map<String, dynamic> _tx({
       'occurred_at': now,
       'created_at': now,
     };
+}
+
+
+/// 已通过服务端重复/冲突核查的假客户端（空核对列表 + 合法账本统计）。
+class _VerifiedQualityClient extends LifeOsApiClient {
+  _VerifiedQualityClient()
+    : super(baseUrl: 'http://127.0.0.1:9', apiKey: 'test-key');
+  @override
+  Future<Map<String, dynamic>> getReconcileToday() async =>
+      <String, dynamic>{
+        'date': '2026-12-21',
+        'items': <dynamic>[],
+        'needs_me_count': 0,
+        'retrying_count': 0,
+      };
+  @override
+  Future<Map<String, dynamic>> getLedgerTransactions({
+    bool confirmed = false,
+    String? from,
+    String? to,
+    String scope = 'all',
+    String type = 'all',
+    String? q,
+    double? amount,
+    double? minAmount,
+    double? maxAmount,
+    int limit = 30,
+    String? cursor,
+  }) async => <String, dynamic>{
+    'items': <dynamic>[],
+    'next_cursor': null,
+    'has_more': false,
+    'total_count': 0,
+    'net_cents': 0,
+    'refund_cents': 0,
+    'income_cents': 0,
+    'family_net_cents': 0,
+    'personal_net_cents': 0,
+    'days': <String, dynamic>{},
+  };
+}
+
+/// 批量确认要求服务端已完成重复核查；该用例保留原批量确认/撤销断言，同时满足核查前置。
+class _VerifiedActionFakeState extends _ActionFakeState {
+  @override
+  LifeOsApiClient get client => _VerifiedQualityClient();
 }
 
 Map<String, dynamic> _pendingTx({String id = 'p1', double amount = 25.5}) => <String, dynamic>{
@@ -548,7 +595,7 @@ void main() {
 
     testWidgets('待核对批量确认后可整体撤销', (tester) async {
       _useSurface(tester, const Size(400, 2000));
-      final state = _ActionFakeState();
+      final state = _VerifiedActionFakeState();
       state.transactions = [_pendingTx(id: 'p1'), _pendingTx(id: 'p2')];
       await tester.pumpWidget(MaterialApp(home: ActionPage(state: state, initialTab: 1)));
       await tester.pumpAndSettle();

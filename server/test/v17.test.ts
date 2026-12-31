@@ -1516,8 +1516,9 @@ test('reconcile/today：支付事件 + 疑似重复 + 待确认账单的合并�
   //   month / month_spent(净消费) / month_income(普通收入) / month_refund / month_cash_expense /
   //   month_reimbursed_offset / month_written_off_added / receivables / receivables_cents /
   //   receivables_count / finance_basis。仍为精确集合断言（不得混入客户端字段）。
+  // v2.5.22 起响应新增 capabilities（如 ledger_merge 能力声明），供新客户端降级判断。
   assert.deepEqual(Object.keys(bodyA).sort(), [
-    'date', 'finance_basis', 'items', 'month', 'month_cash_expense', 'month_income', 'month_refund',
+    'capabilities', 'date', 'finance_basis', 'items', 'month', 'month_cash_expense', 'month_income', 'month_refund',
     'month_reimbursed_offset', 'month_spent', 'month_written_off_added', 'needs_me_count', 'receivables',
     'receivables_cents', 'receivables_count', 'retrying_count',
   ]);
@@ -1632,6 +1633,7 @@ test('reconcile/today：支付事件 + 疑似重复 + 待确认账单的合并�
   // v1.9：空账本成员同样带出零值财务摘要（month_spent 等均为 0，receivables 全 0；不含任何他人数据）
   assert.deepEqual(resC.body, {
     date: shanghaiToday(new Date()).ymd,
+    capabilities: { ledger_merge: true },
     items: [],
     needs_me_count: 0,
     retrying_count: 0,
