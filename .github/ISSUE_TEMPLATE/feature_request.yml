@@ -1,0 +1,41 @@
+name: 功能建议 (Feature Request)
+description: 提出新功能想法或交互体验改进建议
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: 所属模块
+      options:
+        - 今日看板与外观
+        - 记账与核对中心
+        - 家庭协作与厨房
+        - 旅行足迹与相册
+        - 随听随读
+        - AI 助手
+        - 同步、备份与部署
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景与痛点
+      description: 描述你希望解决的日常生活或维护问题
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望方案
+      description: 描述理想中的交互、配置或接口形态
+    validations:
+      required: true
+
+  - type: textarea
+    id: privacy
+    attributes:
+      label: 隐私与家庭边界考量（可选）
+      description: 该能力涉及私有数据还是家庭共享？是否需要独立开关？

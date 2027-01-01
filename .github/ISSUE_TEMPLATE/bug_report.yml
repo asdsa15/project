@@ -1,0 +1,52 @@
+name: 缺陷反馈 (Bug Report)
+description: 反馈客户端、服务端或部署脚本中的异常行为
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: 影响模块
+      options:
+        - Android 客户端 (app/)
+        - 私有服务端 (server/)
+        - 部署与升级脚本 (deploy/)
+        - 文档与配置
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本号 / Commit
+      placeholder: 例如 v2.5.23 / commit hash
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 简洁描述实际行为与预期行为的差异
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 打开 ...
+        2. 点击 ...
+        3. 观察到 ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: 运行环境（请勿包含密钥、Token 或真实私网地址）
+      placeholder: |
+        - Android 版本 / 机型：
+        - 服务端运行方式（Docker / Node.js 版本）：
+        - 相关脱敏日志：
